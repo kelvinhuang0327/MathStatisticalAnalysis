@@ -21,6 +21,7 @@ import {
   type RankingWindow,
   type TicketCount,
 } from '../../api/rankingMatrix'
+import { isB649RecordsWithheld } from '../../api/b649MultiTicketRecords'
 import { P638HistoricalRequestError } from '../../api/p638Historical'
 import { T539HistoricalRequestError } from '../../api/t539Historical'
 import { queryStrategyMatrixStructural, type StructuralMatrixCell, type StructuralLottery } from '../../api/strategyMatrixStructural'
@@ -323,7 +324,7 @@ async function loadData(): Promise<void> {
     pageState.value = 'ready'
   } catch (err: unknown) {
     if (gen !== fetchGeneration) return
-    pageState.value = 'error'
+    pageState.value = isB649RecordsWithheld(err) ? 'withheld' : 'error'
     errorMessage.value = formatRankingLoadError(err)
   }
 }
@@ -687,6 +688,19 @@ onBeforeUnmount(() => {
     <!-- Main Results View -->
     <div v-if="pageState === 'loading'" class="loading-state-wrap">
       <SkeletonLoader :lines="6" data-testid="page-loading-skeleton" />
+    </div>
+
+    <div
+      v-else-if="pageState === 'withheld'"
+      class="unavailable-notice-card"
+      role="status"
+      data-testid="b649-withheld-notice"
+    >
+      <div class="notice-icon">ℹ</div>
+      <div class="notice-body">
+        <h4>挑選期終點之後的成績不顯示</h4>
+        <p>{{ errorMessage }}</p>
+      </div>
     </div>
 
     <div v-else-if="pageState === 'error'" class="error-state-wrap">

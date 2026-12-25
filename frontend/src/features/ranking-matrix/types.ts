@@ -47,4 +47,4 @@ export interface RankingFilterState {
   minCoverage: number // 0 to 100
 }
 
-export type PageLoadState = 'loading' | 'ready' | 'empty' | 'error'
+export type PageLoadState = 'loading' | 'ready' | 'empty' | 'error' | 'withheld'

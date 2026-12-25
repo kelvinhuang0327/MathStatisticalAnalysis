@@ -525,4 +525,7 @@ def test_production_catalog_has_exact_online_strategies_in_append_order() -> Non
         "fourier_rhythm_3bet__source_fft_v1",
         "power_precision_3bet__source_fft_v1",
         "pp3_freqort_4bet__source_fft_v1",
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
     ]

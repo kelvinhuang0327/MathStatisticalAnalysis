@@ -63,6 +63,7 @@ from lottolab.application.historical_replay_adapters import (
 from lottolab.application.native_source_replay import NativeSourceReplay, native_source_bindings
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
+    power_layout_spec,
     t539_layout_bindings,
 )
 from lottolab.application.powerlotto_source_fft_layout import (
@@ -115,6 +116,7 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
 )
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
@@ -643,6 +645,7 @@ def native_strategy_inventory(
             *WAVE5_STRATEGIES,
             *WAVE6_STRATEGIES,
             *SOURCE_FFT_STRATEGIES,
+            *GSV2_POWER_STRATEGIES,
         ):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
@@ -652,6 +655,12 @@ def native_strategy_inventory(
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
             bindings[layout_id] = binding
         for binding in powerlotto_source_fft_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for spec in GSV2_POWER_STRATEGIES:
+            binding = binding_from_p638_spec(power_layout_spec(spec))
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")

@@ -41,8 +41,18 @@ from lottolab.domain.biglotto_full_strategy_catalog import (
     FullStrategyCatalog,
     ReproductionStatus,
 )
+from lottolab.infrastructure.b649_packaged_record_bound import packaged_record_bound
 from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
 from lottolab.interfaces.api.strategy_catalog import API_PREFIX
+
+SELECTION_END_DESCRIPTION = (
+    "Last BIG_LOTTO draw whose results may be shown. Aggregates that include any "
+    "later draw are withheld as a whole."
+)
+HIDDEN_RECORD_DESCRIPTION = (
+    "Number of matching records withheld because their totals include draws after "
+    "selection_end_draw_id."
+)
 
 
 class B649PrefixCount(IntEnum):
@@ -95,6 +105,8 @@ class B649MultiTicketSummaryResponse(BaseModel):
     metrics_unavailable_strategy_count: int | None
     primary_ranking_criterion: Literal["OFFICIAL_ANY_PRIZE"]
     research_disclaimer: str
+    selection_end_draw_id: str | None = Field(description=SELECTION_END_DESCRIPTION)
+    hidden_record_count: int = Field(description=HIDDEN_RECORD_DESCRIPTION)
 
 
 class B649OfficialPrizeCountsView(BaseModel):
@@ -194,6 +206,8 @@ class B649MultiTicketRecordPageResponse(BaseModel):
     window: B649HistoryWindow
     criterion: B649SuccessCriterion
     research_disclaimer: str
+    selection_end_draw_id: str = Field(description=SELECTION_END_DESCRIPTION)
+    hidden_record_count: int = Field(description=HIDDEN_RECORD_DESCRIPTION)
 
 
 class B649MultiTicketRecordQueryView(BaseModel):
@@ -264,6 +278,8 @@ class B649ExactNativeRecordPageResponse(BaseModel):
     window: B649HistoryWindow
     criterion: Literal["OFFICIAL_ANY_PRIZE"]
     research_disclaimer: str
+    selection_end_draw_id: str = Field(description=SELECTION_END_DESCRIPTION)
+    hidden_record_count: int = Field(description=HIDDEN_RECORD_DESCRIPTION)
 
 
 class B649K5RecordPageResponse(BaseModel):
@@ -277,9 +293,11 @@ class B649K5RecordPageResponse(BaseModel):
     window: B649HistoryWindow
     criterion: Literal["OFFICIAL_ANY_PRIZE"]
     research_disclaimer: str
+    selection_end_draw_id: str = Field(description=SELECTION_END_DESCRIPTION)
+    hidden_record_count: int = Field(description=HIDDEN_RECORD_DESCRIPTION)
     projection_sha256: str
-    provenance: B649K5Provenance
-    window_boundary: B649K5WindowBoundary
+    provenance: B649K5Provenance | None
+    window_boundary: B649K5WindowBoundary | None
     ties: list[B649K5Tie]
 
 
@@ -316,34 +334,46 @@ def create_b649_multi_ticket_records_router(
     @router.get(
         "/b649-multi-ticket-records/summary",
         response_model=B649MultiTicketSummaryResponse,
+        responses={503: {"model": B649MultiTicketApiErrorResponse}},
         operation_id="getB649MultiTicketRecordSummary",
     )
-    def summary() -> B649MultiTicketSummaryResponse:
+    def summary() -> B649MultiTicketSummaryResponse | JSONResponse:
         projection_sha256: str | None = None
         source_report_count: int | None = None
         metrics_available_strategy_count: int | None = None
         metrics_unavailable_strategy_count: int | None = None
         records_available = False
+        selection_end_draw_id: str | None = None
+        hidden_record_count = 0
         if reader_factory is not None:
             try:
                 dataset = reader_factory().read()
             except Exception:
                 pass
             else:
-                records_available = True
-                projection_sha256 = dataset.projection_sha256
-                source_report_count = dataset.source_report_count
-                quarantined = {
-                    row.strategy_id
-                    for row in dataset.records
-                    if row.metrics_unavailable_reason == "OUTCOME_INFORMED_DESIGN_CHRONOLOGY_UNSAFE"
-                }
-                metrics_available_strategy_count = (
-                    dataset.metrics_available_strategy_count - len(quarantined)
-                )
-                metrics_unavailable_strategy_count = (
-                    dataset.metrics_unavailable_strategy_count + len(quarantined)
-                )
+                try:
+                    bound = packaged_record_bound(dataset.projection_sha256)
+                except (OSError, ValueError, KeyError):
+                    return _unavailable_response()
+                selection_end_draw_id = bound.selection_end_draw_id
+                if bound.withheld:
+                    hidden_record_count = len(dataset.records)
+                else:
+                    records_available = True
+                    projection_sha256 = dataset.projection_sha256
+                    source_report_count = dataset.source_report_count
+                    quarantined = {
+                        row.strategy_id
+                        for row in dataset.records
+                        if row.metrics_unavailable_reason
+                        == "OUTCOME_INFORMED_DESIGN_CHRONOLOGY_UNSAFE"
+                    }
+                    metrics_available_strategy_count = (
+                        dataset.metrics_available_strategy_count - len(quarantined)
+                    )
+                    metrics_unavailable_strategy_count = (
+                        dataset.metrics_unavailable_strategy_count + len(quarantined)
+                    )
         progress = catalog.progress
         return B649MultiTicketSummaryResponse(
             progress=B649ResearchProgressView(**progress.canonical_dict()),
@@ -360,6 +390,8 @@ def create_b649_multi_ticket_records_router(
             metrics_unavailable_strategy_count=metrics_unavailable_strategy_count,
             primary_ranking_criterion="OFFICIAL_ANY_PRIZE",
             research_disclaimer=B649_RESEARCH_DISCLAIMER_ZH_TW,
+            selection_end_draw_id=selection_end_draw_id,
+            hidden_record_count=hidden_record_count,
         )
 
     @router.get(
@@ -378,6 +410,7 @@ def create_b649_multi_ticket_records_router(
             return _unavailable_response()
         try:
             dataset = reader_factory().read()
+            bound = packaged_record_bound(dataset.projection_sha256)
         except Exception:
             return _unavailable_response()
         application_query = B649MultiTicketRecordQuery(
@@ -396,14 +429,16 @@ def create_b649_multi_ticket_records_router(
         )
         page = query_b649_multi_ticket_records(dataset, application_query)
         return B649MultiTicketRecordPageResponse(
-            items=[_record_view(row) for row in page.items],
-            total=page.total,
+            items=[] if bound.withheld else [_record_view(row) for row in page.items],
+            total=0 if bound.withheld else page.total,
             limit=page.limit,
             offset=page.offset,
             prefix_count=int(query.prefix_count),
             window=query.window,
             criterion=query.criterion,
             research_disclaimer=B649_RESEARCH_DISCLAIMER_ZH_TW,
+            selection_end_draw_id=bound.selection_end_draw_id,
+            hidden_record_count=page.total if bound.withheld else 0,
         )
 
     @router.get(
@@ -436,9 +471,21 @@ def create_b649_multi_ticket_records_router(
                 if k5_reader_factory is None:
                     return _exact_native_unavailable_response()
                 k5_dataset = k5_reader_factory().read(query.window)
+                k5_bound = packaged_record_bound(k5_dataset.projection_sha256)
             except Exception:
                 return _exact_native_unavailable_response()
             k5_page = query_b649_exact_native_records(k5_dataset, application_query)
+            if k5_bound.withheld:
+                # Provenance, boundary and ties also name later draws or their ranks.
+                return B649K5RecordPageResponse(
+                    items=[], total=0, limit=k5_page.limit, offset=k5_page.offset,
+                    ticket_count=5, window=query.window, criterion="OFFICIAL_ANY_PRIZE",
+                    research_disclaimer=B649_RESEARCH_DISCLAIMER_ZH_TW,
+                    selection_end_draw_id=k5_bound.selection_end_draw_id,
+                    hidden_record_count=k5_page.total,
+                    projection_sha256=k5_dataset.projection_sha256,
+                    provenance=None, window_boundary=None, ties=[],
+                )
             k5_items: list[B649K5Record] = []
             for row in k5_page.items:
                 assert isinstance(row, B649K5Record)
@@ -447,6 +494,8 @@ def create_b649_multi_ticket_records_router(
                 items=k5_items, total=k5_page.total, limit=k5_page.limit, offset=k5_page.offset,
                 ticket_count=5, window=query.window, criterion="OFFICIAL_ANY_PRIZE",
                 research_disclaimer=B649_RESEARCH_DISCLAIMER_ZH_TW,
+                selection_end_draw_id=k5_bound.selection_end_draw_id,
+                hidden_record_count=0,
                 projection_sha256=k5_dataset.projection_sha256,
                 provenance=k5_dataset.provenance,
                 window_boundary=k5_dataset.window_boundaries[query.window.value],
@@ -461,21 +510,25 @@ def create_b649_multi_ticket_records_router(
                 if exact_native_reader_factory is None:
                     return _exact_native_unavailable_response()
                 dataset = exact_native_reader_factory().read()
+            bound = packaged_record_bound(dataset.projection_sha256)
         except Exception:
             return _exact_native_unavailable_response()
         page = query_b649_exact_native_records(dataset, application_query)
         return B649ExactNativeRecordPageResponse(
             items=[
                 _exact_native_record_view(row)
-                for row in page.items if not isinstance(row, B649K5Record)
+                for row in (() if bound.withheld else page.items)
+                if not isinstance(row, B649K5Record)
             ],
-            total=page.total,
+            total=0 if bound.withheld else page.total,
             limit=page.limit,
             offset=page.offset,
             ticket_count=int(query.ticket_count),
             window=query.window,
             criterion="OFFICIAL_ANY_PRIZE",
             research_disclaimer=B649_RESEARCH_DISCLAIMER_ZH_TW,
+            selection_end_draw_id=bound.selection_end_draw_id,
+            hidden_record_count=page.total if bound.withheld else 0,
         )
 
     return router

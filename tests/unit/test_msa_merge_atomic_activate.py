@@ -329,6 +329,7 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
         workload_bytes: int,
         preserve_failed: bool = False,
         require_clone: bool = False,
+        integrity_evidence: merge_module.IntegrityEvidence | None = None,
     ) -> merge_module.BackupArtifact:
         return original_create_backup(
             current,
@@ -337,6 +338,7 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
             clonefile=synthetic_clone,
             preserve_failed=preserve_failed,
             require_clone=require_clone,
+            integrity_evidence=integrity_evidence,
         )
 
     monkeypatch.setattr(merge_module, "check_main_freshness", freshness)
@@ -577,6 +579,7 @@ def test_execute_uses_one_confirmation_backup_and_changelog_for_import_and_activ
         workload_bytes: int = 0,
         preserve_failed: bool = False,
         require_clone: bool = False,
+        integrity_evidence: merge_module.IntegrityEvidence | None = None,
     ) -> merge_module.BackupArtifact:
         backup_calls.append(backup)
         return original_backup(
@@ -585,6 +588,7 @@ def test_execute_uses_one_confirmation_backup_and_changelog_for_import_and_activ
             workload_bytes=workload_bytes,
             preserve_failed=preserve_failed,
             require_clone=require_clone,
+            integrity_evidence=integrity_evidence,
         )
 
     @contextmanager
@@ -663,6 +667,113 @@ def test_activation_failure_restores_the_original_clone(
         ).fetchone() == (0,)
     assert not (target.parent / "clone-merge-changelog.jsonl").exists()
     assert len(list(target.parent.glob("*.sqlite3"))) == 2
+
+
+def _after_preparation(
+    monkeypatch: pytest.MonkeyPatch, change: Any
+) -> None:
+    """Run ``change`` on the target right after its pre-confirmation checks."""
+    original = merge_module._prepare_import_target
+
+    def prepare_then_change(target: Path) -> Any:
+        snapshot = original(target)
+        change(target)
+        return snapshot
+
+    monkeypatch.setattr(merge_module, "_prepare_import_target", prepare_then_change)
+
+
+def test_target_changed_after_its_check_is_refused_without_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    changed: list[str] = []
+
+    def change(path: Path) -> None:
+        with sqlite3.connect(path) as connection:
+            connection.execute("PRAGMA user_version=7")
+        changed.append(_sha256(path))
+
+    _after_preparation(monkeypatch, change)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 1
+
+    assert "target changed after confirmation" in capsys.readouterr().err
+    assert _sha256(target) == changed[0]
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_post_write_foreign_key_violation_restores_the_original_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before_bytes = target.read_bytes()
+    original_readback = merge_module._readback
+
+    def readback_then_orphan(*args: Any, **kwargs: Any) -> None:
+        original_readback(*args, **kwargs)
+        with sqlite3.connect(target) as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("CREATE TABLE orphan_parent (id INTEGER PRIMARY KEY)")
+            connection.execute("CREATE TABLE orphan (id INTEGER REFERENCES orphan_parent(id))")
+            connection.execute("INSERT INTO orphan VALUES (404)")
+
+    monkeypatch.setattr(merge_module, "_readback", readback_then_orphan)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 1
+
+    assert "foreign-key violations" in capsys.readouterr().err
+    assert target.read_bytes() == before_bytes
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_combined_path_refuses_a_backup_that_differs_from_the_checked_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    original_backup = merge_module._backup
+    changed: list[str] = []
+
+    def tamper_then_backup(*args: Any, **kwargs: Any) -> Any:
+        with sqlite3.connect(target) as connection:
+            connection.execute("PRAGMA user_version=7")
+        changed.append(_sha256(target))
+        return original_backup(*args, **kwargs)
+
+    monkeypatch.setattr(merge_module, "_backup", tamper_then_backup)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 1
+
+    assert "backup does not match the approved target snapshot" in capsys.readouterr().err
+    assert _sha256(target) == changed[0]
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_combined_path_announces_its_wait_only_with_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    arguments = ["--source", str(source), FLAG, "--clone-target", str(target)]
+    assert merge_module.main(arguments) == 0
+    assert "正在檢查正式庫" not in "".join(capsys.readouterr())
+
+    monkeypatch.setattr("sys.stdin", _Terminal("n\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    assert merge_module.main([*arguments, "--execute"]) == 1
+
+    assert "正在檢查正式庫" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("obstacle", ["other-lease", "hot-journal", "writer-lock"])

@@ -14,3 +14,4 @@ Power FULL 無摘要基準完成：wall 311.953s、CPU 59.703s、load 10.58→7.
 改為可交換的分組摘要指紋，移除大表排序並保留 schema 失效訊號；摘要測試 23/23（BASE TEMP M23HN9）、Ruff/Pyright 0 errors。基準腳本可重用已保存的 Power FULL 無摘要結果，準備重送 Power FULL/RECENT_750。
 提交 6174be30 後，以新唯一名稱 official-power-reference-fingerprints 重送 Power 分組；目前 heavy-slot 狀態 queued，保留先前 Power FULL 無摘要基準結果供此工作複用。
 2026-12-25 14:42 UTC Power 唯讀 benchmark 取得 slot，複用 saved FULL baseline 後開始 build summary；至 15:08 UTC 仍 running，最後一個指紋分片 worker 持續掃描 clone，未見輸出或錯誤。等待同一 job 完成，禁止改動 benchmark 期間的程式。
+同一 Power FULL build summary job 已進入約 53 分鐘，status=running；最後 worker 約 56% CPU，仍持有 clone 唯讀連線。輸出與 K1/K2 尚未產生，不要重送同名 job或改動正在使用的程式。

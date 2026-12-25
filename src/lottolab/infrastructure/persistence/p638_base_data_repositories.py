@@ -32,10 +32,12 @@ from lottolab.application.p638_historical import (
     P638TicketRecord,
 )
 from lottolab.domain.prize_evaluation import POWER_LOTTO_PRIZE_RULE_CONTRACT
+from lottolab.infrastructure.persistence.p638_bounded_ranking import hidden_draw_count
 from lottolab.infrastructure.persistence.p638_current_ranking_schema import (
     open_database,
     verify_schema_read_only,
 )
+from lottolab.infrastructure.persistence.selection_bound import read_selection_end
 
 _RAW_STATUS_BY_QUERY = {
     "COMPLETE_CAUSAL_REPLAY": "COMPLETE",
@@ -52,9 +54,24 @@ _CANONICAL_STATUS = {
 class SQLiteP638BaseDataQueryRepository:
     """Query the complete P638 official-prize projection by exact file paths."""
 
-    def __init__(self, database: Path, replay_database: Path | None = None) -> None:
+    def __init__(
+        self,
+        database: Path,
+        replay_database: Path | None = None,
+        *,
+        selection_ends_path: Path | None = None,
+    ) -> None:
         self._database = database
         self._replay_database = replay_database
+        self._selection_ends_path = selection_ends_path
+
+    def _selection_end(self) -> int:
+        try:
+            return read_selection_end("POWER_LOTTO", self._selection_ends_path)
+        except (OSError, ValueError, KeyError) as exc:
+            raise P638HistoricalResultsUnavailableError(
+                "selection-end boundary is unavailable"
+            ) from exc
 
     def list_runs(self, *, limit: int, offset: int) -> P638RunPage:
         self._require_projection()
@@ -76,19 +93,29 @@ class SQLiteP638BaseDataQueryRepository:
         )
 
     def list_draws(self, run_id: str, *, limit: int, offset: int) -> P638DrawPage | None:
+        selection_end = self._selection_end()
         self._require_projection()
         with _projection_connection(self._database) as connection:
             if not self._run_exists(connection, run_id):
                 return None
         with self._replay_connection() as replay:
             total_count = _scalar(
-                replay, "SELECT COUNT(*) FROM draws WHERE run_id = ?", (run_id,)
+                replay,
+                "SELECT COUNT(*) FROM draws WHERE run_id = ? "
+                "AND CAST(draw_number AS INTEGER) <= ?",
+                (run_id, selection_end),
+            )
+            hidden = _scalar(
+                replay,
+                "SELECT COUNT(*) FROM draws WHERE run_id = ? "
+                "AND CAST(draw_number AS INTEGER) > ?",
+                (run_id, selection_end),
             )
             rows = replay.execute(
                 "SELECT draw_number, draw_date, main_numbers_json, second_number "
-                "FROM draws WHERE run_id = ? ORDER BY draw_date ASC, "
-                "CAST(draw_number AS INTEGER) ASC LIMIT ? OFFSET ?",
-                (run_id, limit, offset),
+                "FROM draws WHERE run_id = ? AND CAST(draw_number AS INTEGER) <= ? "
+                "ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC LIMIT ? OFFSET ?",
+                (run_id, selection_end, limit, offset),
             ).fetchall()
         return P638DrawPage(
             run_id=run_id,
@@ -96,10 +123,19 @@ class SQLiteP638BaseDataQueryRepository:
             total_count=total_count,
             limit=limit,
             offset=offset,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     def get_draw(self, run_id: str, draw_number: str) -> P638DrawRecord | None:
+        selection_end = self._selection_end()
         self._require_projection()
+        record = self._archived_draw(run_id, draw_number)
+        if record is None or int(record.draw_number) > selection_end:
+            return None
+        return record
+
+    def _archived_draw(self, run_id: str, draw_number: str) -> P638DrawRecord | None:
         with _projection_connection(self._database) as connection:
             if not self._run_exists(connection, run_id):
                 return None
@@ -112,6 +148,7 @@ class SQLiteP638BaseDataQueryRepository:
         return None if row is None else _row_to_draw(row)
 
     def list_strategies(self, run_id: str, *, limit: int, offset: int) -> P638StrategyPage | None:
+        selection_end = self._selection_end()
         self._require_projection()
         with _projection_connection(self._database) as connection:
             if not self._run_exists(connection, run_id):
@@ -125,22 +162,28 @@ class SQLiteP638BaseDataQueryRepository:
                 "ORDER BY strategy_id ASC, strategy_version ASC LIMIT ? OFFSET ?",
                 (run_id, limit, offset),
             ).fetchall()
-            items = tuple(self._row_to_strategy(connection, run_id, row) for row in rows)
+            items = tuple(
+                self._row_to_strategy(connection, run_id, row, selection_end) for row in rows
+            )
+            hidden = hidden_draw_count(connection, "p638_current", run_id, selection_end)
         return P638StrategyPage(
             run_id=run_id,
             items=items,
             total_count=total_count,
             limit=limit,
             offset=offset,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     def list_replay(self, run_id: str, query: P638ReplayQuery) -> P638ReplayPage | None:
+        selection_end = self._selection_end()
         self._require_projection()
         with _projection_connection(self._database) as connection:
             if not self._run_exists(connection, run_id):
                 return None
-            where = ["run_id = ?"]
-            parameters: list[object] = [run_id]
+            where = ["run_id = ?", "CAST(target_draw_number AS INTEGER) <= ?"]
+            parameters: list[object] = [run_id, selection_end]
             if query.strategy_id is not None:
                 where.append("strategy_id = ?")
                 parameters.append(query.strategy_id)
@@ -168,23 +211,27 @@ class SQLiteP638BaseDataQueryRepository:
                 (*parameters, query.limit, query.offset),
             ).fetchall()
             records = self._records(connection, rows)
+            hidden = hidden_draw_count(connection, "p638_current", run_id, selection_end)
         return P638ReplayPage(
             run_id=run_id,
             items=records,
             total_count=total_count,
             limit=query.limit,
             offset=query.offset,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     def get_target(self, run_id: str, target_id: str) -> P638TargetDetail | None:
+        selection_end = self._selection_end()
         self._require_projection()
         with _projection_connection(self._database) as connection:
             row = connection.execute(
                 "SELECT id, run_id, strategy_id, strategy_version, target_draw_number, "
                 "target_draw_date, cutoff_draw_number, history_length, expected_ticket_count, "
                 "status, target_is_winner FROM p638_current_target "
-                "WHERE run_id = ? AND id = ?",
-                (run_id, target_id),
+                "WHERE run_id = ? AND id = ? AND CAST(target_draw_number AS INTEGER) <= ?",
+                (run_id, target_id, selection_end),
             ).fetchone()
             if row is None:
                 return None
@@ -205,14 +252,15 @@ class SQLiteP638BaseDataQueryRepository:
     def get_metrics(
         self, run_id: str, *, strategy_id: str | None = None
     ) -> P638StrategyMetrics | None:
+        selection_end = self._selection_end()
         self._require_projection()
         with _projection_connection(self._database) as connection:
             if not self._run_exists(connection, run_id):
                 return None
-            target_where = ["run_id = ?"]
-            target_parameters: list[object] = [run_id]
-            ticket_where = ["run_id = ?"]
-            ticket_parameters: list[object] = [run_id]
+            target_where = ["run_id = ?", "CAST(target_draw_number AS INTEGER) <= ?"]
+            target_parameters: list[object] = [run_id, selection_end]
+            ticket_where = ["run_id = ?", "CAST(target_draw_number AS INTEGER) <= ?"]
+            ticket_parameters: list[object] = [run_id, selection_end]
             if strategy_id is not None:
                 target_where.append("strategy_id = ?")
                 target_parameters.append(strategy_id)
@@ -249,6 +297,7 @@ class SQLiteP638BaseDataQueryRepository:
                 "AND zone1_hit_count >= 4 AND zone2_hit = 1",
                 tuple(ticket_parameters),
             )
+            hidden = hidden_draw_count(connection, "p638_current", run_id, selection_end)
         return P638StrategyMetrics(
             run_id=run_id,
             strategy_id=strategy_id,
@@ -265,6 +314,8 @@ class SQLiteP638BaseDataQueryRepository:
             first_draw_date=bounds[1],
             last_draw_number=bounds[2],
             last_draw_date=bounds[3],
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     def _row_to_run(
@@ -294,8 +345,9 @@ class SQLiteP638BaseDataQueryRepository:
         ticket_count = _scalar(
             connection, "SELECT COUNT(*) FROM p638_current_ticket WHERE run_id = ?", (run_id_text,)
         )
-        first = self.get_draw(run_id_text, _text(first_draw_number))
-        last = self.get_draw(run_id_text, _text(last_draw_number))
+        # Run identity needs only the two boundary dates, never their outcomes.
+        first = self._archived_draw(run_id_text, _text(first_draw_number))
+        last = self._archived_draw(run_id_text, _text(last_draw_number))
         if first is None or last is None:
             raise P638HistoricalResultsUnavailableError("P638 draw source is unavailable")
         return P638RunSummary(
@@ -326,33 +378,44 @@ class SQLiteP638BaseDataQueryRepository:
         )
 
     def _row_to_strategy(
-        self, connection: sqlite3.Connection, run_id: str, row: tuple[object, ...]
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        row: tuple[object, ...],
+        selection_end: int,
     ) -> P638StrategyRecord:
         strategy_id, version, native_count, min_history, source_paths, provenance = row
         counts = connection.execute(
             "SELECT SUM(status = 'COMPLETE'), SUM(status = 'EXCLUDED_INSUFFICIENT_HISTORY'), "
             "SUM(status = 'EXCLUDED_SOURCE_NATIVE_PORTFOLIO_CLOSURE') "
-            "FROM p638_current_target WHERE run_id = ? AND strategy_id = ?",
-            (run_id, strategy_id),
+            "FROM p638_current_target WHERE run_id = ? AND strategy_id = ? "
+            "AND CAST(target_draw_number AS INTEGER) <= ?",
+            (run_id, strategy_id, selection_end),
         ).fetchone()
         bounds = _target_boundaries(
-            connection, "run_id = ? AND strategy_id = ?", (run_id, strategy_id)
+            connection,
+            "run_id = ? AND strategy_id = ? AND CAST(target_draw_number AS INTEGER) <= ?",
+            (run_id, strategy_id, selection_end),
         )
         ticket_count = _scalar(
             connection,
-            "SELECT COUNT(*) FROM p638_current_ticket WHERE run_id = ? AND strategy_id = ?",
-            (run_id, strategy_id),
+            "SELECT COUNT(*) FROM p638_current_ticket WHERE run_id = ? AND strategy_id = ? "
+            "AND CAST(target_draw_number AS INTEGER) <= ?",
+            (run_id, strategy_id, selection_end),
         )
         zone1 = connection.execute(
             "SELECT zone1_hit_count, COUNT(*) FROM p638_current_ticket "
-            "WHERE run_id = ? AND strategy_id = ? GROUP BY zone1_hit_count "
-            "ORDER BY zone1_hit_count",
-            (run_id, strategy_id),
+            "WHERE run_id = ? AND strategy_id = ? "
+            "AND CAST(target_draw_number AS INTEGER) <= ? "
+            "GROUP BY zone1_hit_count ORDER BY zone1_hit_count",
+            (run_id, strategy_id, selection_end),
         ).fetchall()
         zone2 = connection.execute(
             "SELECT zone2_hit, COUNT(*) FROM p638_current_ticket "
-            "WHERE run_id = ? AND strategy_id = ? GROUP BY zone2_hit ORDER BY zone2_hit",
-            (run_id, strategy_id),
+            "WHERE run_id = ? AND strategy_id = ? "
+            "AND CAST(target_draw_number AS INTEGER) <= ? "
+            "GROUP BY zone2_hit ORDER BY zone2_hit",
+            (run_id, strategy_id, selection_end),
         ).fetchall()
         paths_value: object = json.loads(_text(source_paths))
         if not isinstance(paths_value, list):

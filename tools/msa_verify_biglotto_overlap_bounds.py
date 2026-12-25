@@ -1,9 +1,11 @@
 """Independent recheck of Big Lotto overlap LP upper-bound certificates.
 
-Reads the r1 and r2 certificates and recomputes every bound from the stored
-multipliers. It deliberately imports nothing from ``lottolab``: outcome counts
-come from a number-by-number dynamic program, and the linear program is
-evaluated column by column from the corresponding overlap lemmas.
+Reads the r1, r2 and r3 certificates and recomputes every bound from the stored
+multipliers. The r3 certificate adds per-ticket overlap rows: ``q_o`` counts
+tickets whose overlaps with all other tickets add up to ``o``. It deliberately
+imports nothing from ``lottolab``: outcome counts come from a number-by-number
+dynamic program, and the linear program is evaluated column by column from the
+corresponding overlap lemmas.
 
 Exit code 0 means every recomputed bound equals the stored one.
 """
@@ -27,6 +29,7 @@ SIZE = 6
 DRAWN = 7  # six main numbers and the special
 NEEDED = 3
 K10_OPTIMUM_OUTCOMES = 176_345_645
+R1_K15_BOUND_OUTCOMES = 250_123_531
 CERTIFICATE = Path(__file__).resolve().parents[1] / (
     "docs/research/matrix-native-results/biglotto-overlap-lp-upper-bounds-r1.json"
 )
@@ -116,8 +119,9 @@ def missing_vectors(k: int, boxes: Sequence[Sequence[tuple[int, int]]]) -> int:
 class Problem:
     """Everything about one ticket count that does not depend on the box."""
 
-    def __init__(self, k: int, previous_sets: int) -> None:
+    def __init__(self, k: int, previous_sets: int, ticket_rows: bool = False) -> None:
         self.k = k
+        self.ticket_rows = ticket_rows
         self.cap = overlap_limit(previous_sets)
         self.types = list(three_ticket_types(self.cap))
         self.pairs = {t: pair(t) for t in range(self.cap + 1)}
@@ -137,12 +141,23 @@ class Problem:
 
         ranks = range(1, depth + 1)
         taus = range(1, top)
+        highs = [box[min(i, depth - 1)][1] for i in range(SIZE)]
+        # r3: o = sum over the other tickets of the overlap with this ticket.
+        spreads = range(top + 1) if self.ticket_rows else range(0)
+        if self.ticket_rows:
+            # at most this many numbers can have degree 1 (degrees 1..top add to 6k)
+            singles = max(0, (POOL * top - SIZE * k) // (top - 1)) if top > 1 else SIZE
+            ticket_overlaps = range(SIZE - min(SIZE, singles), sum(d - 1 for d in highs) + 1)
+        else:
+            ticket_overlaps = range(0)
         total = (
             y("numbers", False) * POOL
             + y("slots", False) * SIZE * k
             + y("triples", False) * comb(k, 3)
             + y("moment1", False) * k * SINGLE
         )
+        if self.ticket_rows:
+            total += y("tickets", False) * k
         for i in ranks:
             total += y(f"at_least_{i}") * -i + y(f"at_most_{i}") * (i - 1)
         for r in ranks:
@@ -177,7 +192,23 @@ class Problem:
             for tau in taus:
                 price -= y(f"ticket_tau_{tau}_sum") * (k - 1) * d * max(0, d - 1 - tau)
                 price -= y(f"common_tau_{tau}_sum") * comb(d, 2) * max(0, d - 2 - tau)
+            if self.ticket_rows:
+                price -= y("ticket_overlap_sum", False) * d * (d - 1)
+            for s in spreads:
+                price -= y(f"ticket_low_{s}") * d * max(0, s + 1 - d)
+                price -= y(f"ticket_high_{s}") * d * max(0, d - 1 - s)
             total += column(-price, POOL)
+        # q_o (r3): how many tickets have overlap sum o with the other tickets.
+        for o in ticket_overlaps:
+            price = (
+                y("tickets", False)
+                + y("ticket_overlap_sum", False) * o
+                - y("ticket_square", False) * o * o
+            )
+            for s in spreads:
+                price += y(f"ticket_low_{s}") * max(0, SIZE * s - o)
+                price += y(f"ticket_high_{s}") * max(0, o - SIZE * s)
+            total += column(-price, k)
         # y_type: how many ticket triples overlap in this way.
         for triple, common, wins in self.types:
             price = (
@@ -187,6 +218,9 @@ class Problem:
             )
             for r in ranks:
                 price += y(f"excess_triple_{r}") * max(0, common - r)
+            if self.ticket_rows:
+                a, b, c = triple
+                price += y("ticket_square", False) * 2 * (a * b + a * c + b * c)
             for t in overlaps:
                 times = triple.count(t)
                 in_common = times * common
@@ -200,7 +234,6 @@ class Problem:
             used.add(name)
             total += column(-price, comb(k, 3))
         # P_t: how many ticket pairs share t numbers.
-        highs = [box[min(i, depth - 1)][1] for i in range(SIZE)]
         for t in overlaps:
             price = (
                 y(f"pairs_in_triples_{t}", False) * -(k - 2)
@@ -211,6 +244,8 @@ class Problem:
             )
             for r in ranks:
                 price += y(f"excess_pair_{r}") * max(0, t - r)
+            if self.ticket_rows:
+                price += y("ticket_square", False) * 2 * t * t
             for tau in taus:
                 price -= y(f"ticket_tau_{tau}_{t}") * 2 * (SIZE * tau - t)
                 price -= y(f"common_tau_{tau}_{t}") * t * tau
@@ -231,8 +266,15 @@ class Problem:
 def recheck(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
     """``(ticket count, bound in outcomes)`` for every row, plus any problems."""
     is_r2 = payload.get("task_id") == "BIGLOTTO_OVERLAP_LP_UPPER_BOUNDS_R2"
-    first, last = (21, 38) if is_r2 else (11, 20)
-    previous = 315_186_781 // DRAWN if is_r2 else K10_OPTIMUM_OUTCOMES // DRAWN
+    is_r3 = payload.get("task_id") == "BIGLOTTO_OVERLAP_LP_UPPER_BOUNDS_R3"
+    first, last = (21, 38) if is_r2 else (16, 20) if is_r3 else (11, 20)
+    previous = (
+        315_186_781 // DRAWN
+        if is_r2
+        else R1_K15_BOUND_OUTCOMES // DRAWN
+        if is_r3
+        else K10_OPTIMUM_OUTCOMES // DRAWN
+    )
     bounds: list[tuple[int, int]] = []
     problems: list[str] = []
     expected_counts = last - first + 1
@@ -242,7 +284,7 @@ def recheck(payload: dict[str, Any]) -> tuple[list[tuple[int, int]], list[str]]:
         k = row["ticket_count"]
         if k != expected:
             return bounds, [f"expected K={expected}, found K={k}"]
-        problem = Problem(k, previous)
+        problem = Problem(k, previous, ticket_rows=is_r3)
         boxes = [[(low, high) for low, high in leaf["box"]] for leaf in row["leaves"]]
         if missed := missing_vectors(k, boxes):
             problems.append(f"K={k}: {missed} degree vectors are in no box")

@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { queryLayoutDecisionTable, type LayoutDecisionTableResponse, type LayoutLottery } from '../../../api/layoutWinProbability'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
 import rankingFixtures from '../../../api/__fixtures__/official-ranking-pydantic-responses.json'
+import layoutFixtures from '../../../api/__fixtures__/layout-decision-table-responses.json'
 import familyVerdictCases from './fixtures/family-verdict-cases.json'
 import type { FamilyVerdict } from '../familyVerdictText'
 
@@ -435,6 +436,22 @@ it('shows exact expectation and both gains, using UNKNOWN for null values', asyn
   expect(wrapper.get('[data-testid="gain-fallback"]').text()).toBe('1 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。')
 })
 
+it('uses the real 54 row Big Lotto response in the best layout comparison', async () => {
+  vi.mocked(queryLayoutDecisionTable).mockResolvedValue(
+    layoutFixtures.BIG_LOTTO as LayoutDecisionTableResponse,
+  )
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => rankingFixtures['BIG_LOTTO|FULL'],
+  } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  expect(queryLayoutDecisionTable).toHaveBeenCalledWith('BIG_LOTTO')
+  expect(wrapper.text()).not.toContain('無法比較：最佳排法資料載入失敗')
+})
+
 it('shows both gain columns for every Big Lotto row with #689 hand-checked values and no fallback note', async () => {
   // PR #689: 5-ticket zone balance layout, 345/2092 hits, exact 547495/3579191, random 14.5471%.
   const exact = 547495 / 3579191
@@ -540,9 +557,9 @@ it('shows the family verdict line above the table', async () => {
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   const line = wrapper.get('[data-testid="family-verdict"]').text()
-  expect(line).toContain('全頁排名 12 組；可檢定 10 組。')
-  expect(line).toContain('結構期望：3 組票組的精確期望高於隨機選票基準。')
-  expect(line).toContain('Holm 範圍：全頁排名中的 10 組可檢定列')
+  expect(line).toContain('全頁排名 12 列；可檢定 10 組。')
+  expect(line).toContain('結構期望：3 列的精確期望高於隨機選票基準。')
+  expect(line).toContain('Holm 範圍：全頁排名中的 10 組可檢定票組')
   expect(line).toContain('0/10 組通過')
   expect(line).toContain('未顯著不證明效果為零。')
   expect(line).toContain('本頁原始 p 值最低的策略：結構版五注（5 注）')
@@ -563,8 +580,8 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
     await flushPromises()
     const line = wrapper.get('[data-testid="family-verdict"]').text()
 
-    expect(line).toContain(`全頁排名 ${seed.actual.ranked} 組；可檢定 ${seed.actual.tested} 組。`)
-    expect(line).toContain(`結構期望：${seed.actual.layout_above_random} 組票組`)
+    expect(line).toContain(`全頁排名 ${seed.actual.ranked} 列；可檢定 ${seed.actual.tested} 組。`)
+    expect(line).toContain(`結構期望：${seed.actual.layout_above_random} 列`)
     if (seed.actual.best === null) {
       expect(line).not.toContain('本頁原始 p 值最低的策略')
     } else {
@@ -581,9 +598,9 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
       expect(line).toContain('沒有預測增益通過全頁 Holm')
     } else if (seed.id === 'no-testable-rows-with-layout-advantage') {
       expect(line).toContain('無 Holm 檢定分母')
-      expect(line).toContain('沒有可檢定列，不能評估預測增益。')
+      expect(line).toContain('沒有可檢定票組，不能評估預測增益。')
     } else if (seed.id === 'all-identities-or-values-missing') {
-      expect(line).toContain('全頁排名 0 組；可檢定 0 組。')
+      expect(line).toContain('全頁排名 0 列；可檢定 0 組。')
       expect(line).toContain('可用資料不足，不能判定預測效果。')
     } else if (seed.id === 'significant-residual-but-random-baseline-higher') {
       expect(line).toContain('觀測成功率高於各自的精確結構期望')
@@ -593,7 +610,7 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
         '14.00%', '20.00%', '-6.00 pp', '10.00%', '-10.00 pp', '4.00 pp',
       ])
     } else if (seed.id === 'partial-testability-whole-page-holm') {
-      expect(line).toContain('全頁排名 5 組；可檢定 4 組。')
+      expect(line).toContain('全頁排名 5 列；可檢定 4 組。')
       expect(line).toContain('0/4 組通過')
       expect(line).toContain('較寬鬆的 BH 校正顯著 4 組')
       expect(line).toContain('不是全頁排名第一或效果最佳的結論。')
@@ -617,7 +634,7 @@ it('keeps the family verdict denominator at whole-page scope after ticket filter
   const line = wrapper.get('[data-testid="family-verdict"]').text()
   const ticketFilter = wrapper.get('select:not([data-testid])')
   expect(rankingRows(wrapper)).toHaveLength(5)
-  expect(line).toContain('全頁排名 5 組；可檢定 4 組。')
+  expect(line).toContain('全頁排名 5 列；可檢定 4 組。')
 
   await ticketFilter.setValue('3')
   expect(rankingRows(wrapper)).toHaveLength(3)
@@ -716,7 +733,7 @@ it('omits the family verdict when the server sends null', async () => {
   expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
 })
 
-it('shows structural versions by default and the replaced originals on request', async () => {
+it('shows structural versions and originals by default with an optional filter', async () => {
   const base = { registered: true, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', scope_status: 'MANIFEST', missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 3, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 2, missing: 0, unknown: 0, baseline: .1, delta: .4, unknown_reason: null }
   const items = [
     { ...base, strategy_id: 'p_layout', strategy_name: 'P 結構版', rate: .5, rank: 1,
@@ -730,15 +747,15 @@ it('shows structural versions by default and the replaced originals on request',
   await flushPromises()
 
   let rows = rankingRows(wrapper)
-  expect(rows.map(row => row.find('td:nth-child(2)').text().split(' ')[0])).toEqual(['P', 'Q'])
+  expect(rows.map(row => row.find('td:nth-child(2)').text().split(' ')[0])).toEqual(['P', 'P', 'Q'])
   expect(rows[0]?.get('[data-testid="structural-original"]').text()).toBe('結構版；原版 p 同窗口成功率 25.00%（2 期）')
+  expect(rows[1]?.get('[data-testid="has-structural"]').text()).toBe('原版；結構版為 p_layout')
   const toggle = wrapper.get('[data-testid="show-replaced-originals"]')
   expect(toggle.element.parentElement?.textContent).toContain('也顯示有結構版的原版（1 列）')
 
-  await toggle.setValue(true)
+  await toggle.setValue(false)
   rows = rankingRows(wrapper)
-  expect(rows).toHaveLength(3)
-  expect(rows[1]?.get('[data-testid="has-structural"]').text()).toBe('原版；結構版為 p_layout')
+  expect(rows).toHaveLength(2)
 })
 
 it('hides the original toggle when no row has a structural version', async () => {
@@ -988,7 +1005,7 @@ it('keeps a significant full-family verdict distinct from a single-row group', a
   )
 
   expect(rankTexts(wrapper)).toEqual(['無法比較'])
-  expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('全頁排名 20 組；可檢定 18 組')
+  expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('全頁排名 20 列；可檢定 18 組')
   expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('1 組觀測成功率高於各自的精確結構期望，並通過全頁 Holm')
 })
 
@@ -997,6 +1014,20 @@ it('omits the family verdict when an older server sends none', async () => {
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+})
+
+it('keeps identical ticket rows visible and labels the representative', async () => {
+  const group = { comparison_group_id: 'g', comparison_group_size: 2, target_ids: ['114000081'] }
+  const wrapper = await mountRows([
+    comparisonRow('original', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'layout' }),
+    comparisonRow('layout', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'original' }),
+    comparisonRow('other', { ...group, comparison_rank: 2, ticket_sequence_fingerprint: 'other' }),
+  ])
+  expect(rankingRows(wrapper)).toHaveLength(3)
+  expect(wrapper.findAll('[data-testid="same-tickets"]').map(node => node.text()))
+    .toEqual(['與 original 同票', '與 layout 同票'])
+  expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 1 名／共 2 個', '第 2 名／共 2 個'])
+  expect(wrapper.get('[data-testid="luck-line"]').text()).toContain('（2 個獨立')
 })
 
 it('shows all five parameter-source labels and filters to confirmed no-future rows', async () => {

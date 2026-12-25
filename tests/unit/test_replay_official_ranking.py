@@ -264,6 +264,8 @@ def test_no_not_eligible_aggregate_matches_the_prechange_row_golden():
         "eff89860edd475777385e379ee2c4de6d765bdf3366559e2a8dac0fb7ee124ae"
     )
     assert json_safe_row["same_tickets_as"] is None
+    assert json_safe_row.pop("represented_by_run_id") is None
+    assert json_safe_row.pop("run_outcome_conflict") is False
     json_safe_row.pop("ticket_sequence_fingerprint")
     comparison = {key: json_safe_row.pop(key) for key in ranking.COMPARISON_FIELDS}
     assert comparison == {

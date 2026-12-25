@@ -158,10 +158,10 @@ def official_ranking_snapshot(
 ]:
     """Read ranking rows and Rule 13 resolutions from one fail-closed snapshot.
 
-    The returned target list, cell iterator, and cohort execution resolutions
-    are prepared on the same read-only connection and remain inside its single
-    read transaction until the context manager exits. Missing or invalid
-    execution-lineage schema raises instead of returning a permissive result.
+    The returned values come from one read-only transaction or a verified
+    summary tied to the same database file token and reader identity. Missing
+    or invalid execution-lineage schema raises instead of returning a
+    permissive result when the source reader is used.
     """
     with _official_ranking_snapshot(
         store,
@@ -193,6 +193,9 @@ def _official_ranking_snapshot(
     """Use a verified derived summary when the source snapshot is unchanged."""
     from lottolab.infrastructure.persistence.replay_official_ranking_summary import (
         cached_official_ranking_snapshot,
+    )
+    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+        ExecutionLineageResolution,
     )
 
     def load_database_snapshot() -> AbstractContextManager[

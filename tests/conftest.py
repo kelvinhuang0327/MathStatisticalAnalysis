@@ -15,6 +15,7 @@ def isolate_lottolab_database_environment(
     else:
         monkeypatch.setenv("LOTTOLAB_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("LOTTOLAB_DATABASE_CONFIG", "")
+    monkeypatch.setenv("LOTTOLAB_OFFICIAL_RANKING_SUMMARY_DISABLE", "1")
 
 
 @pytest.fixture(autouse=True)

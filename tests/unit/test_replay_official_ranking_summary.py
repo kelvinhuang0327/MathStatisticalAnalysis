@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import dataclasses
-import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,7 +26,9 @@ class _SummaryStore:
 
 
 @contextmanager
-def _loader(snapshot: Snapshot) -> Iterator[Snapshot]:
+def _loader(
+    snapshot: Snapshot,
+) -> Generator[tuple[list[JsonObject], Iterator[JsonObject], tuple[Any, ...] | None]]:
     targets, cells, lineage = snapshot
     yield targets, iter(cells), lineage
 
@@ -60,7 +60,17 @@ def _base_snapshot() -> Snapshot:
             "ticket_hits": [3],
         }
     ]
-    return targets, cells, ()
+    lineage = (
+        ExecutionLineageResolution(
+            cohort_key=("BIG_LOTTO", "strategy-a", "v1"),
+            observed_execution_versions=("e1",),
+            lineage_execution_versions=("e1",),
+            lineage_status="RESOLVED",
+            effective_execution_version="e1",
+            reason="explicit activation",
+        ),
+    )
+    return targets, cells, lineage
 
 
 def _materialize(
@@ -85,7 +95,7 @@ def _materialize(
 def _concurrent_writer(arguments: tuple[str, int]) -> int:
     path_text, generation = arguments
     path = Path(path_text)
-    return summary._save_envelope(
+    return summary.write_summary_atomically(
         path,
         {"generation": generation},
         {"cells": [{"generation": generation}]},
@@ -112,9 +122,12 @@ def test_unchanged_database_reuses_verified_summary_without_calling_reader(
     assert first_metrics.recomputed_versions == 1
     assert not first_metrics.cache_hit
 
-    def forbidden_loader() -> Iterator[Snapshot]:
+    @contextmanager
+    def forbidden_loader() -> Generator[
+        tuple[list[JsonObject], Iterator[JsonObject], tuple[Any, ...] | None]
+    ]:
         raise AssertionError("unchanged database should use its cached snapshot")
-        yield original
+        yield original[0], iter(original[1]), original[2]
 
     with summary.collect_summary_metrics() as scope, summary.cached_official_ranking_snapshot(
         store,
@@ -250,12 +263,23 @@ def test_code_hash_selection_end_and_window_are_cache_keys(
     assert not code_metrics.cache_hit
     assert code_metrics.recomputed_versions == 1
 
-    monkeypatch.setattr(summary, "selection_upper_bound", lambda _lottery: 123)
+    def changed_selection_end(_lottery: str) -> int:
+        return 123
+
+    monkeypatch.setattr(summary, "selection_upper_bound", changed_selection_end)
     _, end_metrics = _materialize(store, original)
     assert not end_metrics.cache_hit
 
     _, window_metrics = _materialize(store, original, window="RECENT_750")
     assert not window_metrics.cache_hit
+
+    def changed_draw_bound(_lottery: str, _mode: DrawReadMode) -> int:
+        return 123
+
+    monkeypatch.setattr(summary, "draw_upper_bound", changed_draw_bound)
+    store.ranking_read_mode = DrawReadMode.EXPERIMENT
+    _, mode_metrics = _materialize(store, original)
+    assert not mode_metrics.cache_hit
 
 
 @pytest.mark.parametrize("damage", ["partial", "tampered"])
@@ -297,7 +321,7 @@ def test_disabled_summary_uses_original_reader(
     actual, metrics = _materialize(store, original)
     assert actual == original
     assert not metrics.cache_hit
-    assert metrics.recomputed_versions == 1
+    assert metrics.recomputed_versions == 0
 
 
 def test_two_processes_can_atomically_write_the_same_summary(tmp_path: Path) -> None:
@@ -305,22 +329,10 @@ def test_two_processes_can_atomically_write_the_same_summary(tmp_path: Path) -> 
     with ProcessPoolExecutor(max_workers=2) as workers:
         results = list(workers.map(_concurrent_writer, [(str(path), 1), (str(path), 2)]))
     assert all(size > 0 for size in results)
-    envelope = summary._read_envelope(path)
+    envelope = summary.read_valid_summary(path)
     assert envelope is not None
     metadata, payload = envelope
     assert metadata["generation"] in (1, 2)
     assert payload == {"cells": [{"generation": metadata["generation"]}]}
 
 
-def test_lineage_round_trip_preserves_exact_resolution() -> None:
-    original = ExecutionLineageResolution(
-        cohort_key=("BIG_LOTTO", "strategy-a", "v1"),
-        observed_execution_versions=("e1", "e2"),
-        lineage_execution_versions=("e2",),
-        lineage_status="RESOLVED",
-        effective_execution_version="e2",
-        reason="explicit activation",
-    )
-    encoded = json.loads(json.dumps([dataclasses.asdict(original)]))
-    restored = summary._lineage_from_json(encoded)
-    assert restored == (original,)

@@ -371,7 +371,7 @@ def _unpack_payload(payload: object) -> tuple[
     )
 
 
-def _read_envelope(path: Path) -> tuple[dict[str, object], object] | None:
+def read_valid_summary(path: Path) -> tuple[dict[str, object], object] | None:
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
@@ -395,7 +395,9 @@ def _read_envelope(path: Path) -> tuple[dict[str, object], object] | None:
         return None
 
 
-def _save_envelope(path: Path, metadata: dict[str, object], payload: dict[str, object]) -> int:
+def write_summary_atomically(
+    path: Path, metadata: dict[str, object], payload: dict[str, object]
+) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     body = {"metadata": metadata, "payload": payload}
     envelope = {**body, "sha256": hashlib.sha256(_canonical_bytes(body)).hexdigest()}
@@ -446,14 +448,10 @@ def _cached_summary(
             scope.reports.append(metrics)
         if _is_disabled():
             read_started = time.perf_counter()
-            with loader() as (targets, cells, lineage):
-                cell_list = list(cells)
+            with loader() as snapshot:
+                yield snapshot
                 metrics.read_seconds = time.perf_counter() - read_started
-                metrics.recomputed_versions = len(
-                    _version_fingerprints(targets, cell_list, lineage)
-                )
                 metrics.total_seconds = time.perf_counter() - started
-                yield targets, iter(cell_list), lineage
             return
 
         try:
@@ -469,20 +467,16 @@ def _cached_summary(
             if directory is None or token_before is None:
                 raise ValueError("ranking summary path or database identity is unavailable")
             path = _summary_path(directory, context, token_before)
-        except (OSError, TypeError, ValueError, RuntimeError):
+        except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
             read_started = time.perf_counter()
-            with loader() as (targets, cells, lineage):
-                cell_list = list(cells)
+            with loader() as snapshot:
+                yield snapshot
                 metrics.read_seconds = time.perf_counter() - read_started
-                metrics.recomputed_versions = len(
-                    _version_fingerprints(targets, cell_list, lineage)
-                )
                 metrics.total_seconds = time.perf_counter() - started
-                yield targets, iter(cell_list), lineage
             return
 
         old_fingerprints: dict[str, str] = {}
-        envelope = _read_envelope(path)
+        envelope = read_valid_summary(path)
         if envelope is not None:
             old_metadata, old_payload = envelope
             old_context = {
@@ -532,7 +526,7 @@ def _cached_summary(
             token_after = database_file_token(Path(store.database))
             if token_after == token_before:
                 try:
-                    metrics.cache_bytes = _save_envelope(path, metadata, payload)
+                    metrics.cache_bytes = write_summary_atomically(path, metadata, payload)
                 except (OSError, TypeError, ValueError):
                     metrics.cache_bytes = 0
             metrics.maximum_target_draw_id = _maximum_target_id(targets)
@@ -584,4 +578,6 @@ __all__ = [
     "cached_official_ranking_snapshot",
     "collect_summary_metrics",
     "database_file_token",
+    "read_valid_summary",
+    "write_summary_atomically",
 ]

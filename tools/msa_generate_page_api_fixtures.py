@@ -19,7 +19,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
-from lottolab.application.historical_queries import HistoricalRunPage, HistoricalRunSummary
+from lottolab.application.historical_queries import (
+    HistoricalRunPage,
+    HistoricalRunSummary,
+    HistoricalStrategySummary,
+    HistoricalStrategySummaryList,
+)
 from lottolab.application.multiwindow_success_windows import (
     MultiWindowSource,
     StrategySource,
@@ -34,6 +39,9 @@ from lottolab.application.ports import (
     T539HistoricalQueryRepository,
 )
 from lottolab.application.t539_historical import T539RunPage, T539RunSummary
+from lottolab.application.use_cases.generate_live_zone_split_bets import (
+    GenerateLiveZoneSplitBets,
+)
 from lottolab.application.use_cases.score_replay_artifact import ScoreReplayArtifact
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.replay_predictions import ReplayTarget
@@ -69,6 +77,7 @@ from lottolab.infrastructure.persistence.draw_schema import (
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.interfaces.api.app import create_app
 from lottolab.interfaces.api.b649_research_board_v2 import create_b649_research_board_v2_router
+from lottolab.strategies.live.biglotto_zone_split import LiveZoneSplitResult
 
 ENDPOINTS = {
     "strategies": "/api/v1/strategies",
@@ -103,6 +112,15 @@ HISTORICAL_IMPORTS_ENDPOINT = (
     "historical-imports",
     "/api/v1/historical-results/runs?limit=1&offset=0",
 )
+HISTORICAL_RESULT_STRATEGIES_ENDPOINT = (
+    "historical-result-strategies",
+    "/api/v1/historical-results/runs/synthetic-historical-run/strategies?ticket_count=10",
+)
+HISTORICAL_PREFIX_RANKINGS_ENDPOINT = (
+    "historical-prefix-analytics-rankings",
+    "/api/v1/historical-prefix-analytics/rankings?top_k=2",
+)
+LIVE_ZONE_SPLIT_ENDPOINT = ("live-zone-split-bets", "/api/v1/live-zone-split-bets")
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "frontend/src/api/__fixtures__"
 
@@ -218,9 +236,47 @@ class _HistoricalRunRepository:
         )
         return HistoricalRunPage((item,), 1, query.limit, query.offset)
 
+    def list_strategies(
+        self, run_id: str, *, ticket_count: int
+    ) -> HistoricalStrategySummaryList | None:
+        if run_id != "synthetic-historical-run":
+            return None
+        item = HistoricalStrategySummary(
+            strategy_snapshot_id="synthetic-strategy-snapshot",
+            strategy_id="synthetic_strategy",
+            effective_strategy_id="synthetic_strategy",
+            strategy_version="v1",
+            replicate=1,
+            identity_kind="SYNTHETIC_TEST_ONLY",
+            governance_status="CANDIDATE",
+            alias_of_strategy_id=None,
+            equivalence_group=None,
+            nested_prefix_supported=True,
+            ticket_count=ticket_count,
+            evaluated_draws=1,
+            complete_portfolios=1,
+            m4plus_hit_count=0,
+        )
+        return HistoricalStrategySummaryList(run_id, ticket_count, (item,))
+
 
 def _historical_run_factory() -> Any:
     return _HistoricalRunRepository()
+
+
+def _synthetic_live_zone_split(num_bets: int) -> LiveZoneSplitResult:
+    bets = tuple(
+        tuple(((offset + index) % 49) + 1 for offset in range(6))
+        for index in range(num_bets)
+    )
+    unique_numbers = {number for bet in bets for number in bet}
+    return LiveZoneSplitResult(
+        bets=bets,
+        coverage_rate=round(len(unique_numbers) / 49, 4),
+        total_unique_numbers=len(unique_numbers),
+        method="synthetic-live-zone-v1",
+        philosophy="fixed synthetic backend response",
+    )
 
 
 class _B649ResearchBoardReader:
@@ -529,6 +585,41 @@ def backend_payloads() -> dict[str, Any]:
                 f"{HISTORICAL_IMPORTS_ENDPOINT[0]} returned HTTP {response.status_code}"
             )
         payloads[HISTORICAL_IMPORTS_ENDPOINT[0]] = response.json()
+        strategy_response = cast(_Client, raw_client).get(
+            HISTORICAL_RESULT_STRATEGIES_ENDPOINT[1]
+        )
+        if strategy_response.status_code != 200:
+            raise RuntimeError(
+                f"{HISTORICAL_RESULT_STRATEGIES_ENDPOINT[0]} returned "
+                f"HTTP {strategy_response.status_code}"
+            )
+        payloads[HISTORICAL_RESULT_STRATEGIES_ENDPOINT[0]] = strategy_response.json()
+
+    from tests.unit.test_historical_prefix_analytics_api import _rich_result
+
+    with TestClient(
+        create_app(historical_prefix_analytics_result_provider=_rich_result)
+    ) as raw_client:
+        response = cast(_Client, raw_client).get(HISTORICAL_PREFIX_RANKINGS_ENDPOINT[1])
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"{HISTORICAL_PREFIX_RANKINGS_ENDPOINT[0]} returned "
+                f"HTTP {response.status_code}"
+            )
+        payloads[HISTORICAL_PREFIX_RANKINGS_ENDPOINT[0]] = response.json()
+
+    live_zone_use_case = GenerateLiveZoneSplitBets(_synthetic_live_zone_split)
+    with TestClient(
+        create_app(generate_live_zone_split_bets=live_zone_use_case)
+    ) as raw_client:
+        response = cast(_Client, raw_client).post(
+            LIVE_ZONE_SPLIT_ENDPOINT[1], json={"num_bets": 3}
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"{LIVE_ZONE_SPLIT_ENDPOINT[0]} returned HTTP {response.status_code}"
+            )
+        payloads[LIVE_ZONE_SPLIT_ENDPOINT[0]] = response.json()
 
     research_app = FastAPI()
     research_reader = cast(B649ResearchBoardV2Reader, _B649ResearchBoardReader())

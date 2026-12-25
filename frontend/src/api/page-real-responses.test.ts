@@ -15,6 +15,10 @@ import { fetchB649CanonicalForecast } from './b649CanonicalForecast'
 import { fetchB649NativeForecast } from './b649NativeForecast'
 import { fetchB649ResearchBacktestSummary } from './b649ResearchBacktests'
 import { listHistoricalImportRuns } from './historicalImports'
+import { getHistoricalPrefixAnalyticsRankings } from './historicalPrefixAnalytics'
+import { listHistoricalRunStrategies } from './historicalResults'
+import { listHistoricalRuns as listHistoricalSuccessRuns } from './historicalSuccessWindows'
+import { generateLiveZoneSplitBets } from './liveZoneSplitBets'
 import strategies from './__fixtures__/strategies.json'
 import strategyOverview from './__fixtures__/strategy-overview.json'
 import strategyEvidence from './__fixtures__/strategy-evidence.json'
@@ -32,6 +36,9 @@ import b649CanonicalForecast from './__fixtures__/b649-canonical-forecast.json'
 import b649NativeForecast from './__fixtures__/b649-native-forecast.json'
 import b649ResearchBacktestSummary from './__fixtures__/b649-research-backtest-summary.json'
 import historicalImports from './__fixtures__/historical-imports.json'
+import historicalResultStrategies from './__fixtures__/historical-result-strategies.json'
+import historicalPrefixAnalyticsRankings from './__fixtures__/historical-prefix-analytics-rankings.json'
+import liveZoneSplitBets from './__fixtures__/live-zone-split-bets.json'
 
 async function withBackendResponse<T>(payload: unknown, load: () => Promise<T>): Promise<T> {
   const fetchMock = vi.fn().mockResolvedValue(
@@ -162,6 +169,36 @@ describe('page loaders accept shared backend responses', () => {
     const result = await withBackendResponse(response, () =>
       listHistoricalImportRuns(undefined, { limit: 1, offset: 0 }),
     )
+    expect(result).toEqual(response)
+  })
+
+  it('loads historical runs through the success windows page validator', async () => {
+    const response = historicalImports
+    const result = await withBackendResponse(response, () =>
+      listHistoricalSuccessRuns({ limit: 1, offset: 0 }),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads historical run strategy summaries', async () => {
+    const response = historicalResultStrategies
+    const result = await withBackendResponse(response, () =>
+      listHistoricalRunStrategies('synthetic-historical-run', 10),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads historical prefix analytics rankings', async () => {
+    const response = historicalPrefixAnalyticsRankings
+    const result = await withBackendResponse(response, () =>
+      getHistoricalPrefixAnalyticsRankings(undefined, { top_k: 2 }),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads live zone split bets', async () => {
+    const response = liveZoneSplitBets
+    const result = await withBackendResponse(response, () => generateLiveZoneSplitBets(3))
     expect(result).toEqual(response)
   })
 

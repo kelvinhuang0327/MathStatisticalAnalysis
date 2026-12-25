@@ -26,6 +26,9 @@ EXPECTED_PAGE_FIXTURES = {
     "b649-native-forecast",
     "b649-research-backtest-summary",
     "historical-imports",
+    "historical-result-strategies",
+    "historical-prefix-analytics-rankings",
+    "live-zone-split-bets",
 }
 LAYOUT_FIXTURE = FIXTURE_DIR / "layout-decision-table-responses.json"
 LAYOUT_ENDPOINTS = {

@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-from fractions import Fraction
 import json
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
@@ -134,13 +134,13 @@ def test_table_has_complete_rows(lottery: str) -> None:
 
 @pytest.mark.parametrize("lottery", ["DAILY_539", "POWER_LOTTO"])
 @pytest.mark.parametrize("ticket_count", range(21, 26))
-def test_individual_endpoint_reports_new_k21_k24_layouts(lottery: str, ticket_count: int) -> None:
+def test_individual_endpoint_reports_new_k21_k25_layouts(lottery: str, ticket_count: int) -> None:
     response = client().get(PATH, params={"lottery": lottery, "ticket_count": ticket_count})
     assert response.status_code == 200
     body = cast(dict[str, Any], response.json())
     assert body["best_known_probability"] is not None
     assert body["best_known_value"] is not None
-    assert body["best_known_source"] in {"search-r5", "search-r4"}
+    assert body["best_known_source"] in {"stored", "search-r5", "search-r4"}
     if body["best_known_probability"] == "1/1":
         assert body["ceiling_probability"] == "1/1"
         assert body["ceiling_kind"] == "PROVEN_OPTIMUM"

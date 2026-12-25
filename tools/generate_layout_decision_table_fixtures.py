@@ -7,8 +7,8 @@ from pathlib import Path
 
 from lottolab.application.layout_decision_table import layout_decision_table
 from lottolab.interfaces.api.layout_win_probability import (
-    LayoutDecisionTableResponse,
     LayoutDecisionRowView,
+    LayoutDecisionTableResponse,
 )
 
 OUTPUT = (

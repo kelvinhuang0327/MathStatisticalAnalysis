@@ -1399,8 +1399,111 @@ def test_legacy_lease_file_remains_readable_and_status_output_is_unchanged(
     assert lease.main(["status"]) == 0
 
     assert capsys.readouterr().out == (
-        "ACTIVE legacy need_gib=2 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
+        "ACTIVE legacy need_gib=2 pid=None expires_at=2030-01-01T00:00:00+08:00 "
+        "owner=- owner_match=none "
+        "owner_reason=no_task_registration_matched_the_identifier_or_path\n"
     )
+
+
+def test_path_matched_leases_apply_done_running_and_idle_rules(
+    tmp_path: Path, guard_root: Path
+) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    task_output = allowed_scratch(tmp_path) / "task-output"
+    task_output.mkdir()
+    cases: list[tuple[str, str, bool, str]] = []
+
+    done_path = write_lease(tmp_path, "short-done")
+    done_data = json.loads(done_path.read_text(encoding="utf-8"))
+    done_data["paths"] = [str(task_output / "done-file")]
+    done_path.write_text(json.dumps(done_data), encoding="utf-8")
+    done_claim = write_guard_claim(
+        guard_root, "registered-done", now - dt.timedelta(hours=1), output_root=task_output
+    )
+    (done_claim / "DONE").write_text("{}\n", encoding="utf-8")
+    cases.append(("short-done", "registered-done", False, "DONE"))
+
+    running_output = allowed_scratch(tmp_path) / "running-output"
+    running_output.mkdir()
+    (running_output / "recent.txt").write_text("recent", encoding="utf-8")
+    running_path = write_lease(tmp_path, "short-running")
+    running_data = json.loads(running_path.read_text(encoding="utf-8"))
+    running_data["paths"] = [str(running_output / "recent.txt")]
+    running_path.write_text(json.dumps(running_data), encoding="utf-8")
+    write_guard_claim(
+        guard_root, "registered-running", now - dt.timedelta(hours=1), output_root=running_output
+    )
+    cases.append(("short-running", "registered-running", True, "RECENT_RUN_ACTIVITY"))
+
+    idle_output = allowed_scratch(tmp_path) / "idle-output"
+    idle_output.mkdir()
+    idle_path = write_lease(tmp_path, "short-idle")
+    idle_data = json.loads(idle_path.read_text(encoding="utf-8"))
+    idle_data["paths"] = [str(idle_output / "future-file")]
+    idle_path.write_text(json.dumps(idle_data), encoding="utf-8")
+    write_guard_claim(
+        guard_root, "registered-idle", now - dt.timedelta(hours=1), output_root=idle_output
+    )
+    cases.append(("short-idle", "registered-idle", False, "IDLE_TIMEOUT_30M"))
+
+    leases = [
+        lease._read_lease(tmp_path / f"{code}.json")  # pyright: ignore[reportPrivateUsage]
+        for code, _, _, _ in cases
+    ]
+    states = lease._lease_states(leases, now, tmp_path)  # pyright: ignore[reportPrivateUsage]
+
+    actual = [
+        (
+            participation.owner_code,
+            participation.match_method,
+            participation.counted,
+            participation.basis,
+        )
+        for _, participation in states
+    ]
+    expected = [
+        (registered, "output_root_path", counted, basis)
+        for _, registered, counted, basis in cases
+    ]
+    assert actual == expected
+
+
+def test_status_displays_unique_output_root_owner(
+    tmp_path: Path, guard_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_lease(tmp_path, "short-id")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    output_root = allowed_scratch(tmp_path) / "registered-output"
+    output_root.mkdir()
+    data["paths"] = [str(output_root / "result.json")]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    write_guard_claim(
+        guard_root,
+        "registered-task",
+        dt.datetime(2026, 1, 1, 0, 0, tzinfo=lease.TAIPEI),
+        output_root=output_root,
+    )
+
+    assert lease.main(["status"]) == 0
+
+    assert "owner=registered-task owner_match=output_root_path" in capsys.readouterr().out
+
+
+def test_acquire_warns_and_suggests_registered_code(
+    tmp_path: Path, guard_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output_root = allowed_scratch(tmp_path) / "registered-output"
+    output_root.mkdir()
+    write_guard_claim(
+        guard_root,
+        "registered-task",
+        dt.datetime(2026, 1, 1, 0, 0, tzinfo=lease.TAIPEI),
+        output_root=output_root,
+    )
+
+    assert acquire("short-id", "1", "--path", str(output_root)) == 0
+
+    assert "use --code registered-task" in capsys.readouterr().err
 
 
 def test_audit_active_lease_is_held_and_reports_live_pid(
@@ -1812,7 +1915,8 @@ def test_unavailable_wake_keeps_lease_status_output_and_exit_code(
     captured = capsys.readouterr()
     assert result == 0
     assert captured.out == (
-        f"IGNORED sleep-no-wake need_gib=1 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
+        f"IGNORED sleep-no-wake need_gib=1 pid=None expires_at=2030-01-01T00:00:00+08:00 "
+        f"owner=sleep-no-wake owner_match=code\n"
         f"IGNORED sleep-no-wake basis=IDLE_TIMEOUT_30M evidence={claim_path}\n"
     )
     assert captured.err == ""

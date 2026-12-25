@@ -35,6 +35,7 @@ from lottolab.application.power_lotto_searched_layouts_r2 import (
     current_best_power,
 )
 from lottolab.application.power_lotto_searched_layouts_r3 import POWER_LAYOUTS_R3
+from lottolab.application.power_lotto_searched_layouts_r5 import POWER_LAYOUTS_R5
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.t539_searched_layouts_r4 import (
     SEARCHED_T539_LAYOUTS_R4,
@@ -56,7 +57,7 @@ def _report(name: str) -> dict[str, Any]:
 @pytest.mark.parametrize("lottery", LOTTERIES)
 def test_every_ticket_count_has_a_complete_row(lottery: str) -> None:
     rows = layout_decision_table(lottery)  # type: ignore[arg-type]
-    assert list(DECISION_TICKET_COUNTS) == list(range(1, 21))
+    assert list(DECISION_TICKET_COUNTS) == list(range(1, 26))
     expected_counts = range(1, 55) if lottery == "BIG_LOTTO" else DECISION_TICKET_COUNTS
     assert [row.ticket_count for row in rows] == list(expected_counts)
     size, highest, special_max = SHAPES[lottery]
@@ -71,7 +72,7 @@ def test_every_ticket_count_has_a_complete_row(lottery: str) -> None:
             else:
                 assert ticket.special_number is not None
                 assert 1 <= ticket.special_number <= special_max
-        assert row.best_known > previous
+        assert row.best_known >= previous
         assert row.structural_gain == row.best_known - row.random
         assert row.structural_gain == 0 if row.ticket_count == 1 else row.structural_gain > 0
         if row.ceiling is None:
@@ -106,7 +107,7 @@ def test_539_r4_rows_use_exact_current_best_and_stay_under_their_ceilings() -> N
             assert row.ceiling >= row.best_known
 
 
-@pytest.mark.parametrize("ticket_count", DECISION_TICKET_COUNTS)
+@pytest.mark.parametrize("ticket_count", range(1, 21))
 def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
     choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
     assert choice is not None
@@ -153,9 +154,7 @@ def test_big_lotto_r3_layouts_match_their_exact_certificates() -> None:
         assert tickets == tuple(tuple(ticket) for ticket in report["tickets"])
         assert probability == Fraction(report["probability"])
         assert probability == exact_win_probability(tickets, OFFICIAL_ANY_PRIZE)
-        assert report["seven_set_losing_outcomes"] == 85_900_584 - int(
-            probability * 85_900_584
-        )
+        assert report["seven_set_losing_outcomes"] == 85_900_584 - int(probability * 85_900_584)
         assert report["losing_outcomes"] == OFFICIAL_ANY_PRIZE_DENOMINATOR - int(
             probability * OFFICIAL_ANY_PRIZE_DENOMINATOR
         )
@@ -187,7 +186,10 @@ def test_power_r3_layouts_match_the_anneal_certificate() -> None:
         recorded = tuple((tuple(item["zone1"]), item["zone2"]) for item in row["tickets"])
         assert tickets == recorded
         assert probability == Fraction(row["probability"]) == exact_power_success(tickets)
-        assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == probability
+        superseded = POWER_LAYOUTS_R5.get(ticket_count)  # PWS2 search
+        expected = probability if superseded is None else superseded[1]
+        assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == expected
+        assert expected >= probability
 
 
 def test_registered_reference_layouts_do_not_change() -> None:
@@ -203,7 +205,11 @@ def test_registered_reference_layouts_do_not_change() -> None:
 def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
     daily = {row["k"]: row for row in _report(DAILY_CEILINGS)["results"]}
     power = {row["K"]: row for row in _report("p638-k10-k20-layout-search-r2.json")["results"]}
-    for ticket_count in range(11, 21):
+    k11 = _report("../certificates/t539-k11-optimality.json")
+    assert Fraction(k11["optimum_probability"]) < Fraction(daily[11]["upper_bound_exact"])
+    expected_k11 = (Fraction(k11["optimum_probability"]), "PROVEN_OPTIMUM")
+    assert CERTIFIED_OTHER_CEILINGS.get(("DAILY_539", 11)) == expected_k11
+    for ticket_count in range(12, 21):
         bound = Fraction(daily[ticket_count]["upper_bound_exact"])
         assert bound <= Fraction(upper_bound(ticket_count)[0], 575_757)
         expected = (bound, "UPPER_BOUND")

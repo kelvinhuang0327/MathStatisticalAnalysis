@@ -158,6 +158,9 @@ def test_termination_signal_during_first_preview_removes_clone_and_journal(
         counts = original_copy(*args)
         if counts[0] and not seen:
             seen.extend(_preview_files(target.parent))
+            # The preview runs with the journal off; plant a sidecar so that
+            # cleanup of one is still checked.
+            (target.parent / f"{seen[0]}-journal").write_bytes(b"sidecar")
             os.kill(os.getpid(), signum)
         return counts
 
@@ -175,7 +178,7 @@ def test_termination_signal_during_first_preview_removes_clone_and_journal(
     assert rc == 1
     assert f"interrupted by {signum.name}" in capsys.readouterr().err
     assert not escaped
-    assert [name.endswith("-journal") for name in seen] == [False, True]
+    assert [name.endswith("-journal") for name in seen] == [False]
     created = merge._PREVIEW_NAME.fullmatch(seen[0])
     assert created is not None and created["pid"] == str(os.getpid())
     assert not _preview_files(target.parent)

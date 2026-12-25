@@ -11,13 +11,14 @@
 ## 快速開始
 
 ```bash
-uv sync                        # 安裝依賴（Python 版本鎖定見 .python-version）
-uv run pytest                  # unit / contract / architecture 測試
-uv run ruff check .            # lint
-uv run pyright                 # 型別檢查（strict）
-LOTTOLAB_B649_GOALC_HEALTH_PATH="${LOTTOLAB_B649_GOALC_HEALTH_PATH-$(cd .. && pwd -P)/.task-data/B649_OPERATIONAL_PREDICTION_LOOP_R1/scheduler/health.json}" uv run uvicorn --factory lottolab.interfaces.api.app:create_app --reload   # API :8000
-cd frontend && npm install && npm run dev                                  # 前端
+uv sync --frozen               # 安裝已鎖定的 Python 依賴
+cd frontend && npm ci && cd .. # 安裝已鎖定的前端依賴
+uv run --no-sync lottolab local start
 ```
+
+日常開發只用 `lottolab local start` 啟動；它同時啟動 API 與前端，並由 `local_app.py` 載入
+`data/databases/database-locations.json` 登記的唯讀資料庫路徑。不要用通用 `app:create_app` 直接啟動，
+那個組態不會載入專案資料庫登記。
 
 ## 本機 Runtime Controller
 
@@ -126,6 +127,9 @@ DB 不會被自動採用或修改。P638 API routes 為 `/api/v1/p638-historical
 - API 只有 GET summary 與 GET records；HTTP request 不執行策略、不產生票券、不重跑回測，也不載入
   ordered-20、native tickets 或 execution audit。正式 closed／alias 策略保留未排名原因，所有缺少
   的數值欄位維持 `null`，不補 0。
+- 成績只顯示到大樂透挑選期終點。這份 projection 只有整段加總，最後一期晚於終點，無法扣除，所以
+  整批不顯示；API 回傳 `selection_end_draw_id` 與 `hidden_record_count`，頁面以繁體中文說明。
+  `/api/v1/b649-exact-native-records` 也一樣。讀不到終點時回 503，不顯示成績。
 - 固定研究限制為：「歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、
   上線決策或中獎保證。」
 

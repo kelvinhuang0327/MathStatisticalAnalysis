@@ -95,14 +95,14 @@ def test_every_ticket_is_a_catalog_ticket_for_every_budget() -> None:
             assert draw.probability == catalog.probability
             proven = draw.status == "PROVEN_OPTIMUM"
             assert proven == (proven_optimum(draw.game, k) is not None)
-            assert proven == (not (draw.game == DAILY and k > 10))
+            assert proven == (not (draw.game == DAILY and k > 11))
 
 
 @pytest.mark.parametrize("game", GAMES)
 def test_catalog_layouts_reach_the_certified_optimum(game: Game) -> None:
     for k in range(1, game.max_k + 1):
         optimum = proven_optimum(game, k)
-        if game == DAILY and k > 10:
+        if game == DAILY and k > 11:
             assert optimum is None and layout_status(game, k) == "BEST_KNOWN"
             continue
         assert optimum == layout(game, k).probability

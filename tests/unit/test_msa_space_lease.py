@@ -7,6 +7,7 @@ import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -367,7 +368,7 @@ def test_wait_does_not_release_on_one_eligible_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     elapsed = 0.0
-    available = iter((10, 2, 10, 10))
+    available = iter((10, 2, 10, 10, 10))
     reads = 0
 
     def read_available() -> int:
@@ -385,8 +386,99 @@ def test_wait_does_not_release_on_one_eligible_check(
     monkeypatch.setattr(lease.time, "sleep", sleep)
 
     assert lease.main(["wait", "--code", "stable", "--need-gib", "1"]) == 0
-    assert reads == 4
+    assert reads == 5
     assert (tmp_path / "stable.json").exists()
+
+
+def test_wait_rechecks_reservations_added_during_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elapsed = 0.0
+    scans = 0
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += max(seconds, 0.01)
+
+    original_states = lease._lease_states  # pyright: ignore[reportPrivateUsage]
+
+    def add_lease_during_scan(
+        leases: list[lease.Lease],
+        now: dt.datetime,
+        root: Path,
+        wake_time: dt.datetime | None = None,
+        snapshot: lease.GuardSnapshot | None = None,
+    ) -> list[tuple[lease.Lease, lease.LeaseParticipation]]:
+        nonlocal scans
+        scans += 1
+        if scans == 2:
+            write_lease(root, "arrived-during-scan", 1)
+        return original_states(leases, now, root, wake_time, snapshot)
+
+    monkeypatch.setattr(lease, "_lease_states", add_lease_during_scan)
+    monkeypatch.setattr(lease, "WAIT_POLL_SECONDS", 0)
+    monkeypatch.setattr(lease.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(lease.time, "monotonic_ns", lambda: int(elapsed * 1_000_000_000))
+    monkeypatch.setattr(lease.time, "sleep", sleep)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 5 * lease.GIB)
+
+    assert (
+        lease.main(
+            [
+                "wait",
+                "--code",
+                "late",
+                "--need-gib",
+                "4.5",
+                "--floor-gib",
+                "1",
+                "--max-minutes",
+                "0.05",
+            ]
+        )
+        == 4
+    )
+    assert scans >= 3
+    assert (tmp_path / "arrived-during-scan.json").exists()
+    assert not (tmp_path / "late.json").exists()
+
+
+def test_wait_rechecks_available_space_before_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elapsed = 0.0
+    available = iter((5, 5, 2, 2, 2))
+
+    def read_available() -> int:
+        return next(available, 2) * lease.GIB
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += max(seconds, 0.01)
+
+    monkeypatch.setattr(lease, "WAIT_POLL_SECONDS", 0)
+    monkeypatch.setattr(lease.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(lease.time, "monotonic_ns", lambda: int(elapsed * 1_000_000_000))
+    monkeypatch.setattr(lease.time, "sleep", sleep)
+    monkeypatch.setattr(lease, "_read_available_bytes", read_available)
+
+    assert (
+        lease.main(
+            [
+                "wait",
+                "--code",
+                "shrunk",
+                "--need-gib",
+                "4.5",
+                "--floor-gib",
+                "1",
+                "--max-minutes",
+                "0.05",
+            ]
+        )
+        == 4
+    )
+    assert not (tmp_path / "shrunk.json").exists()
 
 
 def test_wait_requires_request_size_without_existing_lease(
@@ -480,12 +572,7 @@ def test_wait_timeout_after_fake_thirty_minute_sleep_abandons_waiter_and_unblock
     monkeypatch.setattr(lease.time, "sleep", sleep)
     monkeypatch.setattr(lease, "_read_available_bytes", lambda: 2 * lease.GIB)
 
-    assert (
-        lease.main(
-            ["wait", "--code", "slept", "--need-gib", "1", "--max-minutes", "30"]
-        )
-        == 4
-    )
+    assert lease.main(["wait", "--code", "slept", "--need-gib", "1", "--max-minutes", "30"]) == 4
     record_path = next(tmp_path.glob(".msa-wait-slept-*.json"))
     assert json.loads(record_path.read_text(encoding="utf-8"))["state"] == "ABANDONED"
     assert "WAIT_TIMEOUT slept waited_minutes=30.00" in capsys.readouterr().out
@@ -589,6 +676,71 @@ def test_concurrent_acquisitions_cannot_oversubscribe() -> None:
         results = list(executor.map(run_job, range(8)))
     assert results.count(0) == 1
     assert results.count(4) == 7
+
+
+def test_two_waiters_racing_acquire_preserve_fifo_and_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lease, "WAIT_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 10 * lease.GIB)
+    barrier = threading.Barrier(3)
+    original_states = lease._lease_states  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def synchronized_states(
+        leases: list[lease.Lease],
+        now: dt.datetime,
+        root: Path,
+        wake_time: dt.datetime | None = None,
+        snapshot: lease.GuardSnapshot | None = None,
+    ) -> list[tuple[lease.Lease, lease.LeaseParticipation]]:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            should_wait = calls <= 3
+        if should_wait:
+            barrier.wait(timeout=5)
+        return original_states(leases, now, root, wake_time, snapshot)
+
+    monkeypatch.setattr(lease, "_lease_states", synchronized_states)
+    results: dict[str, int] = {}
+
+    def run_wait(code: str) -> None:
+        results[code] = lease.main(
+            ["wait", "--code", code, "--need-gib", "6", "--max-minutes", "0.05"]
+        )
+
+    first = threading.Thread(target=run_wait, args=("fifo-first",))
+    first.start()
+    deadline = time.monotonic() + 5
+    while not list(tmp_path.glob(".msa-wait-fifo-first-*.json")) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    second = threading.Thread(target=run_wait, args=("fifo-second",))
+    second.start()
+    deadline = time.monotonic() + 5
+    while not list(tmp_path.glob(".msa-wait-fifo-second-*.json")) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    def run_acquire() -> None:
+        results["acquire"] = acquire("racing-acquire", "6")
+
+    acquisition = threading.Thread(target=run_acquire)
+    acquisition.start()
+    for thread in (first, second, acquisition):
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert results["fifo-second"] == 4
+    assert results["fifo-first"] + results["acquire"] == 4
+    admitted = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in tmp_path.glob("*.json")
+        if not path.name.startswith(".msa-wait-")
+    ]
+    assert len(admitted) == 1
+    assert admitted[0]["need_gib"] == 6
+    assert not (tmp_path / "fifo-second.json").exists()
 
 
 def test_invalid_lease_fails_closed(tmp_path: Path) -> None:
@@ -1399,8 +1551,111 @@ def test_legacy_lease_file_remains_readable_and_status_output_is_unchanged(
     assert lease.main(["status"]) == 0
 
     assert capsys.readouterr().out == (
-        "ACTIVE legacy need_gib=2 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
+        "ACTIVE legacy need_gib=2 pid=None expires_at=2030-01-01T00:00:00+08:00 "
+        "owner=- owner_match=none "
+        "owner_reason=no_task_registration_matched_the_identifier_or_path\n"
     )
+
+
+def test_path_matched_leases_apply_done_running_and_idle_rules(
+    tmp_path: Path, guard_root: Path
+) -> None:
+    now = dt.datetime(2026, 1, 1, 0, 30, tzinfo=lease.TAIPEI)
+    task_output = allowed_scratch(tmp_path) / "task-output"
+    task_output.mkdir()
+    cases: list[tuple[str, str, bool, str]] = []
+
+    done_path = write_lease(tmp_path, "short-done")
+    done_data = json.loads(done_path.read_text(encoding="utf-8"))
+    done_data["paths"] = [str(task_output / "done-file")]
+    done_path.write_text(json.dumps(done_data), encoding="utf-8")
+    done_claim = write_guard_claim(
+        guard_root, "registered-done", now - dt.timedelta(hours=1), output_root=task_output
+    )
+    (done_claim / "DONE").write_text("{}\n", encoding="utf-8")
+    cases.append(("short-done", "registered-done", False, "DONE"))
+
+    running_output = allowed_scratch(tmp_path) / "running-output"
+    running_output.mkdir()
+    (running_output / "recent.txt").write_text("recent", encoding="utf-8")
+    running_path = write_lease(tmp_path, "short-running")
+    running_data = json.loads(running_path.read_text(encoding="utf-8"))
+    running_data["paths"] = [str(running_output / "recent.txt")]
+    running_path.write_text(json.dumps(running_data), encoding="utf-8")
+    write_guard_claim(
+        guard_root, "registered-running", now - dt.timedelta(hours=1), output_root=running_output
+    )
+    cases.append(("short-running", "registered-running", True, "RECENT_RUN_ACTIVITY"))
+
+    idle_output = allowed_scratch(tmp_path) / "idle-output"
+    idle_output.mkdir()
+    idle_path = write_lease(tmp_path, "short-idle")
+    idle_data = json.loads(idle_path.read_text(encoding="utf-8"))
+    idle_data["paths"] = [str(idle_output / "future-file")]
+    idle_path.write_text(json.dumps(idle_data), encoding="utf-8")
+    write_guard_claim(
+        guard_root, "registered-idle", now - dt.timedelta(hours=1), output_root=idle_output
+    )
+    cases.append(("short-idle", "registered-idle", False, "IDLE_TIMEOUT_30M"))
+
+    leases = [
+        lease._read_lease(tmp_path / f"{code}.json")  # pyright: ignore[reportPrivateUsage]
+        for code, _, _, _ in cases
+    ]
+    states = lease._lease_states(leases, now, tmp_path)  # pyright: ignore[reportPrivateUsage]
+
+    actual = [
+        (
+            participation.owner_code,
+            participation.match_method,
+            participation.counted,
+            participation.basis,
+        )
+        for _, participation in states
+    ]
+    expected = [
+        (registered, "output_root_path", counted, basis)
+        for _, registered, counted, basis in cases
+    ]
+    assert actual == expected
+
+
+def test_status_displays_unique_output_root_owner(
+    tmp_path: Path, guard_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_lease(tmp_path, "short-id")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    output_root = allowed_scratch(tmp_path) / "registered-output"
+    output_root.mkdir()
+    data["paths"] = [str(output_root / "result.json")]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    write_guard_claim(
+        guard_root,
+        "registered-task",
+        dt.datetime(2026, 1, 1, 0, 0, tzinfo=lease.TAIPEI),
+        output_root=output_root,
+    )
+
+    assert lease.main(["status"]) == 0
+
+    assert "owner=registered-task owner_match=output_root_path" in capsys.readouterr().out
+
+
+def test_acquire_warns_and_suggests_registered_code(
+    tmp_path: Path, guard_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output_root = allowed_scratch(tmp_path) / "registered-output"
+    output_root.mkdir()
+    write_guard_claim(
+        guard_root,
+        "registered-task",
+        dt.datetime(2026, 1, 1, 0, 0, tzinfo=lease.TAIPEI),
+        output_root=output_root,
+    )
+
+    assert acquire("short-id", "1", "--path", str(output_root)) == 0
+
+    assert "use --code registered-task" in capsys.readouterr().err
 
 
 def test_audit_active_lease_is_held_and_reports_live_pid(
@@ -1812,7 +2067,8 @@ def test_unavailable_wake_keeps_lease_status_output_and_exit_code(
     captured = capsys.readouterr()
     assert result == 0
     assert captured.out == (
-        f"IGNORED sleep-no-wake need_gib=1 pid=None expires_at=2030-01-01T00:00:00+08:00\n"
+        f"IGNORED sleep-no-wake need_gib=1 pid=None expires_at=2030-01-01T00:00:00+08:00 "
+        f"owner=sleep-no-wake owner_match=code\n"
         f"IGNORED sleep-no-wake basis=IDLE_TIMEOUT_30M evidence={claim_path}\n"
     )
     assert captured.err == ""

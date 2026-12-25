@@ -153,8 +153,10 @@ class ProgressReporter:
         self.connection: object | None = None
 
     def attach(self, connection: object) -> None:
-        self.connection = connection
-        connection.set_progress_handler(self, 10_000)  # type: ignore[attr-defined]
+        set_progress_handler = getattr(connection, "set_progress_handler", None)
+        if callable(set_progress_handler):
+            self.connection = connection
+            set_progress_handler(self, 10_000)
         self.attach_counter()
 
     def attach_counter(self) -> None:

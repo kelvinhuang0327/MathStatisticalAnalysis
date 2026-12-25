@@ -79,8 +79,12 @@ def test_539_probability_and_gap_use_current_r4_layouts() -> None:
         ("DAILY_539", 8, Fraction(432632, 575757), Fraction(432632, 575757), "PROVEN_OPTIMUM"),
         ("DAILY_539", 9, Fraction(150244, 191919), Fraction(150244, 191919), "PROVEN_OPTIMUM"),
         ("DAILY_539", 10, Fraction(156697, 191919), Fraction(156697, 191919), "PROVEN_OPTIMUM"),
+        ("DAILY_539", 11, Fraction(488812, 575757), Fraction(488812, 575757), "PROVEN_OPTIMUM"),
         (
-            "POWER_LOTTO", 7, Fraction(1319525, 1840454), Fraction(1319525, 1840454),
+            "POWER_LOTTO",
+            7,
+            Fraction(1319525, 1840454),
+            Fraction(1319525, 1840454),
             "PROVEN_OPTIMUM",
         ),
         ("POWER_LOTTO", 8, Fraction(725988, 920227), Fraction(725988, 920227), "PROVEN_OPTIMUM"),
@@ -120,6 +124,14 @@ def test_certified_ceilings_match_frozen_certificate_values() -> None:
     assert layout_win_probability("DAILY_539", 9).ceiling == Fraction(
         t539_k9["optimum_probability"]
     )
+    k11 = cast(
+        dict[str, Any],
+        json.loads(
+            (root.parents[1] / "certificates/t539-k11-optimality.json").read_text(encoding="utf-8")
+        ),
+    )
+    assert k11["result"] == "PROVEN_OPTIMUM"
+    assert layout_win_probability("DAILY_539", 11).ceiling == Fraction(k11["optimum_probability"])
     power = certificate("p638-k7-k9-optimality-r1.json")
     for count in (7, 8):
         assert layout_win_probability("POWER_LOTTO", count).ceiling == Fraction(
@@ -146,14 +158,19 @@ def test_counts_without_a_layout_or_a_bound_report_none() -> None:
     assert layout_win_probability("BIG_LOTTO", 55).best_known is None
     assert layout_win_probability("BIG_LOTTO", 54).ceiling is None
 
-    for ticket_count in range(21, 25):
+    for ticket_count in range(21, 26):
         for lottery in ("DAILY_539", "POWER_LOTTO"):
             available = layout_win_probability(lottery, ticket_count)
             assert available.best_known is not None
             assert available.best_known_source is not None
-            assert available.ceiling is None
-            assert available.ceiling_kind is None
-            assert available.gap is None
+            if available.best_known == 1:
+                assert available.ceiling == 1
+                assert available.ceiling_kind == "PROVEN_OPTIMUM"
+                assert available.gap == 0
+            else:
+                assert available.ceiling is None
+                assert available.ceiling_kind is None
+                assert available.gap is None
 
     neither = layout_win_probability("POWER_LOTTO", 100)
     assert (neither.best_known, neither.ceiling, neither.gap) == (None, None, None)

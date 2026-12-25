@@ -2,6 +2,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { isLayoutDecisionTableResponse, type LayoutLottery } from '../../../api/layoutWinProbability'
+import realTables from '../../../api/__fixtures__/layout-decision-table-responses.json'
 import LayoutDecisionTable from '../components/LayoutDecisionTable.vue'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -74,6 +75,21 @@ it('loads the twenty rows on request and marks the selected ticket count', async
   wrapper.unmount()
 })
 
+it('accepts real backend responses and renders every supported row', async () => {
+  const payloads = realTables as Record<LayoutLottery, unknown>
+  for (const lottery of ['BIG_LOTTO', 'DAILY_539', 'POWER_LOTTO'] as const) {
+    expect(isLayoutDecisionTableResponse(payloads[lottery], lottery)).toBe(true)
+    stubFetch(() => payloads[lottery])
+    const wrapper = mount(LayoutDecisionTable, { props: { lottery, ticketCount: 1 } })
+    await wrapper.get('[data-testid="layout-table-load"]').trigger('click')
+    await flushPromises()
+    const expectedRows = lottery === 'BIG_LOTTO' ? 54 : 25
+    expect(wrapper.findAll('[data-testid^="layout-table-row-"]')).toHaveLength(expectedRows)
+    expect(wrapper.get('#layout-table-heading').text()).toContain(`1–${expectedRows} 注`)
+    wrapper.unmount()
+  }
+})
+
 it('shows the tickets of one row, with the second zone for Power Lotto', async () => {
   stubFetch((lottery) => table(lottery))
   const wrapper = mount(LayoutDecisionTable, { props: { lottery: 'POWER_LOTTO', ticketCount: 2 } })
@@ -110,7 +126,7 @@ it('rejects tables that are incomplete or inconsistent', () => {
   expect(isLayoutDecisionTableResponse(table('DAILY_539'), 'DAILY_539')).toBe(true)
   expect(isLayoutDecisionTableResponse(table('DAILY_539'), 'BIG_LOTTO')).toBe(false)
   const short = table('DAILY_539') as { rows: unknown[] }
-  short.rows.pop()
+  short.rows.splice(7, 1)
   expect(isLayoutDecisionTableResponse(short, 'DAILY_539')).toBe(false)
   const bad: Array<Record<string, unknown>> = [
     { structural_gain_value: 0.5 },
@@ -119,8 +135,12 @@ it('rejects tables that are incomplete or inconsistent', () => {
     { tickets: Array.from({ length: 4 }, () => ({ main_numbers: [1, 2, 3, 4, 4], special_number: null })) },
     { tickets: Array.from({ length: 4 }, () => ({ main_numbers: [1, 2, 3, 4, 40], special_number: null })) },
     { tickets: Array.from({ length: 4 }, () => ({ main_numbers: [1, 2, 3, 4, 5], special_number: 1 })) },
+    { tickets: Array.from({ length: 3 }, () => ({ main_numbers: [1, 2, 3, 4, 5], special_number: null })) },
+    { random_probability: '1/5', random_value: 0.2 },
+    { best_known_probability: '1/20', best_known_value: 0.06 },
   ]
   for (const overrides of bad) {
     expect(isLayoutDecisionTableResponse(table('DAILY_539', { 4: overrides }), 'DAILY_539')).toBe(false)
   }
+  expect(isLayoutDecisionTableResponse({ lottery: 'DAILY_539', win_definition: 'ANY_PRIZE', rows: [] }, 'DAILY_539')).toBe(false)
 })

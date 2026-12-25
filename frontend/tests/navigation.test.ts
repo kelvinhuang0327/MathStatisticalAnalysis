@@ -266,6 +266,8 @@ beforeEach(() => {
           source_report_count: null,
           research_disclaimer:
             'Historical success rates, rankings, and random-baseline differences are descriptive research only.',
+          selection_end_draw_id: '115000084',
+          hidden_record_count: 0,
         }),
       )
     }
@@ -339,7 +341,6 @@ describe('App navigation', () => {
       '最佳回放',
       '回放總覽',
       '回放紀錄',
-      '歷史成功視窗',
       'B649 歷史回放',
       'B649 多注紀錄',
       'B649 盤主排行',
@@ -354,6 +355,7 @@ describe('App navigation', () => {
       '策略型錄',
       '策略證據',
       '研究模組',
+      '歷史成功視窗',
     ])
     expect(wrapper.find('#data-center-title').exists()).toBe(true)
 

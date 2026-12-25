@@ -77,6 +77,8 @@ function mockB649Summary(recordsAvailable = true) {
     metrics_available_strategy_count: recordsAvailable ? 133 : null,
     metrics_unavailable_strategy_count: recordsAvailable ? 2 : null,
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -174,6 +176,8 @@ function mockB649RecordsPage(url: URL) {
     window,
     criterion: 'M3_PLUS',
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 

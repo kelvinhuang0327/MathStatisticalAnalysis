@@ -54,11 +54,18 @@ m._registered_backfill_database = lambda: target
 m.verify_registry = lambda _: SimpleNamespace(status="OK", registry_sha256="same")
 m.require_project_database_write_ready = lambda _: None
 m._resolve_stage_source = lambda source: source
+m._MERGE_TABLES = ("sample",)
 m._stage_info = lambda *args: (
     {"task_id":"test", "store_commit":"x", "table_rows":{}, "strategies":[]},
     m.source_database_hash(source), m._sha256(root / "MERGE_PENDING.json"))
 m._verify_store_commit = lambda _: None
 m._check_target = lambda *args, **kwargs: None
+# The stage here is not a database, so give the space gate fixed counts and disk figures.
+m.estimate_stage = lambda source, target, *, floor_bytes: m.estimate_space(
+    source.stat().st_size, 1, 1, floor_bytes=floor_bytes)
+from tools import msa_space_lease
+msa_space_lease._read_available_bytes = lambda: 1 << 50
+msa_space_lease.DEFAULT_ROOT = root / "scratch" / "space-leases"
 store.project_database_directory = lambda: root / "data" / "databases"
 def interrupted_write(*args, **kwargs):
     with sqlite3.connect(target) as connection:
@@ -68,7 +75,7 @@ def interrupted_write(*args, **kwargs):
             connection.execute("INSERT INTO sample VALUES (?)", ("x" * 4096,))
         (root / "writing").write_text("ready")
         while True: time.sleep(1)
-m.import_stage_database = interrupted_write
+m._import_stage_from_snapshot = interrupted_write
 raise SystemExit(m.main(["--source", str(source)]))
 '''
     process = subprocess.Popen(
@@ -101,6 +108,7 @@ raise SystemExit(m.main(["--source", str(source)]))
     assert hashlib.sha256(target.read_bytes()).hexdigest() == before
     assert not Path(f"{target}-journal").exists()
     assert not (tmp_path / "data/databases/locks/target.sqlite3.lease.json").exists()
+    assert not list((tmp_path / ".task-data/_scratch/space-leases").glob("*.json"))
 
 
 @pytest.fixture

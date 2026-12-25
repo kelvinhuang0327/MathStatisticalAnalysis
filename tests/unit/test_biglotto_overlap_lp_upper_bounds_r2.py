@@ -77,7 +77,7 @@ def test_big_lotto_api_returns_each_new_bound_without_changing_table_rows() -> N
             dict[str, Any],
             api.get(table_path, params={"lottery": lottery}).json(),
         )
-        assert [row["ticket_count"] for row in other["rows"]] == list(range(1, 21))
+        assert [row["ticket_count"] for row in other["rows"]] == list(range(1, 26))
 
 
 def test_tampering_multiplier_box_and_bound_is_rejected(tmp_path: Path) -> None:

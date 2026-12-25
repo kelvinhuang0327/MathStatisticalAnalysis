@@ -5,3 +5,4 @@
 - 2026-12-25: created `/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees/cat2-strategy-tests-without-fixed-positions` from `origin/main`; module import resolves to that worktree. The target remote branch did not yet exist at the opening check.
 - 2026-12-25: merged PR 1131 commit `a1116b374a1cac0593ab5129df041540528ce884` with a non-fast-forward merge; no conflicts.
 - 2026-12-25: merged `cd67d4dc` with a real merge commit. Resolved its 14 overlapping catalog/test files to the current branch state (latest main plus PR 1131), preserving the required merge ancestry without reintroducing obsolete tests or source edits.
+- 2026-12-25: merged `5f848d82` with a real merge commit; resolved the four overlaps to latest-main-plus-PR-1131 code, and kept ancestry for replay import validation.

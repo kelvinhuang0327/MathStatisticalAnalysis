@@ -35,6 +35,7 @@ from lottolab.application.power_lotto_searched_layouts_r2 import (
     current_best_power,
 )
 from lottolab.application.power_lotto_searched_layouts_r3 import POWER_LAYOUTS_R3
+from lottolab.application.power_lotto_searched_layouts_r5 import POWER_LAYOUTS_R5
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.t539_searched_layouts_r4 import (
     SEARCHED_T539_LAYOUTS_R4,
@@ -185,7 +186,10 @@ def test_power_r3_layouts_match_the_anneal_certificate() -> None:
         recorded = tuple((tuple(item["zone1"]), item["zone2"]) for item in row["tickets"])
         assert tickets == recorded
         assert probability == Fraction(row["probability"]) == exact_power_success(tickets)
-        assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == probability
+        superseded = POWER_LAYOUTS_R5.get(ticket_count)  # PWS2 search
+        expected = probability if superseded is None else superseded[1]
+        assert layout_win_probability("POWER_LOTTO", ticket_count).best_known == expected
+        assert expected >= probability
 
 
 def test_registered_reference_layouts_do_not_change() -> None:

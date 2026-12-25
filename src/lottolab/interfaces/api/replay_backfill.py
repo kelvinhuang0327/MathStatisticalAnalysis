@@ -39,6 +39,12 @@ from lottolab.application.replay_portfolio_qualification import assess_research_
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.replay_uniform_reference import uniform_eight_reference
 from lottolab.application.seeded_single_replay import seeded_replay_version
+from lottolab.application.strategy_parameter_sources import (
+    load_strategy_parameter_sources,
+    parameter_lookahead_counts,
+    parameter_source_counts,
+    source_fields_for_row,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import (
     ReplayCellStatus,
@@ -140,6 +146,15 @@ class OfficialRankingRow(BaseModel):
     strategy_name: str
     registered: bool
     strategy_version: str
+    parameter_source_category: Literal[
+        "RULES_OR_MATH", "BACKTEST_SELECTED", "PORTED_ONLY", "SOURCE_UNKNOWN", "PENDING_AUDIT"
+    ]
+    parameter_lookahead_status: Literal[
+        "CONFIRMED_NO_FUTURE", "CONFIRMED_FUTURE", "UNDETERMINED", "NOT_AUDITED"
+    ]
+    parameter_source_text: str
+    parameter_source_reason: str | None
+    parameter_source_group_id: str | None
     execution_version: str
     dataset_identity: str
     run_id: str
@@ -317,12 +332,21 @@ class OfficialRankingEligibilitySummary(BaseModel):
     excluded_by_reason: OfficialRankingExclusionCounts
 
 
+class OfficialRankingParameterSourceSummary(BaseModel):
+    items_total: int = Field(ge=0)
+    counts_by_category: dict[str, int]
+    counts_by_lookahead_status: dict[str, int]
+    registry_status: Literal["READY", "FALLBACK"]
+    failure_reason: str | None
+
+
 class OfficialRankingResponse(BaseModel):
     lottery_type: LotteryType
     window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"]
     baseline_policy: Literal["UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT"]
     items: list[OfficialRankingRow]
     eligibility_summary: OfficialRankingEligibilitySummary
+    parameter_source_summary: OfficialRankingParameterSourceSummary
     excluded_items: list[OfficialRankingRow] | None = None
     run_diagnostics: list[OfficialRankingRunDiagnostic] = Field(
         default_factory=lambda: cast(list[OfficialRankingRunDiagnostic], [])
@@ -997,21 +1021,42 @@ def create_replay_backfill_router(
                 lineage_resolutions=lineage_resolutions,
             )
         eligibility = ranking_eligibility_summary(all_items)
-        items = [item for item in all_items if ranking_exclusion_reason(item) is None]
+        source_registry = load_strategy_parameter_sources()
+        annotated_items = [
+            {
+                **item,
+                **source_fields_for_row(
+                    source_registry,
+                    lottery_type=lottery_type.value,
+                    strategy_id=str(item.get("strategy_id", "")),
+                    strategy_version=str(item.get("strategy_version", "")),
+                ),
+            }
+            for item in all_items
+        ]
+        items = [item for item in annotated_items if ranking_exclusion_reason(item) is None]
         excluded_items = [
             {
                 **item,
                 "ranking_exclusion_reason": ranking_exclusion_reason(item),
             }
-            for item in all_items
+            for item in annotated_items
             if ranking_exclusion_reason(item) is not None
         ]
+        parameter_source_summary = {
+            "items_total": len(items),
+            "counts_by_category": parameter_source_counts(items),
+            "counts_by_lookahead_status": parameter_lookahead_counts(items),
+            "registry_status": "READY" if source_registry.available else "FALLBACK",
+            "failure_reason": source_registry.failure_reason,
+        }
         return {
             "lottery_type": lottery_type.value,
             "window": window,
             "baseline_policy": "UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
             "items": items,
             "eligibility_summary": eligibility,
+            "parameter_source_summary": parameter_source_summary,
             **({"excluded_items": excluded_items} if include_excluded else {}),
             "run_diagnostics": run_diagnostics,
             "family_verdict": family_verdict(items),

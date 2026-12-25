@@ -17,3 +17,4 @@ Power FULL 無摘要基準完成：wall 311.953s、CPU 59.703s、load 10.58→7.
 同一 Power FULL build summary job 已進入約 53 分鐘，status=running；最後 worker 約 56% CPU，仍持有 clone 唯讀連線。輸出與 K1/K2 尚未產生，不要重送同名 job或改動正在使用的程式。
 因逐列摘要建置超過 1 小時仍無輸出，於 2026-12-25 15:45:46 UTC 停止本任務自己的 official-power-reference-fingerprints（exit -15）；保留唯一 Power FULL baseline 與唯讀 clone。RIX2 fingerprint.py 顯示 ticket rows 應用 rowid blocks＋fetchmany 批次雜湊；接下來拆分 ticket block jobs，驗證後以新 job 名稱重跑 Power。
 停止逐列 fingerprint 後，ticket 摘要改成固定 2,000,000-rowid 分片並以 fetchmany(5000) 取列、每方法每分片批次 BLAKE2；不同方法不共享 digest，並略過該方法不存在的分片，避免新版本使舊版本失效。baseline JSON 已移至 benchmark-output/ 以與 clone 分開；2 GiB space lease 已取得。Ruff/Pyright 0 errors；focused pytest 被 run_focused_pytest.sh 因 2.58 GiB < 3 GiB 拒絕，已請 Owner 釋出至少 1 GiB 或改用 Draft PR 後 remote pytest。
+每方法待雜湊緩衝上限降為 500 rows，避免多方法同一 rowid block 時的峰值記憶體；靜態驗證再跑通（Ruff 0、Pyright 0 errors）。等待 pytest 可用空間後驗證 K3 與 ticket 失效情境。

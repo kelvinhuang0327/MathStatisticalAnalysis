@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.use_cases.generate_bet import (
     GenerateOneBetInput,
@@ -52,7 +53,6 @@ from lottolab.strategies.adapters.biglotto_wave1 import (
     BigLottoMustHitTop6Adapter,
 )
 from lottolab.strategies.catalog import production_catalog
-from tests.support.strategy_registration import registered_descriptor
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

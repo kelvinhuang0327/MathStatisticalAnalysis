@@ -16,6 +16,8 @@ from typing import NoReturn, cast
 
 IDENTITY_MODULE = "src/lottolab/interfaces/cli/replay_backfill.py"
 PACKAGE_ROOT = "src/lottolab"
+NATIVE_SOURCE_REPLAY = "src/lottolab/application/native_source_replay.py"
+NATIVE_SOURCE_MANIFEST = "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json"
 
 
 class UnknownAnalysis(Exception):
@@ -147,7 +149,28 @@ def _package_relative_expression(node: ast.AST) -> str | None:
     return None
 
 
-def _source_spec(node: ast.AST, module_path: str) -> SourceSpec:
+def _native_source_generator(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Starred) or not isinstance(node.value, ast.GeneratorExp):
+        return False
+    generator = node.value
+    if len(generator.generators) != 1:
+        return False
+    clause = generator.generators[0]
+    expected_element = ast.parse(
+        'package / "application" / f"{spec.module}.py"', mode="eval"
+    ).body
+    return (
+        ast.dump(generator.elt, include_attributes=False)
+        == ast.dump(expected_element, include_attributes=False)
+        and isinstance(clause.target, ast.Name)
+        and clause.target.id == "spec"
+        and _is_expression(clause.iter, "native_source_specs()")
+        and not clause.ifs
+        and clause.is_async == 0
+    )
+
+
+def _source_spec(node: ast.AST, module_path: str, module: ast.Module) -> SourceSpec:
     if _is_expression(node, "Path(__file__)"):
         return SourceSpec("file", module_path)
 
@@ -163,13 +186,17 @@ def _source_spec(node: ast.AST, module_path: str) -> SourceSpec:
             and len(call.args) == 1
             and not call.keywords
             and isinstance(call.args[0], ast.Constant)
-            and call.args[0].value in {"l8a1_selection_*.json", "l8a1_selection_*.json.gz"}
-            and _package_relative_expression(call.func.value) == "strategies/data"
+            and isinstance(call.args[0].value, str)
         ):
-            return SourceSpec(
-                "file_glob",
-                f"{PACKAGE_ROOT}/strategies/data/{call.args[0].value}",
-            )
+            directory = _package_relative_expression(call.func.value)
+            pattern = call.args[0].value
+            if (
+                directory is not None
+                and pattern
+                and "/" not in pattern
+                and "\\" not in pattern
+            ):
+                return SourceSpec("file_glob", f"{PACKAGE_ROOT}/{directory}/{pattern}")
         if (
             isinstance(call.func, ast.Attribute)
             and call.func.attr == "rglob"
@@ -181,36 +208,112 @@ def _source_spec(node: ast.AST, module_path: str) -> SourceSpec:
             directory = _package_relative_expression(call.func.value)
             if directory is not None:
                 return SourceSpec("python_glob", f"{PACKAGE_ROOT}/{directory}")
+    if _native_source_generator(node):
+        imports = [
+            alias
+            for statement in module.body
+            if isinstance(statement, ast.ImportFrom)
+            and statement.module == "lottolab.application.native_source_replay"
+            for alias in statement.names
+            if alias.name == "native_source_specs"
+        ]
+        if len(imports) == 1 and imports[0].asname is None:
+            return SourceSpec("native_source_manifest", NATIVE_SOURCE_MANIFEST)
     raise UnknownAnalysis("unsupported_source_expression")
 
 
-def _source_specs(expression: ast.expr, module_path: str) -> tuple[SourceSpec, ...]:
+def _source_specs(
+    expression: ast.expr, module_path: str, module: ast.Module
+) -> tuple[SourceSpec, ...]:
     if not isinstance(expression, ast.List):
         raise UnknownAnalysis("unsupported_source_collection")
     if not expression.elts:
         raise UnknownAnalysis("empty_source_collection")
-    specs: list[SourceSpec] = []
-    for element in expression.elts:
-        if isinstance(element, ast.Starred) and isinstance(element.value, ast.GeneratorExp):
-            generator = element.value
-            if (
-                _is_expression(generator.elt, 'package / "application" / f"{spec.module}.py"')
-                and len(generator.generators) == 1
-                and isinstance(generator.generators[0].target, ast.Name)
-                and generator.generators[0].target.id == "spec"
-                and _is_expression(generator.generators[0].iter, "native_source_specs()")
-                and not generator.generators[0].ifs
-                and generator.generators[0].is_async == 0
-            ):
-                specs.append(
-                    SourceSpec(
-                        "native_source_manifest",
-                        "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json",
-                    )
-                )
-                continue
-        specs.append(_source_spec(element, module_path))
-    return tuple(specs)
+    return tuple(_source_spec(element, module_path, module) for element in expression.elts)
+
+
+def _manifest_constants(module: ast.Module) -> tuple[str, str]:
+    values: dict[str, str] = {}
+    for statement in module.body:
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.targets[0], ast.Name)
+            and statement.targets[0].id in {"_MANIFEST", "_MANIFEST_SHA256"}
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        ):
+            values[statement.targets[0].id] = statement.value.value
+    if set(values) != {"_MANIFEST", "_MANIFEST_SHA256"}:
+        raise UnknownAnalysis("unsupported_native_source_manifest_binding")
+    return values["_MANIFEST"], values["_MANIFEST_SHA256"]
+
+
+def _native_source_specs_function_is_supported(module: ast.Module) -> bool:
+    expected = ast.parse(
+        '''@lru_cache(maxsize=1)
+def native_source_specs() -> tuple[NativeSourceSpec, ...]:
+    raw = files("lottolab.strategies.data").joinpath(_MANIFEST).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _MANIFEST_SHA256:
+        raise ValueError("native source manifest checksum mismatch")
+    return tuple(NativeSourceSpec(**row) for row in cast(list[dict[str, Any]], json.loads(raw)))
+'''
+    ).body[0]
+    actual = _function(module, "native_source_specs")
+    return actual is not None and ast.dump(actual, include_attributes=False) == ast.dump(
+        expected, include_attributes=False
+    )
+
+
+def _read_tree_blob(repo: Path, tree: dict[str, TreeEntry], path: str) -> bytes:
+    entry = tree.get(path)
+    if entry is None:
+        raise UnknownAnalysis(f"missing_identity_source:{path}")
+    if entry.mode == b"120000":
+        raise UnknownAnalysis(f"symlink_identity_source:{path}")
+    if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:
+        raise UnknownAnalysis(f"unsupported_identity_source_type:{path}")
+    return _git(repo, "cat-file", "blob", entry.object_id.decode("ascii"))
+
+
+def _native_manifest_modules(
+    repo: Path, tree: dict[str, TreeEntry], manifest_path: str
+) -> tuple[str, ...]:
+    try:
+        module_source = _read_tree_blob(repo, tree, NATIVE_SOURCE_REPLAY)
+        manifest_source = _read_tree_blob(repo, tree, manifest_path)
+        native_module = ast.parse(module_source.decode("utf-8"))
+        manifest_name, expected_digest = _manifest_constants(native_module)
+    except (SyntaxError, UnicodeDecodeError) as exc:
+        raise UnknownAnalysis("invalid_native_source_manifest_binding") from exc
+    if (
+        manifest_name != PurePosixPath(manifest_path).name
+        or not _native_source_specs_function_is_supported(native_module)
+        or hashlib.sha256(manifest_source).hexdigest() != expected_digest
+    ):
+        raise UnknownAnalysis("unsupported_native_source_manifest_binding")
+    try:
+        rows: object = json.loads(manifest_source)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise UnknownAnalysis("invalid_native_source_manifest") from exc
+    if not isinstance(rows, list):
+        raise UnknownAnalysis("invalid_native_source_manifest")
+    modules: set[str] = set()
+    for candidate in cast(list[object], rows):
+        if not isinstance(candidate, dict) or not all(
+            isinstance(key, str) for key in cast(dict[object, object], candidate)
+        ):
+            raise UnknownAnalysis("invalid_native_source_manifest")
+        row = cast(dict[str, object], candidate)
+        module_name = row.get("module")
+        if not isinstance(module_name, str) or re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", module_name
+        ) is None:
+            raise UnknownAnalysis("invalid_native_source_module_name")
+        modules.add(module_name)
+    if not modules:
+        raise UnknownAnalysis("empty_native_source_manifest")
+    return tuple(sorted(modules))
 
 
 def _has_expected_imports(module: ast.Module) -> bool:
@@ -313,7 +416,7 @@ def _identity_specs(source: bytes) -> tuple[SourceSpec, ...]:
             and files_assignment.targets[0].id == "files"
         ):
             raise UnknownAnalysis("unsupported_source_collection")
-        specs = _source_specs(files_assignment.value, IDENTITY_MODULE)
+        specs = _source_specs(files_assignment.value, IDENTITY_MODULE, module)
         digest_assignment, loop, returned = identity_body[2:]
         expected_iterable = "sorted(set(files))"
     else:
@@ -340,7 +443,7 @@ def _identity_specs(source: bytes) -> tuple[SourceSpec, ...]:
             raise UnknownAnalysis("unsupported_helper_return")
         if not _is_expression(helper_return.value, "tuple(sorted(set(files)))"):
             raise UnknownAnalysis("unsupported_helper_ordering_rule")
-        specs = _source_specs(files_assignment.value, IDENTITY_MODULE)
+        specs = _source_specs(files_assignment.value, IDENTITY_MODULE, module)
         if len(identity_body) != 4:
             raise UnknownAnalysis("unsupported_identity_body")
         digest_assignment, loop, returned = identity_body[1:]
@@ -375,6 +478,13 @@ def _identity_specs(source: bytes) -> tuple[SourceSpec, ...]:
 
     if not any(spec.kind == "file" and spec.path == IDENTITY_MODULE for spec in specs):
         raise UnknownAnalysis("identity_module_not_in_source_set")
+    if any(spec.kind == "native_source_manifest" for spec in specs) and (
+        not any(spec.kind == "file" and spec.path == NATIVE_SOURCE_REPLAY for spec in specs)
+        or not any(
+            spec.kind == "file" and spec.path == NATIVE_SOURCE_MANIFEST for spec in specs
+        )
+    ):
+        raise UnknownAnalysis("native_source_manifest_not_in_source_set")
     return specs
 
 
@@ -383,36 +493,6 @@ def _expand_source_specs(
 ) -> tuple[str, ...]:
     selected: set[str] = set()
     for spec in specs:
-        if spec.kind == "native_source_manifest":
-            manifest_entry = tree.get(spec.path)
-            if (
-                manifest_entry is None
-                or manifest_entry.kind != b"blob"
-                or manifest_entry.mode not in {b"100644", b"100755"}
-            ):
-                raise UnknownAnalysis(f"missing_native_source_manifest:{spec.path}")
-            try:
-                manifest = cast(
-                    object,
-                    json.loads(
-                        _git(repo, "cat-file", "blob", manifest_entry.object_id.decode("ascii"))
-                    ),
-                )
-            except (UnicodeError, json.JSONDecodeError) as exc:
-                raise UnknownAnalysis("invalid_native_source_manifest") from exc
-            if not isinstance(manifest, list) or not manifest:
-                raise UnknownAnalysis("invalid_native_source_manifest_rows")
-            for row_value in cast(list[object], manifest):
-                if not isinstance(row_value, dict):
-                    raise UnknownAnalysis("invalid_native_source_manifest_module")
-                row = cast(dict[str, object], row_value)
-                module_name = row.get("module")
-                if not isinstance(module_name, str):
-                    raise UnknownAnalysis("invalid_native_source_manifest_module")
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", module_name) is None:
-                    raise UnknownAnalysis("invalid_native_source_module_name")
-                selected.add(f"{PACKAGE_ROOT}/application/{module_name}.py")
-            continue
         if spec.kind == "file":
             entry = tree.get(spec.path)
             if entry is None:
@@ -424,15 +504,38 @@ def _expand_source_specs(
             selected.add(spec.path)
             continue
 
+        if spec.kind == "native_source_manifest":
+            for module_name in _native_manifest_modules(repo, tree, spec.path):
+                path = f"{PACKAGE_ROOT}/application/{module_name}.py"
+                entry = tree.get(path)
+                if entry is None:
+                    raise UnknownAnalysis(f"missing_identity_source:{path}")
+                if entry.mode == b"120000":
+                    raise UnknownAnalysis(f"symlink_identity_source:{path}")
+                if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:
+                    raise UnknownAnalysis(f"unsupported_identity_source_type:{path}")
+                selected.add(path)
+            continue
         if spec.kind == "file_glob":
-            prefix, pattern = spec.path.rsplit("/", maxsplit=1)
-            matches = [
-                path
-                for path in tree
-                if path.startswith(f"{prefix}/")
-                and "/" not in path[len(prefix) + 1 :]
-                and fnmatch.fnmatchcase(path.rsplit("/", maxsplit=1)[-1], pattern)
-            ]
+            parent = str(PurePosixPath(spec.path).parent)
+            pattern = PurePosixPath(spec.path).name
+            prefix = f"{parent}/"
+            matches: list[str] = []
+            matching_directories: set[str] = set()
+            for path in tree:
+                if not path.startswith(prefix):
+                    continue
+                relative = path[len(prefix) :]
+                first_child, separator, _remainder = relative.partition("/")
+                if not fnmatch.fnmatchcase(first_child, pattern):
+                    continue
+                if separator:
+                    matching_directories.add(first_child)
+                else:
+                    matches.append(path)
+            if matching_directories:
+                name = sorted(matching_directories)[0]
+                raise UnknownAnalysis(f"file_glob_contains_directory:{parent}/{name}")
             if not matches:
                 raise UnknownAnalysis(f"empty_identity_file_glob:{spec.path}")
             for path in matches:
@@ -442,6 +545,32 @@ def _expand_source_specs(
                 if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:
                     raise UnknownAnalysis(f"unsupported_identity_source_type:{path}")
                 selected.add(path)
+            continue
+
+        if spec.kind == "python_file_glob":
+            pattern_path = PurePosixPath(spec.path)
+            parent = str(pattern_path.parent)
+            pattern = pattern_path.name
+            matching_directories: set[str] = set()
+            for path, entry in tree.items():
+                prefix = f"{parent}/"
+                if not path.startswith(prefix):
+                    continue
+                relative = path[len(prefix) :]
+                first_child, separator, _remainder = relative.partition("/")
+                if not fnmatch.fnmatchcase(first_child, pattern):
+                    continue
+                if separator:
+                    matching_directories.add(first_child)
+                    continue
+                if entry.mode == b"120000":
+                    raise UnknownAnalysis(f"symlink_identity_source:{path}")
+                if entry.kind != b"blob" or entry.mode not in {b"100644", b"100755"}:
+                    raise UnknownAnalysis(f"unsupported_identity_source_type:{path}")
+                selected.add(path)
+            if matching_directories:
+                name = sorted(matching_directories)[0]
+                raise UnknownAnalysis(f"python_file_glob_contains_directory:{parent}/{name}")
             continue
 
         if spec.kind != "python_glob":
@@ -486,7 +615,11 @@ def _identity_digest(
     digest = hashlib.sha256()
     for relative_path in paths:
         try:
-            encoded_path = relative_path.encode("utf-8")
+            package_prefix = f"{PACKAGE_ROOT}/"
+            if not relative_path.startswith(package_prefix):
+                raise UnknownAnalysis("identity_source_outside_package")
+            package_relative_path = relative_path[len(package_prefix) :]
+            encoded_path = package_relative_path.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise UnknownAnalysis("identity_path_is_not_utf8") from exc
         entry = tree[relative_path]

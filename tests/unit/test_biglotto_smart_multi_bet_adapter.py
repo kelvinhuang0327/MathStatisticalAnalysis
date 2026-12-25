@@ -283,6 +283,12 @@ def test_invalid_native_cardinality_has_no_silent_fallback(
 
 def test_production_catalog_preserves_smart_multi_bet_append_position() -> None:
     strategy_ids = tuple(descriptor.strategy_id for descriptor in production_catalog())
+    assert strategy_ids[-3:] == (
+        "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+    )
+    strategy_ids = strategy_ids[:-3]
     assert strategy_ids[-5:] == (
         "midfreq_fourier_2bet__source_fft_v1",
         "midfreq_fourier_mk_3bet__source_fft_v1",

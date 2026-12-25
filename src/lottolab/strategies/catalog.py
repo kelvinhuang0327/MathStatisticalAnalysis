@@ -3787,6 +3787,52 @@ _PRODUCTION_DESCRIPTORS = (
         native_ticket_count=4,
     ),
     StrategyDescriptor(
+        strategy_id=(
+            "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1"
+        ),
+        strategy_name="大樂透 覆蓋策略科學研究組合 (原始亂數序)",
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_batch16:"
+            "BigLottoCoveringStrategyResearchSourceOrderV1Adapter"
+        ),
+        min_history=200,
+        provenance=(
+            "successor_of:legacy_biglotto__covering_strategy_research__214ecc206fc9@v0.1",
+            "successor_semantics:NUMPY_RANDOMSTATE_SEEDED_CALL_ORDER",
+            "migration_task:SPF1_20261223",
+            "source_order_evidence:TARGET_108000083_ZERO_OVERLAP_AND_ANCHOR_GROUPS",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=40,
+    ),
+    StrategyDescriptor(
+        strategy_id=(
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1"
+        ),
+        strategy_name="大樂透 總和回歸約束三注 (原始排序序)",
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_batch17:"
+            "BigLottoBacktestSumConstraintSourceOrderV1Adapter"
+        ),
+        min_history=150,
+        provenance=(
+            "successor_of:legacy_biglotto__backtest_sum_constraint__acb3b118300d@v0.1",
+            "successor_semantics:NUMPY_ARGSORT_TIE_PERMUTATION",
+            "migration_task:SPF1_20261223",
+            "source_order_evidence:TARGET_111000003_FOURIER_POOL_TIE_1_AND_45",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
+    StrategyDescriptor(
         strategy_id="midfreq_fourier_2bet__source_fft_v1",
         strategy_name="威力彩 MidFreq Fourier Source FFT 2注",
         version="v1-p638-source-fft",

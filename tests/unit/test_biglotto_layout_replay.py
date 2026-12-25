@@ -87,6 +87,8 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         if sid not in source_order_parents
     ) == {
         1: 57,
+        2: 25,
+        3: 27,
         2: 27,
         3: 28,
         4: 7,

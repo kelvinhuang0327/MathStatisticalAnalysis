@@ -25,6 +25,7 @@ MERGE_PREFLIGHT_OPTIONS = {
 OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     "msa_merge": (
         "tools/msa_merge.py",
+        "tools/msa_merge_runtime.py",
         "tools/msa_main_freshness.py",
         "tools/msa_merge_lineage_chain.py",
         "tools/msa_merge_lineage_decisions.py",

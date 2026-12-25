@@ -114,6 +114,13 @@ from tools.msa_merge_lineage_terminal import (
     plan_terminal_evidence_chains,
     record_terminal_evidence_chains,
 )
+from tools.msa_merge_runtime import (
+    ProgressReporter,
+    configure_cache,
+    interrupt_cleanup_notice,
+    sha256_file,
+    writer_lock,
+)
 from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
 from tools.msa_takeover_rank_gate import check_takeover_rank_loss
 
@@ -177,11 +184,7 @@ else:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return sha256_file(path)
 
 
 def _readonly(path: Path) -> sqlite3.Connection:
@@ -262,6 +265,7 @@ def _interrupt_to_exception() -> Generator[None]:
     try:
         for signum in (signal.SIGHUP, signal.SIGTERM):
             previous[signum] = signal.signal(signum, handle)
+        previous[signal.SIGINT] = signal.signal(signal.SIGINT, handle)
         yield
     finally:
         for signum, handler in previous.items():
@@ -756,8 +760,22 @@ def _import_and_take_over(
         run.source_path for run in takeover.runs if run.source_path.exists()
     }
     try:
-        with store._open_connection(target, write=True) as connection:
+        total_rows = 0
+        with closing(_readonly(source)) as stage:
+            total_rows = sum(_table_count(stage, table) for table in _MERGE_TABLES)
 
+        @contextmanager
+        def cached_transaction() -> Generator[sqlite3.Connection]:
+            with store._open_connection(target, write=True) as connection:
+                configure_cache(connection)
+                reporter = ProgressReporter("final import", total_rows)
+                reporter.attach(connection)
+                try:
+                    yield connection
+                finally:
+                    reporter.close()
+
+        with cached_transaction() as connection:
             @contextmanager
             def reuse_transaction() -> Generator[sqlite3.Connection]:
                 yield connection
@@ -3068,9 +3086,13 @@ def _preview_atomic_import(
             closing(_readonly(source)) as stage,
             closing(sqlite3.connect(preview_path)) as preview,
         ):
+            configure_cache(preview)
             preview.execute("PRAGMA foreign_keys=ON")
             stage.execute("BEGIN")
             preview.execute("BEGIN IMMEDIATE")
+            total_rows = sum(_table_count(stage, table) for table in _MERGE_TABLES)
+            reporter = ProgressReporter("atomic import preview", total_rows)
+            reporter.attach(preview)
             try:
                 before_rows = {table: _table_count(preview, table) for table in _MERGE_TABLES}
                 source_rows = {table: _table_count(stage, table) for table in _MERGE_TABLES}
@@ -3108,11 +3130,17 @@ def _preview_atomic_import(
                     "skipped_total": sum(skips.values()),
                 }
             finally:
+                reporter.close()
                 preview.rollback()
         return result, plan, pending_outside_stage
+    except (MergeInterrupted, KeyboardInterrupt):
+        interrupt_cleanup_notice()
+        raise
     finally:
         # A first SIGHUP/SIGTERM arriving here is delivered only after the files are gone.
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
+        mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM, signal.SIGINT}
+        )
         try:
             for suffix in ("", "-journal", "-wal", "-shm"):
                 artifact = Path(f"{preview_path}{suffix}")
@@ -3124,11 +3152,17 @@ def _preview_atomic_import(
 
 def _verify_target_integrity(target: Path) -> None:
     with closing(_readonly(target)) as connection:
-        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise ValueError("merged target has foreign-key violations")
-        integrity = connection.execute("PRAGMA integrity_check").fetchone()
-        if integrity is None or integrity[0] != "ok":
-            raise ValueError("merged target integrity_check failed")
+        reporter = ProgressReporter("integrity_check", 1)
+        reporter.attach(connection)
+        try:
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise ValueError("merged target has foreign-key violations")
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                raise ValueError("merged target integrity_check failed")
+            reporter.finish(1)
+        finally:
+            reporter.close()
 
 
 def _merge_and_activate_single_version_cohorts(
@@ -3150,6 +3184,12 @@ def _merge_and_activate_single_version_cohorts(
         target = _validated_clone_target(clone_target, root)
     if clone_target is not None and target == _registered_backfill_database():
         raise ValueError("--clone-target must not name the registered formal database")
+    scratch_root = root / ".task-data" / "_scratch"
+    lock_directory = (
+        scratch_root / "msa-merge-writer-locks" if scratch_root.is_dir() else None
+    )
+    import_lock = writer_lock(target, lock_directory) if execute else None
+    assert not execute or import_lock is not None
     require_project_database_write_ready(target)
     recovery_directory = (
         root / "data" / "databases" / "locks" if clone_target is None else target.parent
@@ -3221,6 +3261,11 @@ def _merge_and_activate_single_version_cohorts(
         )
     else:
         print("WOULD_HOLD total: 0 cohorts, 0 execution versions")
+    print(
+        "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+        file=sys.stderr,
+        flush=True,
+    )
     print(
         f"Space requirement: available >= ({stage_size} bytes * 2) + 2 GiB "
         f"= {required_space} bytes; available {available_space} bytes; "
@@ -3305,17 +3350,26 @@ def _merge_and_activate_single_version_cohorts(
         try:
             store = SQLiteBackfillStore(target)
             with store._open_connection(target, write=True) as connection:
+                configure_cache(connection)
+                reporter = ProgressReporter(
+                    "final import",
+                    sum(cast(int, value) for value in manifest["table_rows"].values()),
+                )
+                reporter.attach(connection)
 
                 @contextmanager
                 def reuse_transaction() -> Generator[sqlite3.Connection]:
                     yield connection
 
-                result = import_stage_database(
-                    source,
-                    target,
-                    manifest_path=manifest_path,
-                    _locked_transaction=reuse_transaction,
-                )
+                try:
+                    result = import_stage_database(
+                        source,
+                        target,
+                        manifest_path=manifest_path,
+                        _locked_transaction=reuse_transaction,
+                    )
+                finally:
+                    reporter.close()
                 recorded = record_single_version_activations(
                     connection,
                     evidence_directory,
@@ -3771,6 +3825,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             if args.clone_target is None
             else _validated_clone_target(args.clone_target, root)
         )
+        scratch_root = root / ".task-data" / "_scratch"
+        lock_directory = (
+            scratch_root / "msa-merge-writer-locks"
+            if scratch_root.is_dir()
+            else None
+        )
+        _import_lock = writer_lock(target, lock_directory)
         recovery_dir = (
             root / "data" / "databases" / "locks" if args.clone_target is None else target.parent
         )
@@ -3840,6 +3901,11 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
                 "from the official ranking until their lineage chain covers the new versions"
             )
+        print(
+            "預覽完成，等你輸入 y；按 y 後會建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+            file=sys.stderr,
+            flush=True,
+        )
         if input("Continue? [y/N] ") != "y":
             print("Cancelled")
             return 1
@@ -3895,11 +3961,26 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             store = SQLiteBackfillStore(target)
             try:
                 if takeover is None:
+                    total_rows = sum(
+                        cast(int, value) for value in manifest["table_rows"].values()
+                    )
+
+                    @contextmanager
+                    def cached_transaction() -> Generator[sqlite3.Connection]:
+                        with store._open_connection(target, write=True) as connection:
+                            configure_cache(connection)
+                            reporter = ProgressReporter("final import", total_rows)
+                            reporter.attach(connection)
+                            try:
+                                yield connection
+                            finally:
+                                reporter.close()
+
                     result = import_stage_database(
                         source,
                         target,
                         manifest_path=manifest_path,
-                        _locked_transaction=lambda: store._open_connection(target, write=True),
+                        _locked_transaction=cached_transaction,
                     )
                 else:
                     result = _import_and_take_over(store, source, target, manifest_path, takeover)

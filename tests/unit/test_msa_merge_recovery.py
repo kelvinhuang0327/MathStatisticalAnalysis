@@ -15,7 +15,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_merge)
 
 
 def _database(target: Path) -> None:
@@ -42,6 +48,7 @@ class Terminal(io.StringIO):
     def isatty(self): return True
 sys.stdin = Terminal("y\n")
 m.check_main_freshness = lambda *args: 0
+m.check_official_tool_version = lambda *args, **kwargs: 0
 m.canonical_project_root = lambda: root
 m._registered_backfill_database = lambda: target
 m.verify_registry = lambda _: SimpleNamespace(status="OK", registry_sha256="same")
@@ -52,6 +59,12 @@ m._stage_info = lambda *args: (
     m.source_database_hash(source), m._sha256(root / "MERGE_PENDING.json"))
 m._verify_store_commit = lambda _: None
 m._check_target = lambda *args, **kwargs: None
+# The stage here is not a database, so give the space gate fixed counts and disk figures.
+m.estimate_stage = lambda source, target, *, floor_bytes: m.estimate_space(
+    source.stat().st_size, 1, 1, floor_bytes=floor_bytes)
+from tools import msa_space_lease
+msa_space_lease._read_available_bytes = lambda: 1 << 50
+msa_space_lease.DEFAULT_ROOT = root / "scratch" / "space-leases"
 store.project_database_directory = lambda: root / "data" / "databases"
 def interrupted_write(*args, **kwargs):
     with sqlite3.connect(target) as connection:
@@ -94,6 +107,7 @@ raise SystemExit(m.main(["--source", str(source)]))
     assert hashlib.sha256(target.read_bytes()).hexdigest() == before
     assert not Path(f"{target}-journal").exists()
     assert not (tmp_path / "data/databases/locks/target.sqlite3.lease.json").exists()
+    assert not list((tmp_path / ".task-data/_scratch/space-leases").glob("*.json"))
 
 
 @pytest.fixture

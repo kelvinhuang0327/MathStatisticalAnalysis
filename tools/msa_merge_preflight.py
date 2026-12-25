@@ -18,6 +18,7 @@ from tools.msa_merge_safety import (
     clone_space_requirement,
     full_copy_space_requirement,
 )
+from tools.msa_merge_space import estimate_stage, lease_root, require_space
 
 ActivatedHold = tuple[str, str, str, str]
 ACCEPT_ACTIVATED_HOLDS_FLAG = "--accept-activated-holds"
@@ -966,7 +967,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         finally:
             finish_step("activated cohort holds", step_started)
 
-    if target is None or source is None:
+    if root is None or target is None or source is None:
         checks.append(_Check("space", False, "target or source unavailable"))
     else:
         step_started = start_step()
@@ -976,17 +977,17 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             fallback_required = full_copy_space_requirement(target.stat().st_size)
             available = shutil.disk_usage(target.parent).free
             equation = f"{stage_bytes} * 2 + 2 GiB = {required} bytes"
+            estimate = estimate_stage(source, target, floor_bytes=required)
+            report = require_space(estimate, available, lease_root(root), label="the import")
             fallback_equation = f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes"
             fallback_capacity = "available" if available >= fallback_required else "insufficient"
             checks.append(
                 _Check(
                     "space",
-                    available >= required,
-                    f"available {available} bytes ≥ required {equation}"
+                    True,
+                    f"available {available} bytes; previous formula {equation}"
                     f"; full-copy fallback {fallback_equation} ({fallback_capacity})"
-                    if available >= required
-                    else f"available {available} bytes < required {equation}; "
-                    f"full-copy fallback {fallback_equation} ({fallback_capacity})",
+                    f"; {report}",
                 )
             )
         except Exception as exc:

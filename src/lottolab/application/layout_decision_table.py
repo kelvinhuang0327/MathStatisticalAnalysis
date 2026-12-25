@@ -1,10 +1,13 @@
-"""Which layout to buy for 1-20 tickets in each lottery, with exact win chances.
+"""Which layout to buy, with exact win chances and the tickets to use.
 
 One row per ticket count puts the numbers needed for a decision side by side:
 
 * the chance that independent random tickets win at least one prize;
 * the same chance for the best layout this repository knows, and its tickets;
 * whether that layout is proven optimal, or how far the certified ceiling is.
+
+Big Lotto has rows for 1-54 tickets. Daily 539 and Power Lotto have rows for
+1-20 tickets.
 
 "Win" is any official prize, Big Lotto 普獎 included. Under a fair draw only the
 overlap between tickets changes these chances, so any relabelling of the
@@ -26,6 +29,9 @@ from lottolab.application.biglotto_layout_catalog import (
 from lottolab.application.biglotto_layout_catalog import (
     random_win_probability as big_lotto_random_probability,
 )
+from lottolab.application.biglotto_searched_layouts_r3 import (
+    BIG_LOTTO_LAYOUTS_R3,
+)
 from lottolab.application.layout_win_probability import (
     LOTTERIES,
     LayoutCeilingKind,
@@ -39,11 +45,11 @@ from lottolab.application.power_lotto_searched_layouts_r2 import current_best_po
 from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 
-DECISION_TICKET_COUNTS: Final = tuple(range(1, 21))
+DECISION_TICKET_COUNTS: Final = tuple(range(1, 26))
 
-# Source and winning outcomes of the best catalog layout, so the table does not
-# have to re-enumerate every candidate (about 17 seconds). Tests recompute every
-# entry from ``best_known_layout`` and fail when the catalog changes.
+# Source and official winning outcomes for every Big Lotto row. Keeping these
+# values fixed avoids exact re-enumeration on the first table call; tests
+# recompute the selected layout and fail if a value or source becomes stale.
 BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType(
     {
         1: ("disjoint", 18_611_432),
@@ -66,6 +72,40 @@ BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType
         18: ("searched_exchange", 289_215_563),
         19: ("searched_exchange", 301_279_097),
         20: ("sealed_geometry", 313_263_888),
+        21: ("searched_exchange_r2", 325256477),
+        22: ("search-r3", 336318976),
+        23: ("searched_exchange_r2", 347832373),
+        24: ("searched_exchange_r2", 359165184),
+        25: ("searched_exchange_r2", 369461057),
+        26: ("searched_exchange_r2", 378804531),
+        27: ("search-r3", 387880556),
+        28: ("searched_exchange_r2", 397297586),
+        29: ("searched_exchange_r2", 406290185),
+        30: ("searched_exchange_r2", 415226448),
+        31: ("search-r3", 423599610),
+        32: ("search-r3", 431939571),
+        33: ("search-r3", 439567212),
+        34: ("search-r3", 447303311),
+        35: ("search-r3", 453930113),
+        36: ("search-r3", 461044192),
+        37: ("search-r3", 467919823),
+        38: ("search-r3", 474541501),
+        39: ("search-r3", 481312594),
+        40: ("search-r3", 487543259),
+        41: ("search-r3", 493501582),
+        42: ("search-r3", 498600641),
+        43: ("search-r3", 504339920),
+        44: ("search-r3", 509038593),
+        45: ("search-r3", 514609991),
+        46: ("search-r3", 519529157),
+        47: ("search-r3", 524279903),
+        48: ("search-r3", 529114698),
+        49: ("search-r3", 533766513),
+        50: ("search-r3", 538219206),
+        51: ("search-r3", 541504607),
+        52: ("search-r3", 545241319),
+        53: ("search-r3", 548793315),
+        54: ("search-r3", 552444263),
     }
 )
 
@@ -104,11 +144,17 @@ class LayoutDecisionRow:
 
 def _big_lotto_best(ticket_count: int) -> tuple[Fraction, str, tuple[DecisionTicket, ...]]:
     source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
-    tickets = next(
-        candidate.tickets
-        for candidate in layout_candidates(ticket_count)
-        if candidate.source == source
-    )
+    if source == "search-r3":
+        candidate = BIG_LOTTO_LAYOUTS_R3.get(ticket_count)
+        if candidate is None:
+            raise LookupError(f"no R3 Big Lotto layout for {ticket_count} tickets")
+        tickets = candidate[0]
+    else:
+        tickets = next(
+            candidate.tickets
+            for candidate in layout_candidates(ticket_count)
+            if candidate.source == source
+        )
     return (
         Fraction(outcomes, OFFICIAL_ANY_PRIZE_DENOMINATOR),
         source,
@@ -141,11 +187,16 @@ def _best(
 
 
 def layout_decision_table(lottery: LayoutLottery) -> tuple[LayoutDecisionRow, ...]:
-    """Rows for 1-20 tickets: random chance, best-known layout, ceiling and tickets."""
+    """Rows for supported ticket counts, with extended Big Lotto coverage."""
     if lottery not in LOTTERIES:
         raise ValueError(f"unsupported lottery: {lottery}")
     rows: list[LayoutDecisionRow] = []
-    for ticket_count in DECISION_TICKET_COUNTS:
+    ticket_counts = (
+        (*DECISION_TICKET_COUNTS, *range(26, 55))
+        if lottery == "BIG_LOTTO"
+        else DECISION_TICKET_COUNTS
+    )
+    for ticket_count in ticket_counts:
         probability, source, tickets = _best(lottery, ticket_count)
         ceiling, kind = layout_ceiling(lottery, ticket_count)
         rows.append(

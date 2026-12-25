@@ -243,7 +243,7 @@ def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
     assert clone.exists() and sidecar.exists()
 
 
-def test_holder_liveness_guard_matches_date_suffixed_holder_to_owner_code(
+def test_holder_liveness_guard_does_not_guess_a_date_suffixed_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
@@ -269,13 +269,156 @@ def test_holder_liveness_guard_matches_date_suffixed_holder_to_owner_code(
     )
 
     item = report["items"][0]
+    assert item["status"] == "ORPHAN"
+    assert item["owner_match"] == "none"
+    assert not any(evidence.get("source") == "run_guard" for evidence in item["liveness_evidence"])
+    assert report["delete_list"] == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_holder_liveness_guard_matches_unique_output_root_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    holder = "short-holder"
+    output_root = scratch_dir / "registered-output"
+    clone = output_root / "clone.sqlite3"
+    output_root.mkdir()
+    sidecar = _write_holder_clone(source, clone, holder=holder, pid=117)
+    guard_day = _TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
+    guard_dir = (
+        project_root
+        / ".task-data"
+        / "_scratch"
+        / f"run-guard-{guard_day:%Y%m%d}"
+        / "registered-task"
+    )
+    guard_dir.mkdir(parents=True)
+    (guard_dir / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "registered-task",
+                "created_at": _TEST_NOW.isoformat(),
+                "output_root_path": str(output_root),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = guard.scan_holders(
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        now=_TEST_NOW,
+        report_only=True,
+    )
+
+    item = report["items"][0]
     assert item["status"] == "ACTIVE"
+    assert item["owner_code"] == "registered-task"
+    assert item["owner_match"] == "output_root_path"
     assert any(
-        evidence.get("source") == "run_guard" and evidence.get("holder_code") == guard_code
+        evidence.get("source") == "run_guard"
+        and evidence.get("holder_code") == "registered-task"
+        and evidence.get("match_method") == "output_root_path"
         for evidence in item["liveness_evidence"]
     )
     assert report["delete_list"] == []
     assert clone.exists() and sidecar.exists()
+
+
+def test_holder_liveness_guard_does_not_keep_continued_task_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "continued-task.sqlite3"
+    sidecar = _write_holder_clone(source, clone, holder="old-task", pid=115)
+    guard_root = project_root / ".task-data" / "_scratch"
+    day_root = guard_root / f"run-guard-{_TEST_NOW.astimezone(ZoneInfo('Asia/Taipei')):%Y%m%d}"
+    old_owner = day_root / "old-task"
+    new_owner = day_root / "new-task"
+    old_owner.mkdir(parents=True)
+    new_owner.mkdir(parents=True)
+    (old_owner / "owner.json").write_text(
+        json.dumps({"code": "old-task", "created_at": _TEST_NOW.isoformat()}),
+        encoding="utf-8",
+    )
+    (new_owner / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "new-task",
+                "continued_from": "old-task",
+                "created_at": _TEST_NOW.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = guard.scan_holders(
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        now=_TEST_NOW,
+        report_only=True,
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ORPHAN"
+    assert item["owner_code"] == "old-task"
+    assert item["owner_match"] == "code"
+    assert not any(evidence.get("source") == "run_guard" for evidence in item["liveness_evidence"])
+    assert sidecar.exists()
+
+
+def test_clone_cli_warns_and_suggests_registered_holder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project_root, _scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    output_root = project_root / ".task-data" / "_scratch" / "registered-output"
+    output_root.mkdir()
+    guard_day = _TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
+    guard_dir = (
+        project_root
+        / ".task-data"
+        / "_scratch"
+        / f"run-guard-{guard_day:%Y%m%d}"
+        / "registered-task"
+    )
+    guard_dir.mkdir(parents=True)
+    (guard_dir / "owner.json").write_text(
+        json.dumps({"code": "registered-task", "output_root_path": str(output_root)}),
+        encoding="utf-8",
+    )
+    def fake_persistent_clone(
+        _source: Path,
+        _destination: Path,
+        *,
+        holder: str,
+        purpose: str | None,
+        owner_pid: int | None = None,
+        clone_file: Callable[[Path, Path], None] | None = None,
+        full_verify: bool = False,
+    ) -> dict[str, object]:
+        del holder, purpose, owner_pid, clone_file, full_verify
+        return {"path": str(_destination)}
+
+    monkeypatch.setattr(guard, "_persistent_apfs_clone", fake_persistent_clone)
+
+    result = guard._clone_cli(  # pyright: ignore[reportPrivateUsage]
+        tmp_path / "source.sqlite3",
+        output_root / "clone.sqlite3",
+        "short-holder",
+        None,
+        now=_TEST_NOW,
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "use --holder registered-task" in captured.err
 
 
 def test_holder_liveness_guard_recognizes_active_space_lease(
@@ -1062,6 +1205,31 @@ def test_apfs_clone_verification_reuses_authenticated_source_record(
     )
     with forced:
         assert forced.verification_mode == "FULL"
+
+
+def test_apfs_clone_verification_reuses_record_after_device_number_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    with guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    ):
+        pass
+    record_path = next((project_root / ".task-data/_scratch/clone-source-verified").glob("*.json"))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["device"] += 1
+    record["record_sha256"] = guard._source_verification_digest(record)  # pyright: ignore[reportPrivateUsage]
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    second = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with second:
+        assert second.verification_mode == "REUSED"
 
 
 @pytest.mark.parametrize("record_state", ["tampered", "truncated", "symlink"])
@@ -2377,6 +2545,194 @@ def test_release_refuses_an_invalid_holder_record_without_changing_it(
 
     assert case.holder.read_bytes() == original
     assert case.clone.is_file() and case.lock.is_file()
+
+
+def _fake_birth_times(monkeypatch: pytest.MonkeyPatch) -> dict[int, float]:
+    """Give creation times by inode, so these cases also run where stat has none."""
+    times: dict[int, float] = {}
+
+    def birth_time(metadata: os.stat_result) -> float | None:
+        return times.setdefault(metadata.st_ino, 1_600_000_000.0)
+
+    monkeypatch.setattr(guard, "_birth_time", birth_time)
+    return times
+
+
+def _edit_record(case: _ReleaseCase, change: Callable[[dict[str, Any]], None]) -> None:
+    record = json.loads(case.holder.read_text(encoding="utf-8"))
+    change(record)
+    case.holder.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _set_lock_birth_time_from_record(
+    case: _ReleaseCase, birth_times: dict[int, float], seconds_after_record: float
+) -> None:
+    record = json.loads(case.holder.read_text(encoding="utf-8"))
+    created_at = datetime.fromisoformat(str(record["created_at"]).replace("Z", "+00:00"))
+    birth_times[case.lock.stat().st_ino] = created_at.timestamp() + seconds_after_record
+
+
+def _renumber_device(record: dict[str, Any]) -> None:
+    record["writer_lock_identity"]["device"] += 1  # what a reboot does to st_dev
+
+
+def _as_old_record(record: dict[str, Any]) -> None:
+    del record["writer_lock_birthtime"]
+
+
+@pytest.mark.parametrize(
+    ("old_record", "device_changed"),
+    [(False, False), (False, True), (True, False), (True, True)],
+    ids=[
+        "current-same-device",
+        "current-rebooted",
+        "old-same-device-valid-time",
+        "old-rebooted-valid-time",
+    ],
+)
+def test_release_removes_a_clone_with_a_valid_writer_lock_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_record: bool,
+    device_changed: bool,
+) -> None:
+    birth_times = _fake_birth_times(monkeypatch)
+    case = _release_case(tmp_path, monkeypatch)
+    if device_changed:
+        _edit_record(case, _renumber_device)
+    if old_record:
+        _edit_record(case, _as_old_record)
+        _set_lock_birth_time_from_record(case, birth_times, 1.0)
+
+    assert _release(case) == 0
+
+    assert not any(os.path.lexists(path) for path in (case.clone, case.lock, case.holder))
+
+
+@pytest.mark.parametrize("old_record", [False, True], ids=["current", "old"])
+@pytest.mark.parametrize("device_changed", [False, True], ids=["same-boot", "rebooted"])
+def test_release_keeps_a_clone_whose_writer_lock_is_another_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    device_changed: bool,
+    old_record: bool,
+) -> None:
+    _fake_birth_times(monkeypatch)
+    case = _release_case(tmp_path, monkeypatch)
+    if device_changed:
+        _edit_record(case, _renumber_device)
+    if old_record:
+        _edit_record(case, _as_old_record)
+    _replace_lock(case)
+
+    assert _release(case) == 0
+
+    _assert_kept(case, capsys.readouterr().out, "writer lock was replaced")
+
+
+@pytest.mark.parametrize(
+    ("old_record", "device_changed", "seconds_later"),
+    [
+        (False, False, 1.0),
+        (False, True, 1.0),
+        (True, False, 3600.0),
+        (True, True, 3600.0),
+        (True, False, -3600.0),
+        (True, True, -3600.0),
+    ],
+    ids=[
+        "current",
+        "current-rebooted",
+        "old-same-device-made-later",
+        "old-rebooted-made-later",
+        "old-same-device-made-earlier",
+        "old-rebooted-made-earlier",
+    ],
+)
+def test_release_keeps_a_rebuilt_writer_lock_that_reuses_the_inode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    old_record: bool,
+    device_changed: bool,
+    seconds_later: float,
+) -> None:
+    birth_times = _fake_birth_times(monkeypatch)
+    case = _release_case(tmp_path, monkeypatch)
+    if device_changed:
+        _edit_record(case, _renumber_device)
+    if old_record:
+        _edit_record(case, _as_old_record)
+    _set_lock_birth_time_from_record(case, birth_times, seconds_later)
+
+    assert _release(case) == 0
+
+    _assert_kept(case, capsys.readouterr().out, "writer lock was replaced")
+
+
+def test_release_without_creation_times_keeps_a_clone_after_a_device_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_birth_time(_metadata: os.stat_result) -> float | None:
+        return None
+
+    monkeypatch.setattr(guard, "_birth_time", no_birth_time)
+    case = _release_case(tmp_path, monkeypatch)
+    _edit_record(case, _renumber_device)
+
+    assert _release(case) == 0
+
+    _assert_kept(case, capsys.readouterr().out, "writer lock was replaced")
+
+
+def test_release_without_creation_times_removes_a_clone_with_matching_device_and_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_birth_time(_metadata: os.stat_result) -> float | None:
+        return None
+
+    monkeypatch.setattr(guard, "_birth_time", no_birth_time)
+    case = _release_case(tmp_path, monkeypatch)
+
+    assert _release(case) == 0
+
+    assert not any(os.path.lexists(path) for path in (case.clone, case.lock, case.holder))
+
+
+def test_release_keeps_a_clone_when_record_and_filesystem_lack_birth_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fake_birth_times(monkeypatch)
+    case = _release_case(tmp_path, monkeypatch)
+    _edit_record(case, lambda record: record.__setitem__("writer_lock_birthtime", None))
+    _edit_record(case, _renumber_device)
+
+    def no_birth_time(_metadata: os.stat_result) -> float | None:
+        return None
+
+    monkeypatch.setattr(guard, "_birth_time", no_birth_time)
+
+    assert _release(case) == 0
+
+    _assert_kept(case, capsys.readouterr().out, "writer lock was replaced")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="stat has no creation time here")
+def test_release_after_a_device_change_uses_the_real_creation_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _release_case(tmp_path, monkeypatch)
+    birth_time = guard._birth_time(case.lock.stat())  # pyright: ignore[reportPrivateUsage]
+    assert birth_time is not None
+    record = json.loads(case.holder.read_text(encoding="utf-8"))
+    assert record["writer_lock_birthtime"] == birth_time
+    _edit_record(case, _renumber_device)
+    _edit_record(case, _as_old_record)
+
+    assert _release(case) == 0
+
+    assert not any(os.path.lexists(path) for path in (case.clone, case.lock, case.holder))
 
 
 @pytest.mark.skipif(shutil.which("lsof") is None, reason="lsof is not installed")

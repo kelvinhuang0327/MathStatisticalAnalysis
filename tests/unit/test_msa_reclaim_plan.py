@@ -7,6 +7,7 @@ import os
 import subprocess
 import threading
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -274,6 +275,8 @@ def _fake_runner(
         if args[:2] == ["du", "-sk"]:
             return subprocess.CompletedProcess(args, 0, f"1\t{args[-1]}\n", "")
         if args and args[0] == "lsof":
+            if fail_source == "scratch":
+                return subprocess.CompletedProcess(args, 1, "", "scratch open scan failed")
             sentinels = list((root / ".task-data/_scratch").glob("*/.msa-reclaim-lsof-sentinel"))
             output = "p99\n" + "".join(f"n{path.resolve()}\n" for path in sentinels)
             return subprocess.CompletedProcess(args, 0, output, "")
@@ -282,7 +285,7 @@ def _fake_runner(
     return run
 
 
-@pytest.mark.parametrize("fail_source", ["retention", "holders"])
+@pytest.mark.parametrize("fail_source", ["retention", "holders", "scratch"])
 def test_source_subprocess_failure_returns_two_and_is_named(
     tmp_path: Path, fail_source: str
 ) -> None:
@@ -306,8 +309,23 @@ def test_source_subprocess_failure_returns_two_and_is_named(
     assert plan["exit_code"] == 2
     raw_counts = plan["counts"]
     assert isinstance(raw_counts, dict)
-    failed_category = "BACKUP_DELETE_NOW" if fail_source == "retention" else "CLONE_DELETE_NOW"
+    failed_category = {
+        "retention": "BACKUP_DELETE_NOW",
+        "holders": "CLONE_DELETE_NOW",
+        "scratch": "SCRATCH_DELETE_NOW",
+    }[fail_source]
     assert cast(dict[str, object], raw_counts)[failed_category] is None
+    owner_lists = cast(dict[str, dict[str, object]], plan["owner_list_status"])
+    failed_list = {
+        "retention": "backups",
+        "holders": "clones",
+        "scratch": "scratch",
+    }[fail_source]
+    assert owner_lists[failed_list]["status"] == "disabled"
+    if fail_source == "holders":
+        assert owner_lists["scratch"]["status"] == "disabled"
+    if fail_source == "scratch":
+        assert owner_lists["clones"]["status"] == "available"
     raw_failures = plan["failures"]
     assert isinstance(raw_failures, list)
     failures = [
@@ -315,8 +333,105 @@ def test_source_subprocess_failure_returns_two_and_is_named(
         for failure in cast(list[object], raw_failures)
         if isinstance(failure, dict)
     ]
-    assert any(failure["source"] == fail_source for failure in failures)
+    failure_source = "scratch_lsof" if fail_source == "scratch" else fail_source
+    assert any(failure["source"] == failure_source for failure in failures)
     assert any(fail_source in str(failure["error"]) for failure in failures)
+
+
+def test_context_gh_timeout_retries_once_and_retracts_reused_worktree_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    worktree = root / ".task-worktrees/reused"
+    worktree.mkdir(parents=True)
+    fresh_worktree = root / ".task-worktrees/fresh"
+    fresh_worktree.mkdir(parents=True)
+    output_dir = root / ".task-data/_scratch/run-output"
+    output_dir.mkdir(parents=True)
+    calls: list[list[str]] = []
+    target_key = os.path.normpath(str(worktree))
+    fresh_key = os.path.normpath(str(fresh_worktree))
+    records: list[tuple[Path, str | None]] = [(worktree, None), (fresh_worktree, None)]
+    details = {
+        target_key: {"HEAD": "b" * 40, "branch": "reused"},
+        fresh_key: {"HEAD": "c" * 40, "branch": "fresh"},
+    }
+    def worktree_snapshot(
+        _runner: msa_reclaim_plan.Runner, _root: Path
+    ) -> tuple[list[tuple[Path, str | None]], dict[str, dict[str, str]]]:
+        return records, details
+
+    def reuse_context(
+        _runtime: msa_delete.Runtime,
+        _records: Sequence[tuple[Path, str | None]],
+        _protected: msa_delete.ProtectionSnapshot,
+        *,
+        runner: msa_reclaim_plan.Runner,
+        now_epoch: float,
+    ) -> tuple[str, dict[str, dict[str, object]]]:
+        del runner, now_epoch
+        return "same-context", {}
+
+    def state_fingerprint(path: Path, *_args: object, **_kwargs: object) -> str:
+        return "fp-reused" if path == worktree else "fp-main"
+
+    monkeypatch.setattr(msa_reclaim_plan, "_worktree_snapshot", worktree_snapshot)
+    monkeypatch.setattr(msa_reclaim_plan, "_worktree_reuse_context", reuse_context)
+    monkeypatch.setattr(msa_reclaim_plan, "_worktree_state_fingerprint", state_fingerprint)
+    context_calls = 0
+
+    def timed_out_context(*_args: object, **_kwargs: object) -> object:
+        nonlocal context_calls
+        context_calls += 1
+        return SimpleNamespace(
+            protections=msa_delete.ProtectionSnapshot(
+                gh_error="gh pr list timed out after 30 seconds"
+            )
+        )
+
+    monkeypatch.setattr(msa_reclaim_plan, "_build_worktree_context", timed_out_context)
+    previous: msa_reclaim_plan.JsonObject = {
+        "worktree_reuse_context": "same-context",
+        "items": [
+            {
+                "path": str(worktree),
+                "category": "DELETE_NOW",
+                "state_fingerprint": "fp-reused",
+                "reason": "previous safe result",
+            }
+        ],
+    }
+
+    plan, code = msa_reclaim_plan.build_plan(
+        output_dir,
+        runtime=_runtime(root),
+        runner=_fake_runner(root, calls),
+        protection_snapshot=msa_delete.ProtectionSnapshot(),
+        previous_plan=previous,
+        delete_preview=None,
+        salvage_preview=lambda _runtime: {"candidates": [], "kept": {}},
+        private_size=lambda _path: None,
+        now_epoch=FIXED_NOW_2026,
+    )
+
+    assert code == 2
+    assert context_calls == 2
+    sources = cast(dict[str, object], plan["sources"])
+    context_status = cast(dict[str, object], sources["worktree_context"])
+    salvage_status = cast(dict[str, object], sources["salvage"])
+    assert context_status["status"] == "failed"
+    assert "timed out" in str(context_status["reason"])
+    assert salvage_status["status"] == "not_run"
+    item = next(
+        row
+        for row in cast(list[dict[str, object]], plan["items"])
+        if row.get("path") == str(worktree)
+    )
+    assert item["category"] == "ERROR"
+    list_statuses = cast(dict[str, dict[str, object]], plan["owner_list_status"])
+    assert list_statuses["worktrees"]["status"] == "disabled"
+    assert list_statuses["salvage"]["status"] == "disabled"
 
 
 def test_output_directory_rejects_existing_and_outside_scratch(tmp_path: Path) -> None:
@@ -767,6 +882,8 @@ def _classify_fixture(
     *,
     runner: msa_reclaim_plan.Runner,
     now_epoch: float,
+    recent_conversation_paths: set[str] | None = None,
+    recent_conversation_error: str | None = None,
 ) -> tuple[list[msa_reclaim_plan.JsonObject], list[dict[str, str]]]:
     return msa_reclaim_plan.classify_scratch(
         scratch_root,
@@ -775,6 +892,8 @@ def _classify_fixture(
         runner=runner,
         holders_report={},
         now_epoch=now_epoch,
+        recent_conversation_paths=recent_conversation_paths,
+        recent_conversation_error=recent_conversation_error,
     )
 
 
@@ -791,6 +910,8 @@ def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
         "legacy-clone": "SCRATCH_CLONE",
         "database-run": "SCRATCH_HAS_DATABASE",
         "recent-run": "SCRATCH_ACTIVE",
+        "conversation-run": "SCRATCH_ACTIVE",
+        "git-worktree-run": "SCRATCH_REFERENCED",
         "claimed-run": "SCRATCH_ACTIVE",
         "protected-run": "SCRATCH_REFERENCED",
         "open-run": "SCRATCH_OPEN",
@@ -799,6 +920,9 @@ def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
     for name in cases:
         (scratch_root / name).mkdir()
     (scratch_root / "legacy-clone/.msa-apfs-clone-old").mkdir()
+    (scratch_root / "git-worktree-run/.git").write_text(
+        "gitdir: /tmp/worktree.git\n", encoding="utf-8"
+    )
     (scratch_root / "database-run/results.db").write_bytes(b"sqlite")
     recent_file = scratch_root / "recent-run/results.txt"
     recent_file.write_text("recent", encoding="utf-8")
@@ -842,6 +966,7 @@ def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
         output_dir,
         runner=_scratch_runner(root, opened=open_file),
         now_epoch=now,
+        recent_conversation_paths={str(scratch_root / "conversation-run")},
     )
     assert failures == []
     by_name = {Path(str(item["path"])).name: str(item["category"]) for item in items}
@@ -888,6 +1013,68 @@ def test_scratch_categories_are_exclusive_and_cover_every_top_level_directory(
     delete_list = (output_dir / "scratch-delete.txt").read_text(encoding="utf-8")
     assert str(scratch_root / "database-run") not in delete_list
     assert str(scratch_root / "old-run") in delete_list
+
+
+def test_scratch_recent_conversation_scan_failure_disables_cleanable_classification(
+    tmp_path: Path,
+) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    candidate = scratch_root / "old-run"
+    candidate.mkdir()
+    old = FIXED_NOW_2026 - 20 * 86400
+    os.utime(candidate, (old, old))
+
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root),
+        now_epoch=FIXED_NOW_2026,
+        recent_conversation_error="session directory unreadable",
+    )
+
+    item = next(row for row in items if row.get("path") == str(candidate))
+    assert item["category"] == "SCRATCH_UNKNOWN"
+    assert failures == [
+        {"source": "scratch_recent_conversations", "error": "session directory unreadable"}
+    ]
+
+
+def test_clone_with_merge_pending_marker_is_not_a_delete_candidate(tmp_path: Path) -> None:
+    scratch_root = tmp_path / ".task-data/_scratch"
+    clone_dir = scratch_root / "clone-run"
+    clone_dir.mkdir(parents=True)
+    clone = clone_dir / "clone.sqlite3"
+    clone.write_bytes(b"sqlite")
+    safe_clone_dir = scratch_root / "safe-clone-run"
+    safe_clone_dir.mkdir()
+    safe_clone = safe_clone_dir / "safe-clone.sqlite3"
+    safe_clone.write_bytes(b"sqlite")
+    (clone_dir / "MERGE_PENDING.json").write_text("{}", encoding="utf-8")
+    report: msa_reclaim_plan.JsonObject = {
+        "items": [
+            {
+                "delete_candidate": True,
+                "delete_assets": [str(clone), str(safe_clone)],
+                "status": "RELEASED",
+                "holder": "TEST",
+                "clone_size_bytes": clone.stat().st_size,
+            }
+        ]
+    }
+
+    items = msa_reclaim_plan._clone_delete_items(  # pyright: ignore[reportPrivateUsage]
+        report,
+        lambda _path: 1,
+        scratch_root=scratch_root,
+        audit_path=scratch_root / "merge_pending_audit/merged_verified.json",
+        runtime=_runtime(tmp_path),
+    )
+
+    by_path = {str(item["path"]): item for item in items}
+    assert by_path[str(clone)]["category"] == "CLONE_UNKNOWN"
+    assert "MERGE_PENDING.json" in str(by_path[str(clone)]["reason"])
+    assert by_path[str(safe_clone)]["category"] == "CLONE_DELETE_NOW"
 
 
 def test_scratch_inspections_use_bounded_parallel_workers(

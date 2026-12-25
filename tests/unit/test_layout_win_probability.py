@@ -41,7 +41,7 @@ def test_big_lotto_optima_are_the_certified_outcome_counts() -> None:
     [
         ("BIG_LOTTO", 11, Fraction(9116463, 28633528)),
         ("BIG_LOTTO", 12, Fraction(29468125, 85900584)),
-        ("BIG_LOTTO", 34, Fraction(596724805, 601304088)),
+        ("BIG_LOTTO", 34, Fraction(521_923_689, 601_304_088)),
     ],
 )
 def test_upper_bounds_come_from_the_certificates(
@@ -137,7 +137,7 @@ def test_certified_ceilings_match_frozen_certificate_values() -> None:
 
 
 def test_counts_without_a_layout_or_a_bound_report_none() -> None:
-    for ticket_count in (34, 54, 55):
+    for ticket_count in (54, 55):
         result = layout_win_probability("BIG_LOTTO", ticket_count)
         assert (result.best_known is None) == (result.best_known_source is None)
         assert (result.ceiling is None) == (result.ceiling_kind is None)
@@ -146,11 +146,19 @@ def test_counts_without_a_layout_or_a_bound_report_none() -> None:
     assert layout_win_probability("BIG_LOTTO", 55).best_known is None
     assert layout_win_probability("BIG_LOTTO", 54).ceiling is None
 
-    no_bound = layout_win_probability("DAILY_539", 21)
-    assert no_bound.best_known is None
-    assert no_bound.ceiling is None
-    assert no_bound.ceiling_kind is None
-    assert no_bound.gap is None
+    for ticket_count in range(21, 26):
+        for lottery in ("DAILY_539", "POWER_LOTTO"):
+            available = layout_win_probability(lottery, ticket_count)
+            assert available.best_known is not None
+            assert available.best_known_source is not None
+            if available.best_known == 1:
+                assert available.ceiling == 1
+                assert available.ceiling_kind == "PROVEN_OPTIMUM"
+                assert available.gap == 0
+            else:
+                assert available.ceiling is None
+                assert available.ceiling_kind is None
+                assert available.gap is None
 
     neither = layout_win_probability("POWER_LOTTO", 100)
     assert (neither.best_known, neither.ceiling, neither.gap) == (None, None, None)

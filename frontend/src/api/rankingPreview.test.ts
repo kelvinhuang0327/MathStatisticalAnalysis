@@ -15,6 +15,11 @@ function row(overrides: Record<string, unknown> = {}) {
     strategy_name: 'Included synthetic strategy',
     registered: true,
     strategy_version: 'v1',
+    parameter_source_category: 'SOURCE_UNKNOWN',
+    parameter_lookahead_status: 'UNDETERMINED',
+    parameter_source_text: '參數：來源不明',
+    parameter_source_reason: null,
+    parameter_source_group_id: 'PRV1-G001',
     execution_version: 'exec-1',
     dataset_identity: 'dataset-1',
     run_id: 'run-1',
@@ -66,11 +71,13 @@ function excludedRow(reason: string = 'SOURCE_UNKNOWN') {
 }
 
 function payload(overrides: Record<string, unknown> = {}) {
+  const items = (overrides.items as ReturnType<typeof row>[] | undefined) ?? [row()]
+  const countCategory = (category: string) => items.filter((item) => item.parameter_source_category === category).length
   return {
     lottery_type: lottery,
     window,
     baseline_policy: 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT',
-    items: [row()],
+    items,
     excluded_items: [],
     eligibility_summary: {
       strategy_versions: 1,
@@ -100,6 +107,24 @@ function payload(overrides: Record<string, unknown> = {}) {
       bh_significant: 0,
       best: null,
     },
+    parameter_source_summary: {
+      items_total: items.length,
+      counts_by_category: {
+        RULES_OR_MATH: countCategory('RULES_OR_MATH'),
+        BACKTEST_SELECTED: countCategory('BACKTEST_SELECTED'),
+        PORTED_ONLY: countCategory('PORTED_ONLY'),
+        SOURCE_UNKNOWN: countCategory('SOURCE_UNKNOWN'),
+        PENDING_AUDIT: countCategory('PENDING_AUDIT'),
+      },
+      counts_by_lookahead_status: {
+        CONFIRMED_NO_FUTURE: items.filter((item) => item.parameter_lookahead_status === 'CONFIRMED_NO_FUTURE').length,
+        CONFIRMED_FUTURE: items.filter((item) => item.parameter_lookahead_status === 'CONFIRMED_FUTURE').length,
+        UNDETERMINED: items.filter((item) => item.parameter_lookahead_status === 'UNDETERMINED').length,
+        NOT_AUDITED: items.filter((item) => item.parameter_lookahead_status === 'NOT_AUDITED').length,
+      },
+      registry_status: 'READY',
+      failure_reason: null,
+    },
     ...overrides,
   }
 }
@@ -111,6 +136,28 @@ function response(body: unknown, status = 200): Response {
 afterEach(() => vi.restoreAllMocks())
 
 describe('explicit read-only ranking preview', () => {
+  it('labels every row pending when an older server has no provenance fields', async () => {
+    const legacy = payload()
+    delete (legacy.items[0] as Record<string, unknown>).parameter_source_category
+    delete (legacy.items[0] as Record<string, unknown>).parameter_lookahead_status
+    delete (legacy.items[0] as Record<string, unknown>).parameter_source_text
+    delete (legacy.items[0] as Record<string, unknown>).parameter_source_reason
+    delete (legacy.items[0] as Record<string, unknown>).parameter_source_group_id
+    delete (legacy as Record<string, unknown>).parameter_source_summary
+
+    const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, vi.fn<typeof fetch>().mockResolvedValue(response(legacy)))
+
+    expect(result.items[0]).toMatchObject({
+      parameter_source_category: 'PENDING_AUDIT',
+      parameter_lookahead_status: 'NOT_AUDITED',
+      parameter_source_text: '參數：尚未稽核',
+    })
+    expect(result.parameter_source_summary).toMatchObject({
+      registry_status: 'FALLBACK',
+      counts_by_category: { PENDING_AUDIT: 1 },
+    })
+  })
+
   it('performs exactly one GET with excluded rows requested and preserves the complete response', async () => {
     const body = payload({
       items: [row({ not_eligible_count: 2, warmup_excluded_count: 3 })],
@@ -288,6 +335,8 @@ describe('explicit read-only ranking preview', () => {
     for (const accepted of [
       { comparison_rank: 2, comparison_group_size: 3, comparison_group_id: 'g', comparison_p_holm: 0.2 },
       { comparison_rank: null, comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP' },
+      { comparison_rank: 1, comparison_group_size: 1, comparison_group_id: 'g', ticket_sequence_fingerprint: 'abc' },
+      { comparison_note: 'TICKET_EVIDENCE_UNVERIFIED' },
     ]) {
       await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, respond(accepted))).resolves.toBeTruthy()
     }
@@ -316,17 +365,30 @@ describe('explicit read-only ranking preview', () => {
     expect(network).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the existing exclusion-recording behavior distinct and reports a failed POST', async () => {
+  it('returns the ranking without waiting for a failed exclusion POST and reports the failure', async () => {
     const request = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(response(payload({
         excluded_items: [excludedRow('CUTOFF_UNKNOWN')],
       })))
       .mockResolvedValueOnce(response({}, 503))
-    await expect(fetchOfficialRankingWithExclusionRecording(lottery, window, request))
-      .rejects.toMatchObject({ kind: 'HTTP_ERROR', status: 503 })
+    const report = vi.fn<(message: string) => void>()
+    const result = await fetchOfficialRankingWithExclusionRecording(lottery, window, request, report)
+    expect(result.excluded_items).toHaveLength(1)
+    await Promise.resolve()
+    expect(report).toHaveBeenCalledWith('HTTP 503')
     expect(request.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'POST'])
     expect(request.mock.calls[1]?.[0]).toBe('/api/experiment-results/ranking-exclusions')
     expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('reports a network failure from the exclusion POST without rejecting the ranking', async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response(payload({ excluded_items: [excludedRow('NO_MANIFEST')] })))
+      .mockRejectedValueOnce(new TypeError('network down'))
+    const report = vi.fn<(message: string) => void>()
+    await expect(fetchOfficialRankingWithExclusionRecording(lottery, window, request, report)).resolves.toBeDefined()
+    await Promise.resolve()
+    expect(report).toHaveBeenCalledWith('network down')
   })
 
   it('keeps excluded rows visible when the legacy route records them', async () => {

@@ -34,10 +34,10 @@ from typing import Any, Literal, NamedTuple, cast
 from fastapi.routing import APIRoute
 
 if __package__:
-    from .msa_main_freshness import check_main_freshness
+    from .msa_main_freshness import check_main_freshness, check_official_tool_version
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -71,6 +71,10 @@ from lottolab.infrastructure.persistence.replay_stage_manifest import (
     validate_stage_merge_manifest,
 )
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
+from lottolab.interfaces.cli.heavy_slot_dispatch import (
+    maybe_exec_under_slot,
+)
+from lottolab.interfaces.cli.power_status import owner_confirmation_power_reminder
 from lottolab.interfaces.cli.replay_backfill import (
     _CELL_KEY_COLUMNS,
     _MERGE_TABLES,
@@ -111,6 +115,7 @@ from tools.msa_merge_lineage_terminal import (
     record_terminal_evidence_chains,
 )
 from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
+from tools.msa_takeover_rank_gate import check_takeover_rank_loss
 
 if __package__:
     from .msa_repair_delta import (
@@ -150,6 +155,15 @@ if __package__:
         full_copy_space_requirement,
         restore_backup,
     )
+    from .msa_merge_space import (
+        SpaceEstimate,
+        completion_note,
+        estimate_space,
+        estimate_stage,
+        import_space_lease,
+        lease_root,
+        require_space,
+    )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_merge_preflight import (
@@ -168,6 +182,15 @@ else:
         create_backup,
         full_copy_space_requirement,
         restore_backup,
+    )
+    from tools.msa_merge_space import (
+        SpaceEstimate,
+        completion_note,
+        estimate_space,
+        estimate_stage,
+        import_space_lease,
+        lease_root,
+        require_space,
     )
 
 
@@ -699,6 +722,7 @@ def _verify_takeover_selection_bounds(source: Path) -> None:
 
 def _plan_takeover(target: Path, source: Path, evidence_directory: Path) -> TakeoverBatchPlan:
     """Plan every stage run and require an exact match with the holds being removed."""
+    check_takeover_rank_loss(target, source)
     holds = tuple(sorted(_activated_holds(target, source)))
     with closing(_readonly(source)) as run_database, closing(_readonly(target)) as chains:
         run_database.execute("BEGIN")
@@ -913,6 +937,18 @@ def _repair_delta_info(
     return manifest, stage_hash, manifest_hash, counts
 
 
+def _repair_estimate(source: Path, target: Path, counts: Counter[str]) -> SpaceEstimate:
+    # Rows outside the cell table are costed like tickets, the finer unit.
+    cells = counts["replay_backfill_cells"]
+    return estimate_space(
+        source.stat().st_size,
+        cells,
+        sum(counts.values()) - cells,
+        floor_bytes=clone_space_requirement(source.stat().st_size),
+        target_bytes=target.stat().st_size,
+    )
+
+
 def _repair_preflight(source: Path) -> int:
     root = canonical_project_root()
     registry = verify_registry(root)
@@ -924,15 +960,12 @@ def _repair_preflight(source: Path) -> int:
     target_hash = _sha256(target)
     if target_hash != manifest["target_sha256"]:
         raise ValueError("target changed after repair preflight")
-    required_space = clone_space_requirement(source.stat().st_size)
+    estimate = _repair_estimate(source, target, counts)
     available_space = shutil.disk_usage(target.parent).free
     fallback_required = full_copy_space_requirement(target.stat().st_size)
-    if available_space < required_space and available_space < fallback_required:
-        raise ValueError(
-            "insufficient space for APFS clone and full-copy fallback: "
-            f"available {available_space}, clone {required_space}, "
-            f"full copy {fallback_required} bytes"
-        )
+    space_report = require_space(
+        estimate, available_space, lease_root(root), label="the repair delta"
+    )
     verified_registry = verify_registry(root)
     if (
         verified_registry.status != "OK"
@@ -945,8 +978,8 @@ def _repair_preflight(source: Path) -> int:
     print(f"PASS manifest SHA-256: {manifest_hash}")
     print(f"PASS row preconditions: {manifest['changed_rows']} rows {json.dumps(dict(counts))}")
     print(
-        f"PASS space: available {available_space} bytes; APFS clone requirement "
-        f"{required_space} bytes; full-copy fallback {fallback_required} bytes"
+        f"PASS space: available {available_space} bytes; full-copy fallback "
+        f"{fallback_required} bytes; {space_report}"
     )
     return 0
 
@@ -960,9 +993,10 @@ def _merge_repair_delta(source: Path) -> int:
     require_project_database_write_ready(target)
     source = _resolve_stage_source(source)
     manifest, stage_hash, manifest_hash, counts = _repair_delta_info(source, target=target)
-    required_space = clone_space_requirement(source.stat().st_size)
+    estimate = _repair_estimate(source, target, counts)
     fallback_required = full_copy_space_requirement(target.stat().st_size)
     available_space = shutil.disk_usage(target.parent).free
+    space_root = lease_root(root)
     backup_directory = root / "data" / "databases" / "backups"
     backup = backup_directory / (
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
@@ -971,21 +1005,18 @@ def _merge_repair_delta(source: Path) -> int:
         f"Target: {target}\nRepair delta: {source}\nRows: {json.dumps(dict(counts))}\n"
         f"Target SHA-256: {manifest['target_sha256']}\nDelta SHA-256: {stage_hash}\n"
         f"Manifest SHA-256: {manifest_hash}\nBackup: {backup}\n"
-        f"Space requirement: available >= ({source.stat().st_size} bytes * 2) + 2 GiB "
-        f"= {required_space} bytes; available {available_space} bytes\n"
         f"Full-copy fallback: {fallback_required} bytes"
     )
-    if available_space < required_space and available_space < fallback_required:
-        raise ValueError(
-            "insufficient space for APFS clone and full-copy fallback: "
-            f"available {available_space}, clone {required_space}, "
-            f"full copy {fallback_required} bytes"
-        )
+    print(require_space(estimate, available_space, space_root, label="the repair delta"))
     if input("Continue? [y/N] ") != "y":
         print("Cancelled")
         return 1
     lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
-    with _lease(lease, str(manifest["task_id"])), _acquire_writer_lock(target):
+    with (
+        import_space_lease(estimate, space_root) as space_code,
+        _lease(lease, str(manifest["task_id"])),
+        _acquire_writer_lock(target),
+    ):
         verified = verify_registry(root)
         if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
             raise ValueError("registry changed after confirmation")
@@ -1000,9 +1031,13 @@ def _merge_repair_delta(source: Path) -> int:
             or current_counts != counts
         ):
             raise ValueError("repair delta or manifest changed after confirmation")
-        available = shutil.disk_usage(target.parent).free
-        if available < required_space and available < fallback_required:
-            raise ValueError("insufficient space after acquiring the database writer lock")
+        require_space(
+            estimate,
+            shutil.disk_usage(target.parent).free,
+            space_root,
+            label="the repair delta after acquiring the database writer lock",
+            own_code=space_code,
+        )
         backup_artifact = _backup(
             target,
             backup,
@@ -3067,6 +3102,10 @@ def _preview_atomic_import(
             closing(_readonly(source)) as stage,
             closing(sqlite3.connect(preview_path)) as preview,
         ):
+            # This clone is disposable and is always removed in the finally
+            # block. A rollback journal would duplicate changed pages during
+            # the simulation without protecting any durable data.
+            preview.execute("PRAGMA journal_mode=OFF")
             preview.execute("PRAGMA foreign_keys=ON")
             stage.execute("BEGIN")
             preview.execute("BEGIN IMMEDIATE")
@@ -3166,13 +3205,14 @@ def _merge_and_activate_single_version_cohorts(
     manifest, stage_hash, manifest_hash = _stage_info(source, manifest_path)
     _verify_store_commit(manifest["store_commit"])
     stage_size = source.stat().st_size
-    required_space = clone_space_requirement(stage_size)
-    available_space = shutil.disk_usage(target.parent).free
-    if available_space < required_space:
-        raise ValueError(
-            "insufficient space for APFS clone-backed preview: "
-            f"available {available_space}, required {required_space} bytes"
-        )
+    estimate = estimate_stage(source, target, floor_bytes=clone_space_requirement(stage_size))
+    space_root = lease_root(root)
+    require_space(
+        estimate,
+        shutil.disk_usage(target.parent).free,
+        space_root,
+        label="APFS clone-backed preview",
+    )
 
     overlap_summary = _check_target(target, source, allow_identical_overlap=allow_identical_overlap)
     activated_holds = _activated_holds(target, source)
@@ -3221,9 +3261,13 @@ def _merge_and_activate_single_version_cohorts(
     else:
         print("WOULD_HOLD total: 0 cohorts, 0 execution versions")
     print(
-        f"Space requirement: available >= ({stage_size} bytes * 2) + 2 GiB "
-        f"= {required_space} bytes; available {available_space} bytes; "
-        "APFS clonefile is required"
+        require_space(
+            estimate,
+            shutil.disk_usage(target.parent).free,
+            space_root,
+            label="APFS clone-backed import",
+        )
+        + "; APFS clonefile is required"
     )
     if not execute:
         print("Preview only; no database or evidence files were written.")
@@ -3245,10 +3289,21 @@ def _merge_and_activate_single_version_cohorts(
 
     with (
         _interrupt_to_exception(),
+        import_space_lease(estimate, space_root) as space_code,
         _lease(lease, str(manifest["task_id"])),
         _acquire_writer_lock(target),
     ):
-        _check_recovery_needed(target, lease)
+        # _lease above has just created this task's lease. Its exclusive
+        # creation already rejected a pre-existing lease; passing it here
+        # would reject our own lease before any import work can begin.
+        _check_recovery_needed(target)
+        require_space(
+            estimate,
+            shutil.disk_usage(target.parent).free,
+            space_root,
+            label="APFS clone-backed import after acquiring the writer lock",
+            own_code=space_code,
+        )
         verified = verify_registry(root)
         if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
             raise ValueError("registry changed after confirmation")
@@ -3277,13 +3332,13 @@ def _merge_and_activate_single_version_cohorts(
             raise ValueError("import or activation plan changed after confirmation")
         if _sha256(target) != prepared_target_hash:
             raise ValueError("target changed after confirmation")
-        locked_available = shutil.disk_usage(target.parent).free
-        locked_required = clone_space_requirement(source.stat().st_size)
-        if locked_available < locked_required:
-            raise ValueError(
-                "insufficient APFS clone space after acquiring the writer lock: "
-                f"available {locked_available}, required {locked_required} bytes"
-            )
+        require_space(
+            estimate,
+            shutil.disk_usage(target.parent).free,
+            space_root,
+            label="APFS clone-backed import after the locked preview",
+            own_code=space_code,
+        )
 
         backup_artifact = _backup(
             target,
@@ -3399,11 +3454,15 @@ def _merge_and_activate_single_version_cohorts(
         f"multi-version cohorts not activated: {len(recorded.multi_version_cohorts)}; "
         f"backup: {backup} ({backup_artifact.kind})"
     )
+    print(completion_note(estimate, backup))
     _post_merge_reclaim_hint(root)
     return 0
 
 
 def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+    version_status = check_official_tool_version("msa_merge", argv, tool_path=Path(__file__))
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
@@ -3589,6 +3648,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         parser.error("--activate-run and --lottery-type must be supplied together")
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
+    if argv is None and args.check:
+        queued = maybe_exec_under_slot(
+            "msa-merge-check",
+            [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+        )
+        if queued is not None:
+            return queued
     if args.clean_stale_previews:
         if args.check:
             parser.error("--clean-stale-previews cannot be combined with --check")
@@ -3781,6 +3847,8 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         _verify_store_commit(manifest["store_commit"])
         stage_size = source.stat().st_size
         required_space = clone_space_requirement(stage_size)
+        estimate = estimate_stage(source, target, floor_bytes=required_space)
+        space_root = lease_root(root)
         fallback_required = full_copy_space_requirement(target.stat().st_size)
         available_space = shutil.disk_usage(target.parent).free
         backup_directory = (
@@ -3798,12 +3866,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes\n"
             f"Provenance: {json.dumps(manifest['strategies'], ensure_ascii=False)}"
         )
-        if available_space < required_space and available_space < fallback_required:
-            raise ValueError(
-                "insufficient space for APFS clone and full-copy fallback: "
-                f"available {available_space}, clone {required_space}, "
-                f"full copy {fallback_required} bytes"
-            )
+        print(require_space(estimate, available_space, space_root, label="the import"))
         activated_holds = _activated_holds(target, source)
         takeover: TakeoverBatchPlan | None = None
         if args.take_over_lineage:
@@ -3839,7 +3902,12 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         lease_context = (
             _lease(lease, str(manifest["task_id"])) if args.clone_target is None else nullcontext()
         )
-        with _interrupt_to_exception(), lease_context, _acquire_writer_lock(target):
+        with (
+            _interrupt_to_exception(),
+            import_space_lease(estimate, space_root) as space_code,
+            lease_context,
+            _acquire_writer_lock(target),
+        ):
             _check_recovery_needed(target)
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
@@ -3865,15 +3933,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 != takeover
             ):
                 raise ValueError("lineage takeover changed after confirmation")
-            locked_available = shutil.disk_usage(target.parent).free
-            locked_required = clone_space_requirement(source.stat().st_size)
-            locked_fallback_required = full_copy_space_requirement(target.stat().st_size)
-            if locked_available < locked_required and locked_available < locked_fallback_required:
-                raise ValueError(
-                    "insufficient space for APFS clone and full-copy fallback after acquiring "
-                    f"writer lock: available {locked_available}, clone {locked_required}, "
-                    f"full copy {locked_fallback_required} bytes"
-                )
+            require_space(
+                estimate,
+                shutil.disk_usage(target.parent).free,
+                space_root,
+                label="the import after acquiring the writer lock",
+                own_code=space_code,
+            )
             backup_artifact = _backup(
                 target,
                 backup,
@@ -3967,6 +4033,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                     f"Lineage takeover recorded: {takeover.cohort_count} cohorts across "
                     f"{len(takeover.runs)} run{'s' if len(takeover.runs) != 1 else ''}"
                 )
+        print(completion_note(estimate, backup))
         _post_merge_reclaim_hint(root)
         return 0
     except Exception as exc:
@@ -3978,4 +4045,5 @@ _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(warn_stale_previews=True))
+    with owner_confirmation_power_reminder():
+        raise SystemExit(main(warn_stale_previews=True))

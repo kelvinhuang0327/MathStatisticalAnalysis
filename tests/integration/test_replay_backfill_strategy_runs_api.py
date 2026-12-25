@@ -540,6 +540,11 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "strategy_name",
         "registered",
         "strategy_version",
+        "parameter_source_category",
+        "parameter_lookahead_status",
+        "parameter_source_text",
+        "parameter_source_reason",
+        "parameter_source_group_id",
         "execution_version",
         "dataset_identity",
         "run_id",
@@ -583,5 +588,7 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "comparison_group_size",
         "comparison_p_holm",
         "comparison_note",
+        "same_tickets_as",
+        "ticket_sequence_fingerprint",
     }
     assert readonly_store.read_only is True

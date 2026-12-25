@@ -26,10 +26,13 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
-try:
+if __package__:
+    from . import msa_run_guard, msa_task_owner
+    from .msa_stale_clones import lsof_status
+else:
+    import msa_run_guard  # type: ignore[no-redef]
+    import msa_task_owner  # type: ignore[no-redef]
     from msa_stale_clones import lsof_status
-except ImportError:  # imported as tools.msa_scratch_clone_guard by pytest
-    from tools.msa_stale_clones import lsof_status
 
 DEFAULT_MIN_RESERVE_BYTES = 10 * 1024**3
 DEFAULT_APFS_MIN_RESERVE_BYTES = 3 * 1024**3
@@ -45,6 +48,8 @@ _TAIPEI = ZoneInfo("Asia/Taipei")
 _ORPHAN_MIN_AGE = timedelta(hours=24)
 _SOURCE_VERIFY_WAIT_SECONDS = 30 * 60
 _SOURCE_VERIFY_POLL_SECONDS = 0.1
+# A writer lock is made a few system calls after its holder record's created_at.
+_LOCK_CREATION_WINDOW_SECONDS = 60
 
 try:
     from msa_space_snapshot import read_file_physical_extents
@@ -58,6 +63,8 @@ class HolderLiveness:
     status: str
     evidence: tuple[LivenessEvidence, ...] = ()
     errors: tuple[str, ...] = ()
+    owner_code: str | None = None
+    owner_match: str = "none"
 
 
 @dataclass(slots=True)
@@ -285,6 +292,12 @@ def _directory_identity(path: Path) -> tuple[int, int] | None:
     if not stat.S_ISDIR(metadata.st_mode):
         return None
     return metadata.st_dev, metadata.st_ino
+
+
+def _birth_time(metadata: os.stat_result) -> float | None:
+    """Creation time in seconds, or None where the platform does not report one."""
+    value = getattr(metadata, "st_birthtime", None)
+    return value if isinstance(value, float) else None
 
 
 def _active_wal_issue(source: Path) -> str | None:
@@ -518,7 +531,9 @@ def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None
 def _verify_clone_by_reuse(
     source: Path, clone: Path, record: dict[str, Any], identity: dict[str, int | str]
 ) -> bool:
-    if any(record.get(key) != value for key, value in identity.items()):
+    # A reboot renumbers st_dev. The inode, timestamps and shared physical blocks
+    # still identify the source, so the device is not compared.
+    if any(record.get(key) != value for key, value in identity.items() if key != "device"):
         return False
     if (
         not isinstance(record.get("sha256"), str)
@@ -1125,6 +1140,7 @@ def _persistent_apfs_clone(
     clone_identity: tuple[int, int] | None = None
     holder_identity: tuple[int, int] | None = None
     writer_lock_identity: tuple[int, int] | None = None
+    writer_lock_birthtime: float | None = None
     published = False
     try:
         with context as temporary_clone:
@@ -1142,6 +1158,7 @@ def _persistent_apfs_clone(
                     os.fsync(lock_fd)
                     lock_stat = os.fstat(lock_fd)
                     writer_lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
+                    writer_lock_birthtime = _birth_time(lock_stat)
                 finally:
                     os.close(lock_fd)
                 if _identity(writer_lock) != writer_lock_identity:
@@ -1151,6 +1168,9 @@ def _persistent_apfs_clone(
                     "device": writer_lock_identity[0],
                     "inode": writer_lock_identity[1],
                 }
+                if writer_lock_birthtime is not None:
+                    # Outside writer_lock_identity, which older checkouts compare whole.
+                    holder_record["writer_lock_birthtime"] = writer_lock_birthtime
                 with temporary_holder.open("w", encoding="utf-8") as stream:
                     json.dump(holder_record, stream, ensure_ascii=False, sort_keys=True)
                     stream.flush()
@@ -1348,25 +1368,13 @@ def _single_holder_component(holder: str) -> bool:
     )
 
 
-def _run_guard_codes(holder: str) -> list[str]:
-    codes = [holder]
-    if len(holder) <= 9 or holder[-9] != "-" or not holder[-8:].isdigit():
-        return codes
-    try:
-        datetime.strptime(holder[-8:], "%Y%m%d")
-    except ValueError:
-        return codes
-    base_code = holder[:-9]
-    if base_code:
-        codes.append(base_code)
-    return codes
-
-
 def _run_guard_liveness_evidence(
     holder: str,
     created_at: str,
     root: Path,
     now: datetime,
+    clone_path: Path,
+    registrations: msa_task_owner.RegistrationSnapshot,
 ) -> tuple[list[LivenessEvidence], str | None]:
     created = _aware_datetime(created_at)
     if created is None:
@@ -1382,54 +1390,40 @@ def _run_guard_liveness_evidence(
     if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
         return [], "run-guard root is not a real directory"
 
-    first_day = created.astimezone(_TAIPEI).date()
-    last_day = now.astimezone(_TAIPEI).date()
-    if first_day > last_day:
+    if created.astimezone(_TAIPEI).date() > now.astimezone(_TAIPEI).date():
         return [], None
-    try:
-        run_guard_roots = list(root.iterdir())
-    except OSError as exc:
-        return [], f"run-guard root cannot be listed: {exc}"
-    for day_root in run_guard_roots:
-        if not day_root.name.startswith("run-guard-"):
-            continue
+    match = msa_task_owner.resolve_owner(registrations, holder, [clone_path])
+    if match.method == "unreadable":
+        return [], match.reason or "run-guard registrations cannot be read"
+    if match.method == "ambiguous":
+        return [], match.reason or "run-guard owner is ambiguous"
+    if match.task is None:
+        return [], None
+    if registrations.continued_codes is None:
+        return [], "run-guard continuation state cannot be read"
+    if match.task.code in registrations.continued_codes:
+        return [], None
+
+    for owner_path in match.task.owner_paths:
         try:
-            guard_day = datetime.strptime(day_root.name.removeprefix("run-guard-"), "%Y%m%d").date()
-        except ValueError:
+            released = msa_run_guard._entry_is_released(  # pyright: ignore[reportPrivateUsage]
+                owner_path, list(registrations.roots)
+            )
+            done = msa_run_guard._entry_is_done(  # pyright: ignore[reportPrivateUsage]
+                owner_path, list(registrations.roots)
+            )
+        except (OSError, RuntimeError, ValueError, OverflowError) as exc:
+            return [], f"run-guard owner state cannot be read: {exc}"
+        if released or done:
             continue
-        if guard_day < first_day or guard_day > last_day:
-            continue
-        for guard_code in _run_guard_codes(holder):
-            owner_path = day_root / guard_code / "owner.json"
-            release_path = day_root / guard_code / "RELEASED"
-            try:
-                owner_path.lstat()
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                return [], f"run-guard owner record cannot be checked: {exc}"
-            try:
-                release_path.lstat()
-            except FileNotFoundError:
-                if guard_code != holder:
-                    try:
-                        owner_value: object = json.loads(owner_path.read_text(encoding="utf-8"))
-                    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-                        return [], f"run-guard owner record cannot be read: {exc}"
-                    if not isinstance(owner_value, dict):
-                        continue
-                    owner_record = cast(dict[str, object], owner_value)
-                    if owner_record.get("code") != guard_code:
-                        continue
-                return [
-                    {
-                        "source": "run_guard",
-                        "path": str(owner_path),
-                        "holder_code": guard_code,
-                    }
-                ], None
-            except OSError as exc:
-                return [], f"run-guard release marker cannot be checked: {exc}"
+        return [
+            {
+                "source": "run_guard",
+                "path": str(owner_path / "owner.json"),
+                "holder_code": match.task.code,
+                "match_method": match.method,
+            }
+        ], None
     return [], None
 
 
@@ -1513,6 +1507,8 @@ def _holder_lifecycle_status(
     run_guard_root: Path,
     space_lease_root: Path,
     now: datetime,
+    clone_path: Path,
+    registrations: msa_task_owner.RegistrationSnapshot,
 ) -> tuple[str, list[LivenessEvidence], list[str]]:
     if isinstance(record.get("released_at"), str):
         return "RELEASED", [], []
@@ -1532,7 +1528,12 @@ def _holder_lifecycle_status(
             errors.append(f"{label} liveness could not be determined")
 
     run_guard_evidence, run_guard_error = _run_guard_liveness_evidence(
-        str(record["holder"]), str(record["created_at"]), run_guard_root, now
+        str(record["holder"]),
+        str(record["created_at"]),
+        run_guard_root,
+        now,
+        clone_path,
+        registrations,
     )
     evidence.extend(run_guard_evidence)
     if run_guard_error is not None:
@@ -1558,6 +1559,7 @@ def holder_liveness(
     run_guard_root: str | os.PathLike[str] | None = None,
     space_lease_root: str | os.PathLike[str] | None = None,
     now: datetime | None = None,
+    owner_snapshot: msa_task_owner.RegistrationSnapshot | None = None,
 ) -> HolderLiveness:
     """Read one holder sidecar and return its shared lifecycle and liveness evidence."""
     sidecar = Path(holder_json_path)
@@ -1587,6 +1589,14 @@ def holder_liveness(
         return HolderLiveness(
             str(record["holder"]), "UNKNOWN", errors=("now must be a timezone-aware datetime",)
         )
+    registrations = owner_snapshot or msa_task_owner.load_registration_snapshot(
+        msa_task_owner.registration_roots(guard_root, observed_now, days=None)
+    )
+    match = msa_task_owner.resolve_owner(
+        registrations,
+        str(record["holder"]),
+        [Path(str(sidecar)[: -len(_HOLDER_SUFFIX)])],
+    )
     try:
         status, evidence, errors = _holder_lifecycle_status(
             record,
@@ -1594,12 +1604,21 @@ def holder_liveness(
             run_guard_root=guard_root,
             space_lease_root=lease_root,
             now=observed_now.astimezone(UTC),
+            clone_path=Path(str(sidecar)[: -len(_HOLDER_SUFFIX)]),
+            registrations=registrations,
         )
     except Exception as exc:
         return HolderLiveness(
             str(record["holder"]), "UNKNOWN", errors=(f"holder liveness check failed: {exc}",)
         )
-    return HolderLiveness(str(record["holder"]), status, tuple(evidence), tuple(errors))
+    return HolderLiveness(
+        str(record["holder"]),
+        status,
+        tuple(evidence),
+        tuple(errors),
+        match.task.code if match.task is not None else None,
+        match.method,
+    )
 
 
 def _header_version_or_none(path: Path) -> tuple[int, int, int] | None:
@@ -1669,6 +1688,7 @@ def _scan_holders_report_only(
     run_guard_root: Path,
     space_lease_root: Path,
     now: datetime,
+    owner_snapshot: msa_task_owner.RegistrationSnapshot,
 ) -> dict[str, Any]:
     """Read holder records and lifecycle metadata without inspecting clone assets."""
     sidecars: list[Path] = []
@@ -1702,6 +1722,8 @@ def _scan_holders_report_only(
         created_at: str | None = None
         released_at: str | None = None
         source_version: dict[str, Any] | None = None
+        owner_code: str | None = None
+        owner_match = "none"
 
         if record is not None:
             holder_value = str(record["holder"])
@@ -1713,15 +1735,19 @@ def _scan_holders_report_only(
             released_at = str(released_value) if isinstance(released_value, str) else None
             source_version = _record_version(record)
             try:
-                lifecycle_status, evidence, lifecycle_errors = _holder_lifecycle_status(
-                    record,
-                    pid_checker,
+                liveness = holder_liveness(
+                    sidecar,
+                    pid_checker=pid_checker,
                     run_guard_root=run_guard_root,
                     space_lease_root=space_lease_root,
                     now=now,
+                    owner_snapshot=owner_snapshot,
                 )
-                liveness_evidence = evidence
-                errors.extend(lifecycle_errors)
+                lifecycle_status = liveness.status
+                liveness_evidence = list(liveness.evidence)
+                errors.extend(liveness.errors)
+                owner_code = liveness.owner_code
+                owner_match = liveness.owner_match
             except Exception as exc:
                 errors.append(f"holder liveness check failed: {exc}")
 
@@ -1734,6 +1760,8 @@ def _scan_holders_report_only(
                 "owner_pid": owner_pid_value,
                 "created_at": created_at,
                 "released_at": released_at,
+                "owner_code": owner_code,
+                "owner_match": owner_match,
                 "status": lifecycle_status,
                 "lifecycle_status": lifecycle_status,
                 "liveness_evidence": liveness_evidence,
@@ -1761,6 +1789,8 @@ def _scan_holders_report_only(
                 "owner_pid": None,
                 "created_at": None,
                 "released_at": None,
+                "owner_code": None,
+                "owner_match": "none",
                 "status": "UNKNOWN",
                 "lifecycle_status": "UNKNOWN",
                 "liveness_evidence": [],
@@ -1834,6 +1864,9 @@ def scan_holders(
     if observed_now.utcoffset() is None:
         raise ValueError("now must be a timezone-aware datetime")
     observed_now = observed_now.astimezone(UTC)
+    owner_snapshot = msa_task_owner.load_registration_snapshot(
+        msa_task_owner.registration_roots(guard_root, observed_now, days=None)
+    )
     if report_only:
         return _scan_holders_report_only(
             root,
@@ -1841,6 +1874,7 @@ def scan_holders(
             run_guard_root=guard_root,
             space_lease_root=lease_root,
             now=observed_now,
+            owner_snapshot=owner_snapshot,
         )
     # The shared lsof helper creates its open sentinel under this validated scratch root.
     root_device = root.lstat().st_dev
@@ -1874,6 +1908,8 @@ def scan_holders(
         owner_pid_value: int | None = None
         created_at: str | None = None
         released_at: str | None = None
+        owner_code: str | None = None
+        owner_match = "none"
         liveness_evidence: list[LivenessEvidence] = []
         size_bytes = _clone_size(clone_path) if clone_exists else 0
         errors: list[str] = [record_error] if record_error is not None else []
@@ -1892,10 +1928,13 @@ def scan_holders(
                 run_guard_root=guard_root,
                 space_lease_root=lease_root,
                 now=observed_now,
+                owner_snapshot=owner_snapshot,
             )
             lifecycle_status = liveness.status
             liveness_evidence = list(liveness.evidence)
             errors.extend(liveness.errors)
+            owner_code = liveness.owner_code
+            owner_match = liveness.owner_match
             if clone_exists:
                 try:
                     source_path = Path(str(record["source_path"]))
@@ -1971,6 +2010,8 @@ def scan_holders(
             "owner_pid": owner_pid_value,
             "created_at": created_at,
             "released_at": released_at,
+            "owner_code": owner_code,
+            "owner_match": owner_match,
             "status": status,
             "lifecycle_status": lifecycle_status,
             "liveness_evidence": liveness_evidence,
@@ -2078,6 +2119,8 @@ def scan_holders(
                     run_guard_root=guard_root,
                     space_lease_root=lease_root,
                     now=observed_now,
+                    clone_path=candidate.clone_path,
+                    registrations=owner_snapshot,
                 )
                 if current_lifecycle != candidate.lifecycle_status:
                     reasons.append(
@@ -2240,7 +2283,24 @@ def _clone_cli(
     purpose: str | None,
     owner_pid: int | None = None,
     full_verify: bool = False,
+    now: datetime | None = None,
 ) -> int:
+    try:
+        project_root = _canonical_project_root()
+        guard_root = project_root / ".task-data" / "_scratch"
+        owner_snapshot = msa_task_owner.load_registration_snapshot(
+            msa_task_owner.registration_roots(guard_root, now or datetime.now(UTC), days=7)
+        )
+        owner_match = msa_task_owner.resolve_owner(owner_snapshot, holder, [destination])
+        warning = msa_task_owner.mismatch_warning(owner_match, holder, "--holder")
+        if warning is not None:
+            print(warning, file=sys.stderr)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(
+            f"WARNING --holder {holder} registration lookup failed ({exc}); "
+            "use the full identifier printed by msa_start",
+            file=sys.stderr,
+        )
     try:
         if full_verify:
             result = _persistent_apfs_clone(
@@ -2283,6 +2343,51 @@ def _clone_shape_issue(clone_path: Path) -> str | None:
     return None
 
 
+def _writer_lock_issue(record: dict[str, Any], lock: os.stat_result) -> str | None:
+    """Why the writer lock cannot be shown to be the one made with the clone.
+
+    st_dev is renumbered by a reboot, so a changed device alone is not a replaced
+    lock. The inode must still match. When device and inode both match, compare
+    creation times if both sides expose one. A changed device needs creation-time
+    proof; older records use their created_at window for that proof.
+    """
+    recorded = record.get("writer_lock_identity")
+    if recorded is None:
+        return "holder record has no writer_lock_identity"
+    replaced = "writer lock was replaced"
+    if not isinstance(recorded, dict):
+        return replaced
+    identity = cast(dict[str, object], recorded)
+    if set(identity) != {"device", "inode"} or identity["inode"] != lock.st_ino:
+        return replaced
+    birth_time = _birth_time(lock)
+    if identity["device"] == lock.st_dev and "writer_lock_birthtime" in record:
+        recorded_birth_time = record["writer_lock_birthtime"]
+        if (
+            birth_time is not None
+            and isinstance(recorded_birth_time, float)
+            and birth_time != recorded_birth_time
+        ):
+            return replaced
+        return None
+    if identity["device"] == lock.st_dev and birth_time is None:
+        return None
+    if "writer_lock_birthtime" in record:
+        recorded_birth_time = record["writer_lock_birthtime"]
+        if birth_time is None or not isinstance(recorded_birth_time, float):
+            return replaced
+        return None if birth_time == recorded_birth_time else replaced
+    created_at = _aware_datetime(record["created_at"])
+    if (
+        birth_time is None
+        or created_at is None
+        # created_at is truncated to whole seconds.
+        or not 0 <= birth_time - created_at.timestamp() < _LOCK_CREATION_WINDOW_SECONDS
+    ):
+        return f"{replaced}: its creation time does not match the record"
+    return None
+
+
 def _remove_unmodified_clone(
     clone_path: Path,
     record: dict[str, Any],
@@ -2317,12 +2422,10 @@ def _remove_unmodified_clone(
         if before[clone_path][3] >= (created_at.timestamp() + 1) * 1_000_000_000:
             return "clone was modified after it was created"
 
-        recorded_lock = record.get("writer_lock_identity")
-        if recorded_lock is None:
-            return "holder record has no writer_lock_identity"
+        issue = _writer_lock_issue(record, writer_lock.lstat())
+        if issue is not None:
+            return issue
         lock_device, lock_inode = before[writer_lock][:2]
-        if recorded_lock != {"device": lock_device, "inode": lock_inode}:
-            return "writer lock was replaced"
 
         # Probe before opening the lock, so this process is not one of the openers.
         observations = check_lsof_status(paths, clone_path.parent)

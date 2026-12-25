@@ -299,3 +299,50 @@ def test_concurrent_verifiers_preserve_both_records(tmp_path: Path) -> None:
             assert future.result().covered == 2
     entries = json.loads(audit.read_text())["entries"]
     assert {entry["stage_db"] for entry in entries} == {str(first), str(second)}
+
+
+def test_rechecks_proof_after_final_protection_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import os
+
+    from tests.unit import test_msa_delete as helpers
+
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    context = helpers._context(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    scratch = context.repo / ".task-data/_scratch"
+    old_dir, new_dir = scratch / "old", scratch / "new"
+    old_dir.mkdir(parents=True)
+    new_dir.mkdir()
+    old, new = old_dir / "stage.db", new_dir / "stage.db"
+    make_db(old)
+    make_db(new)
+    make_marker(old)
+    superseded.verify(
+        old, [new], scratch=scratch, audit=scratch / "merge_pending_audit/superseded_verified.json"
+    )
+    helpers._age_merge_pending_folder(old_dir)  # pyright: ignore[reportPrivateUsage]
+    manager = context.manager()
+    original = manager._collect_protections  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+
+    def change_during_scan(target: Path | None = None):
+        nonlocal calls
+        result = original(target)
+        calls += 1
+        if calls == 2:
+            with sqlite3.connect(new) as con:
+                con.execute("UPDATE replay_backfill_tickets SET main_numbers_json='[7]'")
+        return result
+
+    monkeypatch.setattr(manager, "_collect_protections", change_during_scan)
+    output = io.StringIO()
+    result = manager.run(
+        str(old), execute=True, stdin=helpers.FakeInput("y\n", interactive=True), stdout=output
+    )
+    assert calls >= 2
+    assert result == 1
+    assert old.exists()
+    assert "接替證明在執行前失效" in output.getvalue()

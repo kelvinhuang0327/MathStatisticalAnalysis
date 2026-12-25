@@ -712,6 +712,7 @@ class DeleteManager:
         self._batch_cache_enabled = False
         self._superseded_batch: list[Path] = []
         self._superseded_hashes: dict[Path, tuple[tuple[int, ...], str]] = {}
+        self._superseded_markers: dict[Path, tuple[Path, ...]] = {}
         self._batch_protections: ProtectionSnapshot | None = None
         self._batch_snapshot_at = 0.0
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
@@ -1407,11 +1408,13 @@ class DeleteManager:
                 runtime=self.runtime, files_only_preview=True,
             )
         else:
+            proof_markers: list[Path] = []
             merge_pending_reason, merge_pending_error = _merge_pending_guard(
                 path, scratch_root, scratch_root / "merge_pending_audit" / "merged_verified.json",
                 runtime=self.runtime, batch=self._superseded_batch,
-                hash_cache=self._superseded_hashes,
+                hash_cache=self._superseded_hashes, proof_markers=proof_markers,
             )
+            self._superseded_markers[path] = tuple(proof_markers)
         if merge_pending_reason:
             return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
         if merge_pending_error:
@@ -2165,6 +2168,19 @@ class DeleteManager:
     def _execute(self, decision: Decision) -> tuple[str, str]:
         if decision.path is None:
             raise OSError("missing target path")
+        original_markers = self._superseded_markers.get(decision.path, ())
+        if original_markers:
+            scratch_root = (self.runtime.main_checkout or CANONICAL_REPO) / ".task-data/_scratch"
+            checked_markers: list[Path] = []
+            reason, error = _merge_pending_guard(
+                decision.path,
+                scratch_root,
+                scratch_root / "merge_pending_audit/merged_verified.json",
+                runtime=self.runtime, batch=self._superseded_batch,
+                hash_cache=self._superseded_hashes, proof_markers=checked_markers,
+            )
+            if reason or error or tuple(checked_markers) != original_markers:
+                raise OSError("接替證明在執行前失效；已拒絕移動目標。")
         if decision.action == "worktree_remove":
             timeout = _worktree_remove_timeout_seconds(decision.file_count)
             result = self._run(
@@ -2654,6 +2670,7 @@ def _merge_pending_guard(
     files_only_preview: bool = False,
     batch: list[Path] | None = None,
     hash_cache: dict[Path, tuple[tuple[int, ...], str]] | None = None,
+    proof_markers: list[Path] | None = None,
 ) -> tuple[str | None, str | None]:
     if files_only_preview:
         return _merge_pending_guard_for_file(target, scratch_root, audit_path, runtime)
@@ -2729,6 +2746,8 @@ def _merge_pending_guard(
                 main_checkout / "data/databases/replay-backfill.sqlite3",
                 batch or [target], cached_hash,
             ):
+                if proof_markers is not None:
+                    proof_markers.append(marker)
                 continue
             return f"含待合併暫存庫：{marker}", None
     return None, scan_error

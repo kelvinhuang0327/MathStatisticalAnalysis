@@ -1556,10 +1556,10 @@
         "best_known_value": 0.4395367090868672,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.04421755034286758,
-        "ceiling_probability": "1643003/3734808",
-        "ceiling_value": 0.4399163223383906,
+        "ceiling_probability": "4723151/10737573",
+        "ceiling_value": 0.4398713750304655,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.00037961325152341223,
+        "gap_value": 0.0003346659435982414,
         "tickets": [
           {
             "main_numbers": [
@@ -1747,10 +1747,10 @@
         "best_known_value": 0.4608426177870921,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.04680751051832735,
-        "ceiling_probability": "4958600/10737573",
-        "ceiling_value": 0.4617989558720579,
+        "ceiling_probability": "4954256/10737573",
+        "ceiling_value": 0.46139439517663816,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.0009563380849657553,
+        "gap_value": 0.0005517773895460362,
         "tickets": [
           {
             "main_numbers": [
@@ -1949,10 +1949,10 @@
         "best_known_value": 0.48098053675630426,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.04880877288883251,
-        "ceiling_probability": "225362/466851",
-        "ceiling_value": 0.48272789391047677,
+        "ceiling_probability": "120332/249711",
+        "ceiling_value": 0.4818850591283524,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.001747357154172549,
+        "gap_value": 0.0009045223720481341,
         "tickets": [
           {
             "main_numbers": [
@@ -2162,10 +2162,10 @@
         "best_known_value": 0.5010428217810486,
         "best_known_source": "searched_exchange",
         "structural_gain_value": 0.051295763124527535,
-        "ceiling_probability": "5408299/10737573",
-        "ceiling_value": 0.5036798352849382,
+        "ceiling_probability": "10788383/21475146",
+        "ceiling_value": 0.5023659908994332,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.002637013503889566,
+        "gap_value": 0.0013231691183845735,
         "tickets": [
           {
             "main_numbers": [
@@ -2386,10 +2386,10 @@
         "best_known_value": 0.5209741530977251,
         "best_known_source": "sealed_geometry",
         "structural_gain_value": 0.054195786314434495,
-        "ceiling_probability": "45026683/85900584",
-        "ceiling_value": 0.5241720242553881,
+        "ceiling_probability": "681385/1301524",
+        "ceiling_value": 0.5235285711212394,
         "ceiling_kind": "UPPER_BOUND",
-        "gap_value": 0.0031978711576629093,
+        "gap_value": 0.0025544180235142523,
         "tickets": [
           {
             "main_numbers": [

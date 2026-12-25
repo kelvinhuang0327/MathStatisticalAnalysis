@@ -360,6 +360,8 @@ def test_withdraw_matches_expected_proof_and_preserves_others(tmp_path: Path) ->
     audit = tmp_path / "audit" / "verified.json"
     superseded.verify(a, [source], scratch=tmp_path, audit=audit)
     superseded.verify(b, [source], scratch=tmp_path, audit=audit)
+    with pytest.raises(ValueError, match="does not hash the formal database"):
+        superseded.withdraw_proof(a, source, audit=audit, formal=source)
     with pytest.raises(ValueError, match="does not match"):
         superseded.withdraw_proof(a, b, audit=audit)
     superseded.withdraw_proof(a, source, audit=audit)

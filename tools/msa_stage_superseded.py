@@ -453,10 +453,14 @@ def verify(
     return result
 
 
-def withdraw_proof(stage: Path, replacement: Path, *, audit: Path = AUDIT) -> None:
+def withdraw_proof(
+    stage: Path, replacement: Path, *, audit: Path = AUDIT, formal: Path = FORMAL
+) -> None:
     """Withdraw only the matching single-source proof; preserve every other entry."""
     stage = stage.resolve(strict=True)
     replacement = replacement.resolve(strict=True)
+    if replacement == formal.resolve():
+        raise ValueError("single-source withdrawal does not hash the formal database")
     replacement_hash = file_hash(replacement)
     stage_hash = file_hash(stage)
     if audit.parent.is_symlink() or audit.is_symlink():

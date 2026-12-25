@@ -335,6 +335,8 @@ describe('explicit read-only ranking preview', () => {
     for (const accepted of [
       { comparison_rank: 2, comparison_group_size: 3, comparison_group_id: 'g', comparison_p_holm: 0.2 },
       { comparison_rank: null, comparison_group_size: 1, comparison_note: 'SINGLE_ROW_GROUP' },
+      { comparison_rank: 1, comparison_group_size: 1, comparison_group_id: 'g', ticket_sequence_fingerprint: 'abc' },
+      { comparison_note: 'TICKET_EVIDENCE_UNVERIFIED' },
     ]) {
       await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, respond(accepted))).resolves.toBeTruthy()
     }

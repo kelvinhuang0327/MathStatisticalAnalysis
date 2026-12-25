@@ -20,10 +20,10 @@ describe('family verdict text', () => {
     const result = verdict({ ranked: 7, tested: 5, layout_above_random: 3 })
     const text = renderFamilyVerdict(result)
 
-    expect(text).toContain('全頁排名 7 組；可檢定 5 組')
-    expect(text).toContain('結構期望：3 組票組的精確期望高於隨機選票基準')
+    expect(text).toContain('全頁排名 7 列；可檢定 5 組')
+    expect(text).toContain('結構期望：3 列的精確期望高於隨機選票基準')
     expect(text).toContain('觀測結果：沒有預測增益通過全頁 Holm')
-    expect(text).toContain('Holm 範圍：全頁排名中的 5 組可檢定列')
+    expect(text).toContain('Holm 範圍：全頁排名中的 5 組可檢定票組')
     expect(text).toContain('0/5 組通過')
   })
 
@@ -31,18 +31,18 @@ describe('family verdict text', () => {
     const result = verdict({ ranked: 3, tested: 0, layout_above_random: 2, best: null })
     const text = renderFamilyVerdict(result)
 
-    expect(text).toContain('全頁排名 3 組；可檢定 0 組')
+    expect(text).toContain('全頁排名 3 列；可檢定 0 組')
     expect(text).toContain('無 Holm 檢定分母')
-    expect(text).toContain('沒有可檢定列，不能評估預測增益')
+    expect(text).toContain('沒有可檢定票組，不能評估預測增益')
     expect(renderBestTest(result)).toBe('')
   })
 
   it('describes a fully untestable ranked page as distinct from an empty page', () => {
     const text = renderFamilyVerdict(verdict({ ranked: 4, tested: 0, layout_above_random: 0 }))
 
-    expect(text).toContain('全頁排名 4 組')
+    expect(text).toContain('全頁排名 4 列')
     expect(text).toContain('目前 0 組可檢定')
-    expect(text).not.toContain('全頁排名 0 組')
+    expect(text).not.toContain('全頁排名 0 列')
   })
 
   it('handles an empty page with zero counts', () => {
@@ -53,7 +53,7 @@ describe('family verdict text', () => {
       layout_above_random: 0,
     }))
 
-    expect(text).toContain('全頁排名 0 組；可檢定 0 組')
+    expect(text).toContain('全頁排名 0 列；可檢定 0 組')
     expect(text).toContain('無 Holm 檢定分母')
     expect(text).toContain('可用資料不足，不能判定預測效果')
   })
@@ -61,8 +61,8 @@ describe('family verdict text', () => {
   it('renders a singleton with its own one-row Holm denominator', () => {
     const text = renderFamilyVerdict(verdict({ ranked: 1, tested: 1, holm_significant: 1 }))
 
-    expect(text).toContain('全頁排名 1 組；可檢定 1 組')
-    expect(text).toContain('全頁排名中的 1 組可檢定列')
+    expect(text).toContain('全頁排名 1 列；可檢定 1 組')
+    expect(text).toContain('全頁排名中的 1 組可檢定票組')
     expect(text).toContain('1/1 組通過')
   })
 

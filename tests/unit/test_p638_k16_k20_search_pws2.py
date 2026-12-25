@@ -66,3 +66,21 @@ def test_catalog_matches_improved_rows_and_stays_monotone() -> None:
         assert best is not None and best.tickets == tickets and best.source == "search-pws2"
     probs = [cast(BestKnown[PowerTicket], current_best_power(k)).probability for k in range(1, 21)]
     assert all(a < b for a, b in pairwise(probs))
+
+
+def test_k20_replay_summary_on_synthetic_draws() -> None:
+    from lottolab.domain.draws import Draw, LotteryType
+    from lottolab.research.p638_k20_pws2_replay import summarize
+
+    (nums, zone), *_ = POWER_LAYOUTS_R5[20][0]
+    draws = [
+        Draw(LotteryType.POWER_LOTTO, "113000001", nums, zone),
+        Draw(LotteryType.POWER_LOTTO, "113000002", (1, 2, 3, 4, 5, 6), 1),
+    ]
+    report = summarize(draws)
+    pws2_row = report["results"]["pws2"]
+    assert pws2_row["evaluated_periods"] == 2
+    assert pws2_row["success_periods"] >= 1
+    assert report["success_period_difference_pws2_minus_r3"] == (
+        pws2_row["success_periods"] - report["results"]["r3"]["success_periods"]
+    )

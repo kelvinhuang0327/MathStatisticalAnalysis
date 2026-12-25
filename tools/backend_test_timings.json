@@ -10,7 +10,8 @@
     "tests/unit/test_b649_min_s2_three_tied_owner_combined_authority_r1.py": 0.229,
     "tests/unit/test_b649_min_s2_two_bonf5_owners_exact_composition_r1.py": 0.229,
     "tests/unit/test_b649_min_s2_two_tied_owner_exact_cert_r1.py": 0.229,
-    "tests/unit/test_b649_three_max_profiles_shared_certificate_r2.py": 0.229
+    "tests/unit/test_b649_three_max_profiles_shared_certificate_r2.py": 0.229,
+    "tests/unit/test_spf1_source_order_adapters.py": 0.229
   },
   "measurement": "Per-file medians of complete successful CI backend shard records; files missing from all supplied records use the median of measured per-file medians.",
   "source_step": "Run backend test shard 1..5",
@@ -997,6 +998,7 @@
     "tests/unit/test_selection_ledger_replay.py": 0.067,
     "tests/unit/test_snapshot.py": 0.043,
     "tests/unit/test_spa_stepm.py": 3.279,
+    "tests/unit/test_spf1_source_order_adapters.py": 0.229,
     "tests/unit/test_strategy_catalog.py": 0.071,
     "tests/unit/test_strategy_descriptor_contract.py": 5.471,
     "tests/unit/test_strategy_dispositions.py": 0.076,

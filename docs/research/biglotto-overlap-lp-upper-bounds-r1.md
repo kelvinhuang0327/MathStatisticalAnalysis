@@ -29,6 +29,8 @@ best known, in percentage points.
 
 Ticket counts 1-10 (proven optima) and 21-34 (chained bounds) are unchanged.
 
+K16-K20 are tightened further by R3 (`biglotto-overlap-lp-upper-bounds-r3.md`).
+
 ## Setting
 
 A ticket `A` is a 6-subset of 49 numbers. An outcome is a main draw plus a

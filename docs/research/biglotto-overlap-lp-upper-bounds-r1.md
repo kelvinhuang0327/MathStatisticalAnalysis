@@ -190,11 +190,11 @@ best known, in percentage points.
 
 | K | best known (unchanged) | old ceiling (R1) | new ceiling (R3) | gap old → new |
 |---|---|---|---|---|
-| 16 | 43.9537% | 43.9916% | 43.9871% | 0.038 → 0.034 |
+| 16 | 43.9537% | 43.9916% | 43.9871% | 0.038 → 0.033 |
 | 17 | 46.0843% | 46.1799% | 46.1394% | 0.096 → 0.055 |
 | 18 | 48.0981% | 48.2728% | 48.1885% | 0.175 → 0.090 |
 | 19 | 50.1043% | 50.3680% | 50.2366% | 0.264 → 0.132 |
-| 20 | 52.0974% | 52.4172% | 52.3529% | 0.320 → 0.256 |
+| 20 | 52.0974% | 52.4172% | 52.3529% | 0.320 → 0.255 |
 
 ### Search
 
@@ -203,7 +203,21 @@ exchange move (`--exchange PERMILLE`; without it K21-K54 runs are unchanged).
 Starts per K: the current layout, the best K+1 layout minus its least useful
 ticket, and two random near-regular layouts with pairwise overlap at most 1.
 A layout is replaced only if its full C(49,7) count, in C and in Python, is
-strictly lower. Per-K results and CPU seconds are in the PR.
+strictly lower.
+
+Result: NO_IMPROVEMENT for every K. All five current layouts are strict local
+optima for every single-number replacement and every two-ticket exchange
+(exact counts). Exact-count annealing (4 seeds per K, 800 CPU s each; K20
+4 x 250 s plus 4 x 600 s of the sampled engine) never beat them; for K16
+random near-regular starts reached the same count as the current layout.
+
+| K | CPU s | seeds | best other layout found |
+|---|---|---|---|
+| 16 | 3238 | 1611-1614 | equal (48,144,124 losing 7-sets) |
+| 17 | 3242 | 1711-1714 | +42 losing 7-sets |
+| 18 | 3241 | 1811-1814 | +2,123 |
+| 19 | 3350 | 1911-1914 | +353 |
+| 20 | 3465 | 2001-2004, 2011-2014 | +3 |
 
 ### Checks
 

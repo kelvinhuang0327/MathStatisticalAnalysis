@@ -2283,12 +2283,13 @@ def _clone_cli(
     purpose: str | None,
     owner_pid: int | None = None,
     full_verify: bool = False,
+    now: datetime | None = None,
 ) -> int:
     try:
         project_root = _canonical_project_root()
         guard_root = project_root / ".task-data" / "_scratch"
         owner_snapshot = msa_task_owner.load_registration_snapshot(
-            msa_task_owner.registration_roots(guard_root, datetime.now(UTC), days=7)
+            msa_task_owner.registration_roots(guard_root, now or datetime.now(UTC), days=7)
         )
         owner_match = msa_task_owner.resolve_owner(owner_snapshot, holder, [destination])
         warning = msa_task_owner.mismatch_warning(owner_match, holder, "--holder")

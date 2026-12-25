@@ -380,7 +380,7 @@ def test_clone_cli_warns_and_suggests_registered_holder(
     project_root, _scratch_dir = _scratch_project(tmp_path, monkeypatch)
     output_root = project_root / ".task-data" / "_scratch" / "registered-output"
     output_root.mkdir()
-    guard_day = datetime.now(UTC).astimezone(ZoneInfo("Asia/Taipei"))
+    guard_day = _TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
     guard_dir = (
         project_root
         / ".task-data"
@@ -409,7 +409,11 @@ def test_clone_cli_warns_and_suggests_registered_holder(
     monkeypatch.setattr(guard, "_persistent_apfs_clone", fake_persistent_clone)
 
     result = guard._clone_cli(  # pyright: ignore[reportPrivateUsage]
-        tmp_path / "source.sqlite3", output_root / "clone.sqlite3", "short-holder", None
+        tmp_path / "source.sqlite3",
+        output_root / "clone.sqlite3",
+        "short-holder",
+        None,
+        now=_TEST_NOW,
     )
 
     captured = capsys.readouterr()

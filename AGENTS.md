@@ -26,7 +26,7 @@
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；主 checkout 落後時，官方指令會拒絕寫入。
 - main 更新後先用 `tools/msa_stage_rerun_check.py` 檢查暫存庫；只重跑判定「要重跑」的策略，「無法判斷」先釐清原因。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
-- 本機非 CI 的聚焦 pytest、`msa_merge --check`、`msa_stage_rank_preview` 與 replay-backfill 回放會自動共用 heavy-slot 隊列；使用電池且低於 40% 時，新的重工作等接上電源再開始。
+- 本機非 CI 的聚焦 pytest、`msa_merge --check`、`msa_stage_rank_preview` 與 replay-backfill 回放會自動共用 heavy-slot 隊列；使用電池且低於 40% 時，新的重工作等接上電源再開始。可用記憶體低於 20% 時，隊伍內沒有其他重工作才放行 1 個，低於 10% 不放行新的（已在跑的不停；沒有 `--wait-forever` 時因記憶體等超過 2 小時回傳 75；紀錄在隊伍資料夾的 `memory-events.jsonl`）。
 - 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`；代號用 `msa_start` 登記的完整代號。並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。

@@ -7,6 +7,7 @@ import json
 import shlex
 import shutil
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import closing
@@ -763,6 +764,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                 _Check("selection draw boundary", False, "blocked by source schema validation")
             )
         else:
+            step_started = start_step()
             try:
                 hooks.selection_boundary(source)
                 selection_boundary_ok = True
@@ -775,6 +777,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                 )
             except Exception as exc:
                 checks.append(_Check("selection draw boundary", False, str(exc)))
+            finally:
+                finish_step("selection draw boundary", step_started)
 
     if manifest is None or source is None or stage_sha256 is None:
         checks.append(_Check("manifest contents", False, "blocked by manifest validation"))
@@ -860,6 +864,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
     takeover_lines: list[str] = []
     takeover_ready = False
     if hooks.takeover is not None and target is not None and source is not None:
+        step_started = start_step()
         try:
             takeover_lines = hooks.takeover(target, source)
             takeover_ready = True
@@ -872,6 +877,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             )
         except Exception as exc:
             checks.append(_Check("lineage takeover", False, str(exc)))
+        finally:
+            finish_step("lineage takeover", step_started)
 
     # Silent when nothing would be held, so ordinary stages print exactly as before.
     hold_lines: list[str] = []
@@ -1019,7 +1026,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             for line in hold_lines:
                 print(line)
     for name, seconds in step_seconds.items():
-        print(f"STEP_TIME {name}: {seconds:.3f}s")
+        print(f"STEP_TIME {name}: {seconds:.3f}s", file=sys.stderr)
     passed = all(check.passed for check in checks)
     print(f"Preflight: {'ready' if passed else 'blocked'}")
     if not passed:

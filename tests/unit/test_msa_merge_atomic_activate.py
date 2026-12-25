@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import pty
 import shutil
 import sqlite3
 import sys
@@ -316,9 +317,6 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     def no_space_requirement(_size: int) -> int:
         return 0
 
-    def no_recovery_needed(_target: Path, _lease: Path | None = None) -> None:
-        return None
-
     def synthetic_clone(source_path: Path, destination: Path) -> None:
         shutil.copyfile(source_path, destination)
 
@@ -353,7 +351,6 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     monkeypatch.setattr(merge_module, "clone_space_requirement", no_space_requirement)
     monkeypatch.setattr(merge_module, "_clonefile", synthetic_clone)
     monkeypatch.setattr(merge_module, "create_backup", synthetic_backup)
-    monkeypatch.setattr(merge_module, "_check_recovery_needed", no_recovery_needed)
     monkeypatch.setattr(
         replay_backfill_store,
         "require_project_database_write_ready",
@@ -568,7 +565,6 @@ def test_execute_uses_one_confirmation_backup_and_changelog_for_import_and_activ
     before_hash = _sha256(target)
     original_backup = merge_module._backup
     backup_calls: list[Path] = []
-    confirmation_calls: list[str] = []
     lease_calls: list[Path] = []
     lock_calls: list[Path] = []
     original_lease = merge_module._lease
@@ -606,21 +602,22 @@ def test_execute_uses_one_confirmation_backup_and_changelog_for_import_and_activ
     monkeypatch.setattr(merge_module, "_backup", count_backup)
     monkeypatch.setattr(merge_module, "_lease", count_lease)
     monkeypatch.setattr(merge_module, "_acquire_writer_lock", count_lock)
-    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    terminal_master, terminal_slave = pty.openpty()
+    terminal_input = os.fdopen(terminal_slave, "r", encoding="utf-8")
+    os.write(terminal_master, b"y\n")
+    monkeypatch.setattr("sys.stdin", terminal_input)
+    try:
+        assert merge_module.main(
+            ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+        ) == 0
+    finally:
+        terminal_input.close()
+        os.close(terminal_master)
 
-    def confirm(prompt: str = "") -> str:
-        confirmation_calls.append(prompt)
-        return "y"
-
-    monkeypatch.setattr("builtins.input", confirm)
-    assert merge_module.main(
-        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
-    ) == 0
-
-    assert len(confirmation_calls) == 1
     assert len(backup_calls) == 1
     assert len(lease_calls) == 1
     assert len(lock_calls) == 1
+    assert not lease_calls[0].exists()
     assert backup_calls[0].is_file()
     after_hash = _sha256(target)
     assert after_hash != before_hash
@@ -658,6 +655,7 @@ def test_activation_failure_restores_the_original_clone(
     ) == 1
 
     assert target.read_bytes() == before_bytes
+    assert not (target.parent / f"{target.name}.lease.json").exists()
     with sqlite3.connect(target) as connection:
         assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (0,)
         assert connection.execute(
@@ -665,6 +663,41 @@ def test_activation_failure_restores_the_original_clone(
         ).fetchone() == (0,)
     assert not (target.parent / "clone-merge-changelog.jsonl").exists()
     assert len(list(target.parent.glob("*.sqlite3"))) == 2
+
+
+@pytest.mark.parametrize("obstacle", ["other-lease", "hot-journal", "writer-lock"])
+def test_external_recovery_obstacles_block_before_write_and_keep_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    obstacle: str,
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before_hash = _sha256(target)
+    lease = target.parent / f"{target.name}.lease.json"
+    journal = Path(f"{target}-journal")
+    if obstacle == "other-lease":
+        lease.write_text('{"task_id":"other-owner"}', encoding="utf-8")
+    elif obstacle == "hot-journal":
+        journal.write_bytes(b"other-owner journal")
+
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    if obstacle == "writer-lock":
+        with merge_module._acquire_writer_lock(target):
+            assert merge_module.main(
+                ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+            ) == 1
+    else:
+        assert merge_module.main(
+            ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+        ) == 1
+
+    assert _sha256(target) == before_hash
+    if obstacle == "other-lease":
+        assert lease.read_text(encoding="utf-8") == '{"task_id":"other-owner"}'
+    if obstacle == "hot-journal":
+        assert journal.read_bytes() == b"other-owner journal"
 
 
 @pytest.mark.parametrize(

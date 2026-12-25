@@ -331,7 +331,11 @@ def inspect_held_version_evidence(
             SELECT c.cell_identity, c.dataset_identity, c.target_draw_id,
                    c.execution_status, c.payload_json, rc.run_id
             FROM replay_backfill_cells AS c
-            LEFT JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
+            -- The run_id list lets SQLite search the (run_id, cell_identity) key
+            -- instead of scanning every run link once per held cell.
+            LEFT JOIN replay_backfill_run_cells AS rc
+              ON rc.run_id IN (SELECT run_id FROM replay_backfill_run_cells)
+             AND rc.cell_identity = c.cell_identity
             LEFT JOIN replay_backfill_runs AS r
               ON r.run_id = rc.run_id
              AND (r.manifest_json IS NULL OR r.manifest_json IS NOT NULL)

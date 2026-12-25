@@ -1349,3 +1349,30 @@ def test_run_source_preflight_diagnostic_error_preserves_check_outcome(
     assert any(line.startswith("PASS activated cohort holds:") for line in lines)
     assert "HOLD_DETAIL unavailable: diagnostic open failed second line" in lines
     assert "Preflight: ready" in lines
+
+
+def test_evidence_searches_run_links_by_key_instead_of_scanning_per_cell() -> None:
+    connection = _create_stage_db(":memory:")
+    try:
+        cell_ids = _insert_cells(connection, HOLD, [("101", "COMPLETE")])
+        _link_run(
+            connection,
+            run_id="run-plan",
+            hold=HOLD,
+            cell_ids=cell_ids,
+            target_draw_ids=["101"],
+        )
+        status = inspect_held_version_completeness(connection, HOLD)
+        statements: list[str] = []
+        connection.set_trace_callback(statements.append)
+        inspect_held_version_evidence(connection, HOLD, status)
+        connection.set_trace_callback(None)
+        (query,) = [sql for sql in statements if "replay_backfill_run_cells AS rc" in sql]
+        plan = [str(row[3]) for row in connection.execute(f"EXPLAIN QUERY PLAN {query}")]
+    finally:
+        connection.close()
+
+    assert any(
+        detail.startswith("SEARCH rc ") and "run_id=? AND cell_identity=?" in detail
+        for detail in plan
+    ), plan

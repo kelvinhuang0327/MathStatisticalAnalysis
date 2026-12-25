@@ -50,6 +50,8 @@ function makeMockSummary() {
     source_report_count: 100,
     primary_ranking_criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -152,6 +154,8 @@ function mockFetchHandler(input: RequestInfo | URL) {
           window,
           criterion: 'M3_PLUS',
           research_disclaimer: RESEARCH_DISCLAIMER,
+          selection_end_draw_id: '115000084',
+          hidden_record_count: 0,
         }),
     } as Response)
   }
@@ -203,6 +207,8 @@ describe('Replay Overview official metric source isolation', () => {
               window: urlObj.searchParams.get('window') ?? 'FULL',
               criterion: 'M3_PLUS',
               research_disclaimer: RESEARCH_DISCLAIMER,
+              selection_end_draw_id: '115000084',
+              hidden_record_count: 0,
             }),
         } as Response)
       }),

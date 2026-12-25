@@ -7,6 +7,8 @@ import json
 import shlex
 import shutil
 import sqlite3
+import sys
+import time
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -329,7 +331,11 @@ def inspect_held_version_evidence(
             SELECT c.cell_identity, c.dataset_identity, c.target_draw_id,
                    c.execution_status, c.payload_json, rc.run_id
             FROM replay_backfill_cells AS c
-            LEFT JOIN replay_backfill_run_cells AS rc ON rc.cell_identity = c.cell_identity
+            -- The run_id list lets SQLite search the (run_id, cell_identity) key
+            -- instead of scanning every run link once per held cell.
+            LEFT JOIN replay_backfill_run_cells AS rc
+              ON rc.run_id IN (SELECT run_id FROM replay_backfill_run_cells)
+             AND rc.cell_identity = c.cell_identity
             LEFT JOIN replay_backfill_runs AS r
               ON r.run_id = rc.run_id
              AND (r.manifest_json IS NULL OR r.manifest_json IS NOT NULL)
@@ -679,7 +685,15 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
     manifest_sha256: str | None = None
     stage_sha256: str | None = None
     verified_cell_count: int | None = None
+    step_seconds: dict[str, float] = {}
 
+    def start_step() -> float:
+        return time.perf_counter()
+
+    def finish_step(name: str, started: float) -> None:
+        step_seconds[name] = time.perf_counter() - started
+
+    step_started = start_step()
     try:
         root = hooks.canonical_root()
         registry = hooks.verify_registry(root)
@@ -690,7 +704,10 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         checks.append(_Check("registry", True, f"registry OK; target {target}"))
     except Exception as exc:
         checks.append(_Check("registry", False, str(exc)))
+    finally:
+        finish_step("registry", step_started)
 
+    step_started = start_step()
     try:
         source = hooks.resolve_source(source_arg)
         if any(ord(character) < 32 or ord(character) == 127 for character in str(source)):
@@ -722,11 +739,14 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         )
     except Exception as exc:
         checks.append(_Check("manifest", False, str(exc)))
+    finally:
+        finish_step("manifest", step_started)
 
     schema_ok = False
     if source is None:
         checks.append(_Check("schema", False, "source could not be resolved"))
     else:
+        step_started = start_step()
         try:
             with closing(hooks.readonly(source)) as connection:
                 connection.execute("BEGIN")
@@ -738,6 +758,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             checks.append(_Check("schema", True, f"stage schema version {schema_version[0]}"))
         except Exception as exc:
             checks.append(_Check("schema", False, str(exc)))
+        finally:
+            finish_step("schema", step_started)
 
     selection_boundary_ok = hooks.selection_boundary is None
     if hooks.selection_boundary is not None:
@@ -746,6 +768,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                 _Check("selection draw boundary", False, "blocked by source schema validation")
             )
         else:
+            step_started = start_step()
             try:
                 hooks.selection_boundary(source)
                 selection_boundary_ok = True
@@ -758,6 +781,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                 )
             except Exception as exc:
                 checks.append(_Check("selection draw boundary", False, str(exc)))
+            finally:
+                finish_step("selection draw boundary", step_started)
 
     if manifest is None or source is None or stage_sha256 is None:
         checks.append(_Check("manifest contents", False, "blocked by manifest validation"))
@@ -768,6 +793,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             _Check("manifest contents", False, "blocked by selection draw boundary validation")
         )
     else:
+        step_started = start_step()
         try:
             with closing(hooks.readonly(source)) as connection:
                 connection.execute("BEGIN")
@@ -775,10 +801,13 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             checks.append(_Check("manifest contents", True, "matches stage database rows"))
         except Exception as exc:
             checks.append(_Check("manifest contents", False, str(exc)))
+        finally:
+            finish_step("manifest contents", step_started)
 
     if manifest is None:
         checks.append(_Check("store commit", False, "blocked by manifest validation"))
     else:
+        step_started = start_step()
         try:
             commit = manifest.get("store_commit")
             if not isinstance(commit, str):
@@ -787,6 +816,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             checks.append(_Check("store commit", True, f"{commit} is available in origin/main"))
         except Exception as exc:
             checks.append(_Check("store commit", False, str(exc)))
+        finally:
+            finish_step("store commit", step_started)
 
     if source is None:
         checks.append(_Check("cell provenance", False, "source could not be resolved"))
@@ -795,6 +826,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             _Check("cell provenance", False, "blocked by selection draw boundary validation")
         )
     else:
+        step_started = start_step()
         try:
             count = 0
             with closing(hooks.readonly(source)) as connection:
@@ -810,6 +842,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             checks.append(_Check("cell provenance", True, f"verified {count} stage cells"))
         except Exception as exc:
             checks.append(_Check("cell provenance", False, str(exc)))
+        finally:
+            finish_step("cell provenance", step_started)
 
     if target is None or source is None:
         checks.append(_Check("six-column key overlap", False, "target or source unavailable"))
@@ -822,15 +856,19 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             )
         )
     else:
+        step_started = start_step()
         try:
             overlap_summary = hooks.check_target(target, source)
             checks.append(_Check("six-column key overlap", True, overlap_summary))
         except Exception as exc:
             checks.append(_Check("six-column key overlap", False, str(exc)))
+        finally:
+            finish_step("six-column key overlap", step_started)
 
     takeover_lines: list[str] = []
     takeover_ready = False
     if hooks.takeover is not None and target is not None and source is not None:
+        step_started = start_step()
         try:
             takeover_lines = hooks.takeover(target, source)
             takeover_ready = True
@@ -843,6 +881,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             )
         except Exception as exc:
             checks.append(_Check("lineage takeover", False, str(exc)))
+        finally:
+            finish_step("lineage takeover", step_started)
 
     # Silent when nothing would be held, so ordinary stages print exactly as before.
     hold_lines: list[str] = []
@@ -855,6 +895,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             )
         )
     elif hooks.activated_holds is not None and target is not None and source is not None:
+        step_started = start_step()
         try:
             holds = hooks.activated_holds(target, source)
             if holds:
@@ -934,10 +975,13 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                 )
         except Exception as exc:
             checks.append(_Check("activated cohort holds", False, str(exc)))
+        finally:
+            finish_step("activated cohort holds", step_started)
 
     if root is None or target is None or source is None:
         checks.append(_Check("space", False, "target or source unavailable"))
     else:
+        step_started = start_step()
         try:
             stage_bytes = source.stat().st_size
             required = clone_space_requirement(stage_bytes)
@@ -959,8 +1003,11 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             )
         except Exception as exc:
             checks.append(_Check("space", False, str(exc)))
+        finally:
+            finish_step("space", step_started)
 
     if source is not None and manifest_path is not None and stage_sha256 and manifest_sha256:
+        step_started = start_step()
         try:
             if hooks.source_database_hash(source) != stage_sha256:
                 raise ValueError("stage database changed during preflight")
@@ -971,6 +1018,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                 if check.name == "manifest":
                     checks[index] = _Check("manifest", False, str(exc))
                     break
+        finally:
+            finish_step("final identity recheck", step_started)
 
     for check in checks:
         print(f"{'PASS' if check.passed else 'FAIL'} {check.name}: {check.detail}")
@@ -980,6 +1029,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         if check.name == "activated cohort holds":
             for line in hold_lines:
                 print(line)
+    for name, seconds in step_seconds.items():
+        print(f"STEP_TIME {name}: {seconds:.3f}s", file=sys.stderr)
     passed = all(check.passed for check in checks)
     print(f"Preflight: {'ready' if passed else 'blocked'}")
     if not passed:

@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Run a heavy job once as a one-shot launchd job behind the heavy-slot FIFO queue.
+
+The job belongs to launchd (parent pid 1), so it keeps running, and keeps its queue
+ticket, after the app or shell that submitted it is killed. Each task id and job name
+runs at most once. Records live under
+``<main checkout>/.task-data/_scratch/heavy-jobs/<task id>/<job name>/``; nothing is
+written to ``~/Library/LaunchAgents``, so a job never returns after a reboot.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import plistlib
+import re
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+
+TOOL = Path(__file__).resolve()
+ROOT = TOOL.parents[1]
+SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"
+LABEL_PREFIX = "com.msa.heavyjob."
+LAUNCHCTL_VARIABLE = "MSA_HEAVYJOB_LAUNCHCTL"  # test seam
+SAVED_PYTHONPATH_VARIABLE = "MSA_HEAVYJOB_PYTHONPATH"
+LAUNCHCTL_NOT_FOUND = 113
+DEFAULT_ENVIRONMENT_NAMES = ("PATH", "PYTHONPATH")
+SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
+TERMINAL = {"succeeded", "failed", "stopped", "disappeared"}
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _task_name(value: str) -> str:
+    # No dot: the launchd label is prefix + task id + "." + job name.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise ValueError("task id may contain only letters, digits, underscore, and hyphen")
+    return value
+
+
+def _job_name(value: str) -> str:
+    if value in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+        raise ValueError("job name may contain only letters, digits, dot, underscore, and hyphen")
+    return value
+
+
+def _label(task_id: str, name: str) -> str:
+    return f"{LABEL_PREFIX}{_task_name(task_id)}.{_job_name(name)}"
+
+
+def _read(directory: Path) -> dict[str, Any] | None:
+    try:
+        value: object = json.loads((directory / "job.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return cast(dict[str, Any], value) if isinstance(value, dict) else None
+
+
+def _write(directory: Path, record: dict[str, Any]) -> None:
+    temporary = directory / "job.tmp"
+    temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, directory / "job.json")
+
+
+@contextmanager
+def _locked(directory: Path) -> Generator[None]:
+    with (directory / "job.lock").open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _pid_start(pid: int) -> str | None:
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            # The job runs without the submitter's locale or TZ; keep one date format.
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    value = result.stdout.strip()
+    return value if result.returncode == 0 and value else None
+
+
+def _launchctl(*arguments: str) -> subprocess.CompletedProcess[str]:
+    program = os.environ.get(LAUNCHCTL_VARIABLE, "/bin/launchctl")
+    try:
+        return subprocess.run(
+            [program, *arguments], capture_output=True, text=True, check=False, timeout=60
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess([program, *arguments], 126, "", str(exc))
+
+
+def _domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _query(label: str) -> tuple[str, int | None]:
+    """Return (gone | running | exited | pending | unknown, pid) for one launchd label."""
+
+    result = _launchctl("print", f"{_domain()}/{label}")
+    if result.returncode == LAUNCHCTL_NOT_FOUND:
+        return "gone", None
+    if result.returncode != 0:
+        return "unknown", None
+    pid = re.search(r"^\tpid = (\d+)$", result.stdout, re.MULTILINE)
+    if pid is not None:
+        return "running", int(pid.group(1))
+    state = re.search(r"^\tstate = (.+)$", result.stdout, re.MULTILINE)
+    runs = re.search(r"^\truns = (\d+)$", result.stdout, re.MULTILINE)
+    if state and state.group(1) == "not running" and runs and int(runs.group(1)) > 0:
+        return "exited", None
+    return "pending", None
+
+
+def _bootout(label: str) -> None:
+    if not label.startswith(LABEL_PREFIX):
+        raise ValueError(f"refusing to boot out a label outside {LABEL_PREFIX}: {label}")
+    _launchctl("bootout", f"{_domain()}/{label}")
+
+
+def _refresh_locked(directory: Path, record: dict[str, Any]) -> dict[str, Any]:
+    """Reconcile a record with launchd. The caller holds the job lock."""
+
+    terminal = record.get("state") in TERMINAL
+    if terminal and record.get("unloaded"):
+        return record
+    label = _label(str(record["task_id"]), str(record["name"]))
+    state, _ = _query(label)
+    if state == "exited":
+        _bootout(label)
+        state = _query(label)[0]
+    elif state != "gone":
+        if state == "unknown" and not terminal:
+            print("warning: launchctl cannot be queried; state may be stale", file=sys.stderr)
+        return record
+    if not terminal:
+        # launchd no longer runs it and no end record was written.
+        record.update(state="disappeared", ended_at=_now(), exit_code=None)
+    record["unloaded"] = state == "gone"
+    _write(directory, record)
+    return record
+
+
+def _load(directory: Path, task_id: str, name: str) -> dict[str, Any] | None:
+    if _read(directory) is None:
+        return None
+    with _locked(directory):
+        record = _read(directory)
+        if record is None or record.get("task_id") != task_id or record.get("name") != name:
+            return None
+        return _refresh_locked(directory, record)
+
+
+def _show(record: dict[str, Any]) -> None:
+    print(json.dumps(record, ensure_ascii=False, sort_keys=True))
+
+
+def _reject_command(command: Sequence[str]) -> None:
+    """Refuse writes that need the owner: --execute, or anything that asks for y."""
+
+    words = [word for argument in command for word in re.split(r"[\s;&|()<>'\"=]+", argument)]
+    for word in words:
+        if len(word) >= len("--exe") and "--execute".startswith(word):
+            raise ValueError("refusing command containing --execute")
+    names = {word.rsplit("/", 1)[-1] for word in words}
+    needs_answer = (
+        "add-writable" in names
+        or "msa_promote.py" in names
+        or ("msa_merge.py" in names and "--check" not in words)
+        or any(re.search(r"(?:\byes\b|\becho\s+['\"]?y['\"]?)[^|]*\|", arg) for arg in command)
+        or command[0].rsplit("/", 1)[-1] == "yes"
+    )
+    if needs_answer:
+        raise ValueError("refusing command that needs the owner to type y")
+
+
+def _job_environment(extra_names: Sequence[str]) -> dict[str, str]:
+    for name in extra_names:
+        if SECRET_NAME.search(name):
+            raise ValueError(f"refusing to pass a secret-looking variable: {name}")
+        if name not in os.environ:
+            raise ValueError(f"environment variable is not set: {name}")
+    names = [*DEFAULT_ENVIRONMENT_NAMES, *extra_names]
+    return {name: os.environ[name] for name in names if name in os.environ}
+
+
+def _write_plist(path: Path, value: dict[str, Any]) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        plistlib.dump(value, stream)
+
+
+def _submit(
+    directory: Path,
+    task_id: str,
+    name: str,
+    command: list[str],
+    environment_names: Sequence[str],
+    lock_directory: str | None,
+) -> int:
+    _reject_command(command)
+    environment = _job_environment(environment_names)
+    if lock_directory:
+        environment["MSA_HEAVY_SLOT_DIR"] = str(Path(lock_directory).resolve())
+    label = _label(task_id, name)
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    with _locked(directory):
+        existing = _read(directory)
+        if existing is not None:
+            _show(_refresh_locked(directory, existing))
+            print(
+                "already submitted; a job name runs once, use a new name to run again",
+                file=sys.stderr,
+            )
+            return 0
+        if _query(label)[0] != "gone":
+            raise ValueError(f"launchd label is already loaded or cannot be queried: {label}")
+        record: dict[str, Any] = {
+            "task_id": task_id,
+            "name": name,
+            "label": label,
+            "command": command,
+            "cwd": os.getcwd(),
+            "environment_names": sorted(environment),
+            "state": "queued",
+            "submitted_at": _now(),
+            "started_at": None,
+            "ended_at": None,
+            "exit_code": None,
+            "pid": None,
+            "pid_start": None,
+        }
+        _write(directory, record)
+        log = str(directory / "output.log")
+        job: dict[str, Any] = {
+            "Label": label,
+            "ProgramArguments": [sys.executable, "-B", str(TOOL), "_run", str(directory)],
+            "RunAtLoad": True,  # no KeepAlive: launchd never restarts it
+            "WorkingDirectory": record["cwd"],
+            "StandardOutPath": log,
+            "StandardErrorPath": log,
+            "ProcessType": "Interactive",  # no background CPU or I/O throttling
+            "SoftResourceLimits": {"NumberOfFiles": 8192},
+        }
+        plist = directory / "job.plist"
+        _write_plist(plist, {**job, "EnvironmentVariables": environment})
+        try:
+            result = _launchctl("bootstrap", _domain(), str(plist))
+        finally:
+            _write_plist(plist, job)  # launchd has its copy; keep no values on disk
+        if result.returncode != 0:
+            (directory / "job.json").unlink()  # nothing ran, so the name stays free
+            print(
+                f"launchctl bootstrap failed rc={result.returncode}: {result.stderr.strip()}\n"
+                f"plist kept at {plist}",
+                file=sys.stderr,
+            )
+            return 1
+        _show(record)
+    return 0
+
+
+def _run(directory: Path) -> int:
+    """The launchd job: queue for a slot, run the command once, record the result."""
+
+    try:
+        os.close(os.open(directory / "claimed", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        print("msa_heavy_submit.py: this job already ran once", file=sys.stderr)
+        return 0
+
+    def forward(signal_number: int, _frame: object) -> None:
+        signal.signal(signal_number, signal.SIG_IGN)
+        if os.getpgrp() == os.getpid():
+            os.killpg(os.getpid(), signal_number)
+
+    # launchd signals only this process on bootout; pass it on to the whole job.
+    signal.signal(signal.SIGTERM, forward)
+    with _locked(directory):
+        record = _read(directory)
+        if record is None or record.get("state") != "queued":
+            return 0
+        record.update(pid=os.getpid(), pid_start=_pid_start(os.getpid()))
+        _write(directory, record)
+    print(f"[{record['submitted_at']}] SUBMITTED", flush=True)
+    environment = os.environ.copy()
+    if "PYTHONPATH" in environment:
+        environment[SAVED_PYTHONPATH_VARIABLE] = environment["PYTHONPATH"]
+    environment["PYTHONPATH"] = str(ROOT / "src")  # the slot tool imports lottolab
+    code = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(SLOT_TOOL),
+            "run",
+            "--label",
+            str(record["task_id"]),
+            "--wait-forever",
+            "--",
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "_execute",
+            str(directory),
+        ],
+        stdin=subprocess.DEVNULL,
+        env=environment,
+        check=False,
+    ).returncode
+    with _locked(directory):
+        record = _read(directory) or record
+        if record.get("state") != "stopped":
+            record["state"] = "succeeded" if code == 0 else "failed"
+        record.update(ended_at=_now(), exit_code=code)
+        _write(directory, record)
+    print(f"[{record['ended_at']}] END exit_code={code}", flush=True)
+    _bootout(_label(str(record["task_id"]), str(record["name"])))
+    return 0
+
+
+def _execute(directory: Path) -> int:
+    """Runs once a slot is held: record the start, then become the command."""
+
+    with _locked(directory):
+        record = _read(directory)
+        if record is None or record.get("state") != "queued":
+            return 1
+        record.update(state="running", started_at=_now())
+        _write(directory, record)
+    print(f"[{record['started_at']}] STARTED", flush=True)
+    environment = os.environ.copy()
+    saved = environment.pop(SAVED_PYTHONPATH_VARIABLE, None)
+    environment.pop("PYTHONPATH", None)
+    if saved is not None:
+        environment["PYTHONPATH"] = saved
+    command = [str(part) for part in record["command"]]
+    try:
+        os.execvpe(command[0], command, environment)
+    except OSError as exc:
+        print(f"msa_heavy_submit.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
+        return 127 if isinstance(exc, FileNotFoundError) else 126
+
+
+def _stop(directory: Path, task_id: str, name: str) -> int:
+    label = _label(task_id, name)
+    if _load(directory, task_id, name) is None:
+        print("job not found", file=sys.stderr)
+        return 1
+    with _locked(directory):
+        record = _read(directory)
+        if record is None or record.get("label") != label:
+            print(f"refusing: record does not carry the label {label}", file=sys.stderr)
+            return 1
+        if record.get("state") in TERMINAL:
+            _show(record)
+            return 0
+        state, pid = _query(label)
+        if state == "unknown":
+            print("refusing: launchd cannot be queried", file=sys.stderr)
+            return 1
+        recorded = record.get("pid")
+        if (
+            pid is not None
+            and recorded is not None
+            and (pid != recorded or _pid_start(pid) != record.get("pid_start"))
+        ):
+            print("refusing: pid identity changed", file=sys.stderr)
+            return 1
+        record.update(state="stopped", ended_at=_now(), exit_code=-signal.SIGTERM)
+        _write(directory, record)
+    _bootout(label)  # outside the lock: the job records its own exit while stopping
+    record = _load(directory, task_id, name) or record
+    _show(record)
+    return 0
+
+
+def _default_state_root() -> Path:
+    result = subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    checkout = Path(result.stdout.strip()).parent if result.returncode == 0 else ROOT
+    return checkout / ".task-data" / "_scratch" / "heavy-jobs"
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-root", type=Path, help=argparse.SUPPRESS)
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action in ("submit", "status", "wait", "logs", "stop"):
+        item = actions.add_parser(action)
+        item.add_argument("--task-id", required=True)
+        item.add_argument("--name", required=True)
+        if action == "submit":
+            item.add_argument(
+                "--env",
+                action="append",
+                default=[],
+                metavar="NAME",
+                help="pass this variable too (PATH and PYTHONPATH are always passed)",
+            )
+            item.add_argument("--lock-directory", help="alternate slot directory, for trials")
+            item.add_argument("command", nargs=argparse.REMAINDER)
+        if action == "wait":
+            item.add_argument("--poll-seconds", type=float, default=2)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if len(arguments) == 2 and arguments[0] in {"_run", "_execute"}:
+        internal = _run if arguments[0] == "_run" else _execute
+        return internal(Path(arguments[1]))
+    args = _parser().parse_args(arguments)
+    try:
+        task_id, name = _task_name(args.task_id), _job_name(args.name)
+        directory = (args.state_root or _default_state_root()) / task_id / name
+        if args.action == "submit":
+            command = args.command[1:] if args.command[:1] == ["--"] else args.command
+            if not command:
+                raise ValueError("submit requires a command after --")
+            return _submit(directory, task_id, name, command, args.env, args.lock_directory)
+        if args.action == "stop":
+            return _stop(directory, task_id, name)
+        record = _load(directory, task_id, name)
+        if record is None:
+            print("job not found", file=sys.stderr)
+            return 1
+        if args.action == "logs":
+            log = directory / "output.log"
+            if log.exists():
+                sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
+            return 0
+        while args.action == "wait" and record["state"] not in TERMINAL:
+            time.sleep(max(0.05, args.poll_seconds))
+            record = _load(directory, task_id, name)
+            if record is None:
+                print("job record vanished", file=sys.stderr)
+                return 1
+        _show(record)
+        if args.action == "status":
+            return 0
+        code = record.get("exit_code")
+        if not isinstance(code, int):
+            return 1
+        return code if code >= 0 else 128 - code
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -89,9 +89,14 @@ def check_row(row: dict[str, Any], draws: dict[str, Masks]) -> list[str]:
     best = Fraction(outcomes - lost, outcomes)
     floor = row["losing_outcomes_floor"]
     ceiling = Fraction(outcomes - floor, outcomes)
-    status = (
-        "proven" if floor else "optimum_attained" if lost == 0 else "not_finished_method_floor_zero"
-    )
+    if floor:
+        status = "proven"
+    elif lost == 0:
+        status = "optimum_attained"
+    elif row["method"].endswith("(stopped at the CPU budget)"):
+        status = "not_finished_cpu_budget"
+    else:
+        status = "not_finished_method_floor_zero"
     expected = {
         "best_known_probability": str(best),
         "best_known_percent": f"{float(best) * 100:.6f}",
@@ -117,15 +122,19 @@ def main(argv: list[str] | None = None) -> int:
     failed = stored["outcomes"] != OUTCOMES or stored["draw_data_used"] is not False
     seen: dict[str, list[int]] = {lottery: [] for lottery in OUTCOMES}
     draws = {"DAILY_539": all_draws(39, 5), "POWER_LOTTO": all_draws(38, 6)}
-    if args.floors:
-        sys.path.insert(0, str(ROOT))
-        from tools.msa_check_p638_zone_ceilings import lost_floor
+    sys.path.insert(0, str(ROOT))
+    from tools.msa_check_p638_zone_ceilings import lost_floor
+
     for row in stored["results"]:
         seen[row["lottery"]].append(row["ticket_count"])
         problems = check_row(row, draws)
-        if args.floors and row["lottery"] == "POWER_LOTTO":
-            if lost_floor(row["ticket_count"]) != row["losing_outcomes_floor"]:
-                problems.append("independent floor")
+        power = row["lottery"] == "POWER_LOTTO"
+        if (
+            args.floors
+            and power
+            and lost_floor(row["ticket_count"]) != row["losing_outcomes_floor"]
+        ):
+            problems.append("independent floor")
         failed |= bool(problems)
         print(
             f"{row['lottery']} K={row['ticket_count']}: best {row['best_known_percent']}% "

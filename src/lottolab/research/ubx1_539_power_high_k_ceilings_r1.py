@@ -44,6 +44,7 @@ POWER: Final = "POWER_LOTTO"
 COUNTS: Final = {T539: tuple(range(21, 25)), POWER: tuple(range(16, 25))}
 OUTCOMES: Final = {T539: comb(39, 5), POWER: 8 * comb(38, 6)}
 CPU_BUDGET_SECONDS: Final = 1200
+UNFINISHED: Final = "(stopped at the CPU budget)"
 K21_K24: Final = "docs/certificates/t539-power-k21-k24-layouts.json"
 SOURCES: Final = {
     T539: (K21_K24, "docs/research/t539-k21-k30-layout-search-r2.json"),
@@ -63,7 +64,8 @@ type Ticket = list[Any]  # 539: five numbers; Power: [six numbers, zone]
 
 def _ticket(lottery: str, raw: Any) -> Ticket:
     if lottery == T539:
-        return sorted(raw if isinstance(raw, list) else raw["main"])
+        numbers: list[int] = cast(list[int], raw if isinstance(raw, list) else raw["main"])
+        return sorted(numbers)
     first = raw.get("main", raw.get("zone1"))
     return [sorted(first), raw.get("second_zone", raw.get("zone2"))]
 
@@ -141,18 +143,24 @@ def best_known_row(lottery: str, ticket_count: int) -> dict[str, Any]:
     }
 
 
+def ceiling_status(floor: int, best: Fraction, method: str) -> str:
+    """``proven`` (floor above 0), ``optimum_attained`` or why no ceiling below 1 came out."""
+    if floor:
+        return "proven"
+    if best == 1:
+        return "optimum_attained"
+    if method.endswith(UNFINISHED):
+        return "not_finished_cpu_budget"
+    return "not_finished_method_floor_zero"
+
+
 def ceiling_fields(row: dict[str, Any], floor: int, method: str, cpu: float) -> dict[str, Any]:
     outcomes = OUTCOMES[row["lottery"]]
     ceiling = Fraction(outcomes - floor, outcomes)
     best = Fraction(row["best_known_probability"])
     if best > ceiling:
         raise AssertionError(f"{row['lottery']} K={row['ticket_count']}: best known > ceiling")
-    if floor:
-        status = "proven"
-    elif best == 1:
-        status = "optimum_attained"
-    else:
-        status = "not_finished_method_floor_zero"
+    status = ceiling_status(floor, best, method)
     return {
         "method": method,
         "method_cpu_seconds": cpu,

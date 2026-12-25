@@ -126,16 +126,37 @@ def _key(entry: dict[str, object]) -> tuple[str, str, str]:
     )
 
 
-def test_repository_registry_has_no_pending_rows_and_current_counts() -> None:
+def test_repository_registry_has_pending_ehg4_rows_and_current_counts() -> None:
     document = _repository_registry()
     entries = _entries(document)
     names = ("SOURCE_UNKNOWN", "PENDING_AUDIT", "PORTED_ONLY", "BACKTEST_SELECTED", "RULES_OR_MATH")
+    ehg4_ids = {
+        "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh06_k5_event_kernel_gate_v1",
+        "research_biglotto_eh07_k5_nvar_gate_v1",
+        "research_biglotto_eh08_k5_h0_persistence_gate_v1",
+        "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh15_k5_changepoint_gate_v1",
+    }
+    pending = [entry for entry in entries if entry["category"] == "PENDING_AUDIT"]
 
     assert load_strategy_parameter_sources().available
-    assert not [entry for entry in entries if entry["category"] == "PENDING_AUDIT"]
+    assert len(pending) == 14
+    assert {entry["strategy_id"] for entry in pending} == ehg4_ids | {
+        f"{strategy_id}_layout" for strategy_id in ehg4_ids
+    }
+    assert all(entry["lookahead_status"] == "NOT_AUDITED" for entry in pending)
+    assert all(entry["lottery_type"] == "BIG_LOTTO" for entry in pending)
+    inventory = cast(dict[str, object], document["inventory"])
+    assert inventory["current_executable_versions"] == len(entries)
     assert document["category_counts"] == {
         name: sum(entry["category"] == name for entry in entries) for name in names
     }
+    by_lottery = cast(
+        dict[str, dict[str, object]], document["category_counts_by_lottery"]
+    )
+    assert by_lottery["BIG_LOTTO"]["PENDING_AUDIT"] == 14
 
 
 def test_psa1_rows_cite_evidence_and_match_their_parent() -> None:

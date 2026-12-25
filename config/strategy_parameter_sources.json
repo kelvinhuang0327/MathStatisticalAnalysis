@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 676,
+    "current_executable_versions": 690,
     "cau1_active_versions": 462,
     "added_after_cau1": 215,
     "removed_since_cau1": 1,
@@ -25,7 +25,7 @@
   },
   "category_counts": {
     "SOURCE_UNKNOWN": 519,
-    "PENDING_AUDIT": 0,
+    "PENDING_AUDIT": 14,
     "PORTED_ONLY": 15,
     "BACKTEST_SELECTED": 70,
     "RULES_OR_MATH": 72
@@ -33,18 +33,21 @@
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
       "SOURCE_UNKNOWN": 319,
+      "PENDING_AUDIT": 14,
       "PORTED_ONLY": 8,
       "BACKTEST_SELECTED": 54,
       "RULES_OR_MATH": 31
     },
     "DAILY_539": {
       "SOURCE_UNKNOWN": 80,
+      "PENDING_AUDIT": 0,
       "PORTED_ONLY": 5,
       "BACKTEST_SELECTED": 11,
       "RULES_OR_MATH": 16
     },
     "POWER_LOTTO": {
       "SOURCE_UNKNOWN": 120,
+      "PENDING_AUDIT": 0,
       "PORTED_ONLY": 2,
       "BACKTEST_SELECTED": 5,
       "RULES_OR_MATH": 25
@@ -107878,6 +107881,174 @@
       ],
       "layout_of": "research_biglotto__zone_momentum_complete_v1",
       "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+      "strategy_version": "v1.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH03 Recurrence State Gate K5（歷史研究）"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh03_k5_saved_portfolio_gate_v1_layout",
+      "strategy_version": "v1.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH03 Recurrence State Gate K5（歷史研究） — 結構版",
+      "layout_of": "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+      "layout_note": "結構版沿用母策略參數來源分類與前瞻狀態。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh06_k5_event_kernel_gate_v1",
+      "strategy_version": "v1.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH06 Event Kernel Gate K5（歷史研究）"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh06_k5_event_kernel_gate_v1_layout",
+      "strategy_version": "v1.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH06 Event Kernel Gate K5（歷史研究） — 結構版",
+      "layout_of": "research_biglotto_eh06_k5_event_kernel_gate_v1",
+      "layout_note": "結構版沿用母策略參數來源分類與前瞻狀態。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh07_k5_nvar_gate_v1",
+      "strategy_version": "v1.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH07 NVAR Gate K5（歷史研究）"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh07_k5_nvar_gate_v1_layout",
+      "strategy_version": "v1.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH07 NVAR Gate K5（歷史研究） — 結構版",
+      "layout_of": "research_biglotto_eh07_k5_nvar_gate_v1",
+      "layout_note": "結構版沿用母策略參數來源分類與前瞻狀態。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh08_k5_h0_persistence_gate_v1",
+      "strategy_version": "v1.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH08 H0 Persistence Gate K5（歷史研究）"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh08_k5_h0_persistence_gate_v1_layout",
+      "strategy_version": "v1.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH08 H0 Persistence Gate K5（歷史研究） — 結構版",
+      "layout_of": "research_biglotto_eh08_k5_h0_persistence_gate_v1",
+      "layout_note": "結構版沿用母策略參數來源分類與前瞻狀態。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+      "strategy_version": "v1.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH11 MMD Gate K5（歷史研究）"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh11_k5_saved_portfolio_gate_v1_layout",
+      "strategy_version": "v1.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH11 MMD Gate K5（歷史研究） — 結構版",
+      "layout_of": "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+      "layout_note": "結構版沿用母策略參數來源分類與前瞻狀態。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+      "strategy_version": "v1.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH12 Wasserstein Window Shift K5（歷史研究）"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh12_k5_saved_portfolio_gate_v1_layout",
+      "strategy_version": "v1.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH12 Wasserstein Window Shift K5（歷史研究） — 結構版",
+      "layout_of": "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+      "layout_note": "結構版沿用母策略參數來源分類與前瞻狀態。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh15_k5_changepoint_gate_v1",
+      "strategy_version": "v1.0.0",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH15 ChangePoint G11 K5（歷史研究）"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_eh15_k5_changepoint_gate_v1_layout",
+      "strategy_version": "v1.0.0+layout_v1",
+      "category": "PENDING_AUDIT",
+      "lookahead_status": "NOT_AUDITED",
+      "display_text": "參數：尚未稽核",
+      "reason": "EH gate parameter provenance and forward status have not been audited.",
+      "group_id": null,
+      "strategy_name": "EH15 ChangePoint G11 K5（歷史研究） — 結構版",
+      "layout_of": "research_biglotto_eh15_k5_changepoint_gate_v1",
+      "layout_note": "結構版沿用母策略參數來源分類與前瞻狀態。"
     },
     {
       "lottery_type": "BIG_LOTTO",

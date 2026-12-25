@@ -137,3 +137,66 @@ def test_ambiguous_branch_and_skipped_checks_are_not_success() -> None:
     assert digest["tasks"][0]["pr"] is None
     assert digest["tasks"][1]["pr_ci"] == "UNKNOWN"
     assert digest["alerts"] == []
+
+
+def test_handoff_summary_has_exclusive_statuses_and_explicit_completion_rate() -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    states = [
+        ("COMPLETED", "agent", "done"),
+        ("PARTIAL", "agent", "finish evidence"),
+        ("BLOCKED", "owner", "provide authorization"),
+        ("BLOCKED", "", ""),
+        ("FAILED", "agent", "fix test"),
+        ("進行中", "agent", "continue"),
+        ("歷史未確認", "", "review history"),
+        ("已結案", "", "closed"),
+        ("已釋放", "", "released"),
+        ("查不到", "", "locate receipt"),
+        ("NEW_STATE", "", "classify"),
+    ]
+    chains = [
+        {
+            "code": f"task-{index}",
+            "status": status,
+            "next_by": owner,
+            "next_step": next_step,
+            "last_activity": now.isoformat(),
+        }
+        for index, (status, owner, next_step) in enumerate(states)
+    ]
+
+    summary = build_digest(chains, None, [], now=now, previous={}, pr_stale=True)["handoff_7d"]
+
+    assert summary["chains"] == 11
+    assert sum(summary["status_counts"].values()) == 11
+    assert summary["status_counts"] == {
+        "COMPLETED": 1,
+        "PARTIAL": 1,
+        "BLOCKED": 2,
+        "FAILED": 1,
+        "IN_PROGRESS": 1,
+        "HISTORICAL_UNCONFIRMED": 1,
+        "CLOSED": 1,
+        "RELEASED": 1,
+        "UNAVAILABLE": 1,
+        "OTHER_OR_UNKNOWN": 1,
+    }
+    assert summary["completion_rate"] == {
+        "numerator": 1,
+        "denominator": 11,
+        "rate": 1 / 11,
+    }
+    assert summary["blocker_ownership"] == {
+        "BLOCKED": {"owner": 1, "agent": 0, "unassigned": 1},
+        "FAILED": {"owner": 0, "agent": 1, "unassigned": 0},
+    }
+    assert summary["blockers_missing_next_step"] == 1
+
+
+def test_empty_handoff_window_has_no_invented_completion_percentage() -> None:
+    summary = build_digest(
+        [], None, [], now=datetime(2026, 12, 24, 12, tzinfo=UTC), previous={}, pr_stale=True
+    )["handoff_7d"]
+
+    assert summary["completion_rate"] == {"numerator": 0, "denominator": 0, "rate": None}
+    assert summary["status_counts"]["OTHER_OR_UNKNOWN"] == 0

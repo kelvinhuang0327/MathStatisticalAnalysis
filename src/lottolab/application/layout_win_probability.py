@@ -8,8 +8,8 @@ For each lottery and ticket count this reports two exact numbers:
   upper bound from the research certificates.
 
 The gap between them is the most a better layout could still add. Big Lotto
-optima are proven for 1-10 tickets and bounded for 11-34 (11-20 by the
-overlap linear program, the rest by the chained bounds); 539 optima are
+optima are proven for 1-10 tickets and bounded for 11-38 (11-20 and 21-38 by
+successive overlap linear programs); 539 optima are
 proven for 1-10 and bounded for 11-18; Power Lotto optima are proven for 1-9
 and bounded for 10-15. Outside those ranges no bound below 100% is known, so
 there is no ceiling. Nothing here reads draw history or predicts numbers.
@@ -23,7 +23,7 @@ from functools import cache
 from math import comb
 from typing import Final, Literal
 
-from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, best_known_layout
+from lottolab.application.biglotto_searched_layouts_r3 import current_best_big_lotto
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_chained_upper_bounds_r1 import (
@@ -37,6 +37,9 @@ from lottolab.research.b649_k1_k8_global_optimality import (
 from lottolab.research.b649_k11_upper_bound_r1 import K10_OPTIMUM_OUTCOMES
 from lottolab.research.biglotto_overlap_lp_upper_bounds_r1 import (
     CERTIFIED_BOUND_OUTCOMES as BIG_LOTTO_OVERLAP_BOUND_OUTCOMES,
+)
+from lottolab.research.biglotto_overlap_lp_upper_bounds_r2 import (
+    CERTIFIED_BOUND_OUTCOMES as BIG_LOTTO_OVERLAP_K21_K38_BOUND_OUTCOMES,
 )
 from lottolab.research.other_lottery_bounds_r1 import (
     POWER,
@@ -132,13 +135,17 @@ def big_lotto_proven_optimum(ticket_count: int) -> Fraction:
 
 @cache
 def _big_lotto_upper_bounds() -> dict[int, Fraction]:
-    """The chained bounds, lowered for 11-20 tickets by the overlap LP certificate."""
+    """Chained bounds lowered by both Big Lotto overlap LP certificates."""
     outcomes = {
         step.ticket_count: step.bound_outcomes
         for step in big_lotto_chained_bounds(last_useful_ticket_count())
     }
     for ticket_count, bound in BIG_LOTTO_OVERLAP_BOUND_OUTCOMES.items():
         outcomes[ticket_count] = min(outcomes[ticket_count], bound)
+    for ticket_count, bound in BIG_LOTTO_OVERLAP_K21_K38_BOUND_OUTCOMES.items():
+        outcomes[ticket_count] = min(
+            outcomes.get(ticket_count, OFFICIAL_ANY_PRIZE_DENOMINATOR), bound
+        )
     return {
         ticket_count: Fraction(bound, OFFICIAL_ANY_PRIZE_DENOMINATOR)
         for ticket_count, bound in outcomes.items()
@@ -175,8 +182,8 @@ def layout_ceiling(
 
 def _best_known(lottery: LayoutLottery, ticket_count: int) -> tuple[Fraction | None, str | None]:
     if lottery == "BIG_LOTTO":
-        choice = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
-        return (None, None) if choice is None else (choice.probability, choice.source)
+        found = current_best_big_lotto(ticket_count)
+        return (None, None) if found is None else (found.probability, found.source)
     finder = current_best_t539 if lottery == "DAILY_539" else current_best_power
     found = finder(ticket_count)
     return (None, None) if found is None else (found.probability, found.source)

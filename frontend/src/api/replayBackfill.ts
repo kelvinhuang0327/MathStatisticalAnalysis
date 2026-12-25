@@ -48,6 +48,8 @@ export type ReplayBackfillStrategyRunItem =
   components['schemas']['ReplayBackfillStrategyRunItemResponse']
 export type ReplayBackfillStrategyRunsPage =
   components['schemas']['ReplayBackfillStrategyRunsPageResponse']
+export type ReplayBackfillStrategyHistoryCounts =
+  components['schemas']['ReplayBackfillStrategyHistoryCountsResponse']
 
 export type ReplayBackfillCoverage = components['schemas']['ReplayBackfillCoverageResponse']
 
@@ -175,7 +177,7 @@ function isStrategyItem(value: unknown): value is ReplayBackfillStrategyItem {
     isString(value.data_status) &&
     isString(value.source_kind) &&
     typeof value.executable === 'boolean' &&
-    isNonNegativeSafeInteger(value.available_target_count) &&
+    isNullableNonNegativeSafeInteger(value.available_target_count) &&
     isString(value.training_status)
   )
 }
@@ -639,6 +641,39 @@ export async function listReplayBackfillStrategies(
     signal,
     isStrategyPage,
   )
+}
+
+export async function getReplayBackfillStrategyHistoryCounts(
+  query: {
+    lotteryType: ReplayBackfillLotteryType
+    runId: string
+    strategyId: string
+    strategyVersion: string
+  },
+  signal?: AbortSignal,
+): Promise<ReplayBackfillStrategyHistoryCounts> {
+  const params = new URLSearchParams({
+    lottery_type: query.lotteryType,
+    run_id: query.runId,
+    strategy_id: query.strategyId,
+    strategy_version: query.strategyVersion,
+  })
+  const page = await getJson(
+    `/api/v1/replay-backfill/strategies?${params.toString()}`,
+    signal,
+    (value): value is { strategy_history_counts: ReplayBackfillStrategyHistoryCounts } =>
+      isRecord(value) && isHistoryCounts(value.strategy_history_counts),
+  )
+  return page.strategy_history_counts
+}
+
+function isHistoryCounts(value: unknown): value is ReplayBackfillStrategyHistoryCounts {
+  return isRecord(value) && isString(value.run_id) && isLotteryType(value.lottery_type) &&
+    isString(value.strategy_id) && isString(value.strategy_version) &&
+    isNonNegativeSafeInteger(value.evaluated_target_count) &&
+    isNonNegativeSafeInteger(value.persisted_cell_count) &&
+    isNonNegativeSafeInteger(value.saved_ticket_count) && isRecord(value.execution_status_counts) &&
+    Object.values(value.execution_status_counts).every(isNonNegativeSafeInteger)
 }
 
 export async function listReplayStrategyInventory(

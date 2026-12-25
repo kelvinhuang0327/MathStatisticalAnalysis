@@ -113,7 +113,7 @@ describe('084 independent research panel', () => {
     const wrapper = mount(Sealed084ResearchPanel, { props: { enabled: true } })
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="sealed-084-source-status"]').text()).toContain('SOURCE_UNAVAILABLE')
+    expect(wrapper.get('[data-testid="sealed-084-source-status"]').text()).toContain('來源未接上')
     const cell = wrapper.get('[data-testid="sealed-084-cell-research_causal_renewal_hazard_k2-FULL"]')
     expect(cell.text()).toContain('來源不可用／未核實')
     expect(cell.text()).not.toContain('原生')

@@ -570,7 +570,12 @@ def _check_target(target: Path, source: Path, *, allow_identical_overlap: bool =
         _verify_stage_schema(connection)
         connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
         predicates = " AND ".join(f't."{key}" = s."{key}"' for key in _CELL_KEY_COLUMNS)
-        join = f"FROM replay_backfill_cells t JOIN stage.replay_backfill_cells s ON {predicates}"
+        # CROSS JOIN keeps SQLite's loop order on the stage side, which is much
+        # smaller than the registered target for ordinary imports.
+        join = (
+            "FROM stage.replay_backfill_cells s "
+            f"CROSS JOIN replay_backfill_cells t ON {predicates}"
+        )
         overlap = int(connection.execute(f"SELECT COUNT(*) {join}").fetchone()[0])
         if overlap == 0:
             return "no overlapping cell keys"

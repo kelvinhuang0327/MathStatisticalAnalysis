@@ -14,7 +14,7 @@ import sqlite3
 from array import array
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -177,6 +177,54 @@ def official_ranking_snapshot(
 
 @contextmanager
 def _official_ranking_snapshot(
+    store: SQLiteBackfillStore,
+    lottery_type: str,
+    window: str,
+    *,
+    include_execution_lineage: bool,
+    selection_projection: SelectionBoundProjection | None = None,
+) -> Generator[
+    tuple[
+        list[JsonObject],
+        Generator[JsonObject],
+        tuple[ExecutionLineageResolution, ...] | None,
+    ]
+]:
+    """Use a verified derived summary when the source snapshot is unchanged."""
+    from lottolab.infrastructure.persistence.replay_official_ranking_summary import (
+        cached_official_ranking_snapshot,
+    )
+
+    def load_database_snapshot() -> AbstractContextManager[
+        tuple[
+            list[JsonObject],
+            Generator[JsonObject],
+            tuple[ExecutionLineageResolution, ...] | None,
+        ]
+    ]:
+        return _database_official_ranking_snapshot(
+            store,
+            lottery_type,
+            window,
+            include_execution_lineage=include_execution_lineage,
+            selection_projection=selection_projection,
+        )
+
+    with cached_official_ranking_snapshot(
+        store,
+        lottery_type,
+        window,
+        include_execution_lineage=include_execution_lineage,
+        selection_projection=selection_projection,
+        loader=load_database_snapshot,
+    ) as (targets, cells, lineage_resolutions):
+        yield cast(list[JsonObject], targets), cast(Generator[JsonObject], cells), cast(
+            tuple[ExecutionLineageResolution, ...] | None, lineage_resolutions
+        )
+
+
+@contextmanager
+def _database_official_ranking_snapshot(
     store: SQLiteBackfillStore,
     lottery_type: str,
     window: str,

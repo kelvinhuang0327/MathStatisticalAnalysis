@@ -13,6 +13,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
+import os
 import re
 import shlex
 import shutil
@@ -517,7 +519,17 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
     assert merged is not None
     assert json.loads(merged.group(1)) == log["counts"]["added_rows"]
     assert json.loads(merged.group(2)) == log["counts"]["skipped_rows"]
-    # Every line below is the merge output that origin/main printed before this check.
+    # Every line below is the merge output that origin/main printed before this check,
+    # plus the measured-space estimate, the space lease and the kept-space note.
+    estimate_line = re.search(r"^Space estimate: .+$", output, re.MULTILINE)
+    assert estimate_line is not None
+    estimate_line = estimate_line.group(0)
+    assert f"required {msa_merge.clone_space_requirement(stage_size)} bytes" in estimate_line
+    assert "short 0 bytes" in estimate_line
+    need_gib = math.ceil(msa_merge.clone_space_requirement(stage_size) / 1024**3 * 1000) / 1000
+    kept_line = re.search(r"^Space kept after import: .+$", output, re.MULTILINE)
+    assert kept_line is not None
+    kept_line = kept_line.group(0)
     assert output == (
         f"Target: {world.target}\nStage: {stage}\n"
         f"Rows: {json.dumps(manifest['table_rows'])}\n"
@@ -528,9 +540,13 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
         "Full-copy fallback if clonefile is unavailable: "
         f"{target_size} bytes * 2 = {msa_merge.full_copy_space_requirement(target_size)} bytes\n"
         f"Provenance: {json.dumps(manifest['strategies'], ensure_ascii=False)}\n"
-        f"Continue? [y/N] Merged successfully; backup: {backup.group(1)}; "
+        f"{estimate_line}\n"
+        f"Continue? [y/N] ACQUIRED msa-merge-import-{os.getpid()} need_gib={need_gib}\n"
+        f"Merged successfully; backup: {backup.group(1)}; "
         f"added: {merged.group(1)}; skipped identical: {merged.group(2)}"
         f"; overlap: {log['overlap_summary']}\n"
+        f"RELEASED msa-merge-import-{os.getpid()}\n"
+        f"{kept_line}\n"
         "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）\n"  # noqa: RUF001
     )
     assert set(log) == PRE_EXISTING_LOG_KEYS

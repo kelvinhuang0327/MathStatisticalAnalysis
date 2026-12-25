@@ -1299,6 +1299,25 @@ def cleanup_is_expired(cleanup: object, now: datetime) -> bool:
     return observed is None or now.astimezone(UTC) - observed > STALE_SCAN_AGE
 
 
+def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: bool) -> str:
+    cleanup_obj = _as_object(cleanup) if cleanup is not None else None
+    observed = _parse_time(cleanup_obj.get("observed_at")) if cleanup_obj is not None else None
+    if observed is None:
+        freshness = "查不到（需要重新盤點）"
+    else:
+        age = now.astimezone(UTC) - observed
+        if age > STALE_SCAN_AGE:
+            freshness = "過期（超過 36 小時）"
+        elif age > FULL_SCAN_AGE:
+            freshness = "待刷新（超過 20 小時）"
+        else:
+            freshness = "20 小時內"
+    prefix = "最近刷新失敗；舊快照保留。" if refresh_failed else ""
+    if cleanup_obj is not None and cleanup_obj.get("status") == "PARTIAL":
+        prefix += "盤點部分完成。"
+    return f"{prefix}{freshness}"
+
+
 def evaluate_space_alerts(
     previous: object, *, now: datetime, free_bytes: int
 ) -> tuple[JsonObject, list[str]]:
@@ -1760,15 +1779,16 @@ def render_page(
     weekly: object = None,
     stale_previews: list[JsonObject] | None = None,
     preview_scan_failed: bool = False,
+    cleanup_refresh_failed: bool = False,
 ) -> str:
     current_minute = _display_bucket(now)
     cleanup_obj = _as_object(cleanup)
     cleanup_groups = _as_object(cleanup_obj.get("groups")) if cleanup_obj is not None else None
     cleanup_at = cleanup_obj.get("observed_at") if cleanup_obj is not None else None
     cleanup_time = _parse_time(cleanup_at)
-    cleanup_text = _display_stamp(cleanup_at) if cleanup_time is not None else "查不到"
-    if cleanup_is_expired(cleanup, now):
-        cleanup_text += "（過期，超過 36 小時）"
+    cleanup_text = (
+        f"{_display_stamp(cleanup_at)}；" if cleanup_time is not None else ""
+    ) + cleanup_freshness_label(cleanup, now, refresh_failed=cleanup_refresh_failed)
     if pr_stale:
         pr_source = (
             f"沿用快照 {_display_stamp(pr_snapshot_at)}；狀態未更新"
@@ -2466,6 +2486,7 @@ def update_page(
             weekly=digest.get("handoff_7d"),
             stale_previews=stale_previews,
             preview_scan_failed=preview_scan_failed,
+            cleanup_refresh_failed=refresh_failed,
         )
         changed = _write_page(page_path, page)
         next_state: JsonObject = {

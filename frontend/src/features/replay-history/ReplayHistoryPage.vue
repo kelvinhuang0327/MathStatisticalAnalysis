@@ -31,6 +31,7 @@ import {
 import type { LotteryType } from '../../api/strategies'
 import {
   getReplayBackfillCoverage,
+  getReplayBackfillStrategyHistoryCounts,
   getMainThreeSummary,
   getUniformEightSummary,
   HEDGE_K3_STRATEGY_ID,
@@ -48,6 +49,7 @@ import {
   type ReplayBackfillPeriod,
   type ReplayBackfillPredictionItem,
   type ReplayBackfillStrategyItem,
+  type ReplayBackfillStrategyHistoryCounts,
   type ReplayBackfillStrategyRunItem,
   type ReplayStrategyInventoryItem,
   type UniformEightSummary,
@@ -96,6 +98,9 @@ const backfillDateError = ref('')
 const strategyCatalogState = ref<LoadState>('idle')
 const strategyCatalogError = ref('')
 const strategyCatalog = ref<ReplayBackfillStrategyItem[]>([])
+const defaultHistoryCounts = ref<ReplayBackfillStrategyHistoryCounts | null>(null)
+const defaultHistoryCountsState = ref<LoadState>('idle')
+let defaultHistoryCountsController: AbortController | undefined
 const strategyCatalogCursor = ref<string | null>(null)
 const strategyCatalogVisibleCount = ref(100)
 const strategyLookup = ref<ReplayBackfillStrategyItem[]>([])
@@ -109,8 +114,38 @@ const strategyCatalogScope = ref<{
 
 const queryScopeLottery = computed(() => lotteryLabel(backfillLotteryType.value))
 const requestedRunId = computed(() => backfillRunId.value.trim())
+
+// Blank Run field + a chosen strategy: use that strategy version's own default Run.
+// Derived (never written into the Run field) so a new selection cannot keep a stale Run.
+const autoRun = computed<AppliedStrategyRunIdentity & { rule: string } | null>(() => {
+  const strategyId = backfillStrategyId.value.trim()
+  if (backfillRunId.value.trim() || !strategyId) return null
+  const candidates = [...strategyCatalog.value, ...strategyLookup.value].filter((item) =>
+    item.lottery_type === backfillLotteryType.value && item.strategy_id === strategyId &&
+    item.default_run_id,
+  )
+  candidates.sort((left, right) =>
+    Number(right.default_run_rule === 'ACTIVE_EXECUTION_VERSION') -
+      Number(left.default_run_rule === 'ACTIVE_EXECUTION_VERSION') ||
+    (right.strategy_version ?? '').localeCompare(left.strategy_version ?? '', undefined, { numeric: true }))
+  const selected = candidates[0]
+  if (!selected?.default_run_id) return null
+  return {
+    lotteryType: selected.lottery_type,
+    runId: selected.default_run_id,
+    strategyId: selected.strategy_id,
+    strategyVersion: selected.strategy_version ?? '',
+    rule: selected.default_run_rule ?? '',
+  }
+})
+const effectiveRunId = computed(() => backfillRunId.value.trim() || (autoRun.value?.runId ?? ''))
+const autoRunKey = computed(() => {
+  const run = autoRun.value
+  return run ? JSON.stringify([run.lotteryType, run.runId, run.strategyId, run.strategyVersion]) : ''
+})
+
 const queryScopeRunLabel = computed(() =>
-  requestedRunId.value ? requestedRunId.value : '由API選取最新Run',
+  effectiveRunId.value || '由API選取最新Run',
 )
 const confirmedStrategyCatalogRun = computed(() => {
   const scope = strategyCatalogScope.value
@@ -185,8 +220,8 @@ let applyingStrategyRun = false
 
 const backfillStrategyVersion = computed(() => {
   const selected = selectedStrategyRunIdentity.value
+  if (!selected) return autoRun.value?.strategyVersion || undefined
   if (
-    !selected ||
     selected.lotteryType !== backfillLotteryType.value ||
     selected.runId !== backfillRunId.value.trim() ||
     selected.strategyId !== backfillStrategyId.value.trim()
@@ -198,6 +233,9 @@ const backfillStrategyVersion = computed(() => {
 
 const backfillVersionSelectionLabel = computed(() => {
   const selected = selectedStrategyRunIdentity.value
+  if (!selected && autoRun.value) {
+    return `依預設 Run 選定版本 ${autoRun.value.strategyVersion || '版本未提供'}。查詢狀態：${backfillPredictionStateLabel()}。`
+  }
   if (!selected) {
     return `未選定版本；指定 Strategy ID 時會查詢該策略的全部版本。查詢狀態：${backfillPredictionStateLabel()}。`
   }
@@ -293,6 +331,8 @@ interface ReplayStrategyCatalogRow {
   replay_history: { status: string; savedPredictionCount: number | null } | null
   reconstruction_reason: string
   from_inventory: boolean
+  default_run_id?: string | null
+  default_run_rule?: string | null
 }
 
 const statusLabels: Record<ReplayBackfillDataStatus, string> = {
@@ -337,6 +377,7 @@ function dataStatusReason(value: string): string {
 
 const replayHistoryLabels: Record<string, string> = {
   HAS_HISTORY: '有歷史資料',
+  NOT_CALCULATED: '尚未計算',
   NO_HISTORY: '本 Run 無歷史資料',
   NOT_SELECTED_IN_RUN: '本 Run 未納入此版本',
   SOURCE_IDENTITY_UNKNOWN: '來源身份待確認',
@@ -351,6 +392,16 @@ const replayHistoryLabels: Record<string, string> = {
 
 function replayHistoryLabel(status: string): string {
   return Object.hasOwn(replayHistoryLabels, status) ? (replayHistoryLabels[status] ?? status) : status
+}
+
+const defaultRunRuleLabels: Record<string, string> = {
+  ACTIVE_EXECUTION_VERSION: '生效執行版本',
+  NEWEST_RUN_WITHOUT_DECISION: '沒有生效決定，用最新 Run',
+  UNRESOLVED_EXECUTION_LINEAGE: '無法確定生效版本：有執行版本不在決定鏈內',
+}
+
+function defaultRunRuleLabel(rule: string): string {
+  return defaultRunRuleLabels[rule] ?? rule
 }
 
 function needsRunHistory(strategy: ReplayStrategyCatalogRow): boolean {
@@ -452,6 +503,7 @@ function backfillStrategyRow(strategy: ReplayBackfillStrategyItem, runId: string
     typeof status === 'string' && Boolean(status.trim())
   return {
     ...strategy,
+    available_target_count: strategy.available_target_count ?? null,
     execution_capability: strategy.executable ? 'EXECUTABLE' : 'UNAVAILABLE',
     reconstructable: null,
     wrapper_callable: null,
@@ -494,11 +546,11 @@ const strategyRows = computed<ReplayStrategyCatalogRow[]>(() => {
       ...row,
       ...inventoryRow,
       data_status: inventoryRow.data_status === 'HISTORY_UNCONFIRMED' && strategy.strategy_version?.trim()
-        ? (!row.replay_history && strategy.available_target_count > 0 &&
+        ? (!row.replay_history && (strategy.available_target_count ?? 0) > 0 &&
           ['CODE_ONLY', 'NO_HISTORY'].includes(strategy.data_status)
             ? 'REPLAY_PERIODS_AVAILABLE' : strategy.data_status)
         : inventoryRow.data_status,
-      available_target_count: strategy.available_target_count,
+      available_target_count: strategy.available_target_count ?? null,
       training_status: strategy.training_status,
       replay_history: row.replay_history,
     })
@@ -653,6 +705,7 @@ watch(
     backfillToDate,
     backfillPeriod,
     backfillStrategyVersion,
+    autoRunKey,
   ],
   () => {
     clearPredictionResults()
@@ -884,6 +937,33 @@ watch(
   },
   { flush: 'sync' },
 )
+
+watch(autoRunKey, async () => {
+  defaultHistoryCountsController?.abort()
+  defaultHistoryCounts.value = null
+  const run = autoRun.value
+  if (!run) {
+    defaultHistoryCountsState.value = 'idle'
+    return
+  }
+  const controller = new AbortController()
+  defaultHistoryCountsController = controller
+  defaultHistoryCountsState.value = 'loading'
+  try {
+    const counts = await getReplayBackfillStrategyHistoryCounts({
+      lotteryType: run.lotteryType,
+      runId: run.runId,
+      strategyId: run.strategyId,
+      strategyVersion: run.strategyVersion,
+    }, controller.signal)
+    if (controller.signal.aborted) return
+    defaultHistoryCounts.value = counts
+    defaultHistoryCountsState.value = 'ready'
+  } catch {
+    if (controller.signal.aborted) return
+    defaultHistoryCountsState.value = 'error'
+  }
+})
 
 // Inventory is complete but the replay catalog is paginated. Resolve a search or
 // selection separately, retaining the response's run scope for every history row.
@@ -1197,7 +1277,7 @@ async function loadBackfillPredictionPage(loadMore: boolean): Promise<void> {
   if (loadMore && !requestedCursor) return
   const query = {
     lotteryType: backfillLotteryType.value,
-    runId: backfillRunId.value,
+    runId: effectiveRunId.value,
     ...(backfillStrategyId.value.trim() ? { strategyId: backfillStrategyId.value.trim() } : {}),
     ...(backfillStrategyVersion.value ? { strategyVersion: backfillStrategyVersion.value } : {}),
     ...(backfillFromDate.value ? { fromDate: backfillFromDate.value } : {}),
@@ -2458,7 +2538,7 @@ function predictedNumbers(value: number[] | null | undefined): string {
               </select>
             </label>
             <label>
-              <span>Replay run ID（留空使用最新 run）</span>
+              <span>Replay run ID（留空由策略版本決定）</span>
               <input v-model.lazy.trim="backfillRunId" name="replay_run_id" autocomplete="off" placeholder="Latest run" />
             </label>
             <label>
@@ -2503,6 +2583,19 @@ function predictedNumbers(value: number[] | null | undefined): string {
               </select>
             </label>
           </div>
+          <p v-if="autoRun" class="state-panel" data-testid="strategy-default-run">
+            策略版本 {{ autoRun.strategyVersion || '版本未提供' }} 使用 Run
+            <code>{{ autoRun.runId }}</code>（{{ defaultRunRuleLabel(autoRun.rule) }}）。
+            <span v-if="defaultHistoryCountsState === 'loading'">正在讀取此 Run 的狀態格數。</span>
+            <span v-else-if="defaultHistoryCountsState === 'ready' && defaultHistoryCounts">
+              評估期數 {{ defaultHistoryCounts.evaluated_target_count }}（至挑選期終點）；
+              狀態格數
+              {{ Object.entries(defaultHistoryCounts.execution_status_counts)
+                .map(([status, count]) => `${status} ${count}`).join('、') || '0' }}。
+            </span>
+            <span v-else-if="defaultHistoryCountsState === 'error'">狀態格數讀取失敗。</span>
+            <span v-else>狀態格數尚未計算。</span>
+          </p>
           <p v-if="backfillDateError" class="state-panel state-panel--error" role="alert">
             {{ backfillDateError }}
           </p>
@@ -2600,7 +2693,7 @@ function predictedNumbers(value: number[] | null | undefined): string {
             策略清單分頁或補充資料載入失敗：{{ strategyCatalogError }}
           </p>
           <p class="replay-backfill-reason" data-testid="backfill-catalog-scope">
-            策略清單請求範圍：{{ queryScopeRunLabel }}。
+            策略清單請求範圍：{{ requestedRunId || '不限定 Run（各策略版本用自己的預設 Run）' }}。
             <template v-if="confirmedStrategyCatalogRun">歷史欄位的 API 確認 Run：<code>{{ confirmedStrategyCatalogRun }}</code></template>
             <template v-else>策略清單 API未提供已確認Run欄位。</template>
           </p>
@@ -2645,7 +2738,13 @@ function predictedNumbers(value: number[] | null | undefined): string {
                   <strong>{{ dataStatusLabel(strategy.data_status) }}</strong>
                   <p class="replay-backfill-reason">{{ dataStatusReason(strategy.data_status) }}</p>
                 </td>
-                <td>{{ (strategy.replay_history || !needsRunHistory(strategy)) && strategy.available_target_count !== null ? strategy.available_target_count : 'API未提供' }}</td>
+                <td>
+                  {{ (strategy.replay_history || !needsRunHistory(strategy)) && strategy.available_target_count !== null
+                    ? strategy.available_target_count : strategy.default_run_id ? '尚未計算' : 'API未提供' }}
+                  <p v-if="strategy.default_run_rule === 'UNRESOLVED_EXECUTION_LINEAGE'" class="replay-backfill-reason" data-testid="strategy-unresolved-lineage">
+                    {{ defaultRunRuleLabel(strategy.default_run_rule) }}
+                  </p>
+                </td>
                 <td>
                   <template v-if="isSelectedExactRunRow(strategy)">
                     <p class="replay-backfill-reason" data-testid="selected-exact-run-primary-count">

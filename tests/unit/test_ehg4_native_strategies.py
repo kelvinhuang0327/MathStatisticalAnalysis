@@ -112,4 +112,3 @@ def test_isolated_target_matches_continuous_prefix_replay(adapter_type: type) ->
             history[:target_index], LotteryType.BIG_LOTTO
         )
         assert isolated == continuous[target_index]
-

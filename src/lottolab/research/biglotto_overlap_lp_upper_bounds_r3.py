@@ -46,7 +46,7 @@ from lottolab.research import biglotto_overlap_lp_upper_bounds_r1 as r1
 from lottolab.research.b649_k11_upper_bound_r1 import BIG_LOTTO_ANY_PRIZE, Instance
 
 CERTIFICATE_PATH = (
-    r1.REPO_ROOT / "docs/research/matrix-native-results/biglotto-overlap-lp-upper-bounds-r3.json"
+    r1.REPO_ROOT / "docs/certificates/biglotto-overlap-lp-upper-bounds-k16-k20-r3.json"
 )
 CHECK_COMMAND = (
     "PYTHONPATH=src python -m lottolab.research.biglotto_overlap_lp_upper_bounds_r3 --check"

@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 714,
+    "current_executable_versions": 724,
     "cau1_active_versions": 462,
-    "added_after_cau1": 253,
+    "added_after_cau1": 263,
     "removed_since_cau1": 1,
     "matched_versions": 461,
     "research_group_count": 211,
@@ -28,14 +28,14 @@
     "PENDING_AUDIT": 0,
     "PORTED_ONLY": 15,
     "BACKTEST_SELECTED": 70,
-    "RULES_OR_MATH": 72
+    "RULES_OR_MATH": 82
   },
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
       "SOURCE_UNKNOWN": 319,
       "PORTED_ONLY": 8,
       "BACKTEST_SELECTED": 54,
-      "RULES_OR_MATH": 31
+      "RULES_OR_MATH": 41
     },
     "DAILY_539": {
       "SOURCE_UNKNOWN": 118,
@@ -108375,6 +108375,326 @@
           "commit": "dca8b5b968cb31159f69c297f5c093386113f487",
           "path": "src/lottolab/application/fixed_layout_reference_registration.py",
           "line": 1093,
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k21_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K21、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k22_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K22、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k23_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K23、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k26_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K26、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k27_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K27、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k28_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K28、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k29_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K29、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k30_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K30、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k45_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K45、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
+          "quote": "del history"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k50_flr5",
+      "strategy_version": "FIXED_BEST_KNOWN_LAYOUT_FLR5",
+      "category": "RULES_OR_MATH",
+      "lookahead_status": "CONFIRMED_NO_FUTURE",
+      "display_text": "參數：依遊戲規則或精確數學搜尋決定",
+      "reason": "Stored fixed ticket faces chosen by exact win probability; the replay implementation discards draw history.",
+      "group_id": null,
+      "strategy_name": "大樂透 固定排法參考 FLR5 K50、非預測、已知最佳但未證明",
+      "audit": {
+        "inventory_status": "not present in CAU1 baseline",
+        "flr5": {
+          "rule": "FIXED_LAYOUT_EXACT_PROBABILITY",
+          "selection_end": null
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/biglotto_searched_layouts_r3.py",
+          "summary": "Current best known fixed portfolio chosen from exact-scored catalogs independently of draw history."
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "28c2a62d8010065d04c4fd347c5556a1637ccec7",
+          "path": "src/lottolab/application/fixed_layout_reference_registration.py",
           "quote": "del history"
         }
       ]

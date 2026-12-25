@@ -149,6 +149,44 @@ _DCB_LAYOUT_IDENTITY = (
     f"{_DCB_SUCCESSOR_ID}_layout",
     "v1.0+layout_v1",
 )
+_GSV2_IDENTITIES = {
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
+        "v1.0",
+    ),
+    (
+        LotteryType.BIG_LOTTO,
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+    (LotteryType.POWER_LOTTO, "power_apriori_ext_4bet__warmup_successor_v1", "v1.0"),
+    (
+        LotteryType.POWER_LOTTO,
+        "power_apriori_ext_4bet__warmup_successor_v1_layout",
+        "v1.0+layout_v1",
+    ),
+}
 _REGISTERED_SUCCESSOR_IDS = {
     "research_biglotto__zone_momentum_complete_v1",
     *(strategy_id for _lottery, strategy_id, _version in _UNIFIED_SUCCESSOR_IDENTITIES),
@@ -309,6 +347,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _DCB_SUCCESSOR_IDENTITIES
         | {_DCB_LAYOUT_IDENTITY}
         | source_order_identities
+        | _GSV2_IDENTITIES
     )
     added_identities = (
         seed_identity_set

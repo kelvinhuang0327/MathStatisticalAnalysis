@@ -68,8 +68,7 @@ def test_integrated_review_rechecks_inventory_before_suggesting_preview(
         "project_root": str(tmp_path),
         "observed_at": now.isoformat(),
         "owner_list_status": {
-            name: {"status": "available", "reason": None}
-            for name in ledger.LIST_CATEGORIES
+            name: {"status": "available", "reason": None} for name in ledger.LIST_CATEGORIES
         },
         "items": [
             {
@@ -175,8 +174,7 @@ def _write_inventory(
     directory = scratch / "inventory"
     directory.mkdir(parents=True, exist_ok=True)
     owner_status = list_statuses or {
-        name: {"status": "available", "reason": None}
-        for name in ledger.LIST_CATEGORIES
+        name: {"status": "available", "reason": None} for name in ledger.LIST_CATEGORIES
     }
     code = 0 if status == "COMPLETE" else 2
     plan: dict[str, object] = {
@@ -213,8 +211,7 @@ def test_partial_plan_keeps_independent_owner_lists_and_page_counts(
     unknown_clone.mkdir()
     os.utime(unknown_clone, (now.timestamp() - 60, now.timestamp() - 60))
     statuses: dict[str, dict[str, object]] = {
-        name: {"status": "available", "reason": None}
-        for name in ledger.LIST_CATEGORIES
+        name: {"status": "available", "reason": None} for name in ledger.LIST_CATEGORIES
     }
     statuses["backups"] = {"status": "disabled", "reason": "retention source failed"}
     items = [
@@ -281,9 +278,7 @@ def test_expired_and_wrong_project_plans_list_no_items(
     )
     monkeypatch.setattr(ledger, "_current_main", _origin_main)
 
-    rows, expired_issue = ledger.load_plan_items(
-        cleanup, root, scratch, now + timedelta(hours=37)
-    )
+    rows, expired_issue = ledger.load_plan_items(cleanup, root, scratch, now + timedelta(hours=37))
     assert rows == []
     assert "過期" in expired_issue
 
@@ -504,6 +499,7 @@ def test_modified_path_and_changed_worktree_head_are_not_listed(
         now,
         [_inventory_item(worktree, "DELETE_NOW", head="b" * 40)],
     )
+
     def wrong_heads(_root: Path) -> dict[str, str]:
         return {os.path.normpath(str(worktree)): "c" * 40}
 
@@ -880,10 +876,7 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
 
 def test_recent_sections_fit_without_truncating_interrupted_tasks(tmp_path: Path) -> None:
     now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
-    handoffs = [
-        {"from": f"handoff-{index}", "to": [f"successor-{index}"]}
-        for index in range(78)
-    ]
+    handoffs = [{"from": f"handoff-{index}", "to": [f"successor-{index}"]} for index in range(78)]
     records: list[dict[str, object]] = [
         {"code": "handoff-root", "handed_off": handoffs, "live_status": "進行中"}
     ]
@@ -923,18 +916,15 @@ def test_recent_sections_fit_without_truncating_interrupted_tasks(tmp_path: Path
     )
 
     assert len(page.splitlines()) <= ledger.PAGE_LIMIT
-    assert "## 已由後續代號接手\uFF08近三日\uFF09" in page
-    assert "另有 66 筆\uFF0C完整清單見 state.json" in page
+    assert "## 已由後續代號接手\uff08近三日\uff09" in page
+    assert "另有 66 筆\uff0c完整清單見 state.json" in page
     assert "## PR 已合併但沒結案" in page
     assert "## 中斷未接手" in page
     assert "`interrupted-23`" in page
 
 
 def test_live_status_snapshot_keeps_complete_recent_lists() -> None:
-    handoffs = [
-        {"from": f"handoff-{index}", "to": [f"successor-{index}"]}
-        for index in range(78)
-    ]
+    handoffs = [{"from": f"handoff-{index}", "to": [f"successor-{index}"]} for index in range(78)]
     snapshot = ledger.live_status_snapshot(
         [
             {"code": "handoff-root", "handed_off": handoffs},
@@ -955,9 +945,7 @@ def test_live_status_snapshot_keeps_complete_recent_lists() -> None:
     )
 
     assert len(cast(list[dict[str, object]], snapshot["handed_off"])) == 78
-    assert cast(list[dict[str, object]], snapshot["merged_prs"]) == [
-        {"code": "merged", "pr": 983}
-    ]
+    assert cast(list[dict[str, object]], snapshot["merged_prs"]) == [{"code": "merged", "pr": 983}]
     assert cast(list[dict[str, object]], snapshot["interrupted_unclaimed"]) == [
         {
             "code": "interrupted",
@@ -1051,7 +1039,7 @@ def test_low_space_preview_section_uses_current_space_not_display_snapshot(
         stale_previews=[],
     )
     assert "## 現在就能清的空間" in unknown
-    assert "匯入預覽\uFF1A查不到" in unknown
+    assert "匯入預覽\uff1a查不到" in unknown
     assert "## 現在就能清的空間" not in no_stales
     assert "已死的匯入預覽" not in no_stales
 
@@ -1064,8 +1052,7 @@ def test_stale_preview_scan_uses_the_merge_tool_verdict(
     database_dir = tmp_path / "data" / "databases"
     database_dir.mkdir(parents=True)
     preview = database_dir / (
-        ".lottolab.atomic-preview-pid12345-start67890-"
-        "0123456789abcdef0123456789abcdef.sqlite3"
+        ".lottolab.atomic-preview-pid12345-start67890-0123456789abcdef0123456789abcdef.sqlite3"
     )
     preview.write_bytes(b"synthetic preview")
 
@@ -1080,9 +1067,7 @@ def test_stale_preview_scan_uses_the_merge_tool_verdict(
     inspected = msa_merge._inspect_previews(database_dir)  # pyright: ignore[reportPrivateUsage]
     stale = [item for item in inspected if item.stale]
     stdout = "\n".join(
-        [
-            f"STALE {item.path} ({item.size} bytes): {item.reason}" for item in stale
-        ]
+        [f"STALE {item.path} ({item.size} bytes): {item.reason}" for item in stale]
         + [f"Stale preview files: {len(stale)}, {sum(item.size for item in stale)} bytes"]
     )
 
@@ -1125,9 +1110,34 @@ def test_fetch_prs_joins_light_history_with_open_checks(
 ) -> None:
     responses = [
         [
-            {"number": 7, "title": "Open", "url": "https://example.test/7", "state": "OPEN"},
-            {"number": 8, "title": "Merged", "url": "https://example.test/8", "state": "MERGED"},
-            {"number": 9, "title": "Closed", "url": "https://example.test/9", "state": "CLOSED"},
+            {
+                "number": 7,
+                "title": "Open",
+                "url": "https://example.test/7",
+                "state": "OPEN",
+                "headRefOid": "open-head",
+            },
+            {
+                "number": 1053,
+                "title": "Merged successor",
+                "url": "https://github.com/example/repo/pull/1053",
+                "state": "MERGED",
+                "headRefOid": "merged-head",
+            },
+            {
+                "number": 1047,
+                "title": "Closed original",
+                "url": "https://github.com/example/repo/pull/1047",
+                "state": "CLOSED",
+                "headRefOid": "closed-head",
+            },
+            {
+                "number": 10,
+                "title": "Missing body",
+                "url": "https://github.com/example/repo/pull/10",
+                "state": "CLOSED",
+                "headRefOid": "missing-body-head",
+            },
         ],
         [
             {
@@ -1139,25 +1149,368 @@ def test_fetch_prs_joins_light_history_with_open_checks(
                 "mergeable": "MERGEABLE",
                 "reviewDecision": "APPROVED",
                 "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+                "headRefOid": "open-head",
             }
         ],
+    ]
+    detail_responses = {
+        1047: {
+            "number": 1047,
+            "title": "Closed original",
+            "url": "https://github.com/example/repo/pull/1047",
+            "state": "CLOSED",
+            "headRefOid": "closed-head",
+            "body": "Superseded by #1053",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+        1053: {
+            "number": 1053,
+            "title": "Merged successor",
+            "url": "https://github.com/example/repo/pull/1053",
+            "state": "MERGED",
+            "headRefOid": "merged-head",
+            "body": "Supersedes #1047",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+    }
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        if command[1:3] == ["pr", "list"]:
+            state = command[4]
+            payload = responses[0 if state == "all" else 1]
+        else:
+            payload = detail_responses[int(command[3])]
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+    prs, error = ledger.fetch_pull_requests(tmp_path, linked_pr_numbers=[1047])
+
+    assert error is None
+    assert prs is not None and len(prs) == 4
+    indexed = {cast(int, pr["number"]): pr for pr in prs}
+    assert ledger.is_mergeable_pr(indexed[7])
+    assert not ledger.is_mergeable_pr(indexed[1053])
+    assert not ledger.is_mergeable_pr(indexed[1047])
+    list_commands = [command for command in commands if command[1:3] == ["pr", "list"]]
+    assert [command[4] for command in list_commands] == ["all", "open"]
+    assert all(command[6] == "1000" for command in list_commands)
+    assert "body" not in list_commands[0][8] and "headRefOid" in list_commands[0][8]
+    assert "body" not in list_commands[1][8] and "headRefOid" in list_commands[1][8]
+    assert "statusCheckRollup" in list_commands[1][8]
+    assert {command[3] for command in commands if command[1:3] == ["pr", "view"]} == {
+        "1047",
+        "1053",
+    }
+    assert all("body" in command[5] for command in commands if command[1:3] == ["pr", "view"])
+    assert "body" not in indexed[1053]
+    assert indexed[1047]["replacementReferences"] == [
+        {"relation": "superseded by", "number": 1053, "repository": None}
+    ]
+    assert indexed[1047]["replacementReferencesStatus"] == "AVAILABLE"
+    assert indexed[10]["replacementReferencesStatus"] == "UNKNOWN"
+    assert "body" not in indexed[10]
+
+    digest = ledger.build_digest(
+        [
+            {
+                "code": "sample",
+                "status": "BLOCKED",
+                "next_step": "等待 CI 通過後核對剩餘驗收",
+                "pr": 1047,
+            }
+        ],
+        prs,
+        [],
+        now=datetime(2026, 12, 25, 12, tzinfo=UTC),
+        previous={},
+        pr_stale=False,
+    )
+    sample = cast(dict[str, object], digest["tasks"][0])
+    assert sample["original_pr"] == 1047
+    assert sample["effective_pr"] == 1053
+    assert sample["replacement_status"] == "VERIFIED"
+    assert sample["delivery_status"] == "MERGED"
+    assert sample["pr_ci"] == "PASS"
+    assert sample["pr_ci_head_oid"] == "merged-head"
+    assert sample["task_status"] == "BLOCKED"
+    assert sample["delivery_hint"] == "交付證據已更新，待原線核對剩餘驗收"  # noqa: RUF001
+
+    missing_body = cast(
+        dict[str, object],
+        ledger.build_digest(
+            [{"code": "missing-body", "status": "BLOCKED", "pr": 10}],
+            prs,
+            [],
+            now=datetime(2026, 12, 25, 12, tzinfo=UTC),
+            previous={},
+            pr_stale=False,
+        )["tasks"][0],
+    )
+    assert missing_body["replacement_status"] == "UNKNOWN"
+
+
+def test_linked_pr_detail_lookup_is_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    summaries = [
+        {
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://github.com/example/repo/pull/{number}",
+            "state": "CLOSED",
+            "headRefOid": f"head-{number}",
+        }
+        for number in [*range(1, 21), *range(2001, 2021)]
     ]
     commands: list[list[str]] = []
 
     def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
-        return subprocess.CompletedProcess(command, 0, json.dumps(responses[len(commands) - 1]), "")
+        if command[1:3] == ["pr", "list"]:
+            payload: object = summaries if command[4] == "all" else []
+        else:
+            number = int(command[3])
+            body = (
+                f"Superseded by #{2000 + number}"
+                if number <= 20
+                else f"Supersedes #{number - 2000}"
+            )
+            payload = {
+                "number": number,
+                "title": f"PR {number}",
+                "url": f"https://github.com/example/repo/pull/{number}",
+                "state": "CLOSED",
+                "headRefOid": f"head-{number}",
+                "body": body,
+                "statusCheckRollup": [],
+            }
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
     monkeypatch.setattr(ledger.subprocess, "run", fake_run)
-    prs, error = ledger.fetch_pull_requests(tmp_path)
+    prs, error = ledger.fetch_pull_requests(tmp_path, linked_pr_numbers=list(range(1, 31)))
 
-    assert error is None
-    assert prs is not None and len(prs) == 3
-    indexed = {cast(int, pr["number"]): pr for pr in prs}
-    assert ledger.is_mergeable_pr(indexed[7])
-    assert not ledger.is_mergeable_pr(indexed[8])
-    assert not ledger.is_mergeable_pr(indexed[9])
-    assert [command[4] for command in commands] == ["all", "open"]
+    assert error is None and prs is not None
+    views = [command for command in commands if command[1:3] == ["pr", "view"]]
+    assert {int(command[3]) for command in views} == {*range(1, 21), 2001, 2002, 2003, 2004}
+    assert len(views) <= ledger.MAX_LINKED_PR_DETAIL_READS
+
+
+@pytest.mark.parametrize("link_kind", ["progress", "branch"])
+def test_progress_and_branch_links_fetch_replacement_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_kind: str
+) -> None:
+    scratch_root = tmp_path / ".task-data" / "_scratch"
+    task_path = scratch_root / "task-a"
+    task_path.mkdir(parents=True)
+    task: dict[str, object] = {"code": f"task-{link_kind}", "status": "BLOCKED"}
+    if link_kind == "progress":
+        (task_path / "progress.md").write_text(
+            "PR #1047 is the original change.\n", encoding="utf-8"
+        )
+        task["task_path"] = str(task_path)
+        task["owner"] = {}
+    else:
+        task["owner"] = {"branch": "feature/old"}
+
+    summaries = [
+        {
+            "number": 1047,
+            "title": "Original",
+            "url": "https://github.com/example/repo/pull/1047",
+            "state": "CLOSED",
+            "headRefName": "feature/old",
+            "headRefOid": "old-head",
+        },
+        {
+            "number": 1053,
+            "title": "Replacement",
+            "url": "https://github.com/example/repo/pull/1053",
+            "state": "MERGED",
+            "headRefName": "feature/new",
+            "headRefOid": "new-head",
+        },
+    ]
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        if command[1:3] == ["pr", "list"]:
+            payload: object = summaries if command[4] == "all" else []
+        elif command[3] == "1047":
+            payload = {
+                **summaries[0],
+                "body": "Superseded by #1053",
+                "statusCheckRollup": [],
+            }
+        else:
+            payload = {
+                **summaries[1],
+                "body": "Supersedes #1047",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            }
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+    prs, error = ledger.fetch_pull_requests(
+        tmp_path,
+        linked_pr_numbers=ledger._linked_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+            [task], scratch_root=scratch_root
+        ),
+        linked_pr_branches=ledger._linked_pr_branches([task]),  # pyright: ignore[reportPrivateUsage]
+    )
+
+    assert error is None and prs is not None
+    viewed = {int(command[3]) for command in commands if command[1:3] == ["pr", "view"]}
+    assert viewed == {1047, 1053}
+    linked_pr, ambiguous_link, is_linked = ledger._linked_pr(  # pyright: ignore[reportPrivateUsage]
+        task, prs=prs, scratch_root=scratch_root
+    )
+    assert is_linked and not ambiguous_link and linked_pr is not None
+    assert linked_pr["number"] == 1047
+    row = ledger.build_digest(
+        [{"code": task["code"], "status": "BLOCKED", "pr": 1047}],
+        prs,
+        [],
+        now=datetime(2026, 12, 25, 12, tzinfo=UTC),
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert row["original_pr"] == 1047
+    assert row["effective_pr"] == 1053
+    assert row["replacement_status"] == "VERIFIED"
+
+
+def test_ambiguous_branch_and_stale_pr_snapshot_keep_replacement_unknown() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    ambiguous = [
+        {
+            "number": number,
+            "state": "CLOSED",
+            "url": f"https://github.com/example/repo/pull/{number}",
+            "headRefName": "feature/duplicate",
+            "body": "Superseded by #1053",
+            "replacementReferences": [
+                {"relation": "superseded by", "number": 1053, "repository": None}
+            ],
+            "replacementReferencesStatus": "AVAILABLE",
+            "prDetailsStatus": "DETAILED",
+        }
+        for number in (1047, 1048)
+    ]
+    branch_row = ledger.build_digest(
+        [
+            {
+                "code": "ambiguous-branch",
+                "status": "BLOCKED",
+                "branch": "feature/duplicate",
+            }
+        ],
+        ambiguous,
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert branch_row["replacement_status"] == "UNKNOWN"
+    assert branch_row["effective_pr"] is None
+
+    stale_row = ledger.build_digest(
+        [{"code": "stale-progress", "status": "BLOCKED", "pr": 1047}],
+        ambiguous,
+        [],
+        now=now,
+        previous={},
+        pr_stale=True,
+    )["tasks"][0]
+    assert stale_row["replacement_status"] == "UNKNOWN"
+    assert stale_row["effective_pr"] is None
+
+
+def test_preferred_owner_pr_suppresses_lower_priority_branch_and_progress_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch_root = tmp_path / ".task-data" / "_scratch"
+    task_path = scratch_root / "task-a"
+    task_path.mkdir(parents=True)
+    (task_path / "progress.md").write_text("PR #9999 was an older attempt.\n", encoding="utf-8")
+    task: dict[str, object] = {
+        "code": "preferred-pr",
+        "status": "BLOCKED",
+        "task_path": str(task_path),
+        "owner": {"pr": 1047, "branch": "feature/stale-branch"},
+    }
+    summaries = [
+        {
+            "number": 1047,
+            "title": "Preferred original",
+            "url": "https://github.com/example/repo/pull/1047",
+            "state": "CLOSED",
+            "headRefName": "feature/current",
+            "headRefOid": "preferred-head",
+        },
+        {
+            "number": 1053,
+            "title": "Verified successor",
+            "url": "https://github.com/example/repo/pull/1053",
+            "state": "MERGED",
+            "headRefName": "feature/replacement",
+            "headRefOid": "replacement-head",
+        },
+        {
+            "number": 9999,
+            "title": "Lower priority progress reference",
+            "url": "https://github.com/example/repo/pull/9999",
+            "state": "CLOSED",
+            "headRefName": "feature/stale-branch",
+            "headRefOid": "stale-head",
+        },
+    ]
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        if command[1:3] == ["pr", "list"]:
+            payload: object = summaries if command[4] == "all" else []
+        elif command[3] == "1047":
+            payload = {
+                **summaries[0],
+                "body": "Superseded by #1053",
+                "statusCheckRollup": [],
+            }
+        elif command[3] == "1053":
+            payload = {
+                **summaries[1],
+                "body": "Supersedes #1047",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            }
+        else:
+            raise AssertionError(f"unexpected detail lookup: {command[3]}")
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+    direct_numbers = ledger._linked_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+        [task], scratch_root=scratch_root
+    )
+    branches = ledger._linked_pr_branches([task])  # pyright: ignore[reportPrivateUsage]
+    assert direct_numbers == [1047]
+    assert branches == []
+    prs, error = ledger.fetch_pull_requests(
+        tmp_path, linked_pr_numbers=direct_numbers, linked_pr_branches=branches
+    )
+
+    assert error is None and prs is not None
+    viewed = {int(command[3]) for command in commands if command[1:3] == ["pr", "view"]}
+    assert viewed == {1047, 1053}
+    row = ledger.build_digest(
+        [{"code": "preferred-pr", "status": "BLOCKED", "pr": 1047}],
+        prs,
+        [],
+        now=datetime(2026, 12, 25, 12, tzinfo=UTC),
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert row["replacement_status"] == "VERIFIED"
+    assert row["effective_pr"] == 1053
 
 
 def test_cleanup_age_uses_twenty_and_thirty_six_hour_boundaries() -> None:
@@ -1175,19 +1528,17 @@ def test_cleanup_age_uses_twenty_and_thirty_six_hour_boundaries() -> None:
 
 def test_cleanup_freshness_label_distinguishes_refresh_and_expiry_boundaries() -> None:
     now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+
     def observed(hours: int, seconds: int = 0) -> dict[str, object]:
         return {
             "observed_at": (now - timedelta(hours=hours, seconds=seconds)).isoformat(),
             "status": "COMPLETE",
         }
+
     assert ledger.cleanup_freshness_label(observed(20), now, refresh_failed=False) == "20 小時內"
-    assert "待刷新" in ledger.cleanup_freshness_label(
-        observed(20, 1), now, refresh_failed=False
-    )
+    assert "待刷新" in ledger.cleanup_freshness_label(observed(20, 1), now, refresh_failed=False)
     assert "待刷新" in ledger.cleanup_freshness_label(observed(36), now, refresh_failed=False)
-    assert "過期" in ledger.cleanup_freshness_label(
-        observed(36, 1), now, refresh_failed=False
-    )
+    assert "過期" in ledger.cleanup_freshness_label(observed(36, 1), now, refresh_failed=False)
     partial = observed(21)
     partial["status"] = "PARTIAL"
     label = ledger.cleanup_freshness_label(partial, now, refresh_failed=True)

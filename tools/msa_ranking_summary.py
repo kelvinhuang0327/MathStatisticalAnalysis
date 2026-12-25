@@ -10,6 +10,11 @@ import sys
 import time
 from pathlib import Path
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    build_selection_bound_projection,
+    load_selection_ends,
+)
 from lottolab.infrastructure.persistence.project_database_paths import project_database_environment
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.infrastructure.persistence.replay_official_ranking_summary import (
@@ -56,6 +61,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--window", required=True, choices=_WINDOWS)
     parser.add_argument("--summary-dir", help="summary folder inside project .task-data/_scratch")
     parser.add_argument("--disable-summary", action="store_true")
+    parser.add_argument(
+        "--experiment",
+        action="store_true",
+        help="limit the read to the configured selection end",
+    )
     args = parser.parse_args(argv)
 
     if args.summary_dir:
@@ -64,13 +74,33 @@ def main(argv: list[str] | None = None) -> int:
         os.environ[SUMMARY_DISABLED_ENV] = "1"
     try:
         database = _database_path(args.db)
-        store = SQLiteBackfillStore(database, read_only=True)
+        selection_projection = None
+        read_mode = DrawReadMode.STANDARD
+        if args.experiment:
+            selection_end = load_selection_ends().get(args.lottery)
+            if selection_end is None:
+                raise ValueError(f"selection end is not configured for lottery: {args.lottery}")
+            selection_projection = build_selection_bound_projection(
+                lottery_type=args.lottery,
+                selection_end_draw_id=selection_end,
+            )
+            read_mode = DrawReadMode.EXPERIMENT
+        store = SQLiteBackfillStore(database, read_only=True, ranking_read_mode=read_mode)
         start = time.perf_counter()
         cpu_start = time.process_time()
         cells = 0
+        snapshot_context = (
+            store.official_ranking_snapshot(args.lottery, args.window)
+            if selection_projection is None
+            else store.official_ranking_snapshot(
+                args.lottery,
+                args.window,
+                selection_projection=selection_projection,
+            )
+        )
         with (
             collect_summary_metrics() as scope,
-            store.official_ranking_snapshot(args.lottery, args.window) as (
+            snapshot_context as (
                 _targets,
                 cell_rows,
                 _lineage,

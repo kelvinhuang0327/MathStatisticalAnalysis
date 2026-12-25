@@ -208,6 +208,11 @@ _ALLOWED_ENTRIES: dict[str, str] = {
         "imports the API app only to regenerate the OpenAPI and inventory snapshots; it "
         "queries no draw table"
     ),
+    "tools/msa_generate_page_api_fixtures.py": (
+        "generates deterministic API fixtures with synthetic repository dependencies and "
+        "an isolated temporary data directory; its only draw-history response follows "
+        "a synthetic draw committed to that temporary database"
+    ),
     "tools/msa_chain_summary.py": (
         "read-only cohort chaining summary: queries only cohort identity, "
         "execution_status and lineage decision types from the replay DB "

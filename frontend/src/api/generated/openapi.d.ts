@@ -2265,6 +2265,8 @@ export interface paths {
               "limit"?: number
               "cursor"?: string | null
               "run_id"?: string | null
+              "strategy_id"?: string | null
+              "strategy_version"?: string | null
             }
           }
           responses: {
@@ -4967,6 +4969,16 @@ export interface components {
           "source_hash"?: string | null
           "artifact_only"?: boolean | null
         }
+    "ReplayBackfillStrategyHistoryCountsResponse": {
+          "run_id": string
+          "lottery_type": components['schemas']["LotteryType"]
+          "strategy_id": string
+          "strategy_version": string
+          "evaluated_target_count": number
+          "persisted_cell_count": number
+          "saved_ticket_count": number
+          "execution_status_counts": Record<string, number>
+        }
     "ReplayBackfillStrategyItemView": {
           "strategy_id": string
           "strategy_version": string | null
@@ -4976,7 +4988,7 @@ export interface components {
           "data_status": string
           "source_kind": string
           "executable": boolean
-          "available_target_count": number
+          "available_target_count"?: number | null
           "earliest_target_draw_number"?: string | null
           "latest_target_draw_number"?: string | null
           "native_ticket_count"?: number | null
@@ -4998,12 +5010,15 @@ export interface components {
           "history_scope"?: string | null
           "history_source_identity_status"?: string | null
           "history_counts"?: components['schemas']["ReplayBackfillHistoryCountsView"] | null
+          "default_run_id"?: string | null
+          "default_run_rule"?: string | null
         }
     "ReplayBackfillStrategyPageResponse": {
           "items": Array<components['schemas']["ReplayBackfillStrategyItemView"]>
           "total_count": number
           "history_scope"?: components['schemas']["ReplayBackfillHistoryScopeView"] | null
           "next_cursor": string | null
+          "strategy_history_counts"?: components['schemas']["ReplayBackfillStrategyHistoryCountsResponse"] | null
         }
     "ReplayBackfillStrategyRunItemResponse": {
           "run_id": string

@@ -107,6 +107,8 @@ it('captures complete identity and separate Run/scope lines while retaining anno
     }),
   ]
   const wrapper = await mountPanel(rows)
+  // Exercise the hidden-original warning explicitly; originals now show by default.
+  await wrapper.get('[data-testid="show-replaced-originals"]').setValue(false)
   const captured = captureOfficialRankingDom({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300' })
   const firstRun = captured.items.find(item => item.run_id === 'run-one')
   const zeroTicketRun = captured.items.find(item => item.run_id === 'run-two')

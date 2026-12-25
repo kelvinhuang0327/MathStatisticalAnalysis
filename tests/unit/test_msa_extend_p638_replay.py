@@ -388,7 +388,18 @@ def test_current_reader_orders_draw_boundaries_by_date_and_integer(tmp_path: Pat
                     None,
                 ),
             )
-    repo = SQLiteP638BaseDataQueryRepository(path)
+    # The synthetic draws run past the real selection end; this test is about ordering.
+    ends = tmp_path / "boundaries.json"
+    ends.write_text(
+        json.dumps(
+            {
+                lottery: {"selection_end": "115000098"}
+                for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+            }
+        ),
+        encoding="utf-8",
+    )
+    repo = SQLiteP638BaseDataQueryRepository(path, selection_ends_path=ends)
     metrics = repo.get_metrics("run", strategy_id="strategy")
     strategies = repo.list_strategies("run", limit=10, offset=0)
     assert metrics is not None and strategies is not None

@@ -84,7 +84,7 @@ function toggle(ticketCount: number): void {
 
 <template>
   <section class="layout-table" aria-labelledby="layout-table-heading" data-testid="layout-table-section">
-    <h2 id="layout-table-heading">{{ lotteryLabel }}排法定案表（1–20 注）</h2>
+    <h2 id="layout-table-heading">{{ lotteryLabel }}排法定案表（1–{{ result?.rows.at(-1)?.ticket_count ?? '…' }} 注）</h2>
     <p>
       每個注數只列一組目前最佳的排法。機率是「至少一注中任一官方獎」的精確值，不看歷史開獎，也不預測號碼。
       號碼可以整組對換，只要注與注之間的重疊關係不變，機率就相同。

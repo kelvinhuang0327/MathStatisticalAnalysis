@@ -41,6 +41,9 @@ from lottolab.research.biglotto_overlap_lp_upper_bounds_r1 import (
 from lottolab.research.biglotto_overlap_lp_upper_bounds_r2 import (
     CERTIFIED_BOUND_OUTCOMES as BIG_LOTTO_OVERLAP_K21_K38_BOUND_OUTCOMES,
 )
+from lottolab.research.biglotto_overlap_lp_upper_bounds_r3 import (
+    CERTIFIED_BOUND_OUTCOMES as BIG_LOTTO_OVERLAP_K16_K20_R3_BOUND_OUTCOMES,
+)
 from lottolab.research.other_lottery_bounds_r1 import (
     POWER,
     T539,
@@ -77,8 +80,9 @@ CERTIFIED_OTHER_CEILINGS: Final[
     ("POWER_LOTTO", 7): (Fraction(1319525, 1840454), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 8): (Fraction(725988, 920227), "PROVEN_OPTIMUM"),
     ("POWER_LOTTO", 9): (POWER_K9_OPTIMUM, "PROVEN_OPTIMUM"),
+    # Every K=11 structure counted: docs/certificates/t539-k11-optimality.json.
+    ("DAILY_539", 11): (Fraction(488812, 575757), "PROVEN_OPTIMUM"),
     # K19-K20 only have the trivial bound of 1; see the 539 ceiling certificate.
-    ("DAILY_539", 11): (Fraction(501379, 575757), "UPPER_BOUND"),
     ("DAILY_539", 12): (Fraction(74245, 82251), "UPPER_BOUND"),
     ("DAILY_539", 13): (Fraction(41234, 44289), "UPPER_BOUND"),
     ("DAILY_539", 14): (Fraction(61059, 63973), "UPPER_BOUND"),
@@ -135,12 +139,14 @@ def big_lotto_proven_optimum(ticket_count: int) -> Fraction:
 
 @cache
 def _big_lotto_upper_bounds() -> dict[int, Fraction]:
-    """Chained bounds lowered by both Big Lotto overlap LP certificates."""
+    """Chained bounds lowered by the Big Lotto overlap LP certificates (R1, R2, R3)."""
     outcomes = {
         step.ticket_count: step.bound_outcomes
         for step in big_lotto_chained_bounds(last_useful_ticket_count())
     }
     for ticket_count, bound in BIG_LOTTO_OVERLAP_BOUND_OUTCOMES.items():
+        outcomes[ticket_count] = min(outcomes[ticket_count], bound)
+    for ticket_count, bound in BIG_LOTTO_OVERLAP_K16_K20_R3_BOUND_OUTCOMES.items():
         outcomes[ticket_count] = min(outcomes[ticket_count], bound)
     for ticket_count, bound in BIG_LOTTO_OVERLAP_K21_K38_BOUND_OUTCOMES.items():
         outcomes[ticket_count] = min(
@@ -164,6 +170,9 @@ def layout_ceiling(
     lottery: LayoutLottery, ticket_count: int
 ) -> tuple[Fraction | None, LayoutCeilingKind | None]:
     """Proven optimum or certified upper bound; ``(None, None)`` when unknown."""
+    best_known, _ = _best_known(lottery, ticket_count)
+    if best_known == 1:
+        return Fraction(1), "PROVEN_OPTIMUM"
     if lottery == "BIG_LOTTO":
         if ticket_count <= BIG_LOTTO_PROVEN_MAX:
             return big_lotto_proven_optimum(ticket_count), "PROVEN_OPTIMUM"

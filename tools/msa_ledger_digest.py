@@ -46,6 +46,38 @@ def _ci_state(pr: dict[str, Any] | None, *, stale: bool) -> str:
     )
 
 
+def _closure_status(task_status: str) -> str:
+    """Keep the Guard task outcome separate from its GitHub delivery state."""
+    if task_status == "COMPLETED":
+        return "COMPLETED"
+    if task_status == "PARTIAL":
+        return "PARTIAL"
+    if task_status == "BLOCKED":
+        return "BLOCKED"
+    if task_status == "FAILED":
+        return "FAILED"
+    if task_status in {"IN_PROGRESS", "進行中"}:
+        return "OPEN"
+    if task_status in {"CLOSED", "RELEASED", "HISTORICAL_UNCONFIRMED", "UNAVAILABLE"}:
+        return task_status
+    return "UNKNOWN"
+
+
+def _delivery_status(pr: dict[str, Any] | None, *, stale: bool, linked: bool) -> str:
+    if stale:
+        return "UNKNOWN"
+    if pr is None:
+        return "UNKNOWN" if linked else "NOT_LINKED"
+    state = pr.get("state")
+    if state == "MERGED":
+        return "MERGED"
+    if state == "OPEN":
+        return "OPEN"
+    if state == "CLOSED":
+        return "CLOSED_UNMERGED"
+    return "UNKNOWN"
+
+
 def pr_lookup(
     prs: list[dict[str, Any]],
 ) -> tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -94,16 +126,33 @@ def build_digest(
             pr = None
         last_activity = _time(chain.get("last_activity"))
         result = _full_text(chain.get("result"))
+        linked = isinstance(pr_number, int) or bool(branch)
+        task_status = status
         row = {
             "code": code,
             "target": _text(chain.get("target")),
-            "status": status,
+            "status": task_status,
+            "task_status": task_status,
+            "closure_status": _closure_status(task_status),
             "next_by": _text(chain.get("next_by")),
             "next_step": _text(chain.get("next_step"), "UNKNOWN"),
             "last_activity": chain.get("last_activity") if last_activity else None,
             "handoff_count": chain.get("collapsed_rows", 0),
             "pr": pr_number if isinstance(pr_number, int) else (pr or {}).get("number"),
+            "original_pr": pr_number if isinstance(pr_number, int) else (pr or {}).get("number"),
+            "effective_pr": (
+                pr_number
+                if pr is not None and isinstance(pr_number, int)
+                else (pr or {}).get("number")
+            ),
+            "replacement_pr": None,
+            "replacement_status": (
+                "UNKNOWN"
+                if pr_stale or (pr is not None and pr.get("state") == "CLOSED")
+                else "NOT_INDICATED"
+            ),
             "pr_state": (pr or {}).get("state") or "UNKNOWN",
+            "delivery_status": _delivery_status(pr, stale=pr_stale, linked=linked),
             "branch": branch or None,
             "local_evidence": "RECORDED" if result else "UNKNOWN",
             "result": result or None,

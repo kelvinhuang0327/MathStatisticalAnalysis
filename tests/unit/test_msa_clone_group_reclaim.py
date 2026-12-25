@@ -173,7 +173,9 @@ def test_missing_released_clone_does_not_enter_the_delete_list(
         empty_backup_plan,
     )
 
-    def released_holder(_path: str | os.PathLike[str]) -> msa_scratch_clone_guard.HolderLiveness:
+    def released_holder(
+        _path: str | os.PathLike[str], **_kwargs: object
+    ) -> msa_scratch_clone_guard.HolderLiveness:
         return msa_scratch_clone_guard.HolderLiveness("test-holder", "RELEASED")
 
     monkeypatch.setattr(

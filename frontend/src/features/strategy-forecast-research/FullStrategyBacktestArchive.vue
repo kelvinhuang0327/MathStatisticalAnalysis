@@ -15,11 +15,11 @@ import {
   type FullStrategyArchiveStatusFilter,
 } from './fullStrategyArchive'
 import V2BacktestResearchBoard from './V2BacktestResearchBoard.vue'
-import type { B649MultiTicketRecord } from '../../api/b649MultiTicketRecords'
+import { isB649RecordsWithheld, type B649MultiTicketRecord } from '../../api/b649MultiTicketRecords'
 
 const records = ref<B649MultiTicketRecord[]>([])
 const total = ref(0)
-const state = ref<'loading' | 'ready' | 'empty' | 'error'>('loading')
+const state = ref<'loading' | 'ready' | 'empty' | 'error' | 'withheld'>('loading')
 const errorMessage = ref('')
 const statusFilter = ref<FullStrategyArchiveStatusFilter>('ALL')
 const performanceFilter = ref<FullStrategyArchivePerformanceFilter>('ALL')
@@ -61,7 +61,7 @@ async function loadArchive(): Promise<void> {
     records.value = []
     total.value = 0
     errorMessage.value = error instanceof Error ? error.message : '未知查詢錯誤。'
-    state.value = 'error'
+    state.value = isB649RecordsWithheld(error) ? 'withheld' : 'error'
   } finally {
     if (requestController === controller) requestController = null
   }
@@ -157,6 +157,9 @@ onBeforeUnmount(() => {
 
     <p v-if="state === 'loading'" class="archive-state" role="status">
       正在讀取全策略回測紀錄並完成所有分頁…
+    </p>
+    <p v-else-if="state === 'withheld'" class="archive-state" role="status" data-testid="b649-withheld-notice">
+      {{ errorMessage }}
     </p>
     <div v-else-if="state === 'error'" class="archive-state archive-state--error" role="group" aria-live="assertive">
       回測紀錄查詢失敗：{{ errorMessage }}目前沒有顯示先前查詢的資料。

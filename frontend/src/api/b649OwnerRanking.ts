@@ -2,6 +2,7 @@ import {
   B649_HISTORY_WINDOWS,
   B649_PREFIX_COUNTS,
   B649RecordsRequestError,
+  assertB649RecordsShown,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
   type B649HistoryWindow,
@@ -234,6 +235,7 @@ export async function fetchB649OwnerRankingData(
   signal?: AbortSignal,
 ): Promise<B649OwnerRankingData> {
   const summary = await fetchB649MultiTicketSummary(signal)
+  assertB649RecordsShown(summary)
   if (!summary.records_available) {
     throw new B649RecordsRequestError(
       'The checksum-pinned B649 ranking projection is unavailable.',

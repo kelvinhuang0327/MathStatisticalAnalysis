@@ -3,7 +3,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('../src/api/b649MultiTicketRecords', () => ({
+vi.mock('../src/api/b649MultiTicketRecords', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/api/b649MultiTicketRecords')>()),
   fetchB649MultiTicketRecords: vi.fn(),
   fetchB649MultiTicketSummary: vi.fn(),
 }))
@@ -109,6 +110,8 @@ function summaryFor(input: {
     metrics_unavailable_strategy_count: 0,
     primary_ranking_criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -126,6 +129,8 @@ function page(
     window: 'FULL',
     criterion: 'M3_PLUS',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 

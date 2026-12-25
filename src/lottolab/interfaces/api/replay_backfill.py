@@ -242,22 +242,27 @@ class OfficialRankingRow(BaseModel):
     comparison_rank: int | None = Field(
         default=None,
         description=(
-            "Rank among rows with the same ticket count and the same evaluated draws, across "
-            "runs: success rate, then structural gain, then strategy id. Null without a "
-            "comparison."
+            "Rank of distinct ticket sequences with the same ticket count and evaluated draws, "
+            "across runs. Identical sequences share a rank. Null without a comparison."
         ),
     )
     comparison_group_id: str | None = Field(
         default=None, description="Rows sharing this value were ranked together."
     )
     comparison_group_size: int | None = Field(
-        default=None, description="Rows in the comparison group; 1 means nothing to compare with."
+        default=None, description="Distinct ticket sequences in the comparison group."
+    )
+    ticket_sequence_fingerprint: str | None = Field(
+        default=None, description="Fingerprint of the complete evaluated ticket sequence."
+    )
+    same_tickets_as: str | None = Field(
+        default=None, description="Another strategy with the same evaluated tickets."
     )
     comparison_p_holm: float | None = Field(
         default=None,
         description=(
-            "Holm-adjusted p-value across the comparison group. A small value does not show "
-            "that a strategy works."
+            "Holm-adjusted p-value across distinct sequences in the comparison group; "
+            "missing p-values occupy a slot but remain null. Display only."
         ),
     )
     comparison_note: (
@@ -267,6 +272,7 @@ class OfficialRankingRow(BaseModel):
             "DUPLICATE_STRATEGY",
             "DRAW_EVIDENCE_MISMATCH",
             "DRAW_EVIDENCE_UNVERIFIED",
+            "TICKET_EVIDENCE_UNVERIFIED",
         ]
         | None
     ) = Field(
@@ -311,13 +317,15 @@ class OfficialRankingFamilyVerdict(BaseModel):
 
     verdict: Literal["PREDICTION_SIGNIFICANT", "LAYOUT_ONLY", "NO_EDGE", "NOT_ENOUGH_DATA"]
     alpha: float
-    ranked: int = Field(description="Ranked rows on this page (the tested family).")
+    ranked: int = Field(description="Ranked rows on this page, including identical tickets.")
     layout_above_random: int = Field(
         description="Ranked rows whose exact expectation is above the random baseline."
     )
-    tested: int = Field(description="Ranked rows with a predictive-gain p-value.")
+    tested: int = Field(
+        description="Testable distinct sequences; rows without verified equality remain separate."
+    )
     holm_significant: int = Field(
-        description="Rows whose wins beat their exact expectation after Holm over the page."
+        description="Ticket sequences whose wins beat exact expectation after page-wide Holm."
     )
     bh_significant: int = Field(description="The same after Benjamini-Hochberg (looser).")
     best: OfficialRankingBestTested | None

@@ -820,6 +820,7 @@ def _aggregate_ranking_materialized(
     for target in targets:
         target_by_run.setdefault(target["run_id"], {})[_ranking_draw_id(target)] = target
     groups: dict[tuple[Any, ...], dict[str, RankingPeriod]] = {}
+    ticket_evidence: dict[tuple[Any, ...], dict[str, bytes]] = {}
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
     scoped_cell_ids: set[str] = set()
@@ -977,6 +978,7 @@ def _aggregate_ranking_materialized(
             )
         outcome = None
         exact_expectation = None
+        saved_tickets: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = []
         try:
             if (
                 lineage_reason is None
@@ -1078,6 +1080,18 @@ def _aggregate_ranking_materialized(
             period_reason = f"{period_reason}; SOURCE_HISTORY_PROVENANCE_{provenance_status}"
         key = (*base_key, count)
         group = groups.setdefault(key, {})
+        if period_status == "EVALUATED":
+            # Positions and number ordering do not change a ticket portfolio;
+            # repeated tickets and the second area do change it.
+            canonical = tuple(
+                sorted(
+                    (tuple(sorted(main)), tuple(sorted(special)))
+                    for _, main, special in saved_tickets
+                )
+            )
+            ticket_evidence.setdefault(key, {})[draw_id] = hashlib.sha256(
+                repr(canonical).encode("ascii")
+            ).digest()
         if draw_id in group:
             conflicting_draws.add((run, draw_id))
             group[draw_id] = RankingPeriod(
@@ -1280,14 +1294,23 @@ def _aggregate_ranking_materialized(
                 **dict.fromkeys(STRUCTURAL_PAIRING_FIELDS),
                 "unknown_reason": "; ".join(reasons) if reasons else None,
                 "rank": None,
+                "ticket_sequence_fingerprint": None,
             }
         )
         if reliability is not None:
             reliability_by_row[id(rows[-1])] = reliability
-        if draw_evidence_by_row is not None and rate is not None:
-            draw_evidence_by_row[id(rows[-1])] = _draw_evidence_digest(
-                summary["target_ids"][warmup_excluded_count:], target_by_run.get(run, {})
-            )
+        if rate is not None:
+            if draw_evidence_by_row is not None:
+                draw_evidence_by_row[id(rows[-1])] = _draw_evidence_digest(
+                    summary["target_ids"][warmup_excluded_count:], target_by_run.get(run, {})
+                )
+            evaluated_ids = summary["target_ids"][warmup_excluded_count:]
+            evidence = ticket_evidence.get((*base_key, count), {})
+            if evaluated_ids and all(draw_id in evidence for draw_id in evaluated_ids):
+                digest = hashlib.sha256()
+                for draw_id in sorted(evaluated_ids):
+                    digest.update(draw_id.encode("utf-8") + b"\0" + evidence[draw_id])
+                rows[-1]["ticket_sequence_fingerprint"] = digest.hexdigest()
     cohorts: dict[tuple[Any, ...], list[JsonObject]] = {}
     for row in rows:
         if (
@@ -1365,6 +1388,7 @@ COMPARISON_FIELDS = (
     "comparison_group_size",
     "comparison_p_holm",
     "comparison_note",
+    "same_tickets_as",
 )
 
 
@@ -1388,6 +1412,56 @@ def _comparison_duplicate_signature(row: JsonObject) -> JsonObject:
     ignored = {"run_id", "dataset_identity", "rank", "predictive_gain_p_holm", *COMPARISON_FIELDS}
     payload = {key: value for key, value in row.items() if key not in ignored}
     return json.loads(json.dumps(payload, sort_keys=True, allow_nan=False))
+
+
+def _annotate_ticket_comparison(
+    group: list[JsonObject], *, lottery_type: str, window: str,
+    ticket_count: int, evidence: str, note: str | None,
+) -> None:
+    """Count each verified ticket sequence once while retaining every row."""
+    from lottolab.application.win_rate_multiple_comparison import holm_adjust
+
+    sequences: dict[str, list[JsonObject]] = {}
+    for row in group:
+        fingerprint = row.get("ticket_sequence_fingerprint")
+        if not isinstance(fingerprint, str):
+            row["comparison_note"] = "TICKET_EVIDENCE_UNVERIFIED"
+            continue
+        sequences.setdefault(fingerprint, []).append(row)
+    portfolios = [sorted(members, key=_comparison_order) for members in sequences.values()]
+    portfolios.sort(key=lambda members: _comparison_order(members[0]))
+    if not portfolios:
+        return
+    if len(portfolios) == 1 and len(portfolios[0]) == 1:
+        portfolios[0][0]["comparison_group_size"] = 1
+        portfolios[0][0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+        return
+    identity = json.dumps([lottery_type, window, ticket_count, evidence])
+    group_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    representatives = [members[0] for members in portfolios]
+    # Missing p-values remain unreported, but still occupy their portfolio's
+    # comparison slot so the adjustment never silently shrinks the family.
+    adjusted = holm_adjust([
+        1.0 if row["predictive_gain_p_value"] is None else row["predictive_gain_p_value"]
+        for row in representatives
+    ])
+    p_by_id = {
+        id(row): p for row, p in zip(representatives, adjusted, strict=True)
+        if row["predictive_gain_p_value"] is not None
+    }
+    for position, members in enumerate(portfolios, 1):
+        representative = members[0]
+        for row in members:
+            row["comparison_rank"] = position
+            row["comparison_group_id"] = group_id
+            row["comparison_group_size"] = len(portfolios)
+            row["comparison_p_holm"] = p_by_id.get(id(representative))
+            row["comparison_note"] = note
+            if len(members) > 1:
+                row["same_tickets_as"] = (
+                    members[1]["strategy_id"] if row is representative
+                    else representative["strategy_id"]
+                )
 
 
 def annotate_comparison_groups(
@@ -1421,6 +1495,12 @@ def annotate_comparison_groups(
     for (ticket_count, _), pool in pools.items():
         for evidence, group in pool.items():
             note = "DRAW_EVIDENCE_MISMATCH" if len(pool) > 1 else None
+            if any("ticket_sequence_fingerprint" in row for row in group):
+                _annotate_ticket_comparison(
+                    group, lottery_type=lottery_type, window=window,
+                    ticket_count=ticket_count, evidence=evidence, note=note,
+                )
+                continue
             rows_by_strategy: dict[str, list[JsonObject]] = {}
             for row in group:
                 rows_by_strategy.setdefault(row["strategy_id"], []).append(row)

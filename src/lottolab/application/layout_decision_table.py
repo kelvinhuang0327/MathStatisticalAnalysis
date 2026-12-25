@@ -45,7 +45,7 @@ from lottolab.application.power_lotto_searched_layouts_r2 import current_best_po
 from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_k1_k8_global_optimality import OFFICIAL_ANY_PRIZE_DENOMINATOR
 
-DECISION_TICKET_COUNTS: Final = tuple(range(1, 21))
+DECISION_TICKET_COUNTS: Final = tuple(range(1, 26))
 
 # Source and official winning outcomes for every Big Lotto row. Keeping these
 # values fixed avoids exact re-enumeration on the first table call; tests
@@ -78,34 +78,34 @@ BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType
         24: ("searched_exchange_r2", 359165184),
         25: ("searched_exchange_r2", 369461057),
         26: ("searched_exchange_r2", 378804531),
-        27: ("searched_exchange_r2", 387843337),
+        27: ("search-r3", 387880556),
         28: ("searched_exchange_r2", 397297586),
         29: ("searched_exchange_r2", 406290185),
         30: ("searched_exchange_r2", 415226448),
-        31: ("search-r3", 423216115),
-        32: ("search-r3", 431366817),
-        33: ("search-r3", 439379605),
-        34: ("search-r3", 446503183),
-        35: ("search-r3", 453516231),
-        36: ("search-r3", 460549789),
-        37: ("search-r3", 467457263),
-        38: ("search-r3", 474207083),
-        39: ("search-r3", 480704686),
-        40: ("biglotto_best_layout", 487123175),
-        41: ("search-r3", 493462774),
+        31: ("search-r3", 423599610),
+        32: ("search-r3", 431939571),
+        33: ("search-r3", 439567212),
+        34: ("search-r3", 447303311),
+        35: ("search-r3", 453930113),
+        36: ("search-r3", 461044192),
+        37: ("search-r3", 467919823),
+        38: ("search-r3", 474541501),
+        39: ("search-r3", 481312594),
+        40: ("search-r3", 487543259),
+        41: ("search-r3", 493501582),
         42: ("search-r3", 498600641),
-        43: ("search-r3", 503903582),
-        44: ("search-r3", 509038523),
-        45: ("search-r3", 514047625),
-        46: ("search-r3", 519315258),
-        47: ("search-r3", 524211394),
-        48: ("search-r3", 528962714),
-        49: ("search-r3", 533559691),
-        50: ("search-r3", 537724418),
-        51: ("search-r3", 541335214),
-        52: ("search-r3", 544980583),
-        53: ("search-r3", 548773365),
-        54: ("biglotto_best_layout", 552056414),
+        43: ("search-r3", 504339920),
+        44: ("search-r3", 509038593),
+        45: ("search-r3", 514609991),
+        46: ("search-r3", 519529157),
+        47: ("search-r3", 524279903),
+        48: ("search-r3", 529114698),
+        49: ("search-r3", 533766513),
+        50: ("search-r3", 538219206),
+        51: ("search-r3", 541504607),
+        52: ("search-r3", 545241319),
+        53: ("search-r3", 548793315),
+        54: ("search-r3", 552444263),
     }
 )
 
@@ -192,7 +192,7 @@ def layout_decision_table(lottery: LayoutLottery) -> tuple[LayoutDecisionRow, ..
         raise ValueError(f"unsupported lottery: {lottery}")
     rows: list[LayoutDecisionRow] = []
     ticket_counts = (
-        (*DECISION_TICKET_COUNTS, *range(21, 55))
+        (*DECISION_TICKET_COUNTS, *range(26, 55))
         if lottery == "BIG_LOTTO"
         else DECISION_TICKET_COUNTS
     )

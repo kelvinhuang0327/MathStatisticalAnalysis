@@ -1341,8 +1341,10 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     new["successes"],
                     new["evaluated"],
                 ) == (0, 50, 1, 50)
+                assert old["ticket_sequence_fingerprint"] != new["ticket_sequence_fingerprint"]
                 allowed = {
                     "target_ids",
+                    "ticket_sequence_fingerprint",
                     "successes",
                     "rate",
                     "delta",

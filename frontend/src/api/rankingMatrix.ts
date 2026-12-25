@@ -1,9 +1,11 @@
 import type { components } from './generated/openapi'
 import { fetchOfficialRankingReadOnlyPreview, isValidOfficialRankingResponse } from './rankingPreview'
 import {
+  assertB649RecordsShown,
   fetchB649ExactNativeRecords,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
+  isB649RecordsWithheld,
   type B649ExactNativeRecord,
   type B649K5Record,
   type B649K5Tie,
@@ -634,6 +636,7 @@ async function loadB649RankingRows(
     let offset = 0
     while (true) {
       const page = await fetchB649ExactNativeRecords({ ticketCount: 5, window, limit: 100, offset }, signal)
+      assertB649RecordsShown(page)
       if (!('ties' in page) || page.ticket_count !== 5 || page.window !== window) throw new Error('Invalid K5 authority response')
       rows.push(...page.items.map((record) => transformB649K5ToRankingRow(record, page.ties, page.projection_sha256)))
       offset += page.items.length
@@ -648,6 +651,7 @@ async function loadB649RankingRows(
     let offset = 0
     while (true) {
       const page = await fetchB649ExactNativeRecords({ ticketCount: 10, window, limit: 100, offset }, signal)
+      assertB649RecordsShown(page)
       for (const row of page.items) {
         if (!('source_order' in row) || 'metric_unavailable_reason' in row || row.ticket_count !== 10) throw new Error('Invalid K10 authority response')
         records.push(row)
@@ -660,6 +664,7 @@ async function loadB649RankingRows(
   }
 
   const summary = await fetchB649MultiTicketSummary(signal)
+  assertB649RecordsShown(summary)
   if (!summary.records_available) {
     return []
   }
@@ -692,6 +697,7 @@ async function loadB649RankingRows(
         },
         signal,
       )
+      assertB649RecordsShown(page)
       for (const row of page.items) {
         if ('source_order' in row) throw new Error('Unexpected K10 record for K2/K3')
         records.push(row)
@@ -1111,7 +1117,11 @@ export async function fetchMultiTicketMatrix(
   const rowsPerCount = await Promise.all(
     ticketCountsToFetch.map(async (tc) => ({
       ticketCount: tc,
-      rows: await fetchRankingData(lotteryType, tc, window, signal),
+      // A withheld ticket count stays an unavailable column; the others still load.
+      rows: await fetchRankingData(lotteryType, tc, window, signal).catch((error: unknown) => {
+        if (isB649RecordsWithheld(error)) return []
+        throw error
+      }),
     })),
   )
 

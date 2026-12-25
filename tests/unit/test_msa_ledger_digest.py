@@ -200,3 +200,48 @@ def test_empty_handoff_window_has_no_invented_completion_percentage() -> None:
 
     assert summary["completion_rate"] == {"numerator": 0, "denominator": 0, "rate": None}
     assert summary["status_counts"]["OTHER_OR_UNKNOWN"] == 0
+
+
+def test_delivery_and_guard_closure_states_remain_separate() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    chains = [
+        {"code": "merged-not-closed", "status": "進行中", "pr": 1080},
+        {"code": "historical-blocked", "status": "BLOCKED", "pr": 943},
+        {"code": "superseded-candidate", "status": "COMPLETED", "pr": 1047},
+        {"code": "unlinked", "status": "進行中"},
+    ]
+    prs = [
+        {"number": 1080, "state": "MERGED", "headRefOid": "head-a"},
+        {"number": 943, "state": "MERGED", "headRefOid": "head-b"},
+        {"number": 1047, "state": "CLOSED", "headRefOid": "head-c"},
+    ]
+    digest = build_digest(chains, prs, [], now=now, previous={}, pr_stale=False)
+    by_code = {row["code"]: row for row in digest["tasks"]}
+
+    assert by_code["merged-not-closed"]["task_status"] == "進行中"
+    assert by_code["merged-not-closed"]["closure_status"] == "OPEN"
+    assert by_code["merged-not-closed"]["delivery_status"] == "MERGED"
+    assert by_code["merged-not-closed"]["original_pr"] == 1080
+    assert by_code["merged-not-closed"]["effective_pr"] == 1080
+    assert by_code["historical-blocked"]["task_status"] == "BLOCKED"
+    assert by_code["historical-blocked"]["closure_status"] == "BLOCKED"
+    assert by_code["historical-blocked"]["delivery_status"] == "MERGED"
+    assert by_code["superseded-candidate"]["delivery_status"] == "CLOSED_UNMERGED"
+    assert by_code["superseded-candidate"]["replacement_pr"] is None
+    assert by_code["superseded-candidate"]["replacement_status"] == "UNKNOWN"
+    assert by_code["unlinked"]["delivery_status"] == "NOT_LINKED"
+
+
+def test_stale_pr_snapshot_does_not_claim_delivery_or_replacement() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    row = build_digest(
+        [{"code": "task-a", "status": "進行中", "pr": 1047}],
+        [{"number": 1047, "state": "CLOSED"}],
+        [],
+        now=now,
+        previous={},
+        pr_stale=True,
+    )["tasks"][0]
+    assert row["delivery_status"] == "UNKNOWN"
+    assert row["effective_pr"] is None
+    assert row["replacement_status"] == "UNKNOWN"

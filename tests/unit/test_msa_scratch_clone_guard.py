@@ -243,7 +243,7 @@ def test_holder_liveness_guard_recognizes_live_run_guard_after_clone_pid_exits(
     assert clone.exists() and sidecar.exists()
 
 
-def test_holder_liveness_guard_matches_date_suffixed_holder_to_owner_code(
+def test_holder_liveness_guard_does_not_guess_a_date_suffixed_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
@@ -269,13 +269,156 @@ def test_holder_liveness_guard_matches_date_suffixed_holder_to_owner_code(
     )
 
     item = report["items"][0]
+    assert item["status"] == "ORPHAN"
+    assert item["owner_match"] == "none"
+    assert not any(evidence.get("source") == "run_guard" for evidence in item["liveness_evidence"])
+    assert report["delete_list"] == []
+    assert clone.exists() and sidecar.exists()
+
+
+def test_holder_liveness_guard_matches_unique_output_root_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    holder = "short-holder"
+    output_root = scratch_dir / "registered-output"
+    clone = output_root / "clone.sqlite3"
+    output_root.mkdir()
+    sidecar = _write_holder_clone(source, clone, holder=holder, pid=117)
+    guard_day = _TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
+    guard_dir = (
+        project_root
+        / ".task-data"
+        / "_scratch"
+        / f"run-guard-{guard_day:%Y%m%d}"
+        / "registered-task"
+    )
+    guard_dir.mkdir(parents=True)
+    (guard_dir / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "registered-task",
+                "created_at": _TEST_NOW.isoformat(),
+                "output_root_path": str(output_root),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = guard.scan_holders(
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        now=_TEST_NOW,
+        report_only=True,
+    )
+
+    item = report["items"][0]
     assert item["status"] == "ACTIVE"
+    assert item["owner_code"] == "registered-task"
+    assert item["owner_match"] == "output_root_path"
     assert any(
-        evidence.get("source") == "run_guard" and evidence.get("holder_code") == guard_code
+        evidence.get("source") == "run_guard"
+        and evidence.get("holder_code") == "registered-task"
+        and evidence.get("match_method") == "output_root_path"
         for evidence in item["liveness_evidence"]
     )
     assert report["delete_list"] == []
     assert clone.exists() and sidecar.exists()
+
+
+def test_holder_liveness_guard_does_not_keep_continued_task_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    clone = scratch_dir / "continued-task.sqlite3"
+    sidecar = _write_holder_clone(source, clone, holder="old-task", pid=115)
+    guard_root = project_root / ".task-data" / "_scratch"
+    day_root = guard_root / f"run-guard-{_TEST_NOW.astimezone(ZoneInfo('Asia/Taipei')):%Y%m%d}"
+    old_owner = day_root / "old-task"
+    new_owner = day_root / "new-task"
+    old_owner.mkdir(parents=True)
+    new_owner.mkdir(parents=True)
+    (old_owner / "owner.json").write_text(
+        json.dumps({"code": "old-task", "created_at": _TEST_NOW.isoformat()}),
+        encoding="utf-8",
+    )
+    (new_owner / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "new-task",
+                "continued_from": "old-task",
+                "created_at": _TEST_NOW.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = guard.scan_holders(
+        scratch_dir,
+        pid_checker=lambda _pid: False,
+        now=_TEST_NOW,
+        report_only=True,
+    )
+
+    item = report["items"][0]
+    assert item["status"] == "ORPHAN"
+    assert item["owner_code"] == "old-task"
+    assert item["owner_match"] == "code"
+    assert not any(evidence.get("source") == "run_guard" for evidence in item["liveness_evidence"])
+    assert sidecar.exists()
+
+
+def test_clone_cli_warns_and_suggests_registered_holder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project_root, _scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    output_root = project_root / ".task-data" / "_scratch" / "registered-output"
+    output_root.mkdir()
+    guard_day = _TEST_NOW.astimezone(ZoneInfo("Asia/Taipei"))
+    guard_dir = (
+        project_root
+        / ".task-data"
+        / "_scratch"
+        / f"run-guard-{guard_day:%Y%m%d}"
+        / "registered-task"
+    )
+    guard_dir.mkdir(parents=True)
+    (guard_dir / "owner.json").write_text(
+        json.dumps({"code": "registered-task", "output_root_path": str(output_root)}),
+        encoding="utf-8",
+    )
+    def fake_persistent_clone(
+        _source: Path,
+        _destination: Path,
+        *,
+        holder: str,
+        purpose: str | None,
+        owner_pid: int | None = None,
+        clone_file: Callable[[Path, Path], None] | None = None,
+        full_verify: bool = False,
+    ) -> dict[str, object]:
+        del holder, purpose, owner_pid, clone_file, full_verify
+        return {"path": str(_destination)}
+
+    monkeypatch.setattr(guard, "_persistent_apfs_clone", fake_persistent_clone)
+
+    result = guard._clone_cli(  # pyright: ignore[reportPrivateUsage]
+        tmp_path / "source.sqlite3",
+        output_root / "clone.sqlite3",
+        "short-holder",
+        None,
+        now=_TEST_NOW,
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "use --holder registered-task" in captured.err
 
 
 def test_holder_liveness_guard_recognizes_active_space_lease(

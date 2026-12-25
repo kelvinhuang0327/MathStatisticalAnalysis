@@ -3884,6 +3884,82 @@ _PRODUCTION_DESCRIPTORS = (
         response_shape=ResponseShape.PORTFOLIO,
         native_ticket_count=4,
     ),
+    StrategyDescriptor(
+        strategy_id="legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+        strategy_name="大樂透 Apriori 關聯規則 2-7 注（150期暖身後繼版）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_warmup_successors:"
+            "BigLottoAprioriWarmupSuccessorAdapter"
+        ),
+        min_history=150,
+        provenance=(
+            "successor_of:legacy_biglotto__predict_biglotto_apriori__cda690ae84c2@v0.1",
+            "warmup_gate:SOURCE_MAX_WINDOW_150",
+            "ticket_fidelity:EXACT_PARENT_ALGORITHM_AFTER_WARMUP",
+            "predictive_advantage_claimed:NO",
+            "migration_task:GSV2_WARMUP_THRESHOLD_SUCCESSORS_20261224_R1",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=7,
+        minimum_native_ticket_count=2,
+        maximum_native_ticket_count=7,
+    ),
+    StrategyDescriptor(
+        strategy_id=(
+            "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2"
+            "__disjoint_repair_v1__warmup_successor_v1"
+        ),
+        strategy_name="大樂透 Apriori 互斥修正版（150期暖身後繼版）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_warmup_successors:"
+            "BigLottoAprioriDisjointRepairWarmupSuccessorAdapter"
+        ),
+        min_history=150,
+        provenance=(
+            "successor_of:legacy_biglotto__predict_biglotto_apriori__cda690ae84c2"
+            "__disjoint_repair_v1@v1",
+            "warmup_gate:SOURCE_MAX_WINDOW_150",
+            "ticket_fidelity:EXACT_PARENT_ALGORITHM_AFTER_WARMUP",
+            "predictive_advantage_claimed:NO",
+            "migration_task:GSV2_WARMUP_THRESHOLD_SUCCESSORS_20261224_R1",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=7,
+        minimum_native_ticket_count=2,
+        maximum_native_ticket_count=7,
+    ),
+    StrategyDescriptor(
+        strategy_id="legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
+        strategy_name="大樂透負向篩選（100期暖身後繼版）",  # noqa: RUF001
+        version="v1.0",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_warmup_successors:"
+            "BigLottoNegativeSelectionWarmupSuccessorAdapter"
+        ),
+        min_history=100,
+        provenance=(
+            "successor_of:legacy_biglotto__negative_selection_biglotto__98f860c52cc2@v0.1",
+            "warmup_gate:SOURCE_MAX_WINDOW_100",
+            "ticket_fidelity:EXACT_PARENT_ALGORITHM_AFTER_WARMUP",
+            "predictive_advantage_claimed:NO",
+            "migration_task:GSV2_WARMUP_THRESHOLD_SUCCESSORS_20261224_R1",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=8,
+        minimum_native_ticket_count=6,
+        maximum_native_ticket_count=8,
+    ),
 )
 
 

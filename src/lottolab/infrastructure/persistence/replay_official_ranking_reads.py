@@ -194,9 +194,6 @@ def _official_ranking_snapshot(
     from lottolab.infrastructure.persistence.replay_official_ranking_summary import (
         cached_official_ranking_snapshot,
     )
-    from lottolab.infrastructure.persistence.replay_backfill_lineage import (
-        ExecutionLineageResolution,
-    )
 
     def load_database_snapshot() -> AbstractContextManager[
         tuple[
@@ -222,7 +219,7 @@ def _official_ranking_snapshot(
         loader=load_database_snapshot,
     ) as (targets, cells, lineage_resolutions):
         yield cast(list[JsonObject], targets), cast(Generator[JsonObject], cells), cast(
-            tuple[ExecutionLineageResolution, ...] | None, lineage_resolutions
+            Any, lineage_resolutions
         )
 
 

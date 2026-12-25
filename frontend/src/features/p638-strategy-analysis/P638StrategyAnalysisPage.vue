@@ -340,6 +340,9 @@ onBeforeUnmount(() => {
         Historical winning rank describes past replay only and does not guarantee future
         winning.
       </p>
+      <p v-if="rankingsPage?.hidden_draw_count" class="panel__note" data-testid="p638-ranking-hidden-draws">
+        另有 {{ rankingsPage.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ rankingsPage.selection_end_draw_id }}）。
+      </p>
       <p v-if="rankingsState === 'loading'" class="state-panel">Loading the all-10 ranking…</p>
       <div v-else-if="rankingsState === 'not-configured'" class="state-panel state-panel--warning">
         <p>The all-10 ranking projection is not configured for this local runtime.</p>
@@ -435,6 +438,9 @@ onBeforeUnmount(() => {
       <div v-else-if="aggregateMetricsState === 'unavailable' || aggregateMetricsState === 'error'" class="state-panel state-panel--error"><p>{{ aggregateMetricsMessage }}</p><button class="button button--quiet" type="button" @click="loadAggregateMetrics(selectedRunId)">Retry</button></div>
       <template v-else-if="metrics">
         <div class="section-heading p638-section-heading"><div><p class="step-label">Run aggregate</p><h2>Descriptive coverage</h2></div><span class="table-note">P638 only · no predictive interpretation</span></div>
+        <p v-if="metrics?.hidden_draw_count" class="panel__note" data-testid="p638-metrics-hidden-draws">
+          另有 {{ metrics.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ metrics.selection_end_draw_id }}）。
+        </p>
         <div class="metric-grid metric-grid--p638"><div><span>Targets</span><strong>{{ formatCount(metrics.target_count) }}</strong></div><div><span>Complete</span><strong>{{ formatCount(metrics.complete_target_count) }}</strong></div><div><span>Excluded</span><strong>{{ formatCount(metrics.excluded_target_count) }}</strong></div><div><span>Failed</span><strong>{{ formatCount(metrics.failed_target_count) }}</strong></div><div><span>Tickets</span><strong>{{ formatCount(metrics.ticket_count) }}</strong></div><div><span>4+ + zone 2</span><strong>{{ formatCount(metrics.combined_zone1_4plus_zone2_hit_count) }}</strong></div></div>
         <div class="workspace-grid workspace-grid--p638"><article class="panel"><p class="step-label">Zone 1 hit distribution</p><h2>Stored comparisons</h2><p class="distribution-line">{{ distributionText(metrics.zone1_hit_distribution) }}</p></article><article class="panel"><p class="step-label">Zone 2 distribution</p><h2>Stored comparisons</h2><p class="distribution-line">{{ distributionText(metrics.zone2_hit_distribution) }}</p></article></div>
       </template>

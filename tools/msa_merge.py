@@ -3288,7 +3288,10 @@ def _merge_and_activate_single_version_cohorts(
         _lease(lease, str(manifest["task_id"])),
         _acquire_writer_lock(target),
     ):
-        _check_recovery_needed(target, lease)
+        # _lease above has just created this task's lease. Its exclusive
+        # creation already rejected a pre-existing lease; passing it here
+        # would reject our own lease before any import work can begin.
+        _check_recovery_needed(target)
         require_space(
             estimate,
             shutil.disk_usage(target.parent).free,

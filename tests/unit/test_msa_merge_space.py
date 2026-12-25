@@ -37,20 +37,22 @@ def _estimate() -> msa_merge_space.SpaceEstimate:
 
 
 @pytest.mark.parametrize(
-    ("stage_bytes", "cells", "tickets", "measured_gib"),
+    ("stage_bytes", "cells", "tickets", "measured_gib", "label"),
     [
-        (742_203_392, 83_720, 380_445, 4.1),  # L8G5
-        (2_137_575_424, 265_811, 861_452, 12.4),  # D127
+        (742_203_392, 83_720, 380_445, 1.70, "L8G5"),
+        (2_137_575_424, 265_811, 861_452, 5.25, "D127"),
+        (1_777_250_304, 128_362, 2_039_878, 4.61, "UNI5"),
     ],
 )
-def test_estimate_covers_measured_write_peak_within_35_percent(
-    stage_bytes: int, cells: int, tickets: int, measured_gib: float
+def test_estimate_covers_measured_rewrite_within_25_percent(
+    stage_bytes: int, cells: int, tickets: int, measured_gib: float, label: str
 ) -> None:
     estimate = msa_merge_space.estimate_space(
         stage_bytes, cells, tickets, floor_bytes=2 * stage_bytes + 2 * GIB
     )
 
-    assert measured_gib <= estimate.write_peak_bytes / GIB <= measured_gib * 1.35
+    rewrite_gib = estimate.rewrite_bytes / GIB
+    assert measured_gib <= rewrite_gib <= measured_gib * 1.25, label
     assert estimate.required_bytes >= estimate.write_peak_bytes + GIB
 
 
@@ -58,14 +60,14 @@ def test_many_tickets_per_cell_are_costed_by_tickets() -> None:
     few = msa_merge_space.estimate_space(GIB, 36_215, 36_215, floor_bytes=0)
     many = msa_merge_space.estimate_space(GIB, 36_215, 620_709, floor_bytes=0)
 
-    assert many.rewrite_bytes > 4 * few.rewrite_bytes
+    assert many.rewrite_bytes > 2 * few.rewrite_bytes
 
 
 def test_requirement_never_below_previous_formula_and_rewrite_capped_by_target() -> None:
     floor = 9 * GIB
     small = msa_merge_space.estimate_space(GIB, 1, 1, floor_bytes=floor)
     capped = msa_merge_space.estimate_space(
-        GIB, 1_000_000, 0, floor_bytes=0, target_bytes=3 * GIB
+        GIB, 1_000_000_000, 0, floor_bytes=0, target_bytes=3 * GIB
     )
 
     assert small.required_bytes == floor

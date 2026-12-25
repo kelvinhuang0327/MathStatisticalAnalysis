@@ -153,9 +153,7 @@ def test_big_lotto_r3_layouts_match_their_exact_certificates() -> None:
         assert tickets == tuple(tuple(ticket) for ticket in report["tickets"])
         assert probability == Fraction(report["probability"])
         assert probability == exact_win_probability(tickets, OFFICIAL_ANY_PRIZE)
-        assert report["seven_set_losing_outcomes"] == 85_900_584 - int(
-            probability * 85_900_584
-        )
+        assert report["seven_set_losing_outcomes"] == 85_900_584 - int(probability * 85_900_584)
         assert report["losing_outcomes"] == OFFICIAL_ANY_PRIZE_DENOMINATOR - int(
             probability * OFFICIAL_ANY_PRIZE_DENOMINATOR
         )
@@ -203,7 +201,11 @@ def test_registered_reference_layouts_do_not_change() -> None:
 def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
     daily = {row["k"]: row for row in _report(DAILY_CEILINGS)["results"]}
     power = {row["K"]: row for row in _report("p638-k10-k20-layout-search-r2.json")["results"]}
-    for ticket_count in range(11, 21):
+    k11 = _report("../certificates/t539-k11-optimality.json")
+    assert Fraction(k11["optimum_probability"]) < Fraction(daily[11]["upper_bound_exact"])
+    expected_k11 = (Fraction(k11["optimum_probability"]), "PROVEN_OPTIMUM")
+    assert CERTIFIED_OTHER_CEILINGS.get(("DAILY_539", 11)) == expected_k11
+    for ticket_count in range(12, 21):
         bound = Fraction(daily[ticket_count]["upper_bound_exact"])
         assert bound <= Fraction(upper_bound(ticket_count)[0], 575_757)
         expected = (bound, "UPPER_BOUND")

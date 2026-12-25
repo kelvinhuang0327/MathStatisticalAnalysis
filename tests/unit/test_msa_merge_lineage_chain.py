@@ -15,6 +15,7 @@ from typing import TextIO, TypedDict, cast
 
 import pytest
 import tools.msa_merge as merge_module
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_merge_lineage_chain import (
     _RUN_CELL_STREAM_SQL,
     ChainCandidate,
@@ -48,6 +49,7 @@ COHORT = ("DAILY_539", "multi", "v1")
 
 @pytest.fixture(autouse=True)
 def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge_module)
     monkeypatch.setattr(
         promotion, "load_boundaries", lambda: {"DAILY_539": {"selection_end": "115000102"}}
     )

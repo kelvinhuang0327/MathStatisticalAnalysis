@@ -34,6 +34,7 @@ class StrategyDescriptor:
         "disjoint_repair",
         "marginal_coverage",
         "marginal_coverage_wide",
+        "bhy1",
     ]
     behavior: ReplayBehavior = ReplayBehavior.DETERMINISTIC
     source_file: str = ""

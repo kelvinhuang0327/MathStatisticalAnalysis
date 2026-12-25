@@ -4,3 +4,4 @@
 把基準工作改為按需求順序分段；修正無 database 屬性的替身回退與 lineage 快取。摘要測試 14/14、Ruff 與 Pyright 0 errors；威力彩基準工作排隊中。
 完成逐方法來源指紋與 selective reader，含 schema、未連結及無鍵列的 fail-closed 回退；摘要改用 zlib 原子壓縮。摘要 14/14（BASE TEMP rzVPMI）、ranking 87/87（jM2Cxx）、API 34/34（BBb7cN），Ruff/Pyright 0 errors；K3 以真實 SQLite reader 驗證兩個新方法只讀兩個方法且 JSON 輸出相同。
 提交 954d621d；K5 改前後 execution_source_identity 均為 94a64861dd37841e175b065dc1923ee1d02c0b5c377ba7dbef50f8a3f8460003，且 lottolab.__file__ 指向 W。威力彩 FULL/RECENT_750 唯讀基準工作 official-power-final 已送入 heavy-slot FIFO，狀態 queued。
+依 R/fingerprint.py 契約把全格子指紋改成不讀 payload_json、改用 result_identity／狀態／attempts，票面與命中仍逐列指紋；摘要測試 14/14（BASE TEMP 7PLtc8），Ruff/Pyright 0 errors。威力彩 job 尚在 FIFO，未讀取基準資料。

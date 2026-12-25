@@ -427,7 +427,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
             for row in connection.execute(
                 "SELECT c.strategy_id,c.strategy_version,c.cell_identity,c.lottery_type,"
                 "c.execution_version,c.dataset_identity,c.target_draw_id,c.target_draw_date,"
-                "c.execution_status,c.result_identity,c.payload_json,c.attempts "
+                "c.execution_status,c.result_identity,c.attempts "
                 "FROM replay_backfill_cells c WHERE c.lottery_type=?" + bound_clause +
                 " ORDER BY c.strategy_id,c.strategy_version,c.cell_identity",
                 (lottery_type, *bound_values),
@@ -452,7 +452,7 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
             for row in connection.execute(
                 "SELECT c.cell_identity,c.lottery_type,c.strategy_id,c.strategy_version,"
                 "c.execution_version,c.dataset_identity,c.target_draw_id,c.target_draw_date,"
-                "c.execution_status,c.result_identity,c.payload_json,c.attempts "
+                "c.execution_status,c.result_identity,c.attempts "
                 "FROM replay_backfill_cells c WHERE c.lottery_type=?" + bound_clause +
                 " AND NOT EXISTS (SELECT 1 FROM replay_backfill_run_cells r "
                 "WHERE r.cell_identity=c.cell_identity) ORDER BY c.rowid",

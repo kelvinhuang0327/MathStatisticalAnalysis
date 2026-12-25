@@ -16,6 +16,7 @@ from lottolab.application.other_lottery_layout_replay import (
 )
 from lottolab.domain.historical_replay import ReplayBehavior
 from lottolab.strategies.adapters.daily539_source_parity_extra import source_parity_extra_adapters
+from lottolab.strategies.adapters.daily539_source_parity_last import source_parity_last_adapters
 from lottolab.strategies.adapters.daily539_source_parity_zone import (
     Daily539SourceParityAutoAdapter,
     Daily539SourceParityZoneAdapter,
@@ -29,6 +30,7 @@ def t539_source_parity_bindings() -> tuple[ReplayStrategyBinding, ...]:
             Daily539SourceParityZoneAdapter(),
             Daily539SourceParityAutoAdapter(),
             *source_parity_extra_adapters(),
+            *source_parity_last_adapters(),
         )
     )
 

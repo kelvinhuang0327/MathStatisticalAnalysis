@@ -2170,6 +2170,9 @@ class DeleteManager:
             raise OSError("missing target path")
         original_markers = self._superseded_markers.get(decision.path, ())
         if original_markers:
+            # The target itself must be hashed again at action time. Keep the
+            # batch cache for replacement files, whose metadata is rechecked.
+            self._superseded_hashes.pop(decision.path, None)
             scratch_root = (self.runtime.main_checkout or CANONICAL_REPO) / ".task-data/_scratch"
             checked_markers: list[Path] = []
             reason, error = _merge_pending_guard(

@@ -805,6 +805,50 @@ def _wait_record_path(root: Path, code: str) -> Path:
     return root / f".msa-wait-{code}-{os.getpid()}-{time.monotonic_ns()}.json"
 
 
+def _lease_roster_signature(root: Path) -> tuple[tuple[str, int, int, int, int], ...]:
+    signature: list[tuple[str, int, int, int, int]] = []
+    for entry in sorted(root.glob("*.json")):
+        if entry.name.startswith(".msa-wait-"):
+            continue
+        info = entry.stat()
+        signature.append((entry.name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+    return tuple(signature)
+
+
+def _lease_snapshot(
+    root: Path,
+) -> tuple[list[Lease], tuple[tuple[str, int, int, int, int], ...]] | None:
+    before = _lease_roster_signature(root)
+    leases = _read_leases(root)
+    after = _lease_roster_signature(root)
+    if before != after:
+        return None
+    return leases, after
+
+
+def _waiter_records(root: Path) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for path in root.glob(".msa-wait-*.json"):
+        try:
+            data: object = json.loads(
+                path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
+            )
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ValueError(f"invalid waiter record: {path.name}") from exc
+        if not isinstance(data, dict):
+            continue
+        record = cast(dict[str, object], data)
+        if not isinstance(record.get("created_at"), str) or not isinstance(record.get("code"), str):
+            continue
+        pid = record.get("pid")
+        if type(pid) is int and _audit_pid(pid) == "PID_GONE":
+            continue
+        if record.get("state") == "WAITING":
+            records.append(record)
+    records.sort(key=lambda item: (str(item["created_at"]), str(item["code"])))
+    return records
+
+
 def _atomic_write_json(path: Path, value: dict[str, object]) -> None:
     payload = (json.dumps(value, ensure_ascii=False, sort_keys=True) + "\n").encode()
     descriptor, temporary_name = tempfile.mkstemp(
@@ -852,14 +896,12 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                     return 3
         leases = _read_leases(root)
         current = next((lease for lease in leases if lease["code"] == args.code), None)
-        if (
-            current is not None
-            and current.get("paths")
-            and _lease_used_gib(current) > current["need_gib"]
-        ):
-            used_gib = _lease_used_gib(current)
+        current_used_gib = (
+            _lease_used_gib(current) if current is not None and current.get("paths") else 0
+        )
+        if current is not None and current_used_gib > current["need_gib"]:
             print(
-                f"OVERRUN code={args.code} used_gib={used_gib:.3f} "
+                f"OVERRUN code={args.code} used_gib={current_used_gib:.3f} "
                 f"need_gib={current['need_gib']:.3f}"
             )
             return 5
@@ -889,54 +931,74 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
     next_report = started + WAIT_REPORT_SECONDS
     try:
         while True:
-            with _locked(root):
-                records: list[dict[str, object]] = []
-                for path in root.glob(".msa-wait-*.json"):
+            try:
+                snapshot = _lease_snapshot(root)
+                if snapshot is None:
+                    consecutive = 0
+                    continue
+                leases, roster_signature = snapshot
+                records = _waiter_records(root)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"ERROR {exc}", file=sys.stderr)
+                return 1
+            position = next(
+                (idx for idx, record in enumerate(records) if record.get("code") == args.code),
+                None,
+            )
+            if position is None:
+                print(f"ERROR waiter record disappeared: {args.code}", file=sys.stderr)
+                return 1
+            raw_need_gib = waiter.get("need_gib")
+            if not isinstance(raw_need_gib, (int, float)) or isinstance(raw_need_gib, bool):
+                print(f"ERROR invalid waiter size: {args.code}", file=sys.stderr)
+                return 1
+            need_gib = float(raw_need_gib)
+            now = _now_taipei()
+            wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
+            states = _lease_states(leases, now, root, wake_time)
+            usage_by_lease = {
+                id(lease): _lease_usage(lease) for lease, _ in states if lease.get("paths")
+            }
+            active = [lease for lease, state in states if state.counted]
+            available = _read_available_bytes()
+            floor_ok = available >= args.floor_gib * GIB
+            decision = _reservation_decision(
+                active, available, need_gib, MAX_HEAVY_LEASES, usage_by_lease
+            )
+            eligible = position == 0 and floor_ok and decision.allowed
+            consecutive = consecutive + 1 if eligible else 0
+            if consecutive >= 2:
+                with _locked(root):
                     try:
-                        data: object = json.loads(
-                            path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
-                        )
-                        if isinstance(data, dict):
-                            record = cast(dict[str, object], data)
-                            if isinstance(record.get("created_at"), str) and isinstance(
-                                record.get("code"), str
-                            ):
-                                pid = record.get("pid")
-                                if type(pid) is int and _audit_pid(pid) == "PID_GONE":
-                                    record["state"] = "ABANDONED"
-                                    _atomic_write_json(path, record)
-                                    continue
-                                if record.get("state") == "WAITING":
-                                    records.append(record)
-                    except (OSError, ValueError, RecursionError):
-                        print(f"ERROR invalid waiter record: {path.name}", file=sys.stderr)
+                        latest_signature = _lease_roster_signature(root)
+                        latest_records = _waiter_records(root)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        print(f"ERROR {exc}", file=sys.stderr)
                         return 1
-                records.sort(key=lambda item: (str(item["created_at"]), str(item["code"])))
-                leases = _read_leases(root)
-                now = _now_taipei()
-                wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
-                states = _lease_states(leases, now, root, wake_time)
-                active = [lease for lease, state in states if state.counted]
-                available = _read_available_bytes()
-                floor_ok = available >= args.floor_gib * GIB
-                position = next(
-                    (idx for idx, record in enumerate(records) if record.get("code") == args.code),
-                    None,
-                )
-                if position is None:
-                    print(f"ERROR waiter record disappeared: {args.code}", file=sys.stderr)
-                    return 1
-                raw_need_gib = waiter.get("need_gib")
-                if not isinstance(raw_need_gib, (int, float)) or isinstance(raw_need_gib, bool):
-                    print(f"ERROR invalid waiter size: {args.code}", file=sys.stderr)
-                    return 1
-                need_gib = float(raw_need_gib)
-                decision = _reservation_decision(active, available, need_gib, MAX_HEAVY_LEASES)
-                eligible = position == 0 and floor_ok and decision.allowed
-                consecutive = consecutive + 1 if eligible else 0
-                if consecutive >= 2:
+                    latest_position = next(
+                        (
+                            idx
+                            for idx, record in enumerate(latest_records)
+                            if record.get("code") == args.code
+                        ),
+                        None,
+                    )
+                    latest_available = _read_available_bytes()
+                    latest_decision = _reservation_decision(
+                        active,
+                        latest_available,
+                        need_gib,
+                        MAX_HEAVY_LEASES,
+                        usage_by_lease,
+                    )
+                    if latest_signature != roster_signature or latest_position != 0:
+                        consecutive = 0
+                        continue
+                    if latest_available < args.floor_gib * GIB or not latest_decision.allowed:
+                        consecutive = 0
+                        continue
                     raw_pid = waiter.get("pid")
-                    lease: Lease = {
+                    new_lease: Lease = {
                         "code": args.code,
                         "need_gib": need_gib,
                         "pid": raw_pid if type(raw_pid) is int else None,
@@ -949,15 +1011,15 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                         and all(isinstance(path, str) for path in cast(list[object], paths))
                         and paths
                     ):
-                        lease["paths"] = cast(list[str], paths)
-                    if dt.datetime.fromisoformat(lease["expires_at"]) <= now:
+                        new_lease["paths"] = cast(list[str], paths)
+                    if dt.datetime.fromisoformat(new_lease["expires_at"]) <= now:
                         waiter["state"] = "ABANDONED"
                         _atomic_write_json(waiter_path, waiter)
                         print(f"ERROR original lease expired while waiting: {args.code}")
                         return 4
                     if need_gib > 0:
                         _atomic_write_json(
-                            root / f"{args.code}.json", cast(dict[str, object], lease)
+                            root / f"{args.code}.json", cast(dict[str, object], new_lease)
                         )
                     waiter["state"] = "COMPLETE"
                     _atomic_write_json(waiter_path, waiter)
@@ -965,22 +1027,23 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                         f"READY {args.code} waited_minutes={(time.monotonic() - started) / 60:.2f}"
                     )
                     return 0
-                elapsed = time.monotonic()
-                if elapsed >= deadline:
+            elapsed = time.monotonic()
+            if elapsed >= deadline:
+                with _locked(root):
                     waiter["state"] = "ABANDONED"
                     _atomic_write_json(waiter_path, waiter)
-                    print(f"WAIT_TIMEOUT {args.code} waited_minutes={(elapsed - started) / 60:.2f}")
-                    return 4
-                if elapsed >= next_report:
-                    reason = "CAPACITY" if not decision.allowed else "FIFO"
-                    shortfall = max(0.0, need_gib - decision.remaining_gib)
-                    print(
-                        f"WAITING {args.code} reason={reason} "
-                        f"available_gib={available / GIB:.3f} shortfall_gib={shortfall:.3f} "
-                        f"ahead={position} waited_minutes={(elapsed - started) / 60:.1f}",
-                        flush=True,
-                    )
-                    next_report += WAIT_REPORT_SECONDS
+                print(f"WAIT_TIMEOUT {args.code} waited_minutes={(elapsed - started) / 60:.2f}")
+                return 4
+            if elapsed >= next_report:
+                reason = "CAPACITY" if not decision.allowed else "FIFO"
+                shortfall = max(0.0, need_gib - decision.remaining_gib)
+                print(
+                    f"WAITING {args.code} reason={reason} "
+                    f"available_gib={available / GIB:.3f} shortfall_gib={shortfall:.3f} "
+                    f"ahead={position} waited_minutes={(elapsed - started) / 60:.1f}",
+                    flush=True,
+                )
+                next_report += WAIT_REPORT_SECONDS
             time.sleep(min(WAIT_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
     except KeyboardInterrupt:
         with _locked(root):

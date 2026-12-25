@@ -6,6 +6,10 @@ import { listReplayBackfillStrategies } from './replayBackfill'
 import { listP638Runs } from './p638Historical'
 import { listT539Runs } from './t539Historical'
 import { listDraws } from './drawData'
+import { getT539MultiWindowSuccessWindows } from './multiWindowSuccessWindows'
+import { getOptimalReplayPortfolioRankings } from './replayPortfolioRankings'
+import { getReplayScoringOverallAggregate } from './replayScoringProjections'
+import { fetchB649MultiTicketSummary } from './b649MultiTicketRecords'
 import { queryLayoutDecisionTable } from './layoutWinProbability'
 import strategies from './__fixtures__/strategies.json'
 import strategyOverview from './__fixtures__/strategy-overview.json'
@@ -16,6 +20,10 @@ import replayBackfillStrategies from './__fixtures__/replay-backfill-strategies.
 import p638Runs from './__fixtures__/p638-runs.json'
 import t539Runs from './__fixtures__/t539-runs.json'
 import draws from './__fixtures__/draws.json'
+import multiwindowSuccessWindows from './__fixtures__/multiwindow-success-windows.json'
+import replayPortfolioRankings from './__fixtures__/replay-portfolio-rankings.json'
+import replayScoringOverallAggregate from './__fixtures__/replay-scoring-overall-aggregate.json'
+import b649MultiTicketRecords from './__fixtures__/b649-multi-ticket-records.json'
 
 async function withBackendResponse<T>(payload: unknown, load: () => Promise<T>): Promise<T> {
   const fetchMock = vi.fn().mockResolvedValue(
@@ -85,6 +93,36 @@ describe('page loaders accept shared backend responses', () => {
         dateTo: '',
       }),
     )
+    expect(result).toEqual(response)
+  })
+
+  it('loads T539 multi-window success windows', async () => {
+    const response = multiwindowSuccessWindows
+    const result = await withBackendResponse(response, () =>
+      getT539MultiWindowSuccessWindows('SYNTHETIC_T539_RUN'),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads optimal replay portfolio rankings', async () => {
+    const response = replayPortfolioRankings
+    const result = await withBackendResponse(response, () =>
+      getOptimalReplayPortfolioRankings(response.source_scoring_artifact_payload_sha256, 1),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads replay scoring overall aggregates', async () => {
+    const response = replayScoringOverallAggregate
+    const result = await withBackendResponse(response, () =>
+      getReplayScoringOverallAggregate(response.run_payload_sha256),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads B649 multi-ticket summary', async () => {
+    const response = b649MultiTicketRecords
+    const result = await withBackendResponse(response, () => fetchB649MultiTicketSummary())
     expect(result).toEqual(response)
   })
 

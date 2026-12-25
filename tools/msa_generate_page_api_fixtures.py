@@ -6,7 +6,8 @@ import argparse
 import hashlib
 import json
 import tempfile
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, cast
 from unittest.mock import patch
@@ -14,12 +15,42 @@ from uuid import UUID
 
 from fastapi.testclient import TestClient
 
+from lottolab.application.multiwindow_success_windows import (
+    MultiWindowSource,
+    StrategySource,
+    TargetOutcome,
+    source_with_default_null_contract,
+)
 from lottolab.application.p638_historical import P638RunPage, P638RunSummary
 from lottolab.application.ports import (
+    MultiWindowSuccessSourceReader,
     P638HistoricalQueryRepository,
+    ReplayScoringProjectionReader,
     T539HistoricalQueryRepository,
 )
 from lottolab.application.t539_historical import T539RunPage, T539RunSummary
+from lottolab.application.use_cases.score_replay_artifact import ScoreReplayArtifact
+from lottolab.domain.draws import LotteryType
+from lottolab.domain.replay_predictions import ReplayTarget
+from lottolab.domain.replay_scoring import (
+    ReplayTargetOutcome,
+    ReplayTargetOutcomeReadReason,
+    ReplayTargetOutcomeReadResult,
+)
+from lottolab.domain.replay_scoring_projection import (
+    ReplayOverallAggregateProjection,
+    ReplayScoredPredictionProjection,
+    ReplayScoringRunProjection,
+    ReplayStrategyAggregateProjection,
+)
+from lottolab.evidence.replay_artifact import (
+    build_replay_artifact,
+    build_replay_prediction_snapshot,
+)
+from lottolab.evidence.replay_scoring_artifact import (
+    ReplayScoringArtifact,
+    build_replay_scoring_artifact,
+)
 from lottolab.infrastructure.imports.csv_draws import PARSER_VERSION
 from lottolab.infrastructure.persistence.draw_schema import (
     DATA_DIRECTORY_ENV,
@@ -42,6 +73,13 @@ REPLAY_BACKFILL_ENDPOINT = (
 P638_RUNS_ENDPOINT = ("p638-runs", "/api/v1/p638-historical/runs?limit=1&offset=0")
 T539_RUNS_ENDPOINT = ("t539-runs", "/api/v1/t539-historical/runs?limit=1&offset=0")
 DRAW_HISTORY_ENDPOINT = ("draws", "/api/v1/draws?lottery_type=BIG_LOTTO&page=1&page_size=1")
+MULTIWINDOW_ENDPOINT = (
+    "multiwindow-success-windows",
+    "/api/v1/t539-historical/runs/SYNTHETIC_T539_RUN/success-windows",
+)
+REPLAY_PORTFOLIO_ENDPOINT = "/api/v1/replay-rankings/optimal"
+REPLAY_SCORING_ENDPOINT = "replay-scoring-overall-aggregate"
+B649_SUMMARY_ENDPOINT = ("b649-multi-ticket-records", "/api/v1/b649-multi-ticket-records/summary")
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "frontend/src/api/__fixtures__"
 
@@ -134,6 +172,195 @@ def _t539_factory() -> T539HistoricalQueryRepository:
     return cast(T539HistoricalQueryRepository, _T539RunRepository())
 
 
+def _fixture_multiwindow_source() -> MultiWindowSource:
+    observations = tuple(
+        TargetOutcome(
+            target_id=str(900000001 + index),
+            target_date=(date(2020, 1, 1) + timedelta(days=index)).isoformat(),
+            cutoff_draw_id=None if index == 0 else str(900000000 + index),
+            cutoff_draw_date=(
+                None if index == 0 else (date(2019, 12, 31) + timedelta(days=index)).isoformat()
+            ),
+            target_order=index,
+            cutoff_order=None if index == 0 else index - 1,
+            native_ticket_count=1,
+            ticket_count=1,
+            winning_ticket_count=0,
+            tier_counts=(),
+        )
+        for index in range(55)
+    )
+    strategy = StrategySource(
+        strategy_id="synthetic_strategy",
+        strategy_version="v1",
+        native_ticket_count=1,
+        min_history=0,
+        observations=observations,
+    )
+    source = source_with_default_null_contract(
+        lottery_type="DAILY_539",
+        run_id="SYNTHETIC_T539_RUN",
+        schema_version="synthetic-v1",
+        source_sha256="8" * 64,
+        source_commit="synthetic-commit",
+        strategy_set_fingerprint="9" * 64,
+        status="COMPLETE",
+        draw_count=55,
+        strategies=(strategy,),
+        source_authority="SYNTHETIC_TEST_SOURCE",
+    )
+    return replace(source, selection_end_draw_id="900000055")
+
+
+class _MultiWindowReader:
+    def __init__(self, source: MultiWindowSource) -> None:
+        self.source = source
+
+    def load_source(self, run_id: str) -> MultiWindowSource | None:
+        return self.source if run_id == self.source.run_id else None
+
+
+class _OutcomeReader:
+    def __init__(self, outcomes: dict[str, ReplayTargetOutcome]) -> None:
+        self.outcomes = outcomes
+
+    def load_target_outcome(
+        self, lottery_type: LotteryType, target_draw_number: str
+    ) -> ReplayTargetOutcomeReadResult:
+        if lottery_type is not LotteryType.BIG_LOTTO:
+            return ReplayTargetOutcomeReadResult.not_found(
+                ReplayTargetOutcomeReadReason.TARGET_OUTCOME_NOT_FOUND
+            )
+        outcome = self.outcomes.get(target_draw_number)
+        if outcome is None:
+            return ReplayTargetOutcomeReadResult.not_found(
+                ReplayTargetOutcomeReadReason.TARGET_OUTCOME_NOT_FOUND
+            )
+        return ReplayTargetOutcomeReadResult.found(outcome)
+
+
+def _fixture_scoring_artifact() -> ReplayScoringArtifact:
+    targets = (ReplayTarget("900000101", date(2020, 2, 1)),)
+    strategy_id = "synthetic_strategy"
+    main_numbers = (1, 2, 3, 4, 5, 6)
+    snapshots = tuple(
+        build_replay_prediction_snapshot(
+            dataset_id="synthetic-dataset",
+            dataset_version="v1",
+            lottery_type=LotteryType.BIG_LOTTO,
+            target=target,
+            strategy_id=strategy_id,
+            strategy_identity=(strategy_id, "Synthetic strategy", "v1"),
+            history_status="OK",
+            history_reason_code=None,
+            causal_history=(),
+            prediction_status="OK",
+            prediction_reason_code=None,
+            predicted_main_numbers=main_numbers,
+        )
+        for target in targets
+    )
+    source = build_replay_artifact(
+        dataset_id="synthetic-dataset",
+        dataset_version="v1",
+        lottery_type=LotteryType.BIG_LOTTO,
+        strategy_ids=(strategy_id,),
+        targets=targets,
+        snapshots=snapshots,
+    )
+    outcomes = {
+        target.draw_number: ReplayTargetOutcome.create(
+            lottery_type=LotteryType.BIG_LOTTO,
+            target_draw_number=target.draw_number,
+            target_draw_date=target.draw_date,
+            winning_main_numbers=main_numbers,
+            winning_special_number=7,
+        )
+        for target in targets
+    }
+    scored = ScoreReplayArtifact(_OutcomeReader(outcomes)).execute(source)
+    return build_replay_scoring_artifact(
+        source_artifact=source,
+        scored_predictions=scored.scored_predictions,
+        strategy_aggregates=scored.strategy_aggregates,
+        overall_aggregate=scored.overall_aggregate,
+    )
+
+
+class _ReplayScoringReader:
+    def __init__(self, artifact: ReplayScoringArtifact) -> None:
+        self.artifact = artifact
+
+    def get_run(self, scoring_artifact_payload_sha256: str) -> ReplayScoringRunProjection | None:
+        if scoring_artifact_payload_sha256 != self.artifact.payload_sha256:
+            return None
+        return ReplayScoringRunProjection(
+            scoring_artifact_schema_version=self.artifact.artifact_schema_version,
+            scoring_artifact_payload_sha256=self.artifact.payload_sha256,
+            source_replay_artifact_payload_sha256=self.artifact.source_replay_artifact_payload_sha256,
+            dataset_id=self.artifact.dataset_id,
+            dataset_version=self.artifact.dataset_version,
+            lottery_type=self.artifact.lottery_type.value,
+            target_count=len(self.artifact.target_identities),
+            strategy_count=len(self.artifact.strategy_identities),
+            scored_record_count=self.artifact.scored_record_count,
+            overall_aggregate_sha256=self.artifact.overall_aggregate.aggregation_sha256,
+        )
+
+    def get_replay_scoring_artifact(
+        self, scoring_artifact_payload_sha256: str
+    ) -> ReplayScoringArtifact | None:
+        if scoring_artifact_payload_sha256 != self.artifact.payload_sha256:
+            return None
+        return self.artifact
+
+    def list_scored_predictions(
+        self,
+        scoring_artifact_payload_sha256: str,
+        *,
+        target_draw_number: str | None = None,
+        strategy_id: str | None = None,
+    ) -> tuple[ReplayScoredPredictionProjection, ...]:
+        del scoring_artifact_payload_sha256, target_draw_number, strategy_id
+        return ()
+
+    def list_strategy_aggregates(
+        self, scoring_artifact_payload_sha256: str
+    ) -> tuple[ReplayStrategyAggregateProjection, ...]:
+        del scoring_artifact_payload_sha256
+        return ()
+
+    def get_overall_aggregate(
+        self, scoring_artifact_payload_sha256: str
+    ) -> ReplayOverallAggregateProjection | None:
+        if scoring_artifact_payload_sha256 != self.artifact.payload_sha256:
+            return None
+        aggregate = self.artifact.overall_aggregate
+        return ReplayOverallAggregateProjection(
+            run_payload_sha256=self.artifact.payload_sha256,
+            source_snapshot_count=aggregate.source_snapshot_count,
+            scored_count=aggregate.scored_count,
+            history_closed_count=aggregate.history_closed_count,
+            prediction_closed_count=aggregate.prediction_closed_count,
+            target_outcome_not_found_count=aggregate.target_outcome_not_found_count,
+            target_identity_mismatch_count=aggregate.target_identity_mismatch_count,
+            first_prize_count=aggregate.first_prize_count,
+            second_prize_count=aggregate.second_prize_count,
+            third_prize_count=aggregate.third_prize_count,
+            fourth_prize_count=aggregate.fourth_prize_count,
+            fifth_prize_count=aggregate.fifth_prize_count,
+            sixth_prize_count=aggregate.sixth_prize_count,
+            seventh_prize_count=aggregate.seventh_prize_count,
+            general_prize_count=aggregate.general_prize_count,
+            no_prize_count=aggregate.no_prize_count,
+            aggregate_sha256=aggregate.aggregation_sha256,
+        )
+
+
+def _replay_scoring_factory(artifact: ReplayScoringArtifact) -> Any:
+    return lambda: cast(ReplayScoringProjectionReader, _ReplayScoringReader(artifact))
+
+
 def backend_payloads() -> dict[str, Any]:
     """Capture stable, small responses through the real FastAPI route handlers."""
     payloads: dict[str, Any] = {}
@@ -144,6 +371,10 @@ def backend_payloads() -> dict[str, Any]:
             if response.status_code != 200:
                 raise RuntimeError(f"{name} returned HTTP {response.status_code}")
             payloads[name] = response.json()
+        response = client.get(B649_SUMMARY_ENDPOINT[1])
+        if response.status_code != 200:
+            raise RuntimeError(f"{B649_SUMMARY_ENDPOINT[0]} returned HTTP {response.status_code}")
+        payloads[B649_SUMMARY_ENDPOINT[0]] = response.json()
 
     replay_store = cast(SQLiteBackfillStore, object())
     with TestClient(create_app(replay_backfill_store=replay_store)) as raw_client:
@@ -203,6 +434,47 @@ def backend_payloads() -> dict[str, Any]:
                     f"{DRAW_HISTORY_ENDPOINT[0]} returned HTTP {response.status_code}"
                 )
             payloads[DRAW_HISTORY_ENDPOINT[0]] = response.json()
+
+    multiwindow_source = _fixture_multiwindow_source()
+
+    def multiwindow_factory() -> MultiWindowSuccessSourceReader:
+        return cast(MultiWindowSuccessSourceReader, _MultiWindowReader(multiwindow_source))
+
+    with TestClient(
+        create_app(t539_multiwindow_success_source_reader_factory=multiwindow_factory)
+    ) as raw_client:
+        response = cast(_Client, raw_client).get(MULTIWINDOW_ENDPOINT[1])
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"{MULTIWINDOW_ENDPOINT[0]} returned HTTP {response.status_code}"
+            )
+        payloads[MULTIWINDOW_ENDPOINT[0]] = response.json()
+
+    scoring_artifact = _fixture_scoring_artifact()
+    reader_factory = _replay_scoring_factory(scoring_artifact)
+    with TestClient(
+        create_app(replay_scoring_projection_reader_factory=reader_factory)
+    ) as raw_client:
+        client = cast(_Client, raw_client)
+        ranking_url = (
+            f"{REPLAY_PORTFOLIO_ENDPOINT}?scoring_artifact_sha256="
+            f"{scoring_artifact.payload_sha256}&top_k=1"
+        )
+        ranking_response = client.get(ranking_url)
+        if ranking_response.status_code != 200:
+            raise RuntimeError(
+                "replay-portfolio-rankings returned "
+                f"HTTP {ranking_response.status_code}"
+            )
+        payloads["replay-portfolio-rankings"] = ranking_response.json()
+        aggregate_response = client.get(
+            f"/api/v1/replay-scoring/{scoring_artifact.payload_sha256}/overall-aggregate"
+        )
+        if aggregate_response.status_code != 200:
+            raise RuntimeError(
+                f"{REPLAY_SCORING_ENDPOINT} returned HTTP {aggregate_response.status_code}"
+            )
+        payloads[REPLAY_SCORING_ENDPOINT] = aggregate_response.json()
     return payloads
 
 

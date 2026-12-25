@@ -18,6 +18,10 @@ EXPECTED_PAGE_FIXTURES = {
     "p638-runs",
     "t539-runs",
     "draws",
+    "multiwindow-success-windows",
+    "replay-portfolio-rankings",
+    "replay-scoring-overall-aggregate",
+    "b649-multi-ticket-records",
 }
 LAYOUT_FIXTURE = FIXTURE_DIR / "layout-decision-table-responses.json"
 LAYOUT_ENDPOINTS = {

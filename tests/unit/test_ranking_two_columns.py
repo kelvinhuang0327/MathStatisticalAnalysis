@@ -40,6 +40,8 @@ def test_daily_539_preserves_prechange_aggregate_and_adds_exact_gains() -> None:
         "ae91579e7af183f6989477b277d8f8cb351a79b12c757f4daf9b23f479dd3d6d"
     )
     assert row["same_tickets_as"] is None
+    assert row.pop("represented_by_run_id") is None
+    assert row.pop("run_outcome_conflict") is False
     row.pop("ticket_sequence_fingerprint")
     for key in (
         *gain_keys,

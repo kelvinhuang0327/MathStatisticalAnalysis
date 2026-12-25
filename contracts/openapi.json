@@ -18788,7 +18788,7 @@
           "ranked": {
             "type": "integer",
             "title": "Ranked",
-            "description": "Ranked rows on this page, including identical tickets."
+            "description": "Ranked representative rows, including identical tickets."
           },
           "layout_above_random": {
             "type": "integer",
@@ -19418,6 +19418,24 @@
             ],
             "title": "Same Tickets As",
             "description": "Another strategy with the same evaluated tickets."
+          },
+          "represented_by_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Represented By Run Id",
+            "description": "Run representing this shorter or identical outcome history."
+          },
+          "run_outcome_conflict": {
+            "type": "boolean",
+            "title": "Run Outcome Conflict",
+            "description": "An overlapping run has an inconsistent period outcome.",
+            "default": false
           },
           "comparison_p_holm": {
             "anyOf": [

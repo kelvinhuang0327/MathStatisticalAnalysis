@@ -757,3 +757,37 @@ def test_takeover_flag_requires_a_source_merge(capsys: pytest.CaptureFixture[str
     with pytest.raises(SystemExit):
         msa_merge.main(["--install-lineage-schema", FLAG])
     assert f"{FLAG} applies only to --source merges" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("difference", ["one hold more", "one hold fewer"])
+def test_takeover_refuses_when_its_versions_differ_from_the_holds(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    difference: str,
+) -> None:
+    holds_of = msa_merge._activated_holds
+
+    def other_holds(target: Path, source: Path) -> tuple[tuple[str, str, str, str], ...]:
+        holds = holds_of(target, source)
+        if difference == "one hold fewer":
+            return holds[1:]
+        return (*holds, ("BIG_LOTTO", "unplanned", "v1", "exec-b"))
+
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
+    monkeypatch.setattr(msa_merge, "_activated_holds", other_holds)
+    stage = _stage(world.root / "stage", "exec-b")
+    before = _sha256(world.target)
+    expected = "lineage takeover refused: it does not match the versions the stage would hold"
+
+    assert msa_merge.main(["--source", str(stage), "--check", FLAG]) == 1
+    check = capsys.readouterr().out
+    assert f"FAIL lineage takeover: {expected}" in check
+    assert "Owner command" not in check
+
+    assert _merge(monkeypatch, "--source", str(stage), FLAG) == 1
+    captured = capsys.readouterr()
+    assert expected in captured.err
+    assert "Continue?" not in captured.out
+    assert _sha256(world.target) == before
+    assert not (world.database_dir / "backups").exists()

@@ -39,6 +39,12 @@ from lottolab.application.replay_portfolio_qualification import assess_research_
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.replay_uniform_reference import uniform_eight_reference
 from lottolab.application.seeded_single_replay import seeded_replay_version
+from lottolab.application.strategy_parameter_sources import (
+    load_strategy_parameter_sources,
+    parameter_lookahead_counts,
+    parameter_source_counts,
+    source_fields_for_row,
+)
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import (
     ReplayCellStatus,
@@ -62,6 +68,10 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SQLiteBackfillStore,
     canonical_json,
     validate_database_path,
+)
+from lottolab.infrastructure.persistence.replay_history_default_runs import (
+    default_runs,
+    strategy_history_counts,
 )
 from lottolab.infrastructure.persistence.replay_history_selection_end import ReplayHistoryPageStore
 from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
@@ -140,6 +150,15 @@ class OfficialRankingRow(BaseModel):
     strategy_name: str
     registered: bool
     strategy_version: str
+    parameter_source_category: Literal[
+        "RULES_OR_MATH", "BACKTEST_SELECTED", "PORTED_ONLY", "SOURCE_UNKNOWN", "PENDING_AUDIT"
+    ]
+    parameter_lookahead_status: Literal[
+        "CONFIRMED_NO_FUTURE", "CONFIRMED_FUTURE", "UNDETERMINED", "NOT_AUDITED"
+    ]
+    parameter_source_text: str
+    parameter_source_reason: str | None
+    parameter_source_group_id: str | None
     execution_version: str
     dataset_identity: str
     run_id: str
@@ -317,12 +336,21 @@ class OfficialRankingEligibilitySummary(BaseModel):
     excluded_by_reason: OfficialRankingExclusionCounts
 
 
+class OfficialRankingParameterSourceSummary(BaseModel):
+    items_total: int = Field(ge=0)
+    counts_by_category: dict[str, int]
+    counts_by_lookahead_status: dict[str, int]
+    registry_status: Literal["READY", "FALLBACK"]
+    failure_reason: str | None
+
+
 class OfficialRankingResponse(BaseModel):
     lottery_type: LotteryType
     window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"]
     baseline_policy: Literal["UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT"]
     items: list[OfficialRankingRow]
     eligibility_summary: OfficialRankingEligibilitySummary
+    parameter_source_summary: OfficialRankingParameterSourceSummary
     excluded_items: list[OfficialRankingRow] | None = None
     run_diagnostics: list[OfficialRankingRunDiagnostic] = Field(
         default_factory=lambda: cast(list[OfficialRankingRunDiagnostic], [])
@@ -369,7 +397,7 @@ class ReplayBackfillStrategyItemView(BaseModel):
     data_status: str
     source_kind: str
     executable: bool
-    available_target_count: int = Field(ge=0)
+    available_target_count: int | None = Field(default=None, ge=0)
     earliest_target_draw_number: str | None = None
     latest_target_draw_number: str | None = None
     native_ticket_count: int | None = None
@@ -393,6 +421,8 @@ class ReplayBackfillStrategyItemView(BaseModel):
     history_scope: str | None = None
     history_source_identity_status: str | None = None
     history_counts: ReplayBackfillHistoryCountsView | None = None
+    default_run_id: str | None = None
+    default_run_rule: str | None = None
 
 
 class ReplayBackfillRunSourceView(BaseModel):
@@ -431,6 +461,21 @@ class ReplayBackfillHistoryScopeView(BaseModel):
     runs: dict[str, ReplayBackfillRunScopeView]
 
 
+class ReplayBackfillStrategyHistoryCountsResponse(BaseModel):
+    """Exact status counts for one strategy version in one Run."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str
+    lottery_type: LotteryType
+    strategy_id: str
+    strategy_version: str
+    evaluated_target_count: int = Field(ge=0)
+    persisted_cell_count: int = Field(ge=0)
+    saved_ticket_count: int = Field(ge=0)
+    execution_status_counts: dict[str, Annotated[int, Field(ge=0)]]
+
+
 class ReplayBackfillStrategyPageResponse(BaseModel):
     """Paginated strategy inventory response with run and history scope."""
 
@@ -440,6 +485,7 @@ class ReplayBackfillStrategyPageResponse(BaseModel):
     total_count: int = Field(ge=0)
     history_scope: ReplayBackfillHistoryScopeView | None = None
     next_cursor: str | None
+    strategy_history_counts: ReplayBackfillStrategyHistoryCountsResponse | None = None
 
 
 class ReplayBackfillStrategyRunItemResponse(BaseModel):
@@ -997,21 +1043,42 @@ def create_replay_backfill_router(
                 lineage_resolutions=lineage_resolutions,
             )
         eligibility = ranking_eligibility_summary(all_items)
-        items = [item for item in all_items if ranking_exclusion_reason(item) is None]
+        source_registry = load_strategy_parameter_sources()
+        annotated_items = [
+            {
+                **item,
+                **source_fields_for_row(
+                    source_registry,
+                    lottery_type=lottery_type.value,
+                    strategy_id=str(item.get("strategy_id", "")),
+                    strategy_version=str(item.get("strategy_version", "")),
+                ),
+            }
+            for item in all_items
+        ]
+        items = [item for item in annotated_items if ranking_exclusion_reason(item) is None]
         excluded_items = [
             {
                 **item,
                 "ranking_exclusion_reason": ranking_exclusion_reason(item),
             }
-            for item in all_items
+            for item in annotated_items
             if ranking_exclusion_reason(item) is not None
         ]
+        parameter_source_summary = {
+            "items_total": len(items),
+            "counts_by_category": parameter_source_counts(items),
+            "counts_by_lookahead_status": parameter_lookahead_counts(items),
+            "registry_status": "READY" if source_registry.available else "FALLBACK",
+            "failure_reason": source_registry.failure_reason,
+        }
         return {
             "lottery_type": lottery_type.value,
             "window": window,
             "baseline_policy": "UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT",
             "items": items,
             "eligibility_summary": eligibility,
+            "parameter_source_summary": parameter_source_summary,
             **({"excluded_items": excluded_items} if include_excluded else {}),
             "run_diagnostics": run_diagnostics,
             "family_verdict": family_verdict(items),
@@ -1100,7 +1167,16 @@ def create_replay_backfill_router(
         limit: Annotated[int, Query(ge=1, le=250)] = 50,
         cursor: str | None = None,
         run_id: str | None = None,
+        strategy_id: Annotated[str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)] = None,
+        strategy_version: Annotated[
+            str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)
+        ] = None,
     ) -> JsonObject | JSONResponse:
+        """List strategies, or count one exact version in one Run.
+
+        With strategy_id and strategy_version (plus run_id and lottery_type) the page holds
+        only strategy_history_counts, so no whole-Run aggregation is needed.
+        """
         if store is None:
             return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
         if run_id is not None:
@@ -1108,6 +1184,33 @@ def create_replay_backfill_router(
                 return _error(422, "INVALID_RUN_ID")
             if lottery_type is None:
                 return _error(422, "INVALID_QUERY")
+        has_cell_reader = callable(getattr(store, "read_connection", None))
+        if strategy_id is not None or strategy_version is not None:
+            if strategy_id is None or strategy_version is None or run_id is None:
+                return _error(422, "INVALID_QUERY")
+            assert lottery_type is not None
+            try:
+                counts = (
+                    strategy_history_counts(
+                        store, lottery_type.value, run_id, strategy_id, strategy_version
+                    )
+                    if has_cell_reader
+                    else None
+                )
+            except ValueError:
+                return _error(422, "INVALID_QUERY")
+            except Exception:
+                return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+            if counts is None:
+                return _error(404, "REPLAY_BACKFILL_STRATEGY_HISTORY_NOT_FOUND")
+            return {
+                "items": [],
+                "total_count": 0,
+                "next_cursor": None,
+                "strategy_history_counts": counts,
+            }
+        # Stores without the cell reader keep the original latest-Run listing.
+        per_strategy_runs = run_id is None and has_cell_reader
         try:
             inventory = load_replay_strategy_inventory()
         except Exception:
@@ -1127,7 +1230,22 @@ def create_replay_backfill_router(
                 getattr(store, "strategy_history_snapshot", None),
             )
             snapshots: dict[str, JsonObject]
-            if callable(snapshot_reader):
+            if per_strategy_runs:
+                # Blank Run queries only need inventory and per-version Run identity.
+                # Defer cell aggregation until a concrete strategy Run is requested.
+                snapshots = {
+                    selected_lottery.value: {
+                        "lottery_type": selected_lottery.value,
+                        "run_id": None,
+                        "selection_rule": "STRATEGY_DEFAULT_RUNS",
+                        "selected_strategies": [],
+                        "strategy_inventory": [],
+                        "cell_status_counts": [],
+                        "run_source": {"identity_status": "UNKNOWN"},
+                    }
+                    for selected_lottery in query_lotteries
+                }
+            elif callable(snapshot_reader):
                 snapshots = {
                     selected_lottery.value: snapshot_reader(
                         selected_lottery.value,
@@ -1502,6 +1620,38 @@ def create_replay_backfill_router(
             }
             if run_id is not None:
                 filters["run_id"] = run_id
+            if per_strategy_runs:
+                for selected_lottery in query_lotteries:
+                    selected_defaults = default_runs(store, selected_lottery.value)
+                    for row in rows:
+                        if row.get("lottery_type") != selected_lottery.value:
+                            continue
+                        strategy_id_value = row.get("strategy_id")
+                        strategy_version_value = row.get("strategy_version")
+                        selected_default = (
+                            selected_defaults.get((strategy_id_value, strategy_version_value))
+                            if isinstance(strategy_id_value, str)
+                            and isinstance(strategy_version_value, str)
+                            else None
+                        )
+                        row["default_run_id"] = (
+                            selected_default[0] if selected_default is not None else None
+                        )
+                        row["default_run_rule"] = (
+                            selected_default[1] if selected_default is not None else None
+                        )
+                        row["history_run_id"] = (
+                            selected_default[0] if selected_default is not None else None
+                        )
+                        row["history_scope"] = (
+                            selected_default[1] if selected_default is not None else None
+                        )
+                        row["history_status"] = (
+                            "NOT_CALCULATED" if selected_default is not None else "NO_HISTORY"
+                        )
+                        row["available_target_count"] = None
+                        row["history_statuses"] = []
+                        row["history_counts"] = None
             checksum = hashlib.sha256(canonical_json(rows).encode()).hexdigest()
             offset = _read_cursor(cursor, "strategies", checksum, filters)
             page = rows[offset : offset + limit]

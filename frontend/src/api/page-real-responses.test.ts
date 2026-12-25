@@ -2,13 +2,20 @@ import { describe, expect, it, vi } from 'vitest'
 import { listStrategies, queryStrategyOverview } from './strategies'
 import { queryStrategyEvidence } from './strategyEvidence'
 import { queryStrategyMatrixStructural } from './strategyMatrixStructural'
+import { listReplayBackfillStrategies } from './replayBackfill'
+import { listP638Runs } from './p638Historical'
+import { listT539Runs } from './t539Historical'
+import { listDraws } from './drawData'
 import { queryLayoutDecisionTable } from './layoutWinProbability'
-import strategies from './fixtures/strategies.json'
-import strategyOverview from './fixtures/strategy-overview.json'
-import strategyEvidence from './fixtures/strategy-evidence.json'
-import strategyMatrixStructural from './fixtures/strategy-matrix-structural.json'
-import layoutDaily539 from './fixtures/layout-daily-539.json'
-import layoutPowerLotto from './fixtures/layout-power-lotto.json'
+import strategies from './__fixtures__/strategies.json'
+import strategyOverview from './__fixtures__/strategy-overview.json'
+import strategyEvidence from './__fixtures__/strategy-evidence.json'
+import strategyMatrixStructural from './__fixtures__/strategy-matrix-structural.json'
+import layoutTables from './__fixtures__/layout-decision-table-responses.json'
+import replayBackfillStrategies from './__fixtures__/replay-backfill-strategies.json'
+import p638Runs from './__fixtures__/p638-runs.json'
+import t539Runs from './__fixtures__/t539-runs.json'
+import draws from './__fixtures__/draws.json'
 
 async function withBackendResponse<T>(payload: unknown, load: () => Promise<T>): Promise<T> {
   const fetchMock = vi.fn().mockResolvedValue(
@@ -46,9 +53,44 @@ describe('page loaders accept shared backend responses', () => {
     expect(result).toEqual(response)
   })
 
+  it('loads replay backfill strategies', async () => {
+    const response = replayBackfillStrategies
+    const result = await withBackendResponse(response, () =>
+      listReplayBackfillStrategies({ lotteryType: 'BIG_LOTTO', limit: 1 }),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads P638 historical runs', async () => {
+    const response = p638Runs
+    const result = await withBackendResponse(response, () => listP638Runs({ limit: 1, offset: 0 }))
+    expect(result).toEqual(response)
+  })
+
+  it('loads T539 historical runs', async () => {
+    const response = t539Runs
+    const result = await withBackendResponse(response, () => listT539Runs({ limit: 1, offset: 0 }))
+    expect(result).toEqual(response)
+  })
+
+  it('loads draw history', async () => {
+    const response = draws
+    const result = await withBackendResponse(response, () =>
+      listDraws({
+        lotteryType: 'BIG_LOTTO',
+        page: 1,
+        pageSize: 1,
+        drawNumber: '',
+        dateFrom: '',
+        dateTo: '',
+      }),
+    )
+    expect(result).toEqual(response)
+  })
+
   it.each([
-    ['DAILY_539', layoutDaily539],
-    ['POWER_LOTTO', layoutPowerLotto],
+    ['DAILY_539', layoutTables.DAILY_539],
+    ['POWER_LOTTO', layoutTables.POWER_LOTTO],
   ] as const)('loads the %s decision table', async (lottery, response) => {
     const result = await withBackendResponse(response, () => queryLayoutDecisionTable(lottery))
     expect(result).toEqual(response)

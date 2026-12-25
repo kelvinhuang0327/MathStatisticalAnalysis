@@ -7,17 +7,22 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from fastapi.testclient import TestClient
+from tools.msa_generate_page_api_fixtures import ENDPOINTS, backend_payloads
 
 from lottolab.interfaces.api.app import create_app
 
-FIXTURE_DIR = Path(__file__).resolve().parents[2] / "frontend/src/api/fixtures"
-ENDPOINTS = {
-    "strategies": "/api/v1/strategies",
-    "strategy-overview": "/api/v1/strategy-overview",
-    "strategy-evidence": "/api/v1/strategy-evidence",
-    "strategy-matrix-structural": "/api/v1/strategy-matrix/structural",
-    "layout-daily-539": "/api/v1/layout-win-probability/table?lottery=DAILY_539",
-    "layout-power-lotto": "/api/v1/layout-win-probability/table?lottery=POWER_LOTTO",
+FIXTURE_DIR = Path(__file__).resolve().parents[2] / "frontend/src/api/__fixtures__"
+EXPECTED_PAGE_FIXTURES = {
+    *ENDPOINTS,
+    "replay-backfill-strategies",
+    "p638-runs",
+    "t539-runs",
+    "draws",
+}
+LAYOUT_FIXTURE = FIXTURE_DIR / "layout-decision-table-responses.json"
+LAYOUT_ENDPOINTS = {
+    "DAILY_539": "/api/v1/layout-win-probability/table?lottery=DAILY_539",
+    "POWER_LOTTO": "/api/v1/layout-win-probability/table?lottery=POWER_LOTTO",
 }
 
 
@@ -33,16 +38,26 @@ class _Client(Protocol):
 
 def _canonical_json(value: Any) -> str:
     round_tripped = json.loads(json.dumps(value, ensure_ascii=False))
-    return json.dumps(round_tripped, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    return json.dumps(
+        round_tripped, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ) + "\n"
 
 
 def test_shared_page_fixtures_equal_backend_responses() -> None:
-    client = cast(_Client, TestClient(create_app()))
-    for name, url in ENDPOINTS.items():
-        response = client.get(url)
-        assert response.status_code == 200, name
+    payloads = backend_payloads()
+    assert set(payloads) == EXPECTED_PAGE_FIXTURES
+    for name, payload in payloads.items():
         expected = (FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8")
-        assert _canonical_json(response.json()) == expected, (
+        assert _canonical_json(payload) == expected, (
             f"{name} backend response changed; regenerate with "
             "tools/msa_generate_page_api_fixtures.py"
+        )
+    client = cast(_Client, TestClient(create_app()))
+    layout_fixtures = json.loads(LAYOUT_FIXTURE.read_text(encoding="utf-8"))
+    for lottery, url in LAYOUT_ENDPOINTS.items():
+        response = client.get(url)
+        assert response.status_code == 200, lottery
+        assert _canonical_json(response.json()) == _canonical_json(layout_fixtures[lottery]), (
+            f"{lottery} layout fixture changed; regenerate with "
+            "tools/generate_layout_decision_table_fixtures.py"
         )

@@ -11,6 +11,10 @@ import { getOptimalReplayPortfolioRankings } from './replayPortfolioRankings'
 import { getReplayScoringOverallAggregate } from './replayScoringProjections'
 import { fetchB649MultiTicketSummary } from './b649MultiTicketRecords'
 import { queryLayoutDecisionTable } from './layoutWinProbability'
+import { fetchB649CanonicalForecast } from './b649CanonicalForecast'
+import { fetchB649NativeForecast } from './b649NativeForecast'
+import { fetchB649ResearchBacktestSummary } from './b649ResearchBacktests'
+import { listHistoricalImportRuns } from './historicalImports'
 import strategies from './__fixtures__/strategies.json'
 import strategyOverview from './__fixtures__/strategy-overview.json'
 import strategyEvidence from './__fixtures__/strategy-evidence.json'
@@ -24,6 +28,10 @@ import multiwindowSuccessWindows from './__fixtures__/multiwindow-success-window
 import replayPortfolioRankings from './__fixtures__/replay-portfolio-rankings.json'
 import replayScoringOverallAggregate from './__fixtures__/replay-scoring-overall-aggregate.json'
 import b649MultiTicketRecords from './__fixtures__/b649-multi-ticket-records.json'
+import b649CanonicalForecast from './__fixtures__/b649-canonical-forecast.json'
+import b649NativeForecast from './__fixtures__/b649-native-forecast.json'
+import b649ResearchBacktestSummary from './__fixtures__/b649-research-backtest-summary.json'
+import historicalImports from './__fixtures__/historical-imports.json'
 
 async function withBackendResponse<T>(payload: unknown, load: () => Promise<T>): Promise<T> {
   const fetchMock = vi.fn().mockResolvedValue(
@@ -123,6 +131,37 @@ describe('page loaders accept shared backend responses', () => {
   it('loads B649 multi-ticket summary', async () => {
     const response = b649MultiTicketRecords
     const result = await withBackendResponse(response, () => fetchB649MultiTicketSummary())
+    expect(result).toEqual(response)
+  })
+
+  it('loads the B649 canonical forecast', async () => {
+    const response = b649CanonicalForecast
+    const result = await withBackendResponse(response, () => fetchB649CanonicalForecast())
+    expect(result).toEqual(response)
+  })
+
+  it('loads the B649 native forecast for the requested draw', async () => {
+    const response = b649NativeForecast
+    const result = await withBackendResponse(response, () =>
+      fetchB649NativeForecast({
+        target_draw_number: response.scope.target_draw_number,
+        target_draw_date: response.scope.target_draw_date,
+      }),
+    )
+    expect(result).toEqual(response)
+  })
+
+  it('loads the B649 research backtest summary', async () => {
+    const response = b649ResearchBacktestSummary
+    const result = await withBackendResponse(response, () => fetchB649ResearchBacktestSummary())
+    expect(result).toEqual(response)
+  })
+
+  it('loads historical import runs', async () => {
+    const response = historicalImports
+    const result = await withBackendResponse(response, () =>
+      listHistoricalImportRuns(undefined, { limit: 1, offset: 0 }),
+    )
     expect(result).toEqual(response)
   })
 

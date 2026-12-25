@@ -1,5 +1,7 @@
 """Generate deterministic frontend contract fixtures from synthetic backend APIs."""
 
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import argparse
@@ -13,8 +15,11 @@ from typing import Any, Protocol, cast
 from unittest.mock import patch
 from uuid import UUID
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pytest import MonkeyPatch
 
+from lottolab.application.historical_queries import HistoricalRunPage, HistoricalRunSummary
 from lottolab.application.multiwindow_success_windows import (
     MultiWindowSource,
     StrategySource,
@@ -51,6 +56,10 @@ from lottolab.evidence.replay_scoring_artifact import (
     ReplayScoringArtifact,
     build_replay_scoring_artifact,
 )
+from lottolab.infrastructure.b649_research_board_v2_reader import (
+    B649ResearchBoardV2Dataset,
+    B649ResearchBoardV2Reader,
+)
 from lottolab.infrastructure.imports.csv_draws import PARSER_VERSION
 from lottolab.infrastructure.persistence.draw_schema import (
     DATA_DIRECTORY_ENV,
@@ -59,6 +68,7 @@ from lottolab.infrastructure.persistence.draw_schema import (
 )
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.interfaces.api.app import create_app
+from lottolab.interfaces.api.b649_research_board_v2 import create_b649_research_board_v2_router
 
 ENDPOINTS = {
     "strategies": "/api/v1/strategies",
@@ -80,6 +90,19 @@ MULTIWINDOW_ENDPOINT = (
 REPLAY_PORTFOLIO_ENDPOINT = "/api/v1/replay-rankings/optimal"
 REPLAY_SCORING_ENDPOINT = "replay-scoring-overall-aggregate"
 B649_SUMMARY_ENDPOINT = ("b649-multi-ticket-records", "/api/v1/b649-multi-ticket-records/summary")
+CANONICAL_FORECAST_ENDPOINT = ("b649-canonical-forecast", "/api/b649/canonical-forecast/current")
+NATIVE_FORECAST_ENDPOINT = (
+    "b649-native-forecast",
+    "/api/b649/native-forecast/current?target_draw_number=115000087&target_draw_date=2026-09-11",
+)
+RESEARCH_BACKTEST_SUMMARY_ENDPOINT = (
+    "b649-research-backtest-summary",
+    "/api/v1/b649-research-backtests/summary",
+)
+HISTORICAL_IMPORTS_ENDPOINT = (
+    "historical-imports",
+    "/api/v1/historical-results/runs?limit=1&offset=0",
+)
 
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "frontend/src/api/__fixtures__"
 
@@ -170,6 +193,55 @@ class _T539RunRepository:
 
 def _t539_factory() -> T539HistoricalQueryRepository:
     return cast(T539HistoricalQueryRepository, _T539RunRepository())
+
+
+class _HistoricalRunRepository:
+    def list_runs(self, query: Any) -> HistoricalRunPage:
+        item = HistoricalRunSummary(
+            run_id="synthetic-historical-run",
+            import_identity_sha256="a" * 64,
+            manifest_sha256="b" * 64,
+            contract_version="historical-import-v1",
+            source_kind="SYNTHETIC_FIXTURE",
+            source_repository="fixture://historical-results",
+            source_commit_oid="c" * 40,
+            source_artifact_sha256="c" * 64,
+            dataset_identity="synthetic-dataset",
+            dataset_sha256="d" * 64,
+            legacy_run_id=None,
+            lottery_type="BIG_LOTTO",
+            started_at="2026-01-01T00:00:00Z",
+            completed_at="2026-01-01T00:00:01Z",
+            strategy_count=1,
+            draw_count=1,
+            portfolio_count=1,
+        )
+        return HistoricalRunPage((item,), 1, query.limit, query.offset)
+
+
+def _historical_run_factory() -> Any:
+    return _HistoricalRunRepository()
+
+
+class _B649ResearchBoardReader:
+    def read(self) -> B649ResearchBoardV2Dataset:
+        return B649ResearchBoardV2Dataset(
+            source_manifest_sha256="aae584e9b4d991d549e1eacb378f5df7170c50ca3be804407cfaaed0f5125411",
+            source_authority_commit="fe3aa81d3844ac11d4360447c243e90fe4a6613a",
+            observed_checkout_head="b4e11ebd0981d549ce70055e70f8fbd0065cd2dd",
+            method_version_count=1,
+            inventory_records=({"evaluation_cohort": "SYNTHETIC"},),
+            method_records=(),
+            ranking_records=(),
+            metrics_availability_counts={"AVAILABLE": 1, "UNAVAILABLE": 0, "NOT_APPLICABLE": 0},
+            research_status_counts={"SYNTHETIC": 1},
+            windows=("FULL", "RECENT_750", "RECENT_300", "RECENT_50"),
+            k_values=(5, 10, 20),
+            prize_metrics=("OFFICIAL_ANY_PRIZE",),
+            comparison_group_count=1,
+            comparable_group_count=1,
+            duplicate_output_groups=0,
+        )
 
 
 def _fixture_multiwindow_source() -> MultiWindowSource:
@@ -361,6 +433,53 @@ def _replay_scoring_factory(artifact: ReplayScoringArtifact) -> Any:
     return lambda: cast(ReplayScoringProjectionReader, _ReplayScoringReader(artifact))
 
 
+def _capture_canonical_forecast() -> dict[str, Any]:
+    from tests.unit.test_b649_canonical_forecast_api import _client, _write_bundle
+
+    with tempfile.TemporaryDirectory(prefix="page-api-canonical-") as temporary_root:
+        monkeypatch = MonkeyPatch()
+        try:
+            health_path, _forecast_path, _portfolio_path = _write_bundle(Path(temporary_root))
+            with _client(monkeypatch, health_path) as client:
+                response = client.get(CANONICAL_FORECAST_ENDPOINT[1])
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"{CANONICAL_FORECAST_ENDPOINT[0]} returned HTTP {response.status_code}"
+                )
+            return response.json()
+        finally:
+            monkeypatch.undo()
+
+
+def _capture_native_forecast() -> dict[str, Any]:
+    from tests.unit.test_research_live_forecast import native as native_fixture
+
+    with tempfile.TemporaryDirectory(prefix="page-api-native-") as temporary_root:
+        monkeypatch = MonkeyPatch()
+        try:
+            fixture_function = cast(Any, native_fixture).__wrapped__
+            service, generate, _captured = fixture_function(
+                Path(temporary_root).resolve(), monkeypatch
+            )
+            with patch(
+                "lottolab.infrastructure.persistence.research_repository.uuid.uuid4",
+                return_value=UUID("00000000-0000-0000-0000-000000000002"),
+            ):
+                generate("page-api-native-forecast-v1")
+            database_directory = service.repository.paths.database.parent
+            monkeypatch.setenv("LOTTOLAB_DATA_DIR", str(database_directory))
+            monkeypatch.delenv("LOTTOLAB_REPLAY_BACKFILL_DB", raising=False)
+            with TestClient(create_app()) as raw_client:
+                response = cast(_Client, raw_client).get(NATIVE_FORECAST_ENDPOINT[1])
+            if response.status_code != 200:
+                raise RuntimeError(
+                    f"{NATIVE_FORECAST_ENDPOINT[0]} returned HTTP {response.status_code}"
+                )
+            return response.json()
+        finally:
+            monkeypatch.undo()
+
+
 def backend_payloads() -> dict[str, Any]:
     """Capture stable, small responses through the real FastAPI route handlers."""
     payloads: dict[str, Any] = {}
@@ -400,6 +519,30 @@ def backend_payloads() -> dict[str, Any]:
         if response.status_code != 200:
             raise RuntimeError(f"{T539_RUNS_ENDPOINT[0]} returned HTTP {response.status_code}")
         payloads[T539_RUNS_ENDPOINT[0]] = response.json()
+
+    with TestClient(
+        create_app(historical_query_repository_factory=_historical_run_factory)
+    ) as raw_client:
+        response = cast(_Client, raw_client).get(HISTORICAL_IMPORTS_ENDPOINT[1])
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"{HISTORICAL_IMPORTS_ENDPOINT[0]} returned HTTP {response.status_code}"
+            )
+        payloads[HISTORICAL_IMPORTS_ENDPOINT[0]] = response.json()
+
+    research_app = FastAPI()
+    research_reader = cast(B649ResearchBoardV2Reader, _B649ResearchBoardReader())
+    research_app.include_router(create_b649_research_board_v2_router(research_reader))
+    with TestClient(research_app) as raw_client:
+        response = cast(_Client, raw_client).get(RESEARCH_BACKTEST_SUMMARY_ENDPOINT[1])
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"{RESEARCH_BACKTEST_SUMMARY_ENDPOINT[0]} returned HTTP {response.status_code}"
+            )
+        payloads[RESEARCH_BACKTEST_SUMMARY_ENDPOINT[0]] = response.json()
+
+    payloads[CANONICAL_FORECAST_ENDPOINT[0]] = _capture_canonical_forecast()
+    payloads[NATIVE_FORECAST_ENDPOINT[0]] = _capture_native_forecast()
 
     with tempfile.TemporaryDirectory(prefix="page-api-synthetic-") as temporary_root:
         paths: LocalDataPaths = resolve_local_data_paths(

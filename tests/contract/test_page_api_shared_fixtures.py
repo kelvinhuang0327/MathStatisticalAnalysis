@@ -22,6 +22,10 @@ EXPECTED_PAGE_FIXTURES = {
     "replay-portfolio-rankings",
     "replay-scoring-overall-aggregate",
     "b649-multi-ticket-records",
+    "b649-canonical-forecast",
+    "b649-native-forecast",
+    "b649-research-backtest-summary",
+    "historical-imports",
 }
 LAYOUT_FIXTURE = FIXTURE_DIR / "layout-decision-table-responses.json"
 LAYOUT_ENDPOINTS = {

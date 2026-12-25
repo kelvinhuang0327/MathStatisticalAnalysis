@@ -3,3 +3,4 @@
 - 2026-12-25: `msa_start --check-only` passed; formal `msa_start` registered `cat2-strategy-tests-without-fixed-positions` (exit 0, FREE_GIB=9.50).
 - 2026-12-25: fetched `origin/main`; current base is `28c2a62d8010065d04c4fd347c5556a1637ccec7`. PR 1131 is OPEN at `a1116b374a1cac0593ab5129df041540528ce884`; task requires merging that commit into this branch before the two replay provenance commits.
 - 2026-12-25: created `/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees/cat2-strategy-tests-without-fixed-positions` from `origin/main`; module import resolves to that worktree. The target remote branch did not yet exist at the opening check.
+- 2026-12-25: merged PR 1131 commit `a1116b374a1cac0593ab5129df041540528ce884` with a non-fast-forward merge; no conflicts.

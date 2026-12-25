@@ -27,6 +27,55 @@ class BackupArtifact:
     required_space_bytes: int
 
 
+@dataclass(frozen=True)
+class IntegrityEvidence:
+    """A database integrity result bound to the exact bytes that were checked."""
+
+    database_sha256: str
+    check: Literal["quick_check", "integrity_check"]
+    result: str
+    evidence_sha256: str
+
+
+def _integrity_evidence_digest(
+    database_sha256: str, check: Literal["quick_check", "integrity_check"], result: str
+) -> str:
+    value = f"{database_sha256}\0{check}\0{result}".encode("ascii")
+    return hashlib.sha256(value).hexdigest()
+
+
+def verify_database_integrity(
+    target: Path, *, check: Literal["quick_check", "integrity_check"] = "quick_check"
+) -> IntegrityEvidence:
+    """Check one stable database snapshot and return tamper evident hash evidence."""
+    before = _sha256(target)
+    with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        rows = connection.execute(f"PRAGMA {check}").fetchall()
+    result = "ok" if rows == [("ok",)] else "failed"
+    after = _sha256(target)
+    if result != "ok":
+        raise ValueError(f"target {check} failed")
+    if before != after:
+        raise ValueError("target changed during integrity check")
+    return IntegrityEvidence(
+        database_sha256=before,
+        check=check,
+        result=result,
+        evidence_sha256=_integrity_evidence_digest(before, check, result),
+    )
+
+
+def _valid_integrity_evidence(
+    evidence: IntegrityEvidence | None, database_sha256: str
+) -> bool:
+    if evidence is None or evidence.database_sha256 != database_sha256 or evidence.result != "ok":
+        return False
+    return evidence.evidence_sha256 == _integrity_evidence_digest(
+        evidence.database_sha256, evidence.check, evidence.result
+    )
+
+
 class InsufficientBackupSpaceError(ValueError):
     """The selected snapshot path cannot safely proceed with available space."""
 
@@ -104,6 +153,7 @@ def create_backup(
     clonefile: Callable[[Path, Path], None] | None = None,
     preserve_failed: bool = False,
     require_clone: bool = False,
+    integrity_evidence: IntegrityEvidence | None = None,
 ) -> BackupArtifact:
     """Create a verified APFS clone, optionally falling back to one exact full copy."""
     if backup.parent.is_symlink():
@@ -163,7 +213,8 @@ def create_backup(
     try:
         if _sha256(target) != original_sha256 or _sha256(backup) != original_sha256:
             raise ValueError("backup is not byte-identical to the original target")
-        _quick_check(backup)
+        if not _valid_integrity_evidence(integrity_evidence, original_sha256):
+            _quick_check(backup)
     except BaseException:
         if not preserve_failed and backup.is_file() and not backup.is_symlink():
             backup.unlink()

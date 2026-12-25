@@ -79,8 +79,12 @@ def test_539_probability_and_gap_use_current_r4_layouts() -> None:
         ("DAILY_539", 8, Fraction(432632, 575757), Fraction(432632, 575757), "PROVEN_OPTIMUM"),
         ("DAILY_539", 9, Fraction(150244, 191919), Fraction(150244, 191919), "PROVEN_OPTIMUM"),
         ("DAILY_539", 10, Fraction(156697, 191919), Fraction(156697, 191919), "PROVEN_OPTIMUM"),
+        ("DAILY_539", 11, Fraction(488812, 575757), Fraction(488812, 575757), "PROVEN_OPTIMUM"),
         (
-            "POWER_LOTTO", 7, Fraction(1319525, 1840454), Fraction(1319525, 1840454),
+            "POWER_LOTTO",
+            7,
+            Fraction(1319525, 1840454),
+            Fraction(1319525, 1840454),
             "PROVEN_OPTIMUM",
         ),
         ("POWER_LOTTO", 8, Fraction(725988, 920227), Fraction(725988, 920227), "PROVEN_OPTIMUM"),
@@ -120,6 +124,14 @@ def test_certified_ceilings_match_frozen_certificate_values() -> None:
     assert layout_win_probability("DAILY_539", 9).ceiling == Fraction(
         t539_k9["optimum_probability"]
     )
+    k11 = cast(
+        dict[str, Any],
+        json.loads(
+            (root.parents[1] / "certificates/t539-k11-optimality.json").read_text(encoding="utf-8")
+        ),
+    )
+    assert k11["result"] == "PROVEN_OPTIMUM"
+    assert layout_win_probability("DAILY_539", 11).ceiling == Fraction(k11["optimum_probability"])
     power = certificate("p638-k7-k9-optimality-r1.json")
     for count in (7, 8):
         assert layout_win_probability("POWER_LOTTO", count).ceiling == Fraction(

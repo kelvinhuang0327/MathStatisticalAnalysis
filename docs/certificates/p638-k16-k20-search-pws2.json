@@ -1,0 +1,568 @@
+{
+  "schema": "p638_k16_k20_search_pws2",
+  "lottery_type": "POWER_LOTTO",
+  "outcomes": 22085448,
+  "event": "main >= 3 or (main >= 1 and zone2 matches) on any ticket",
+  "draw_data_used": false,
+  "helper_source": "src/lottolab/research/p638_fast_exact_eval.c",
+  "helper_source_sha256": "e0d614fd0b3d431e2b0ffe432eb07c9a64f98c38c31c7cedf9bd55ae69a1d276",
+  "search_method": "full-neighbourhood tabu (number moves, zone swaps, zone moves), restart from best with 4-8 random moves after a stall",
+  "starts": {
+    "cur": "stored best-known layout (current_best_power)",
+    "bal": "seeded random layout, balanced number frequencies, most even zone-2 histogram",
+    "greedy": "seeded low-overlap greedy zone-1 tickets, zone 2 by least overlap, even histogram"
+  },
+  "max_cpu_seconds_per_k": 900.0,
+  "improved_k": [
+    20
+  ],
+  "results": [
+    {
+      "K": 16,
+      "old_losing_outcomes": 489723,
+      "old_probability": "7198575/7361816",
+      "old_percent": 97.782599,
+      "old_layout_sha256": "0e75020af2822d15baada9f7a9120c4ebf2115fd8a9e30490c292eff4ac54bd3",
+      "best_found_losing_outcomes": 489723,
+      "cpu_seconds": 900.26,
+      "seeds": [
+        2026122516160,
+        2026122516161,
+        2026122516162
+      ],
+      "runs": [
+        {
+          "variant": "cur",
+          "seed": 2026122516160,
+          "start_loss": 489723,
+          "best_loss": 489723,
+          "final_full_loss": 489723,
+          "evaluations": 14357478,
+          "iterations": 4356,
+          "restarts": 17,
+          "cpu_seconds": 400.07,
+          "evals_per_cpu_s": 35887,
+          "direct_checks": 18,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "bal",
+          "seed": 2026122516161,
+          "start_loss": 757982,
+          "best_loss": 489723,
+          "final_full_loss": 489723,
+          "evaluations": 8582837,
+          "iterations": 2604,
+          "restarts": 9,
+          "cpu_seconds": 250.12,
+          "evals_per_cpu_s": 34315,
+          "direct_checks": 10,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "greedy",
+          "seed": 2026122516162,
+          "start_loss": 803223,
+          "best_loss": 489723,
+          "final_full_loss": 489723,
+          "evaluations": 8622385,
+          "iterations": 2616,
+          "restarts": 9,
+          "cpu_seconds": 250.07,
+          "evals_per_cpu_s": 34480,
+          "direct_checks": 10,
+          "recheck_mismatches": 0
+        }
+      ],
+      "status": "NO_IMPROVEMENT",
+      "new_losing_outcomes": 489723,
+      "new_probability": "7198575/7361816",
+      "new_percent": 97.782599,
+      "delta_pp": 0.0,
+      "layout_sha256": "0e75020af2822d15baada9f7a9120c4ebf2115fd8a9e30490c292eff4ac54bd3"
+    },
+    {
+      "K": 17,
+      "old_losing_outcomes": 381288,
+      "old_probability": "904340/920227",
+      "old_percent": 98.273578,
+      "old_layout_sha256": "c23baf9f40aff17c0052ce6f961585d6a14ff6173325b3a99d0e9d48b24c811d",
+      "best_found_losing_outcomes": 381288,
+      "cpu_seconds": 900.38,
+      "seeds": [
+        2026122516170,
+        2026122516171,
+        2026122516172
+      ],
+      "runs": [
+        {
+          "variant": "cur",
+          "seed": 2026122516170,
+          "start_loss": 381288,
+          "best_loss": 381288,
+          "final_full_loss": 381288,
+          "evaluations": 14067677,
+          "iterations": 4009,
+          "restarts": 16,
+          "cpu_seconds": 400.13,
+          "evals_per_cpu_s": 35158,
+          "direct_checks": 17,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "bal",
+          "seed": 2026122516171,
+          "start_loss": 690326,
+          "best_loss": 385629,
+          "final_full_loss": 385629,
+          "evaluations": 8397094,
+          "iterations": 2393,
+          "restarts": 9,
+          "cpu_seconds": 250.09,
+          "evals_per_cpu_s": 33577,
+          "direct_checks": 10,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "greedy",
+          "seed": 2026122516172,
+          "start_loss": 725175,
+          "best_loss": 385629,
+          "final_full_loss": 385629,
+          "evaluations": 9284866,
+          "iterations": 2646,
+          "restarts": 10,
+          "cpu_seconds": 250.16,
+          "evals_per_cpu_s": 37115,
+          "direct_checks": 11,
+          "recheck_mismatches": 0
+        }
+      ],
+      "status": "NO_IMPROVEMENT",
+      "new_losing_outcomes": 381288,
+      "new_probability": "904340/920227",
+      "new_percent": 98.273578,
+      "delta_pp": 0.0,
+      "layout_sha256": "c23baf9f40aff17c0052ce6f961585d6a14ff6173325b3a99d0e9d48b24c811d"
+    },
+    {
+      "K": 18,
+      "old_losing_outcomes": 297840,
+      "old_probability": "53401/54131",
+      "old_percent": 98.65142,
+      "old_layout_sha256": "27f95ed351a75c2937f63d6d1b84dcff678202a08ef55ba5d1a0b76c2e4b81aa",
+      "best_found_losing_outcomes": 297840,
+      "cpu_seconds": 900.47,
+      "seeds": [
+        2026122516180,
+        2026122516181,
+        2026122516182
+      ],
+      "runs": [
+        {
+          "variant": "cur",
+          "seed": 2026122516180,
+          "start_loss": 297840,
+          "best_loss": 297840,
+          "final_full_loss": 297840,
+          "evaluations": 7892809,
+          "iterations": 2120,
+          "restarts": 8,
+          "cpu_seconds": 400.24,
+          "evals_per_cpu_s": 19720,
+          "direct_checks": 9,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "bal",
+          "seed": 2026122516181,
+          "start_loss": 611112,
+          "best_loss": 314871,
+          "final_full_loss": 314871,
+          "evaluations": 5424435,
+          "iterations": 1457,
+          "restarts": 4,
+          "cpu_seconds": 250.14,
+          "evals_per_cpu_s": 21685,
+          "direct_checks": 5,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "greedy",
+          "seed": 2026122516182,
+          "start_loss": 597609,
+          "best_loss": 298797,
+          "final_full_loss": 298797,
+          "evaluations": 7822069,
+          "iterations": 2101,
+          "restarts": 7,
+          "cpu_seconds": 250.09,
+          "evals_per_cpu_s": 31277,
+          "direct_checks": 8,
+          "recheck_mismatches": 0
+        }
+      ],
+      "status": "NO_IMPROVEMENT",
+      "new_losing_outcomes": 297840,
+      "new_probability": "53401/54131",
+      "new_percent": 98.65142,
+      "delta_pp": 0.0,
+      "layout_sha256": "27f95ed351a75c2937f63d6d1b84dcff678202a08ef55ba5d1a0b76c2e4b81aa"
+    },
+    {
+      "K": 19,
+      "old_losing_outcomes": 214973,
+      "old_probability": "1988225/2007768",
+      "old_percent": 99.026631,
+      "old_layout_sha256": "ebb2fe40170ebb0160c5420e1b5cfacabea1af0e5e1697f9b24b7fab7c3c1e89",
+      "best_found_losing_outcomes": 214973,
+      "cpu_seconds": 900.45,
+      "seeds": [
+        2026122516190,
+        2026122516191,
+        2026122516192
+      ],
+      "runs": [
+        {
+          "variant": "cur",
+          "seed": 2026122516190,
+          "start_loss": 214973,
+          "best_loss": 214973,
+          "final_full_loss": 214973,
+          "evaluations": 9329172,
+          "iterations": 2369,
+          "restarts": 9,
+          "cpu_seconds": 400.1,
+          "evals_per_cpu_s": 23317,
+          "direct_checks": 10,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "bal",
+          "seed": 2026122516191,
+          "start_loss": 414396,
+          "best_loss": 224742,
+          "final_full_loss": 224742,
+          "evaluations": 4583849,
+          "iterations": 1164,
+          "restarts": 3,
+          "cpu_seconds": 250.13,
+          "evals_per_cpu_s": 18326,
+          "direct_checks": 4,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "greedy",
+          "seed": 2026122516192,
+          "start_loss": 459931,
+          "best_loss": 218640,
+          "final_full_loss": 218640,
+          "evaluations": 4256991,
+          "iterations": 1081,
+          "restarts": 2,
+          "cpu_seconds": 250.22,
+          "evals_per_cpu_s": 17013,
+          "direct_checks": 3,
+          "recheck_mismatches": 0
+        }
+      ],
+      "status": "NO_IMPROVEMENT",
+      "new_losing_outcomes": 214973,
+      "new_probability": "1988225/2007768",
+      "new_percent": 99.026631,
+      "delta_pp": 0.0,
+      "layout_sha256": "ebb2fe40170ebb0160c5420e1b5cfacabea1af0e5e1697f9b24b7fab7c3c1e89"
+    },
+    {
+      "K": 20,
+      "old_losing_outcomes": 156862,
+      "old_probability": "10964293/11042724",
+      "old_percent": 99.28975,
+      "old_layout_sha256": "db4b0b1d576f841dd9e6511c89f1f4619f9932b23fe0fe601da7f0eb82ab44a3",
+      "best_found_losing_outcomes": 156359,
+      "cpu_seconds": 900.38,
+      "seeds": [
+        2026122516200,
+        2026122516201,
+        2026122516202
+      ],
+      "runs": [
+        {
+          "variant": "cur",
+          "seed": 2026122516200,
+          "start_loss": 156862,
+          "best_loss": 156359,
+          "final_full_loss": 156359,
+          "evaluations": 6214410,
+          "iterations": 1496,
+          "restarts": 4,
+          "cpu_seconds": 400.05,
+          "evals_per_cpu_s": 15534,
+          "direct_checks": 5,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "bal",
+          "seed": 2026122516201,
+          "start_loss": 352795,
+          "best_loss": 159695,
+          "final_full_loss": 159695,
+          "evaluations": 3402130,
+          "iterations": 819,
+          "restarts": 1,
+          "cpu_seconds": 250.12,
+          "evals_per_cpu_s": 13602,
+          "direct_checks": 2,
+          "recheck_mismatches": 0
+        },
+        {
+          "variant": "greedy",
+          "seed": 2026122516202,
+          "start_loss": 373855,
+          "best_loss": 159817,
+          "final_full_loss": 159817,
+          "evaluations": 3987854,
+          "iterations": 960,
+          "restarts": 2,
+          "cpu_seconds": 250.21,
+          "evals_per_cpu_s": 15938,
+          "direct_checks": 3,
+          "recheck_mismatches": 0
+        }
+      ],
+      "status": "IMPROVED",
+      "new_losing_outcomes": 156359,
+      "new_probability": "3132727/3155064",
+      "new_percent": 99.292027,
+      "delta_pp": 0.002278,
+      "exact_counts": {
+        "python_bitset": 156359,
+        "fast_tables": 156359,
+        "helper_direct": 156359
+      },
+      "layout_sha256": "037080c946693d7ac0e4ddd117560e19d3efee72c00c39a7a2b3e1b975457278",
+      "tickets": [
+        {
+          "zone1": [
+            1,
+            2,
+            7,
+            11,
+            25,
+            28
+          ],
+          "zone2": 5
+        },
+        {
+          "zone1": [
+            1,
+            6,
+            7,
+            13,
+            22,
+            28
+          ],
+          "zone2": 8
+        },
+        {
+          "zone1": [
+            1,
+            7,
+            13,
+            21,
+            25,
+            33
+          ],
+          "zone2": 4
+        },
+        {
+          "zone1": [
+            2,
+            6,
+            11,
+            12,
+            22,
+            28
+          ],
+          "zone2": 4
+        },
+        {
+          "zone1": [
+            2,
+            11,
+            12,
+            21,
+            25,
+            33
+          ],
+          "zone2": 8
+        },
+        {
+          "zone1": [
+            3,
+            4,
+            5,
+            16,
+            18,
+            38
+          ],
+          "zone2": 6
+        },
+        {
+          "zone1": [
+            3,
+            4,
+            10,
+            20,
+            32,
+            34
+          ],
+          "zone2": 3
+        },
+        {
+          "zone1": [
+            3,
+            4,
+            23,
+            29,
+            31,
+            37
+          ],
+          "zone2": 1
+        },
+        {
+          "zone1": [
+            5,
+            14,
+            20,
+            27,
+            32,
+            36
+          ],
+          "zone2": 1
+        },
+        {
+          "zone1": [
+            5,
+            16,
+            19,
+            23,
+            36,
+            37
+          ],
+          "zone2": 3
+        },
+        {
+          "zone1": [
+            6,
+            12,
+            13,
+            21,
+            22,
+            33
+          ],
+          "zone2": 5
+        },
+        {
+          "zone1": [
+            8,
+            14,
+            17,
+            18,
+            30,
+            31
+          ],
+          "zone2": 7
+        },
+        {
+          "zone1": [
+            8,
+            15,
+            24,
+            26,
+            30,
+            35
+          ],
+          "zone2": 6
+        },
+        {
+          "zone1": [
+            8,
+            17,
+            18,
+            26,
+            27,
+            29
+          ],
+          "zone2": 2
+        },
+        {
+          "zone1": [
+            9,
+            10,
+            17,
+            19,
+            32,
+            37
+          ],
+          "zone2": 6
+        },
+        {
+          "zone1": [
+            9,
+            14,
+            15,
+            31,
+            35,
+            38
+          ],
+          "zone2": 2
+        },
+        {
+          "zone1": [
+            9,
+            17,
+            18,
+            24,
+            30,
+            38
+          ],
+          "zone2": 1
+        },
+        {
+          "zone1": [
+            9,
+            24,
+            27,
+            29,
+            35,
+            38
+          ],
+          "zone2": 7
+        },
+        {
+          "zone1": [
+            10,
+            15,
+            16,
+            19,
+            26,
+            34
+          ],
+          "zone2": 7
+        },
+        {
+          "zone1": [
+            20,
+            23,
+            24,
+            30,
+            34,
+            36
+          ],
+          "zone2": 2
+        }
+      ]
+    }
+  ]
+}

@@ -21,6 +21,7 @@ from typing import Any, cast
 import pytest
 import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_biglotto_selection_evidence as selection_evidence
+import tools.msa_forward_final_test as forward_final_test
 import tools.msa_forward_scoreboard as forward_scoreboard
 import tools.msa_replay_source as replay_source
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
@@ -460,6 +461,28 @@ def test_replay_source_holdout_read_fails(
         replay_source.select_scoped_rows(database, "BIG_LOTTO")
     with pytest.raises(HoldoutReadError, match="holdout draw"):
         replay_source.verify(database)
+
+
+def test_forward_final_test_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _selection_end, holdout, deferred = _windows("DAILY_539")
+    database = tmp_path / "final-test.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT, "
+            "main_numbers_json TEXT, special_numbers_json TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO draws VALUES ('DAILY_539', ?, '2026-06-01', '[1,2,3,4,5]', '[]')",
+            (holdout,),
+        )
+    connection.close()
+    with pytest.raises(HoldoutReadError, match="deferred"):
+        forward_final_test.read_forward_draws(database, "DAILY_539", deferred)
+    monkeypatch.setattr(forward_final_test, "draw_upper_bound", _unlimited)
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        forward_final_test.read_selection_history(database, "DAILY_539")
 
 
 def test_weekly_forward_report_holdout_read_fails(

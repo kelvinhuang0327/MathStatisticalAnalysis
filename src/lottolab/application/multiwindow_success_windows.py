@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from fractions import Fraction
+from functools import cache
 from math import comb, gcd
 
 from lottolab.domain.prize_evaluation import (
@@ -101,6 +102,21 @@ class ExactRational:
         if type(value) is not Fraction:
             raise ValueError("value must be a Fraction")
         return cls(value.numerator, value.denominator)
+
+    @classmethod
+    def from_known_primes(cls, numerator: int, denominator: int, primes_of: int) -> ExactRational:
+        """Reduce a positive ratio when every prime of ``denominator`` divides ``primes_of``.
+
+        A shared prime then divides all three numbers, so small gcds find it. The
+        checked constructor would run one gcd over millions of bits instead.
+        """
+        while (common := gcd(gcd(numerator, primes_of), denominator)) != 1:
+            numerator //= common
+            denominator //= common
+        value = object.__new__(cls)
+        object.__setattr__(value, "numerator", numerator)
+        object.__setattr__(value, "denominator", denominator)
+        return value
 
     def as_fraction(self) -> Fraction:
         return Fraction(self.numerator, self.denominator)
@@ -365,15 +381,57 @@ def _fraction_ratio(numerator: Fraction) -> ExactRational:
     return ExactRational.from_fraction(numerator)
 
 
-def _raw_p_fraction(row: WindowResult) -> Fraction:
-    value = row.raw_p_value
-    return Fraction(1) if value is None else value.as_fraction()
+class _OrderedRatio:
+    """An exact ratio that compares by a 128-bit floor before any full cross product."""
+
+    __slots__ = ("_floor", "value")
+
+    def __init__(self, value: ExactRational) -> None:
+        self.value = value
+        self._floor = (value.numerator << 128) // value.denominator
+
+    def __lt__(self, other: _OrderedRatio) -> bool:
+        if self._floor != other._floor:
+            return self._floor < other._floor
+        left, right = self.value, other.value
+        return left.numerator * right.denominator < right.numerator * left.denominator
+
+
+def _binomial_weight(
+    observation_count: int, first: int, last: int, success: int, failure: int
+) -> int:
+    """Sum C(n, s) * success**s * failure**(n - s) for s from first to last, exactly.
+
+    Halves are joined by one product each, so the big integers stay balanced
+    instead of being rescaled once per term.
+    """
+    coefficients: list[int] = []
+    coefficient = comb(observation_count, first)
+    for successes in range(first, last + 1):
+        coefficients.append(coefficient)
+        coefficient = coefficient * (observation_count - successes) // (successes + 1)
+
+    @cache
+    def power(base: int, exponent: int) -> int:
+        return base**exponent
+
+    def join(low: int, high: int) -> int:
+        if high - low == 1:
+            return coefficients[low]
+        middle = (low + high) // 2
+        return join(low, middle) * power(failure, high - middle) + (
+            power(success, middle - low) * join(middle, high)
+        )
+
+    return (
+        join(0, len(coefficients)) * success**first * failure ** (observation_count - last)
+    )
 
 
 def exact_binomial_upper_tail(
     observation_count: int, observed_success_count: int, probability: ExactRational
 ) -> ExactRational:
-    """Return an exact upper tail using a recurrence between adjacent terms."""
+    """Return an exact upper tail, summing whichever side has fewer terms."""
 
     if observed_success_count == 0:
         return ExactRational(1, 1)
@@ -386,28 +444,15 @@ def exact_binomial_upper_tail(
         return ExactRational(1, 1)
 
     denominator = total**observation_count
-    lower_term_count = observed_success_count
-    upper_term_count = observation_count - observed_success_count + 1
-    if upper_term_count <= lower_term_count:
-        term = (
-            comb(observation_count, observed_success_count)
-            * success**observed_success_count
-            * failure ** (observation_count - observed_success_count)
+    if observation_count - observed_success_count + 1 <= observed_success_count:
+        numerator = _binomial_weight(
+            observation_count, observed_success_count, observation_count, success, failure
         )
-        numerator = term
-        for successes in range(observed_success_count, observation_count):
-            term = term * (observation_count - successes) * success
-            term //= (successes + 1) * failure
-            numerator += term
-        return ExactRational.from_fraction(Fraction(numerator, denominator))
-
-    term = failure**observation_count
-    lower = term
-    for successes in range(0, observed_success_count - 1):
-        term = term * (observation_count - successes) * success
-        term //= (successes + 1) * failure
-        lower += term
-    return ExactRational.from_fraction(Fraction(denominator - lower, denominator))
+    else:
+        numerator = denominator - _binomial_weight(
+            observation_count, 0, observed_success_count - 1, success, failure
+        )
+    return ExactRational.from_known_primes(numerator, denominator, total)
 
 
 def _null_contract_for(lottery_type: str) -> NullContract:
@@ -597,21 +642,28 @@ def _benjamini_yekutieli(rows: Sequence[WindowResult]) -> tuple[ExactRational, .
     family_size = len(rows)
     if family_size <= 0:
         return ()
+    one = ExactRational(1, 1)
     harmonic = sum((Fraction(1, rank) for rank in range(1, family_size + 1)), Fraction(0))
-    ordered = sorted(
-        range(family_size),
-        key=lambda index: (_raw_p_fraction(rows[index]), index),
-    )
-    candidates = [Fraction(1) for _ in rows]
-    for rank, index in enumerate(ordered, start=1):
-        raw = _raw_p_fraction(rows[index])
-        candidates[index] = min(Fraction(1), raw * family_size * harmonic / rank)
-    adjusted = [Fraction(1) for _ in rows]
-    running = Fraction(1)
-    for index in reversed(ordered):
-        running = min(running, candidates[index])
-        adjusted[index] = running
-    return tuple(ExactRational.from_fraction(value) for value in adjusted)
+    raw_values = [_OrderedRatio(row.raw_p_value or one) for row in rows]
+    # sorted() is stable, so equal p-values keep their row order.
+    ordered = sorted(range(family_size), key=raw_values.__getitem__)
+    adjusted = [one] * family_size
+    running = _OrderedRatio(one)
+    for rank, index in reversed(list(enumerate(ordered, start=1))):
+        raw = raw_values[index].value
+        scale = family_size * harmonic / rank
+        # Every prime of a tail's denominator divides its portfolio probability's.
+        candidate = _OrderedRatio(
+            ExactRational.from_known_primes(
+                raw.numerator * scale.numerator,
+                raw.denominator * scale.denominator,
+                rows[index].null_portfolio_probability.denominator * scale.denominator,
+            )
+        )
+        if candidate < running:
+            running = candidate
+        adjusted[index] = running.value
+    return tuple(adjusted)
 
 
 def _stability(

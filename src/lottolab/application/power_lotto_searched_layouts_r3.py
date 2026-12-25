@@ -174,7 +174,7 @@ POWER_LAYOUTS_R3: Mapping[int, tuple[PowerLayout, Fraction]] = MappingProxyType(
 
 
 def current_best_power(ticket_count: int) -> BestKnown[PowerTicket] | None:
-    """Highest exact probability among registered and R2-R4 Power Lotto layouts."""
+    """Highest exact probability among registered, R2-R4 and PWS2 Power Lotto layouts."""
     known = best_known_power(ticket_count)
     from lottolab.application.power_lotto_searched_layouts_r2 import POWER_LAYOUTS_R2
 
@@ -191,8 +191,10 @@ def current_best_power(ticket_count: int) -> BestKnown[PowerTicket] | None:
         else:
             selected = BestKnown(tickets, probability, "search-r3")
     from lottolab.application.power_lotto_searched_layouts_r4 import POWER_LAYOUTS_R4
+    from lottolab.application.power_lotto_searched_layouts_r5 import POWER_LAYOUTS_R5
 
-    newest = POWER_LAYOUTS_R4.get(ticket_count)
-    if newest is None or (selected is not None and selected.probability >= newest[1]):
-        return selected
-    return BestKnown(newest[0], newest[1], "search-r4")
+    for source, layouts in (("search-r4", POWER_LAYOUTS_R4), ("search-pws2", POWER_LAYOUTS_R5)):
+        newest = layouts.get(ticket_count)
+        if newest is not None and (selected is None or newest[1] > selected.probability):
+            selected = BestKnown(newest[0], newest[1], source)
+    return selected

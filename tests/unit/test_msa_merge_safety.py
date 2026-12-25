@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 from __future__ import annotations
 
 import hashlib
@@ -60,6 +61,116 @@ def test_backup_uses_clone_path_and_verifies_sha_and_quick_check(tmp_path: Path)
     assert not Path(f"{backup}.raw").exists()
     with sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True) as connection:
         assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("evidence_mode", ["valid", "damaged", "mismatch"])
+def test_backup_reuses_only_valid_hash_bound_integrity_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence_mode: str
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+    evidence = msa_merge_safety.verify_database_integrity(target)
+    if evidence_mode == "damaged":
+        evidence = msa_merge_safety.IntegrityEvidence(
+            evidence.database_sha256, evidence.check, evidence.result, "bad"
+        )
+    elif evidence_mode == "mismatch":
+        evidence = msa_merge_safety.IntegrityEvidence(
+            "0" * 64, evidence.check, evidence.result, evidence.evidence_sha256
+        )
+    quick_checks: list[bool] = []
+
+    def quick_check(_path: Path) -> None:
+        quick_checks.append(True)
+
+    monkeypatch.setattr(msa_merge_safety, "_quick_check", quick_check)
+    result = msa_merge_safety.create_backup(
+        target,
+        backup,
+        workload_bytes=4096,
+        disk_usage=disk_space(4 * msa_merge_safety.GIB),
+        clonefile=lambda source, destination: shutil.copyfile(source, destination) and None,
+        integrity_evidence=evidence,
+    )
+
+    assert result.original_sha256 == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert quick_checks == ([] if evidence_mode == "valid" else [True])
+
+
+def test_backup_rejects_one_byte_change_after_clone(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+
+    def changed_clone(source: Path, destination: Path) -> None:
+        shutil.copyfile(source, destination)
+        content = bytearray(destination.read_bytes())
+        content[-1] ^= 1
+        destination.write_bytes(content)
+
+    with pytest.raises(ValueError, match="byte-identical"):
+        msa_merge_safety.create_backup(
+            target,
+            backup,
+            workload_bytes=4096,
+            disk_usage=disk_space(4 * msa_merge_safety.GIB),
+            clonefile=changed_clone,
+        )
+    assert not backup.exists()
+
+
+def test_same_size_same_mtime_target_change_invalidates_integrity_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    backup = tmp_path / "backups" / "snapshot.sqlite3"
+    create_database(target)
+    evidence = msa_merge_safety.verify_database_integrity(target)
+    before = target.stat()
+    with sqlite3.connect(target) as connection:
+        connection.execute("UPDATE sample SET value='after'")
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert target.stat().st_size == before.st_size
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+    quick_checks: list[Path] = []
+    original_quick_check = msa_merge_safety._quick_check
+
+    def record_quick_check(path: Path) -> None:
+        quick_checks.append(path)
+        original_quick_check(path)
+
+    monkeypatch.setattr(msa_merge_safety, "_quick_check", record_quick_check)
+    result = msa_merge_safety.create_backup(
+        target,
+        backup,
+        workload_bytes=4096,
+        disk_usage=disk_space(4 * msa_merge_safety.GIB),
+        clonefile=lambda source, destination: shutil.copyfile(source, destination) and None,
+        integrity_evidence=evidence,
+    )
+
+    assert result.original_sha256 != evidence.database_sha256
+    assert quick_checks == [backup]
+
+
+def test_integrity_check_rejects_corrupted_database_page(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    with sqlite3.connect(target) as connection:
+        connection.execute("CREATE TABLE sample (value TEXT NOT NULL)")
+        connection.executemany(
+            "INSERT INTO sample VALUES (?)", ((f"row-{index}",) for index in range(1000))
+        )
+        assert connection.execute("PRAGMA page_count").fetchone()[0] > 1
+    with target.open("r+b") as stream:
+        stream.seek(4096)
+        stream.write(bytes(4096))
+
+    with pytest.raises(sqlite3.DatabaseError):
+        msa_merge_safety.verify_database_integrity(target, check="integrity_check")
+    with pytest.raises(sqlite3.DatabaseError):
+        msa_merge_safety.verify_database_integrity(target)
 
 
 def test_backup_falls_back_to_one_full_copy_when_clonefile_is_unavailable(
@@ -195,3 +306,18 @@ def test_clone_mode_retains_backup_when_space_check_fails(tmp_path: Path) -> Non
             preserve_failed=True,
         )
     assert backup.read_bytes() == target.read_bytes()
+
+
+def test_integrity_check_rejects_a_database_that_reports_problems(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    with sqlite3.connect(target) as connection:
+        connection.execute("CREATE TABLE sample (value INTEGER)")
+        connection.execute("INSERT INTO sample VALUES (NULL)")
+        connection.execute("PRAGMA writable_schema=ON")
+        connection.execute(
+            "UPDATE sqlite_master SET sql='CREATE TABLE sample (value INTEGER NOT NULL)' "
+            "WHERE name='sample'"
+        )
+
+    with pytest.raises(ValueError, match="quick_check failed"):
+        msa_merge_safety.verify_database_integrity(target)

@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import cast
 
 from lottolab.application.t539_historical import (
@@ -52,6 +55,7 @@ from lottolab.domain.prize_evaluation import DAILY_FIVE39_PRIZE_RULE_CONTRACT
 from lottolab.infrastructure.persistence.selection_bound import read_selection_end
 
 BUSY_TIMEOUT_MS = 5_000
+_READ_WORKERS = 8
 
 REQUIRED_TABLES = frozenset(
     {
@@ -73,6 +77,8 @@ _WINNING_HIT_VALUES: frozenset[int] = frozenset(
     for match_count in range(6)
     if DAILY_FIVE39_PRIZE_RULE_CONTRACT.resolve(match_count=match_count) is not None
 )
+
+_HIT_VALUES = tuple(range(6))
 
 _EXECUTED_SELECTION_REASONS: Mapping[str, str] = {
     "daily539_markov_cold": "Reuse the PR #85 main-ancestor adapter exactly as authorized.",
@@ -216,17 +222,21 @@ class _RankingCandidate:
     last_eligible_draw: str | None
 
 
-_REPLAY_FROM_JOIN = """
-FROM target_completion tc
-LEFT JOIN (
-    SELECT DISTINCT run_id, strategy_id, strategy_version, target_draw_id,
-           target_draw_date, cutoff_draw_id, cutoff_draw_date
-    FROM prediction_tickets
-) pt ON pt.run_id = tc.run_id AND pt.strategy_id = tc.strategy_id
-     AND pt.strategy_version = tc.strategy_version AND pt.target_draw_id = tc.target_draw_id
-LEFT JOIN failure_ledger fl ON fl.run_id = tc.run_id AND fl.strategy_id = tc.strategy_id
-     AND fl.strategy_version = tc.strategy_version AND fl.target_draw_id = tc.target_draw_id
-"""
+@dataclass(frozen=True, slots=True)
+class _StoredTotals:
+    """One strategy's stored counts up to the selection end."""
+
+    ticket_count: int
+    hit_distribution: tuple[tuple[int, int], ...]
+    winning_target_count: int
+    target_count: int
+    successful_target_count: int
+    first_target_draw_date: str | None
+    last_target_draw_date: str | None
+
+    @property
+    def winning_ticket_count(self) -> int:
+        return sum(count for hits, count in self.hit_distribution if hits in _WINNING_HIT_VALUES)
 
 
 @contextmanager
@@ -315,6 +325,82 @@ def t539_run_draw_boundary(connection: sqlite3.Connection, run_id: object) -> in
         (run_id,),
     ).fetchone()
     return int(row[0]) if row is not None and row[0] is not None else 2**63 - 1
+
+
+def t539_stored_run_ids(connection: sqlite3.Connection, run_id: str) -> tuple[str, ...]:
+    """Name the stored runs behind one logical run: itself, then an extension's parent.
+
+    Reading them one by one from ``main`` gives the same rows as the temp views.
+    SQLite cannot flatten those UNION ALL views into an aggregate, so a mere
+    count through a view reads every column of every row.
+    """
+    if not connection.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='extension_lineage'"
+    ).fetchone():
+        return (run_id,)
+    parents = connection.execute(
+        "SELECT parent_run_id FROM main.extension_lineage WHERE run_id = ?", (run_id,)
+    ).fetchall()
+    return (run_id, *(_text(row[0]) for row in parents))
+
+
+def t539_stored_identities(
+    connection: sqlite3.Connection, run_ids: Sequence[str], table: str
+) -> tuple[tuple[str, str], ...]:
+    """List the (strategy_id, strategy_version) pairs in one table by index seeks alone.
+
+    The next version and the next strategy are separate lookups because SQLite seeks
+    a row-value comparison by its first column only, which would walk every ticket.
+    """
+    select = f"SELECT strategy_id, strategy_version FROM main.{table} WHERE run_id = ? AND "
+    next_version = f"{select} strategy_id = ? AND strategy_version > ? ORDER BY 2 LIMIT 1"
+    next_strategy = f"{select} strategy_id > ? ORDER BY 1, 2 LIMIT 1"
+    found: set[tuple[str, str]] = set()
+    for run_id in run_ids:
+        row = connection.execute(next_strategy, (run_id, "")).fetchone()
+        while row is not None:
+            strategy_id, strategy_version = _text(row[0]), _text(row[1])
+            found.add((strategy_id, strategy_version))
+            row = (
+                connection.execute(
+                    next_version, (run_id, strategy_id, strategy_version)
+                ).fetchone()
+                or connection.execute(next_strategy, (run_id, strategy_id)).fetchone()
+            )
+    return tuple(sorted(found))
+
+
+def t539_parallel_read[Item, Result](
+    connect: Callable[[], AbstractContextManager[sqlite3.Connection]],
+    read: Callable[[sqlite3.Connection, Item], Result],
+    items: Sequence[Item],
+) -> list[Result]:
+    """Read each item over a few read-only connections and keep the item order.
+
+    The sealed file interleaves its tables page by page, so a whole-run read is
+    many small disk reads that mostly wait. Overlapping them hides that wait.
+    """
+    if not items:
+        return []
+    waiting: SimpleQueue[int] = SimpleQueue()
+    for index in range(len(items)):
+        waiting.put(index)
+    results: dict[int, Result] = {}
+
+    def read_waiting(_worker: int) -> None:
+        with connect() as connection:
+            while True:
+                try:
+                    index = waiting.get_nowait()
+                except Empty:
+                    return
+                results[index] = read(connection, items[index])
+
+    workers = min(_READ_WORKERS, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for _ in pool.map(read_waiting, range(workers)):
+            pass
+    return [results[index] for index in range(len(items))]
 
 
 def verify_schema_read_only(database: Path) -> bool:
@@ -433,29 +519,100 @@ def _parse_target_id(target_id: str) -> tuple[str, str, str] | None:
     return strategy_id, strategy_version, target_draw_id
 
 
-def _replay_predicate(run_id: str, query: T539ReplayQuery) -> tuple[str, tuple[object, ...]]:
-    clauses = ["tc.run_id = ?"]
-    params: list[object] = [run_id]
-    if query.strategy_id is not None:
-        clauses.append("tc.strategy_id = ?")
-        params.append(query.strategy_id)
-    if query.status is not None:
-        clauses.append("tc.status = ?")
-        params.append(
-            {
-                "COMPLETE_CAUSAL_REPLAY": "SUCCESS",
-                # Pre-eligibility cells are derived from coverage plus draws
-                # and are intentionally not present in target_completion.
-                "PRE_ELIGIBILITY": "__PRE_ELIGIBILITY_NOT_PERSISTED__",
-            }.get(query.status, query.status)
-        )
-    if query.date_from is not None:
-        clauses.append("COALESCE(pt.target_draw_date, fl.target_draw_date) >= ?")
-        params.append(query.date_from)
-    if query.date_to is not None:
-        clauses.append("COALESCE(pt.target_draw_date, fl.target_draw_date) <= ?")
-        params.append(query.date_to)
-    return " AND ".join(clauses), tuple(params)
+_STORED_STATUS_BY_FILTER: Mapping[str, str] = {
+    "COMPLETE_CAUSAL_REPLAY": "SUCCESS",
+    # Pre-eligibility cells are derived from coverage plus draws
+    # and are intentionally not present in target_completion.
+    "PRE_ELIGIBILITY": "__PRE_ELIGIBILITY_NOT_PERSISTED__",
+}
+
+
+def _stored_totals(
+    connection: sqlite3.Connection,
+    run_ids: Sequence[str],
+    identity: tuple[str, str],
+    selection_end: int,
+) -> _StoredTotals:
+    """Total one strategy in primary-key order, so no step needs a sort or a wide row.
+
+    Target dates come from ``source_draws``, which the replay writer copies them from;
+    the wide ticket rows are read for them only when a draw is missing there.
+    """
+    where = (
+        "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
+        "AND CAST(target_draw_id AS INTEGER) <= ?"
+    )
+    hit_columns = ", ".join(f"SUM(hits = {hits}) AS h{hits}" for hits in _HIT_VALUES)
+    hit_sums = ", ".join(f"SUM(h{hits})" for hits in _HIT_VALUES)
+    winning = ", ".join(str(hits) for hits in sorted(_WINNING_HIT_VALUES))
+    ticket_count = winning_targets = target_count = successful_targets = 0
+    hit_counts = dict.fromkeys(_HIT_VALUES, 0)
+    dates: list[str] = []
+    for run_id in run_ids:
+        params = (run_id, *identity, selection_end)
+        tickets, undated, first, last = connection.execute(
+            "SELECT SUM(tickets), SUM(draw_date IS NULL), MIN(draw_date), MAX(draw_date) FROM ("
+            "SELECT COUNT(*) AS tickets, (SELECT draw_date FROM main.source_draws "
+            "WHERE draw_id = target_draw_id) AS draw_date "
+            f"FROM main.prediction_tickets {where} GROUP BY target_draw_id)",
+            params,
+        ).fetchone()
+        scores, winners, *by_hits = connection.execute(
+            f"SELECT SUM(scores), SUM(won), {hit_sums} FROM ("
+            f"SELECT COUNT(*) AS scores, MAX(hits IN ({winning})) AS won, {hit_columns} "
+            f"FROM main.prediction_scores {where} GROUP BY target_draw_id)",
+            params,
+        ).fetchone()
+        targets, successes = connection.execute(
+            f"SELECT COUNT(*), SUM(status = 'SUCCESS') FROM main.target_completion {where}",
+            params,
+        ).fetchone()
+        if undated:
+            first, last = connection.execute(
+                "SELECT MIN(target_draw_date), MAX(target_draw_date) "
+                f"FROM main.prediction_tickets {where}",
+                params,
+            ).fetchone()
+        if scores is not None:
+            if sum(by_hits) != scores:
+                raise T539HistoricalResultsUnavailableError("T539 score has an invalid hit count")
+            winning_targets += _db_int(winners)
+            for hits, count in zip(_HIT_VALUES, by_hits, strict=True):
+                hit_counts[hits] += _db_int(count)
+        if tickets is not None:
+            ticket_count += _db_int(tickets)
+            dates += (_text(first), _text(last))
+        target_count += _db_int(targets)
+        successful_targets += _db_int(successes or 0)
+    return _StoredTotals(
+        ticket_count=ticket_count,
+        hit_distribution=tuple((hits, count) for hits, count in hit_counts.items() if count),
+        winning_target_count=winning_targets,
+        target_count=target_count,
+        successful_target_count=successful_targets,
+        first_target_draw_date=min(dates, default=None),
+        last_target_draw_date=max(dates, default=None),
+    )
+
+
+def _stored_origins(
+    connection: sqlite3.Connection, key: tuple[str, str, str, str]
+) -> list[tuple[object, object, object]]:
+    """Read one stored target's own date and cutoff, from its tickets or its failure."""
+    where = (
+        "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? AND target_draw_id = ?"
+    )
+    return (
+        connection.execute(
+            "SELECT DISTINCT target_draw_date, cutoff_draw_id, cutoff_draw_date "
+            f"FROM main.prediction_tickets {where}",
+            key,
+        ).fetchall()
+        or connection.execute(
+            f"SELECT target_draw_date, cutoff_draw_id, NULL FROM main.failure_ledger {where}",
+            key,
+        ).fetchall()
+    )
 
 
 class SQLiteT539HistoricalQueryRepository:
@@ -472,6 +629,48 @@ class SQLiteT539HistoricalQueryRepository:
             raise T539HistoricalResultsUnavailableError(
                 "selection-end boundary is unavailable"
             ) from exc
+
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return _read_only_connection(self._database)
+
+    def _totals(
+        self,
+        run_ids: Sequence[str],
+        identities: Sequence[tuple[str, str]],
+        selection_end: int,
+    ) -> list[_StoredTotals]:
+        return t539_parallel_read(
+            self._connect,
+            lambda connection, identity: _stored_totals(
+                connection, run_ids, identity, selection_end
+            ),
+            identities,
+        )
+
+    def _stored_row_counts(
+        self, connection: sqlite3.Connection, run_ids: Sequence[str]
+    ) -> dict[tuple[str, str], int]:
+        """Count each table's rows per stored run, split by strategy to share the reads."""
+        parts = [
+            (table, run_id, identity)
+            for table in ("target_completion", "prediction_tickets", "failure_ledger")
+            for run_id in run_ids
+            for identity in t539_stored_identities(connection, (run_id,), table)
+        ]
+        counts = t539_parallel_read(
+            self._connect,
+            lambda reader, part: _scalar(
+                reader,
+                f"SELECT COUNT(*) FROM main.{part[0]} "
+                "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ?",
+                (part[1], *part[2]),
+            ),
+            parts,
+        )
+        totals: dict[tuple[str, str], int] = {}
+        for (table, run_id, _), count in zip(parts, counts, strict=True):
+            totals[table, run_id] = totals.get((table, run_id), 0) + count
+        return totals
 
     def _hidden_draw_count(
         self, connection: sqlite3.Connection, run_id: str, selection_end: int
@@ -494,11 +693,25 @@ class SQLiteT539HistoricalQueryRepository:
                 "ORDER BY as_of_date DESC, run_id ASC LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
-            items = tuple(self._row_to_run_summary(connection, row) for row in rows)
+            stored_runs = {
+                run_id: t539_stored_run_ids(connection, run_id)
+                for run_id in (_text(row[0]) for row in rows)
+            }
+            row_counts = self._stored_row_counts(
+                connection, sorted({part for parts in stored_runs.values() for part in parts})
+            )
+            items = tuple(
+                self._row_to_run_summary(connection, row, stored_runs[_text(row[0])], row_counts)
+                for row in rows
+            )
         return T539RunPage(items=items, total_count=total_count, limit=limit, offset=offset)
 
     def _row_to_run_summary(
-        self, connection: sqlite3.Connection, row: Sequence[object]
+        self,
+        connection: sqlite3.Connection,
+        row: Sequence[object],
+        stored_run_ids: Sequence[str],
+        row_counts: Mapping[tuple[str, str], int],
     ) -> T539RunSummary:
         (
             run_id,
@@ -519,14 +732,9 @@ class SQLiteT539HistoricalQueryRepository:
             connection, "SELECT COUNT(*) FROM source_draws WHERE draw_date <= ? AND draw_order < ?",
             (as_of_date, boundary),
         )
-        eligible_target_count = _scalar(
-            connection, "SELECT COUNT(*) FROM target_completion WHERE run_id = ?", (run_id,)
-        )
-        ticket_count = _scalar(
-            connection, "SELECT COUNT(*) FROM prediction_tickets WHERE run_id = ?", (run_id,)
-        )
-        failure_count = _scalar(
-            connection, "SELECT COUNT(*) FROM failure_ledger WHERE run_id = ?", (run_id,)
+        eligible_target_count, ticket_count, failure_count = (
+            sum(row_counts.get((table, stored), 0) for stored in stored_run_ids)
+            for table in ("target_completion", "prediction_tickets", "failure_ledger")
         )
         first = connection.execute(
             "SELECT draw_id, draw_date FROM source_draws WHERE draw_date <= ? AND draw_order < ? "
@@ -580,9 +788,14 @@ class SQLiteT539HistoricalQueryRepository:
                 "ORDER BY strategy_id ASC, strategy_version ASC LIMIT ? OFFSET ?",
                 (run_id, limit, offset),
             ).fetchall()
+            totals = self._totals(
+                t539_stored_run_ids(connection, run_id),
+                [(_text(row[0]), _text(row[1])) for row in rows],
+                selection_end,
+            )
             items = tuple(
-                self._row_to_strategy_record(connection, run_id, row, selection_end)
-                for row in rows
+                self._row_to_strategy_record(run_id, row, total)
+                for row, total in zip(rows, totals, strict=True)
             )
             hidden = self._hidden_draw_count(connection, run_id, selection_end)
         return T539StrategyPage(
@@ -657,11 +870,7 @@ class SQLiteT539HistoricalQueryRepository:
         )
 
     def _row_to_strategy_record(
-        self,
-        connection: sqlite3.Connection,
-        run_id: str,
-        row: Sequence[object],
-        selection_end: int,
+        self, run_id: str, row: Sequence[object], totals: _StoredTotals
     ) -> T539StrategyRecord:
         (
             strategy_id,
@@ -675,30 +884,6 @@ class SQLiteT539HistoricalQueryRepository:
             failed,
             status,
         ) = row
-        ticket_count = _scalar(
-            connection,
-            "SELECT COUNT(*) FROM prediction_tickets "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            "AND CAST(target_draw_id AS INTEGER) <= ?",
-            (run_id, strategy_id, strategy_version, selection_end),
-        )
-        hit_rows = connection.execute(
-            "SELECT hits, COUNT(*) FROM prediction_scores "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            "AND CAST(target_draw_id AS INTEGER) <= ? "
-            "GROUP BY hits ORDER BY hits",
-            (run_id, strategy_id, strategy_version, selection_end),
-        ).fetchall()
-        hit_distribution = tuple((_db_int(hits), _db_int(count)) for hits, count in hit_rows)
-        winning_ticket_count = sum(
-            count for hits, count in hit_distribution if hits in _WINNING_HIT_VALUES
-        )
-        dates = connection.execute(
-            "SELECT MIN(target_draw_date), MAX(target_draw_date) FROM prediction_tickets "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            "AND CAST(target_draw_id AS INTEGER) <= ?",
-            (run_id, strategy_id, strategy_version, selection_end),
-        ).fetchone()
         return T539StrategyRecord(
             run_id=run_id,
             strategy_id=_text(strategy_id),
@@ -711,11 +896,11 @@ class SQLiteT539HistoricalQueryRepository:
             successful_target_draw_count=_db_int(successful),
             failed_target_draw_count=_db_int(failed),
             status=_text(status),
-            ticket_count=ticket_count,
-            winning_ticket_count=winning_ticket_count,
-            hit_distribution=hit_distribution,
-            first_target_draw_date=_optional_text(dates[0]) if dates is not None else None,
-            last_target_draw_date=_optional_text(dates[1]) if dates is not None else None,
+            ticket_count=totals.ticket_count,
+            winning_ticket_count=totals.winning_ticket_count,
+            hit_distribution=totals.hit_distribution,
+            first_target_draw_date=totals.first_target_draw_date,
+            last_target_draw_date=totals.last_target_draw_date,
         )
 
     def list_replay(self, run_id: str, query: T539ReplayQuery) -> T539ReplayPage | None:
@@ -728,28 +913,21 @@ class SQLiteT539HistoricalQueryRepository:
                 is None
             ):
                 return None
-            where_sql, params = _replay_predicate(run_id, query)
-            where_sql += " AND CAST(tc.target_draw_id AS INTEGER) <= ?"
-            params = (*params, selection_end)
-            total_count = _scalar(
-                connection, f"SELECT COUNT(*) {_REPLAY_FROM_JOIN} WHERE {where_sql}", params
+            run_ids = t539_stored_run_ids(connection, run_id)
+            total_count, page = self._replay_page_targets(
+                connection, run_ids, query, selection_end
             )
-            rows = connection.execute(
-                f"""
-                SELECT tc.strategy_id, tc.strategy_version, tc.target_draw_id, tc.status,
-                       tc.native_ticket_count,
-                       COALESCE(pt.target_draw_date, fl.target_draw_date) AS target_draw_date,
-                       COALESCE(pt.cutoff_draw_id, fl.cutoff_draw_id) AS cutoff_draw_id,
-                       pt.cutoff_draw_date
-                {_REPLAY_FROM_JOIN}
-                WHERE {where_sql}
-                ORDER BY target_draw_date ASC, CAST(tc.target_draw_id AS INTEGER) ASC,
-                         tc.strategy_id ASC, tc.strategy_version ASC
-                LIMIT ? OFFSET ?
-                """,
-                (*params, query.limit, query.offset),
-            ).fetchall()
-            items = tuple(self._row_to_replay_record(connection, run_id, row) for row in rows)
+            items = tuple(
+                record
+                for records in t539_parallel_read(
+                    self._connect,
+                    lambda reader, target: self._stored_target_records(
+                        reader, run_id, run_ids, *target
+                    ),
+                    page,
+                )
+                for record in records
+            )
             hidden = self._hidden_draw_count(connection, run_id, selection_end)
         return T539ReplayPage(
             run_id=run_id,
@@ -761,6 +939,109 @@ class SQLiteT539HistoricalQueryRepository:
             hidden_draw_count=hidden,
         )
 
+    def _replay_page_targets(
+        self,
+        connection: sqlite3.Connection,
+        run_ids: Sequence[str],
+        query: T539ReplayQuery,
+        selection_end: int,
+    ) -> tuple[int, list[tuple[str, str, str]]]:
+        """Count the matching cells and name one page of them without reading ticket rows."""
+        draw_dates = {
+            _text(draw_id): _text(draw_date)
+            for draw_id, draw_date in connection.execute(
+                "SELECT draw_id, draw_date FROM main.source_draws "
+                "WHERE CAST(draw_id AS INTEGER) <= ?",
+                (selection_end,),
+            )
+        }
+        identities = [
+            identity
+            for identity in t539_stored_identities(connection, run_ids, "target_completion")
+            if query.strategy_id is None or identity[0] == query.strategy_id
+        ]
+        where = (
+            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
+            "AND CAST(target_draw_id AS INTEGER) <= ?"
+        )
+        status: tuple[str, ...] = ()
+        if query.status is not None:
+            where += " AND status = ?"
+            status = (_STORED_STATUS_BY_FILTER.get(query.status, query.status),)
+
+        def read_targets(reader: sqlite3.Connection, identity: tuple[str, str]) -> list[str]:
+            return [
+                _text(row[0])
+                for run_id in run_ids
+                for row in reader.execute(
+                    f"SELECT target_draw_id FROM main.target_completion {where}",
+                    (run_id, *identity, selection_end, *status),
+                )
+            ]
+
+        by_draw: dict[str, list[tuple[str, str]]] = {}
+        for identity, targets in zip(
+            identities, t539_parallel_read(self._connect, read_targets, identities), strict=True
+        ):
+            for target in targets:
+                by_draw.setdefault(target, []).append(identity)
+        for draw_id in by_draw.keys() - draw_dates.keys():
+            origins = [
+                origin
+                for run_id in run_ids
+                for origin in _stored_origins(connection, (run_id, *by_draw[draw_id][0], draw_id))
+            ]
+            if not origins:
+                raise T539HistoricalResultsUnavailableError("T539 replay target has no date")
+            draw_dates[draw_id] = _text(origins[0][0])
+        ordered = sorted(
+            (
+                draw_id
+                for draw_id in by_draw
+                if (query.date_from is None or draw_dates[draw_id] >= query.date_from)
+                and (query.date_to is None or draw_dates[draw_id] <= query.date_to)
+            ),
+            key=lambda draw_id: (draw_dates[draw_id], int(draw_id)),
+        )
+        cells = ((*identity, draw_id) for draw_id in ordered for identity in by_draw[draw_id])
+        page = list(islice(cells, query.offset, query.offset + query.limit))
+        return sum(len(by_draw[draw_id]) for draw_id in ordered), page
+
+    def _stored_target_records(
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        run_ids: Sequence[str],
+        strategy_id: str,
+        strategy_version: str,
+        target_draw_id: str,
+    ) -> list[T539ReplayRecord]:
+        """Read one replay cell by primary key: at most one record, none if not stored."""
+        where = (
+            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
+            "AND target_draw_id = ?"
+        )
+        records: list[T539ReplayRecord] = []
+        for stored_run_id in run_ids:
+            key = (stored_run_id, strategy_id, strategy_version, target_draw_id)
+            completion = connection.execute(
+                f"SELECT status, native_ticket_count FROM main.target_completion {where}", key
+            ).fetchone()
+            if completion is None:
+                continue
+            origins = _stored_origins(connection, key)
+            if len(origins) > 1 or records:
+                raise T539HistoricalResultsUnavailableError("T539 replay target is ambiguous")
+            row = (
+                strategy_id,
+                strategy_version,
+                target_draw_id,
+                *completion,
+                *(origins[0] if origins else (None, None, None)),
+            )
+            records.append(self._row_to_replay_record(connection, run_id, stored_run_id, row))
+        return records
+
     def get_target(self, run_id: str, target_id: str) -> T539TargetDetail | None:
         parsed = _parse_target_id(target_id)
         if parsed is None:
@@ -768,22 +1049,17 @@ class SQLiteT539HistoricalQueryRepository:
         strategy_id, strategy_version, target_draw_id = parsed
         selection_end = self._selection_end()
         with _read_only_connection(self._database) as connection:
-            row = connection.execute(
-                f"""
-                SELECT tc.strategy_id, tc.strategy_version, tc.target_draw_id, tc.status,
-                       tc.native_ticket_count,
-                       COALESCE(pt.target_draw_date, fl.target_draw_date) AS target_draw_date,
-                       COALESCE(pt.cutoff_draw_id, fl.cutoff_draw_id) AS cutoff_draw_id,
-                       pt.cutoff_draw_date
-                {_REPLAY_FROM_JOIN}
-                WHERE tc.run_id = ? AND tc.strategy_id = ? AND tc.strategy_version = ?
-                      AND tc.target_draw_id = ?
-                """,
-                (run_id, strategy_id, strategy_version, target_draw_id),
-            ).fetchone()
             if _scalar(connection, "SELECT CAST(? AS INTEGER)", (target_draw_id,)) > selection_end:
                 return None
-            if row is None:
+            records = self._stored_target_records(
+                connection,
+                run_id,
+                t539_stored_run_ids(connection, run_id),
+                strategy_id,
+                strategy_version,
+                target_draw_id,
+            )
+            if not records:
                 strategy_row = connection.execute(
                     "SELECT strategy_id, strategy_version, native_ticket_count, min_history, "
                     "first_eligible_target_draw_id FROM strategy_coverage "
@@ -827,10 +1103,14 @@ class SQLiteT539HistoricalQueryRepository:
                         f"before this target"
                     ),
                 )
-            return self._row_to_replay_record(connection, run_id, row)
+            return records[0]
 
     def _row_to_replay_record(
-        self, connection: sqlite3.Connection, run_id: str, row: Sequence[object]
+        self,
+        connection: sqlite3.Connection,
+        run_id: str,
+        stored_run_id: str,
+        row: Sequence[object],
     ) -> T539ReplayRecord:
         (
             strategy_id,
@@ -847,14 +1127,14 @@ class SQLiteT539HistoricalQueryRepository:
             ticket_rows = connection.execute(
                 "SELECT pt.ticket_position, pt.main_numbers_json, "
                 "ps.actual_main_numbers_json, ps.hit_numbers_json, ps.hits "
-                "FROM prediction_tickets pt JOIN prediction_scores ps "
+                "FROM main.prediction_tickets pt JOIN main.prediction_scores ps "
                 "ON ps.run_id = pt.run_id AND ps.strategy_id = pt.strategy_id "
                 "AND ps.strategy_version = pt.strategy_version "
                 "AND ps.target_draw_id = pt.target_draw_id "
                 "AND ps.ticket_position = pt.ticket_position "
                 "WHERE pt.run_id = ? AND pt.strategy_id = ? AND pt.strategy_version = ? "
                 "AND pt.target_draw_id = ? ORDER BY pt.ticket_position ASC",
-                (run_id, strategy_id, strategy_version, target_draw_id),
+                (stored_run_id, strategy_id, strategy_version, target_draw_id),
             ).fetchall()
             tickets = tuple(self._row_to_ticket_record(r) for r in ticket_rows)
         return T539ReplayRecord(
@@ -915,56 +1195,34 @@ class SQLiteT539HistoricalQueryRepository:
             ):
                 return None
 
-            clauses = ["run_id = ?"]
-            params: list[object] = [run_id]
-            if strategy_id is not None:
-                clauses.append("strategy_id = ?")
-                params.append(strategy_id)
-            clauses.append("CAST(target_draw_id AS INTEGER) <= ?")
-            params.append(selection_end)
-            where_sql = " AND ".join(clauses)
-
-            target_count = _scalar(
-                connection, f"SELECT COUNT(*) FROM target_completion WHERE {where_sql}", params
+            run_ids = t539_stored_run_ids(connection, run_id)
+            identities = sorted(
+                {
+                    identity
+                    for table in ("target_completion", "prediction_tickets", "prediction_scores")
+                    for identity in t539_stored_identities(connection, run_ids, table)
+                    if strategy_id is None or identity[0] == strategy_id
+                }
             )
-            ticket_count = _scalar(
-                connection, f"SELECT COUNT(*) FROM prediction_tickets WHERE {where_sql}", params
-            )
-            hit_rows = connection.execute(
-                f"SELECT hits, COUNT(*) FROM prediction_scores WHERE {where_sql} "
-                "GROUP BY hits ORDER BY hits",
-                params,
-            ).fetchall()
-            hit_distribution = tuple((_db_int(hits), _db_int(count)) for hits, count in hit_rows)
-            winning_ticket_count = sum(
-                count for hits, count in hit_distribution if hits in _WINNING_HIT_VALUES
-            )
-            placeholders = ",".join("?" * len(_WINNING_HIT_VALUES))
-            winning_target_count = _scalar(
-                connection,
-                "SELECT COUNT(DISTINCT strategy_id || ':' || strategy_version || ':' || "
-                f"target_draw_id) FROM prediction_scores WHERE {where_sql} "
-                f"AND hits IN ({placeholders})",
-                (*params, *_WINNING_HIT_VALUES),
-            )
-            prize_tier_counts = _prize_tier_counts(hit_distribution)
-            dates = connection.execute(
-                f"SELECT MIN(target_draw_date), MAX(target_draw_date) FROM prediction_tickets "
-                f"WHERE {where_sql}",
-                params,
-            ).fetchone()
+            totals = self._totals(run_ids, identities, selection_end)
+            hit_counts: dict[int, int] = {}
+            for hits, count in (pair for total in totals for pair in total.hit_distribution):
+                hit_counts[hits] = hit_counts.get(hits, 0) + count
+            hit_distribution = tuple(sorted(hit_counts.items()))
+            first_dates = [t.first_target_draw_date for t in totals if t.first_target_draw_date]
+            last_dates = [t.last_target_draw_date for t in totals if t.last_target_draw_date]
             hidden = self._hidden_draw_count(connection, run_id, selection_end)
         return T539StrategyMetrics(
             run_id=run_id,
             strategy_id=strategy_id,
-            target_count=target_count,
-            ticket_count=ticket_count,
-            winning_ticket_count=winning_ticket_count,
-            winning_target_count=winning_target_count,
+            target_count=sum(total.target_count for total in totals),
+            ticket_count=sum(total.ticket_count for total in totals),
+            winning_ticket_count=sum(total.winning_ticket_count for total in totals),
+            winning_target_count=sum(total.winning_target_count for total in totals),
             hit_distribution=hit_distribution,
-            prize_tier_counts=prize_tier_counts,
-            first_target_draw_date=_optional_text(dates[0]) if dates is not None else None,
-            last_target_draw_date=_optional_text(dates[1]) if dates is not None else None,
+            prize_tier_counts=_prize_tier_counts(hit_distribution),
+            first_target_draw_date=min(first_dates, default=None),
+            last_target_draw_date=max(last_dates, default=None),
             selection_end_draw_id=str(selection_end),
             hidden_draw_count=hidden,
         )
@@ -985,9 +1243,14 @@ class SQLiteT539HistoricalQueryRepository:
                 "ORDER BY strategy_id ASC",
                 (run_id,),
             ).fetchall()
+            totals = self._totals(
+                t539_stored_run_ids(connection, run_id),
+                [(_text(row[0]), _text(row[1])) for row in strategy_rows],
+                selection_end,
+            )
             candidates = [
-                self._ranking_candidate(connection, run_id, row, selection_end)
-                for row in strategy_rows
+                self._ranking_candidate(row, total)
+                for row, total in zip(strategy_rows, totals, strict=True)
             ]
             hidden = self._hidden_draw_count(connection, run_id, selection_end)
 
@@ -1035,56 +1298,16 @@ class SQLiteT539HistoricalQueryRepository:
         )
 
     def _ranking_candidate(
-        self,
-        connection: sqlite3.Connection,
-        run_id: str,
-        row: Sequence[object],
-        selection_end: int,
+        self, row: Sequence[object], totals: _StoredTotals
     ) -> _RankingCandidate:
         strategy_id, strategy_version, native_ticket_count, _eligible_target_count = row
-        ticket_count = _scalar(
-            connection,
-            "SELECT COUNT(*) FROM prediction_tickets "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            "AND CAST(target_draw_id AS INTEGER) <= ?",
-            (run_id, strategy_id, strategy_version, selection_end),
-        )
-        hit_rows = connection.execute(
-            "SELECT hits, COUNT(*) FROM prediction_scores "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            "AND CAST(target_draw_id AS INTEGER) <= ? "
-            "GROUP BY hits ORDER BY hits",
-            (run_id, strategy_id, strategy_version, selection_end),
-        ).fetchall()
-        hit_distribution = tuple((_db_int(hits), _db_int(count)) for hits, count in hit_rows)
-        winning_ticket_count = sum(
-            count for hits, count in hit_distribution if hits in _WINNING_HIT_VALUES
-        )
-        placeholders = ",".join("?" * len(_WINNING_HIT_VALUES))
-        winning_target_count = _scalar(
-            connection,
-            "SELECT COUNT(DISTINCT target_draw_id) FROM prediction_scores "
-            f"WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            f"AND CAST(target_draw_id AS INTEGER) <= ? AND hits IN ({placeholders})",
-            (run_id, strategy_id, strategy_version, selection_end, *_WINNING_HIT_VALUES),
-        )
-        eligible_target_count = _scalar(
-            connection,
-            "SELECT COUNT(*) FROM target_completion WHERE run_id = ? "
-            "AND strategy_id = ? AND strategy_version = ? AND status = 'SUCCESS' "
-            "AND CAST(target_draw_id AS INTEGER) <= ?",
-            (run_id, strategy_id, strategy_version, selection_end),
-        )
-        prize_tier_counts = _prize_tier_counts(hit_distribution)
-        dates = connection.execute(
-            "SELECT MIN(target_draw_date), MAX(target_draw_date) FROM prediction_tickets "
-            "WHERE run_id = ? AND strategy_id = ? AND strategy_version = ? "
-            "AND CAST(target_draw_id AS INTEGER) <= ?",
-            (run_id, strategy_id, strategy_version, selection_end),
-        ).fetchone()
-        eligible_target_count_int = _db_int(eligible_target_count)
+        ticket_count = totals.ticket_count
+        winning_ticket_count = totals.winning_ticket_count
+        winning_target_count = totals.winning_target_count
+        eligible_target_count = totals.successful_target_count
+        prize_tier_counts = _prize_tier_counts(totals.hit_distribution)
         winning_target_rate = (
-            winning_target_count / eligible_target_count_int if eligible_target_count_int else 0.0
+            winning_target_count / eligible_target_count if eligible_target_count else 0.0
         )
         ticket_winning_rate = winning_ticket_count / ticket_count if ticket_count else 0.0
         tier_counts_by_id = dict(prize_tier_counts)
@@ -1096,7 +1319,7 @@ class SQLiteT539HistoricalQueryRepository:
             strategy_id=_text(strategy_id),
             strategy_version=_text(strategy_version),
             native_ticket_count=_db_int(native_ticket_count),
-            eligible_target_count=eligible_target_count_int,
+            eligible_target_count=eligible_target_count,
             winning_target_count=winning_target_count,
             winning_target_rate=winning_target_rate,
             total_ticket_count=ticket_count,
@@ -1104,8 +1327,8 @@ class SQLiteT539HistoricalQueryRepository:
             ticket_winning_rate=ticket_winning_rate,
             prize_tier_counts=prize_tier_counts,
             highest_prize_tier_achieved=highest_tier,
-            first_eligible_draw=_optional_text(dates[0]) if dates is not None else None,
-            last_eligible_draw=_optional_text(dates[1]) if dates is not None else None,
+            first_eligible_draw=totals.first_target_draw_date,
+            last_eligible_draw=totals.last_target_draw_date,
         )
 
     def get_coverage_ledger(self, run_id: str) -> T539CoverageLedger | None:

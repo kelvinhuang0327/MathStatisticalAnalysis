@@ -33,8 +33,7 @@ from lottolab.research.p638_k10_k20_anneal_search_r3 import (
 
 SOURCE_PATH: Final = Path(__file__).with_suffix(".c")
 RESULT_PATH: Final = (
-    Path(__file__).resolve().parents[3]
-    / "docs/research/matrix-native-results/p638-k10-k15-fast-eval-pwf.json"
+    Path(__file__).resolve().parents[3] / "docs/certificates/p638-k10-k15-fast-eval-pwf.json"
 )
 
 

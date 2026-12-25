@@ -379,3 +379,18 @@ def test_contained_run_evidence_flows_through_ranking() -> None:
     assert by_run["short"]["represented_by_run_id"] == "long"
     assert by_run["long"]["represented_by_run_id"] is None
     assert not by_run["short"]["run_outcome_conflict"]
+
+
+def test_contained_and_conflicting_runs_across_recent_windows() -> None:
+    for window in ("RECENT_750", "RECENT_300", "RECENT_50"):
+        short = _run("short", "same", [_HIT, _MISS], draws=_DRAWS[:2])
+        long = _run("long", "same", [_HIT, _MISS, _HIT, _MISS])
+        rows = aggregate_ranking("DAILY_539", window, short[0] + long[0], short[1] + long[1], {})
+        by_run = {row["run_id"]: row for row in rows}
+        assert by_run["short"]["represented_by_run_id"] == "long"
+        conflict = _run("long", "same", [_MISS, _MISS, _HIT, _MISS])
+        rows = aggregate_ranking(
+            "DAILY_539", window, short[0] + conflict[0], short[1] + conflict[1], {}
+        )
+        assert all(row["run_outcome_conflict"] for row in rows)
+        assert all(row["represented_by_run_id"] is None for row in rows)

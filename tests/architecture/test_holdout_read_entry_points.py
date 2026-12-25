@@ -212,7 +212,9 @@ _ALLOWED_ENTRIES: dict[str, str] = {
         "read-only cohort chaining summary: queries only cohort identity, "
         "execution_status and lineage decision types from the replay DB "
         "(mode=ro); it queries no draw table and reads no target draw id, "
-        "payload, ticket or winning number"
+        "payload, ticket or winning number. --list-ambiguous also runs the "
+        "official single-version activation planner, whose SQL filter returns "
+        "only run manifests whose targets all lie within the pinned selection_end"
     ),
     "tools/msa_prediction_placebo.py": (
         "read-only research CLI over caller-supplied SQLite clones; every draw and "

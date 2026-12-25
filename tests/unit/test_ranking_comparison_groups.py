@@ -367,3 +367,15 @@ def test_missing_p_value_still_counts_in_ticket_comparison_family() -> None:
     assert scored["comparison_group_size"] == 2
     assert scored["comparison_p_holm"] == 0.04
     assert unscored["comparison_p_holm"] is None
+
+
+def test_contained_run_evidence_flows_through_ranking() -> None:
+    short = _run("short", "same", [_HIT, _MISS], draws=_DRAWS[:2])
+    long = _run("long", "same", [_HIT, _MISS, _HIT, _MISS])
+    targets = short[0] + long[0]
+    cells = short[1] + long[1]
+    rows = aggregate_ranking("DAILY_539", "FULL", targets, cells, {})
+    by_run = {row["run_id"]: row for row in rows}
+    assert by_run["short"]["represented_by_run_id"] == "long"
+    assert by_run["long"]["represented_by_run_id"] is None
+    assert not by_run["short"]["run_outcome_conflict"]

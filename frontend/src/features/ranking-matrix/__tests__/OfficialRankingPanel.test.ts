@@ -1072,3 +1072,19 @@ it('shows all five parameter-source labels and filters to confirmed no-future ro
   expect(rankingRows(wrapper)).toHaveLength(1)
   expect(rankingRows(wrapper)[0]?.text()).toContain('rules')
 })
+
+it('hides represented runs by default and reveals their representative', async () => {
+  const items = [
+    comparisonRow('same', { run_id: 'long' }),
+    comparisonRow('same', { run_id: 'short', represented_by_run_id: 'long' }),
+    comparisonRow('conflict', { run_outcome_conflict: true }),
+  ]
+  const wrapper = await mountRows(items)
+  expect(rankingRows(wrapper)).toHaveLength(2)
+  const toggle = wrapper.get('[data-testid="show-represented-runs"]')
+  expect(toggle.element.parentElement?.textContent).toContain('1 列')
+  expect(wrapper.get('[data-testid="run-outcome-conflict"]').text()).toContain('不一致')
+  await toggle.setValue(true)
+  expect(rankingRows(wrapper)).toHaveLength(3)
+  expect(wrapper.get('[data-testid="represented-by-run"]').text()).toContain('Run long')
+})

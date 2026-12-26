@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.use_cases.generate_bet import (
     GenerateOneBetInput,
@@ -940,7 +941,7 @@ def test_production_catalog_wave1_descriptors_declare_expected_shapes() -> None:
         "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
     )
     for strategy_id in single_ticket_ids:
-        descriptor = catalog.get(strategy_id)
+        descriptor = registered_descriptor(catalog, strategy_id)
         assert descriptor.response_shape is ResponseShape.SINGLE_TICKET
         assert descriptor.native_ticket_count == 1
 
@@ -963,6 +964,6 @@ def test_existing_eight_shipped_descriptors_default_to_single_ticket_shape() -> 
         "biglotto_p0_2bet_bet1",
         "biglotto_p0_2bet_bet2",
     ):
-        descriptor = catalog.get(strategy_id)
+        descriptor = registered_descriptor(catalog, strategy_id)
         assert descriptor.response_shape is ResponseShape.SINGLE_TICKET
         assert descriptor.native_ticket_count == 1

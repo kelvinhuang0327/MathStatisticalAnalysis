@@ -557,5 +557,3 @@ def test_two_processes_can_atomically_write_the_same_summary(tmp_path: Path) -> 
     metadata, payload = envelope
     assert metadata["generation"] in (1, 2)
     assert payload == {"cells": [{"generation": metadata["generation"]}]}
-
-

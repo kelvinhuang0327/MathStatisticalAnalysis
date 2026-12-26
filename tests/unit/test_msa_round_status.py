@@ -105,6 +105,31 @@ def test_scans_both_guard_date_formats_and_ignores_helper_directories(
     assert all(item["owner"]["code"] == code for item in invocation["owners"])
 
 
+def test_completion_distinguishes_merged_without_done_from_unmerged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch, round_dir = scratch_tree(tmp_path)
+    add_owner(scratch, "20261216", "merged-task")
+    add_owner(scratch, "20261216", "unmerged-task")
+    prompt = write_prompt(
+        round_dir,
+        "tasks.txt",
+        "msa_start merged-task --goal fixture-goal --branch codex/fixture\n"
+        "msa_start unmerged-task --goal fixture-goal --branch codex/fixture\n",
+    )
+
+    def inferred(path: Path, owner: dict[str, object]) -> bool:
+        return path.name == "merged-task" and owner.get("branch") == "codex/fixture"
+
+    monkeypatch.setattr(status, "_inferred_done", inferred)
+    result = status.analyze_prompt(prompt, scratch)
+
+    assert result["status"] == "AMBIGUOUS"
+    assert result["invocations"][0]["completion"]["reason"] == "PR 已合併\uFF0C沒有結案紀錄"
+    assert result["invocations"][0]["status"] == "PR_MERGED_NO_DONE"
+    assert result["invocations"][1]["completion"]["status"] == "NOT_FINISHED"
+    assert result["invocations"][1]["completion"]["reason"] == "尚未結案 找不到 DONE 記錄"
+
 def test_unclaimed_and_claimed_without_output_are_distinct(tmp_path: Path) -> None:
     scratch, round_dir = scratch_tree(tmp_path)
     add_owner(scratch, "20261216", "claimed")

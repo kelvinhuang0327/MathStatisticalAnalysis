@@ -197,3 +197,44 @@ def test_worker_exits_after_reader_disappears(monkeypatch: pytest.MonkeyPatch) -
         if process.is_alive():
             process.terminate()
             process.join()
+
+
+def _exercise_invalidation(tool: ModuleType, root: Path) -> None:
+    tool.__dict__["CACHE"] = root / "cache"
+    current = ["first"]
+    tool.__dict__["main_commit"] = lambda: current[0]
+    generations: list[str] = []
+
+    def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
+        generations.append(commit)
+        return {"created_at": tool.stamp(), "main_commit": commit, "generation": len(generations)}
+
+    tool.__dict__["compute"] = calculate
+    assert tool.snapshot(600, False)["generation"] == 1
+    current[0] = "second"
+    assert tool.snapshot(600, False)["generation"] == 2
+    cache_file = tool.CACHE / "snapshot.json"
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    cached["created_at"] = (datetime.now(UTC) - timedelta(seconds=601)).isoformat()
+    cache_file.write_text(json.dumps(cached), encoding="utf-8")
+    assert tool.snapshot(600, False)["generation"] == 3
+
+
+def test_cache_recomputes_after_main_or_age_change(tmp_path: Path) -> None:
+    _exercise_invalidation(load_tool(), tmp_path)
+
+
+@pytest.mark.parametrize("removed", ["main", "age"])
+def test_invalidation_negative_controls_detect_removed_guard(tmp_path: Path, removed: str) -> None:
+    tool = load_tool()
+    original = tool.valid
+
+    def without_main(snapshot: Any, commit: str, age: float) -> bool:
+        return bool(original(snapshot, snapshot["main_commit"], age))
+
+    def without_age(snapshot: Any, commit: str, age: float) -> bool:
+        return bool(original(snapshot, commit, float("inf")))
+
+    tool.__dict__["valid"] = without_main if removed == "main" else without_age
+    with pytest.raises(AssertionError):
+        _exercise_invalidation(tool, tmp_path)

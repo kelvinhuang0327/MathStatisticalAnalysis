@@ -1449,6 +1449,20 @@ def _block_causality_rejected(items: Iterable[_MutableItem]) -> None:
 
 _IMPORTED_REPLAY_SOURCE_KIND = "REPLAY_BACKFILL_IMPORTED_RESULT"
 _HISTORICAL_RESEARCH_SOURCE_KIND = "HISTORICAL_RESEARCH_ARTIFACT"
+_EHG4_NATIVE_BASE_STRATEGY_IDS = frozenset(
+    {
+        "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh06_k5_event_kernel_gate_v1",
+        "research_biglotto_eh07_k5_nvar_gate_v1",
+        "research_biglotto_eh08_k5_h0_persistence_gate_v1",
+        "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh15_k5_changepoint_gate_v1",
+    }
+)
+_EHG4_NATIVE_STRATEGY_IDS = _EHG4_NATIVE_BASE_STRATEGY_IDS | frozenset(
+    f"{strategy_id}_layout" for strategy_id in _EHG4_NATIVE_BASE_STRATEGY_IDS
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1778,9 +1792,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
             "historical-research-artifact:NUMBER2_D_EH03_K5_RECURRENCE_REPLAY_20261125_R1"
         ),
         reconstruction_reason=(
-            "Historical research identity from an unverified saved-portfolio artifact. "
-            "Formal history is shown only from an exact Replay Backfill database overlay; "
-            "no current native Replay Engine binding is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1796,9 +1809,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
             "historical-research-artifact:NUMBER2_D_EH12_K5_WASSERSTEIN_REPLAY_20261125_R1"
         ),
         reconstruction_reason=(
-            "Historical research identity from an unverified saved-portfolio artifact. "
-            "Formal history is shown only from an exact Replay Backfill database overlay; "
-            "no current native Replay Engine binding is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1814,9 +1826,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
             "historical-research-artifact:NUMBER2_D_EH06_K5_EVENT_KERNEL_REPLAY_20261126_R1"
         ),
         reconstruction_reason=(
-            "Unverified five-ticket historical research identity. Formal history is shown only "
-            "from an exact Replay Backfill database overlay; no native Replay Engine binding "
-            "is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1830,9 +1841,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
         source_kind=_HISTORICAL_RESEARCH_SOURCE_KIND,
         source_locator="historical-research-artifact:NUMBER2_D_EH07_K5_NVAR_REPLAY_20261126_R1",
         reconstruction_reason=(
-            "Unverified five-ticket historical research identity. Formal history is shown only "
-            "from an exact Replay Backfill database overlay; no native Replay Engine binding "
-            "is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1846,9 +1856,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
         source_kind=_HISTORICAL_RESEARCH_SOURCE_KIND,
         source_locator="historical-research-artifact:NUMBER2_D_EH11_K5_MMD_REPLAY_20261126_R1",
         reconstruction_reason=(
-            "Unverified five-ticket historical research identity. Formal history is shown only "
-            "from an exact Replay Backfill database overlay; no native Replay Engine binding "
-            "is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -13050,6 +13059,22 @@ def _native_engine_evidence(
                     items[key].reconstruction_reason = (
                         "Native source producer runs on strictly prior history."
                     )
+            if strategy.strategy_id in _EHG4_NATIVE_STRATEGY_IDS:
+                item = items[key]
+                implementation_locator = (
+                    f"{type(binding.implementation).__module__}."
+                    f"{type(binding.implementation).__qualname__}"
+                )
+                item.adapter_mapping = _primary_adapter_mapping(
+                    binding, lottery_type, implementation_locator
+                )
+                item.execution_capability = ReplayExecutionCapability.EXECUTABLE
+                item.replay_data_status = ReplayDataStatus.REBUILDABLE
+                item.reconstruction_reason = (
+                    "The native EH K5 gate rebuilds a five-ticket portfolio from strictly prior "
+                    "draws and the three native source adapters."
+                )
+                item.native_ticket_count = strategy.native_ticket_count
             evidence.append(
                 ReplayStrategyBindingEvidence(
                     lottery_type=lottery_type,

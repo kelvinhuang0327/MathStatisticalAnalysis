@@ -114,6 +114,19 @@ from tools.msa_merge_lineage_terminal import (
     plan_terminal_evidence_chains,
     record_terminal_evidence_chains,
 )
+from tools.msa_merge_runtime import (
+    MergeExecutionStatus,
+    ProgressReporter,
+    configure_cache,
+    confirm_owner_write,
+    format_merge_status,
+    interrupt_cleanup_notice,
+    notification_text,
+    prevent_idle_sleep,
+    send_macos_notification,
+    sha256_file,
+    writer_lock,
+)
 from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
 from tools.msa_takeover_rank_gate import check_takeover_rank_loss
 
@@ -199,11 +212,7 @@ else:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return sha256_file(path)
 
 
 def _readonly(path: Path) -> sqlite3.Connection:
@@ -284,6 +293,7 @@ def _interrupt_to_exception() -> Generator[None]:
     try:
         for signum in (signal.SIGHUP, signal.SIGTERM):
             previous[signum] = signal.signal(signum, handle)
+        previous[signal.SIGINT] = signal.signal(signal.SIGINT, handle)
         yield
     finally:
         for signum, handler in previous.items():
@@ -504,7 +514,10 @@ def _clear_stale_lease(
         if not execute:
             print("Preview only; the lease was not changed. Add --execute to clear it.")
             return 0
-        if input("Clear this stale lease? [y/N] ") != "y":
+        if confirm_owner_write(
+            "Clear this stale lease? [y/N] ",
+            notification_message=notification_text(0, 0),
+        ) != "y":
             print("Cancelled")
             return 1
         if _stale_lease_evidence(target, lease, log) != evidence:
@@ -785,7 +798,22 @@ def _import_and_take_over(
         run.source_path for run in takeover.runs if run.source_path.exists()
     }
     try:
-        with store._open_connection(target, write=True) as connection:
+        total_rows = 0
+        with closing(_readonly(source)) as stage:
+            total_rows = sum(_table_count(stage, table) for table in _MERGE_TABLES)
+
+        @contextmanager
+        def cached_transaction() -> Generator[sqlite3.Connection]:
+            with store._open_connection(target, write=True) as connection:
+                configure_cache(connection)
+                reporter = ProgressReporter("final import", total_rows)
+                reporter.attach(connection)
+                try:
+                    yield connection
+                finally:
+                    reporter.close()
+
+        with cached_transaction() as connection:
             result = _import_stage_from_snapshot(
                 source,
                 target,
@@ -1012,7 +1040,10 @@ def _merge_repair_delta(source: Path) -> int:
         f"Full-copy fallback: {fallback_required} bytes"
     )
     print(require_space(estimate, available_space, space_root, label="the repair delta"))
-    if input("Continue? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Continue? [y/N] ",
+        notification_message=notification_text(0, counts.get("replay_backfill_cells", 0)),
+    ) != "y":
         print("Cancelled")
         return 1
     lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
@@ -1253,11 +1284,17 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
 def _verify_target_integrity(target: Path) -> None:
     """Keep both post-write checks used by activation merges."""
     with closing(_readonly(target)) as connection:
-        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise ValueError("merged target has foreign-key violations")
-        integrity = connection.execute("PRAGMA integrity_check").fetchone()
-        if integrity is None or integrity[0] != "ok":
-            raise ValueError("merged target integrity_check failed")
+        reporter = ProgressReporter("integrity_check", 1)
+        reporter.attach(connection)
+        try:
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise ValueError("merged target has foreign-key violations")
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()
+            if integrity is None or integrity[0] != "ok":
+                raise ValueError("merged target integrity_check failed")
+            reporter.finish(1)
+        finally:
+            reporter.close()
 
 
 def _post_merge_reclaim_hint(root: Path) -> None:
@@ -1797,7 +1834,10 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Install lineage schema? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Install lineage schema? [y/N] ",
+        notification_message=notification_text(0, 0),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2058,7 +2098,12 @@ def _activate_single_version_cohorts(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write single-version ACTIVATE decisions? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write single-version ACTIVATE decisions? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2217,7 +2262,12 @@ def _activate_explicit_run(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write ACTIVATE decisions for this run? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write ACTIVATE decisions for this run? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
     backup_directory.mkdir(parents=True, exist_ok=True)
@@ -2452,6 +2502,7 @@ def _commit_lineage_plan[LineagePlan](
     task_id: str,
     operation: str,
     confirmation: str,
+    notification_message: str,
     plan_changed_error: str,
     details: Callable[[LineagePlan], dict[str, Any]],
     summary: Callable[[LineagePlan], str],
@@ -2467,7 +2518,10 @@ def _commit_lineage_plan[LineagePlan](
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input(confirmation) != "y":
+    if confirm_owner_write(
+        confirmation,
+        notification_message=notification_message,
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2636,6 +2690,9 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
         task_id="extend-existing-lineage-chains",
         operation="extend_existing_lineage_chains",
         confirmation="Extend existing lineage chains? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
         plan_changed_error="existing-chain extension plan changed after confirmation",
         details=extension_details,
         summary=lambda recorded: (
@@ -2645,7 +2702,13 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
     )
 
 
-def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None) -> int:
+def _chain_terminal_evidence_cohorts(
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    allow_leading_warmup: bool = False,
+    only_strategy: tuple[str, ...] = (),
+) -> int:
     root = canonical_project_root()
     registry_sha256: str | None = None
     if clone_target is None:
@@ -2690,9 +2753,20 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
             raise ValueError("clone holder version does not match target")
     elif not writable:
         raise PermissionError(f"target is not writable: {target}")
+    def plan_terminal(connection: sqlite3.Connection) -> TerminalEvidencePlan:
+        if allow_leading_warmup or only_strategy:
+            return plan_terminal_evidence_chains(
+                connection,
+                evidence_directory,
+                allow_leading_warmup=allow_leading_warmup,
+                only_strategy=only_strategy,
+                verify_undecided_activation_compatibility=True,
+            )
+        return plan_terminal_evidence_chains(connection, evidence_directory)
+
     with closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
-        plan = plan_terminal_evidence_chains(connection, evidence_directory)
+        plan = plan_terminal(connection)
     print(f"Target: {target}")
     _print_terminal_plan(plan)
     if not execute:
@@ -2707,7 +2781,21 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
     def replan_terminal() -> TerminalEvidencePlan:
         with closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
-            return plan_terminal_evidence_chains(connection, evidence_directory)
+            return plan_terminal(connection)
+
+    def record_terminal(connection: sqlite3.Connection) -> TerminalEvidencePlan:
+        if allow_leading_warmup or only_strategy:
+            return record_terminal_evidence_chains(
+                connection,
+                evidence_directory,
+                decision_actor="msa_merge",
+                allow_leading_warmup=allow_leading_warmup,
+                only_strategy=only_strategy,
+                verify_undecided_activation_compatibility=True,
+            )
+        return record_terminal_evidence_chains(
+            connection, evidence_directory, decision_actor="msa_merge"
+        )
 
     def terminal_details(recorded: TerminalEvidencePlan) -> dict[str, Any]:
         return {
@@ -2733,12 +2821,13 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
         plan=plan,
         plan_identity=_terminal_plan_identity,
         replan=replan_terminal,
-        record=lambda connection: record_terminal_evidence_chains(
-            connection, evidence_directory, decision_actor="msa_merge"
-        ),
+        record=record_terminal,
         task_id="chain-multi-version-cohorts-terminal-evidence",
         operation="chain_multi_version_cohorts_terminal_evidence",
         confirmation="Write terminal-evidence lineage decisions? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
         plan_changed_error="terminal-evidence plan changed after confirmation",
         details=terminal_details,
         summary=lambda recorded: (
@@ -2750,10 +2839,20 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
 
 
 def _chain_multi_version_cohorts(
-    *, execute: bool, clone_target: Path | None, terminal_evidence_only: bool = False
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    terminal_evidence_only: bool = False,
+    allow_leading_warmup: bool = False,
+    only_strategy: tuple[str, ...] = (),
 ) -> int:
     if terminal_evidence_only:
-        return _chain_terminal_evidence_cohorts(execute=execute, clone_target=clone_target)
+        return _chain_terminal_evidence_cohorts(
+            execute=execute,
+            clone_target=clone_target,
+            allow_leading_warmup=allow_leading_warmup,
+            only_strategy=only_strategy,
+        )
     root = canonical_project_root()
     registry_sha256: str | None = None
     if clone_target is None:
@@ -2805,7 +2904,12 @@ def _chain_multi_version_cohorts(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write latest-complete lineage chains? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write latest-complete lineage chains? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -3210,7 +3314,10 @@ def _clean_stale_previews(*, execute: bool, clone_target: Path | None) -> int:
         return 0
     if not stale:
         return 0
-    if input(f"Delete these {len(stale)} files? [y/N] ") != "y":
+    if confirm_owner_write(
+        f"Delete these {len(stale)} files? [y/N] ",
+        notification_message=notification_text(0, 0),
+    ) != "y":
         print("Cancelled")
         return 1
     failed = 0
@@ -3246,6 +3353,7 @@ def _preview_atomic_import(
             closing(_readonly(source)) as stage,
             closing(sqlite3.connect(preview_path)) as preview,
         ):
+            configure_cache(preview)
             # This clone is disposable and is always removed in the finally
             # block. A rollback journal would duplicate changed pages during
             # the simulation without protecting any durable data.
@@ -3253,6 +3361,9 @@ def _preview_atomic_import(
             preview.execute("PRAGMA foreign_keys=ON")
             stage.execute("BEGIN")
             preview.execute("BEGIN IMMEDIATE")
+            total_rows = sum(_table_count(stage, table) for table in _MERGE_TABLES)
+            reporter = ProgressReporter("atomic import preview", total_rows)
+            reporter.attach(preview)
             try:
                 if target_before_rows is None:
                     target_before_rows = {
@@ -3295,11 +3406,17 @@ def _preview_atomic_import(
                     "skipped_total": sum(skips.values()),
                 }
             finally:
+                reporter.close()
                 preview.rollback()
         return result, plan, pending_outside_stage
+    except (MergeInterrupted, KeyboardInterrupt):
+        interrupt_cleanup_notice()
+        raise
     finally:
         # A first SIGHUP/SIGTERM arriving here is delivered only after the files are gone.
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM})
+        mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM, signal.SIGINT}
+        )
         try:
             for suffix in ("", "-journal", "-wal", "-shm"):
                 artifact = Path(f"{preview_path}{suffix}")
@@ -3328,6 +3445,12 @@ def _merge_and_activate_single_version_cohorts(
         target = _validated_clone_target(clone_target, root)
     if clone_target is not None and target == _registered_backfill_database():
         raise ValueError("--clone-target must not name the registered formal database")
+    scratch_root = root / ".task-data" / "_scratch"
+    lock_directory = (
+        scratch_root / "msa-merge-writer-locks" if scratch_root.is_dir() else None
+    )
+    import_lock = writer_lock(target, lock_directory) if execute else None
+    assert not execute or import_lock is not None
     require_project_database_write_ready(target)
     recovery_directory = (
         root / "data" / "databases" / "locks" if clone_target is None else target.parent
@@ -3420,6 +3543,11 @@ def _merge_and_activate_single_version_cohorts(
         )
         + "; APFS clonefile is required"
     )
+    print(
+        "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+        file=sys.stderr,
+        flush=True,
+    )
     if not execute:
         print("Preview only; no database or evidence files were written.")
         return 0
@@ -3434,7 +3562,13 @@ def _merge_and_activate_single_version_cohorts(
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
     print(f"Backup: {backup}")
-    if input("Continue? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Continue? [y/N] ",
+        notification_message=notification_text(
+            len(manifest.get("strategies", [])),
+            manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -3512,15 +3646,25 @@ def _merge_and_activate_single_version_cohorts(
         try:
             store = SQLiteBackfillStore(target)
             with store._open_connection(target, write=True) as connection:
-                result = _import_stage_from_snapshot(
-                    source,
-                    target,
-                    manifest,
-                    stage_hash,
-                    target_before_rows,
-                    transaction=lambda: nullcontext(connection),
-                    allow_identical_overlap=allow_identical_overlap,
+                configure_cache(connection)
+                reporter = ProgressReporter(
+                    "final import",
+                    sum(cast(int, value) for value in manifest["table_rows"].values()),
                 )
+                reporter.attach(connection)
+
+                try:
+                    result = _import_stage_from_snapshot(
+                        source,
+                        target,
+                        manifest,
+                        stage_hash,
+                        target_before_rows,
+                        transaction=lambda: nullcontext(connection),
+                        allow_identical_overlap=allow_identical_overlap,
+                    )
+                finally:
+                    reporter.close()
                 recorded = record_single_version_activations(
                     connection,
                     evidence_directory,
@@ -3610,7 +3754,7 @@ def _merge_and_activate_single_version_cohorts(
     return 0
 
 
-def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
     version_status = check_official_tool_version("msa_merge", argv, tool_path=Path(__file__))
     if version_status:
         return version_status
@@ -3619,6 +3763,9 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
     mode.add_argument(
         "--recover-check", action="store_true", help="Inspect recovery evidence without writing"
+    )
+    mode.add_argument(
+        "--status", action="store_true", help="Show the latest merge execution status"
     )
     mode.add_argument(
         "--install-lineage-schema",
@@ -3672,6 +3819,14 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             "are retired with identity-only evidence"
         ),
     )
+    parser.add_argument(
+        "--allow-leading-warmup",
+        action="store_true",
+        help=(
+            "With terminal evidence and named --only-strategy selections: allow trusted, "
+            "leading NOT_ELIGIBLE insufficient-history warmup cells"
+        ),
+    )
     parser.add_argument("--lottery-type", choices=("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"))
     parser.add_argument(
         "--check",
@@ -3681,10 +3836,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     parser.add_argument(
         "--execute",
         action="store_true",
-        help=(
-            "Request the interactive confirmation before writing cohort decisions "
-            "or deleting stale previews"
-        ),
+        help="Enable the interactive confirmation for a write operation",
     )
     parser.add_argument(
         "--clone-target",
@@ -3740,10 +3892,27 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             ),
         )
     args = parser.parse_args(argv)
-    if (args.only_strategy or args.exclude_strategy) and not args.activate_single_version_cohorts:
-        parser.error(
-            "--only-strategy and --exclude-strategy require --activate-single-version-cohorts"
+    if args.status:
+        print(
+            format_merge_status(
+                canonical_project_root()
+                / ".task-data"
+                / "_scratch"
+                / "msa_merge_status"
+                / "latest.json"
+            )
         )
+        return 0
+    named_selection_mode = args.activate_single_version_cohorts or (
+        args.chain_multi_version_cohorts and args.terminal_evidence_only
+    )
+    if (args.only_strategy or args.exclude_strategy) and not named_selection_mode:
+        parser.error(
+            "--only-strategy and --exclude-strategy require "
+            "--activate-single-version-cohorts or terminal-evidence chain mode"
+        )
+    if args.exclude_strategy and args.chain_multi_version_cohorts:
+        parser.error("--exclude-strategy is only available with --activate-single-version-cohorts")
     if args.clear_stale_lease and args.check:
         parser.error("--clear-stale-lease cannot be combined with --check")
     if args.clone_target is not None and args.check and args.source is not None:
@@ -3769,6 +3938,10 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         parser.error("--and-activate-single-version-cohorts requires --source")
     if args.terminal_evidence_only and not args.chain_multi_version_cohorts:
         parser.error("--terminal-evidence-only requires --chain-multi-version-cohorts")
+    if args.allow_leading_warmup and not args.terminal_evidence_only:
+        parser.error("--allow-leading-warmup requires --terminal-evidence-only")
+    if args.allow_leading_warmup and not args.only_strategy:
+        parser.error("--allow-leading-warmup requires at least one --only-strategy NAME")
     cohort_mode = (
         args.activate_single_version_cohorts
         or args.chain_multi_version_cohorts
@@ -3793,6 +3966,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         or args.and_activate_single_version_cohorts
         or args.clean_stale_previews
         or args.clear_stale_lease
+        or args.source is not None
     ):
         parser.error("--execute requires an activation mode or --clean-stale-previews")
     if bool(args.activate_run) != bool(args.lottery_type):
@@ -3939,6 +4113,8 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 execute=args.execute,
                 clone_target=args.clone_target,
                 terminal_evidence_only=args.terminal_evidence_only,
+                allow_leading_warmup=args.allow_leading_warmup,
+                only_strategy=tuple(args.only_strategy),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -3977,6 +4153,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             if args.clone_target is None
             else _validated_clone_target(args.clone_target, root)
         )
+        scratch_root = root / ".task-data" / "_scratch"
+        lock_directory = (
+            scratch_root / "msa-merge-writer-locks"
+            if scratch_root.is_dir()
+            else None
+        )
+        _import_lock = writer_lock(target, lock_directory)
         recovery_dir = (
             root / "data" / "databases" / "locks" if args.clone_target is None else target.parent
         )
@@ -4043,9 +4226,20 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
                 "from the official ranking until their lineage chain covers the new versions"
             )
+        print(
+            "預覽完成，等你輸入 y；按 y 後會建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+            file=sys.stderr,
+            flush=True,
+        )
         _announce_pre_confirmation_check()
         target_snapshot = _prepare_import_target(target)
-        if input("Continue? [y/N] ") != "y":
+        if confirm_owner_write(
+            "Continue? [y/N] ",
+            notification_message=notification_text(
+                len(manifest.get("strategies", [])),
+                manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+            ),
+        ) != "y":
             print("Cancelled")
             return 1
         lease_directory = (
@@ -4106,13 +4300,28 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             store = SQLiteBackfillStore(target)
             try:
                 if takeover is None:
+                    total_rows = sum(
+                        cast(int, value) for value in manifest["table_rows"].values()
+                    )
+
+                    @contextmanager
+                    def cached_transaction() -> Generator[sqlite3.Connection]:
+                        with store._open_connection(target, write=True) as connection:
+                            configure_cache(connection)
+                            reporter = ProgressReporter("final import", total_rows)
+                            reporter.attach(connection)
+                            try:
+                                yield connection
+                            finally:
+                                reporter.close()
+
                     result = _import_stage_from_snapshot(
                         source,
                         target,
                         manifest,
                         stage_hash,
                         target_snapshot.rows,
-                        transaction=lambda: store._open_connection(target, write=True),
+                        transaction=cached_transaction,
                         allow_identical_overlap=args.allow_identical_overlap,
                     )
                 else:
@@ -4208,9 +4417,100 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         return 1
 
 
+def _owner_execution_request(arguments: list[str]) -> tuple[bool, str]:
+    """Recognize only interactive --execute paths that can reach a write prompt."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--clone-target", type=Path)
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--install-lineage-schema", action="store_true")
+    parser.add_argument("--activate-single-version-cohorts", action="store_true")
+    parser.add_argument("--chain-multi-version-cohorts", action="store_true")
+    parser.add_argument("--extend-existing-chains", action="store_true")
+    parser.add_argument("--activate-run")
+    parser.add_argument("--and-activate-single-version-cohorts", action="store_true")
+    parser.add_argument("--clean-stale-previews", action="store_true")
+    parser.add_argument("--clear-stale-lease", action="store_true")
+    try:
+        args, _ = parser.parse_known_args(arguments)
+    except SystemExit:
+        return False, "lottolab.db"
+    write_mode = bool(
+        args.source
+        or args.install_lineage_schema
+        or args.activate_single_version_cohorts
+        or args.chain_multi_version_cohorts
+        or args.extend_existing_chains
+        or args.activate_run
+        or args.and_activate_single_version_cohorts
+        or args.clean_stale_previews
+        or args.clear_stale_lease
+    )
+    eligible = bool(
+        args.execute
+        and write_mode
+        and not args.clone_target
+        and not args.check
+        and not args.status
+        and _owner_cli_execution
+        and sys.stdin.isatty()
+    )
+    source_filename = args.source.name if args.source is not None else "lottolab.db"
+    return eligible, source_filename
+
+
+def _execution_result_message(status: MergeExecutionStatus, result: int) -> str:
+    counts = status.last_notification_message.split("; 請回", maxsplit=1)[0]
+    if result == 0:
+        reason = "匯入完成: 檢查與異動紀錄已完成."
+    elif status.confirmation_rejected:
+        reason = "未寫入: Owner 未輸入小寫 y."
+    else:
+        reason = "匯入失敗: 檢查或寫入未完成."
+    return f"{counts}; {reason}"
+
+
+def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+    arguments = list(sys.argv[1:]) if argv is None else argv
+    eligible, source_filename = _owner_execution_request(arguments)
+    if not eligible:
+        return _main_impl(argv, warn_stale_previews=warn_stale_previews)
+
+    status_path = (
+        canonical_project_root()
+        / ".task-data"
+        / "_scratch"
+        / "msa_merge_status"
+        / "latest.json"
+    )
+    execution = MergeExecutionStatus(status_path, source_filename)
+    execution.safe_update("預覽中")
+    try:
+        prevent_idle_sleep(execution.pid)
+    except Exception as exc:
+        print(f"msa_merge: could not start caffeinate: {exc}", file=sys.stderr, flush=True)
+    restore_status = execution.activate()
+    try:
+        try:
+            result = _main_impl(argv, warn_stale_previews=warn_stale_previews)
+        except BaseException:
+            execution.safe_update("失敗")
+            send_macos_notification(_execution_result_message(execution, 1))
+            raise
+        execution.safe_update("完成" if result == 0 else "失敗")
+        send_macos_notification(_execution_result_message(execution, result))
+        return result
+    finally:
+        restore_status()
+
+
 _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001
+_owner_cli_execution = False
 
 
 if __name__ == "__main__":
+    _owner_cli_execution = True
     with owner_confirmation_power_reminder():
         raise SystemExit(main(warn_stale_previews=True))

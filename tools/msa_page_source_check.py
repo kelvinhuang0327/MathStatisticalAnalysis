@@ -31,6 +31,7 @@ ROUTE_NAMES = (
     "historical-success-windows",
     "b649-replay",
     "b649-current-forecast",
+    "forward-results",
     "strategy-forecast-research",
     "b649-multi-ticket-records",
     "b649-owner-ranking",
@@ -96,6 +97,7 @@ _PAGE_ENDPOINTS: dict[str, tuple[str, ...]] = {
     "historical-success-windows": (HISTORICAL_RUNS,),
     "b649-replay": (B649_RECORDS_SUMMARY,),
     "b649-current-forecast": (B649_CURRENT_FORECAST,),
+    "forward-results": ("/api/forward-results/latest",),
     "strategy-forecast-research": (
         B649_CURRENT_FORECAST,
         B649_RECORDS_SUMMARY,
@@ -131,6 +133,7 @@ _PAGE_LABELS = {
     "historical-success-windows": "歷史成功視窗",
     "b649-replay": "B649 歷史回放",
     "b649-current-forecast": "B649 目前預測",
+    "forward-results": "前瞻成績",
     "strategy-forecast-research": "預測研究",
     "b649-multi-ticket-records": "B649 多注紀錄",
     "b649-owner-ranking": "B649 盤主排行",

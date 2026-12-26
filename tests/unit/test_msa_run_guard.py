@@ -2682,6 +2682,7 @@ def test_finish_warns_when_branched_task_is_completed_without_pr(
     marker_path = isolate_guard_root / "branch-no-pr" / "DONE"
 
     assert claimed.returncode == 0
+    assert finished is not None
     assert finished.returncode == 0, finished.stderr
     assert "WARN=COMPLETED_WITHOUT_PR" in finished.stdout
     assert json.loads(marker_path.read_text(encoding="utf-8"))["outcome"] == "COMPLETED"
@@ -2974,9 +2975,13 @@ def _launcher_repository(path: Path) -> Path:
     return repo
 
 
-def _run_guard_from_stdin(repo: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+def _run_guard_from_stdin(
+    repo: Path, *arguments: str, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run like msa_start: script on stdin, cwd in tools/, no test overrides."""
     environment = os.environ.copy()
+    if extra_env is not None:
+        environment.update(extra_env)
     environment.pop("MSA_RUN_GUARD_ROOT", None)
     environment.pop("MSA_RUN_GUARD_NOW", None)
     environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
@@ -3019,6 +3024,177 @@ def test_check_only_from_stdin_works_in_a_synthetic_repository(tmp_path: Path) -
 
     assert result.returncode == 0, result.stderr
     assert "CHECK_ONLY=" in result.stdout
+
+
+def _merged_registered_task(
+    tmp_path: Path,
+    *,
+    code: str,
+    outcome: str = "PARTIAL",
+    with_large_file: bool = False,
+    conversation_id: str | None = None,
+    finish_conversation_id: str | None = None,
+    finish_task: bool = True,
+) -> tuple[Path, subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None]:
+    repo = _launcher_repository(tmp_path / "primary")
+    branch = f"codex/{code}"
+    registered_conversation = f"conversation-{code}" if conversation_id is None else conversation_id
+    conversation = {"CODEX_THREAD_ID": registered_conversation}
+    (repo / "base.txt").write_text("base", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    base = _git_commit(repo, "base", "2026-12-01T00:00:00+00:00")
+    _git(repo, "update-ref", "refs/remotes/origin/main", base)
+    _git(repo, "checkout", "-b", branch)
+    (repo / "branch.txt").write_text("merged", encoding="utf-8")
+    _git(repo, "add", "branch.txt")
+    branch_tip = _git_commit(repo, "branch change", "2026-12-02T00:00:00+00:00")
+    _git(repo, "update-ref", f"refs/remotes/origin/{branch}", branch_tip)
+    _git(repo, "checkout", "main")
+    claimed = _run_guard_from_stdin(
+        repo, code, "--branch", branch, "--goal", f"{code} goal", extra_env=conversation
+    )
+    assert claimed.returncode == 0, claimed.stderr
+    if with_large_file:
+        task_output = next((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}"))
+        (task_output / "cleanup-candidate.bin").write_bytes(b"x" * (100 * 1024 * 1024 + 1))
+    merged = subprocess.run(
+        ["git", "merge", "--no-ff", branch, "-m", "merge task branch"],
+        cwd=repo,
+        env={
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_DATE": "2027-01-03T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2027-01-03T00:00:00+00:00",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert merged.returncode == 0, merged.stderr
+    merge_tip = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", merge_tip)
+    if not finish_task:
+        return repo, claimed, None
+    caller_conversation = finish_conversation_id or registered_conversation
+    finished = _run_guard_from_stdin(
+        repo,
+        "--finish",
+        code,
+        "--result",
+        "#1234",
+        "--outcome",
+        outcome,
+        extra_env={"CODEX_THREAD_ID": caller_conversation},
+    )
+    return repo, claimed, finished
+
+
+@pytest.mark.parametrize("outcome", ["COMPLETED", "PARTIAL"])
+def test_finish_writes_record_when_registered_branch_merged_first(
+    tmp_path: Path, outcome: str
+) -> None:
+    code = f"merged-before-finish-{outcome.lower()}"
+    repo, claimed, finished = _merged_registered_task(tmp_path, code=code, outcome=outcome)
+
+    assert claimed.returncode == 0
+    assert finished is not None
+    assert finished.returncode == 0, finished.stderr
+    marker = next((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}/DONE"))
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    assert record["result"] == "1234"
+    assert record["outcome"] == outcome
+    assert record["pr_merged_before_finish"] is True
+    assert "FINISHED=" in finished.stdout
+
+    second = _run_guard_from_stdin(
+        repo,
+        "--finish",
+        code,
+        "--result",
+        "#1234",
+        "--outcome",
+        "PARTIAL",
+        extra_env={"CODEX_THREAD_ID": f"conversation-{code}"},
+    )
+    assert second.returncode == 0 and "ALREADY_DONE=" in second.stdout
+    expected_marker = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    assert marker.read_text(encoding="utf-8") == expected_marker
+
+
+def test_merged_finish_requires_registered_conversation_and_keeps_legacy_behavior(
+    tmp_path: Path,
+) -> None:
+    unauthorized_root = tmp_path / "unauthorized"
+    unauthorized_root.mkdir()
+    unauthorized_repo, _, unauthorized = _merged_registered_task(
+        unauthorized_root,
+        code="merged-unauthorized",
+        finish_conversation_id="other-conversation",
+    )
+    unauthorized_task = next(
+        (unauthorized_repo / ".task-data" / "_scratch").glob(
+            "run-guard-*/merged-unauthorized"
+        )
+    )
+    assert unauthorized is not None
+    assert unauthorized.returncode == 3
+    assert "DUPLICATE_RUN=" in unauthorized.stdout
+    assert not (unauthorized_task / "DONE").exists()
+
+    legacy_root = tmp_path / "legacy"
+    legacy_root.mkdir()
+    legacy_repo, _, legacy = _merged_registered_task(
+        legacy_root, code="merged-legacy", conversation_id="", finish_conversation_id=""
+    )
+    legacy_task = next(
+        (legacy_repo / ".task-data" / "_scratch").glob("run-guard-*/merged-legacy")
+    )
+    assert legacy is not None
+    assert legacy.returncode == 0 and "ALREADY_DONE=" in legacy.stdout
+    assert not (legacy_task / "DONE").exists()
+
+
+def test_inferred_merged_claim_still_blocks_duplicate_identifier(
+    tmp_path: Path,
+) -> None:
+    code = "merged-duplicate-claim"
+    repo, claimed, not_finished = _merged_registered_task(
+        tmp_path, code=code, finish_task=False
+    )
+    assert claimed.returncode == 0
+    assert not_finished is None
+
+    duplicate = _run_guard_from_stdin(
+        repo,
+        code,
+        "--branch",
+        f"codex/{code}",
+        "--goal",
+        f"{code} goal",
+        "--check-only",
+        extra_env={"CODEX_THREAD_ID": f"conversation-{code}"},
+    )
+
+    assert duplicate.returncode == 3
+    assert "DUPLICATE_RUN=" in duplicate.stdout
+    assert not list((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}/DONE"))
+
+
+def test_finish_scans_and_lists_large_files_after_branch_was_merged(tmp_path: Path) -> None:
+    repo, _, finished = _merged_registered_task(
+        tmp_path, code="merged-large-file", with_large_file=True
+    )
+    assert finished is not None
+    assert finished.returncode == 0, finished.stderr
+    marker = next((repo / ".task-data" / "_scratch").glob("run-guard-*/merged-large-file/DONE"))
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    assert len(record["large_files"]) == 1
+    assert record["large_files"][0]["relative_path"] == "cleanup-candidate.bin"
+    output = marker.parent
+    lists = list(output.glob("owner-delete-list.txt"))
+    assert len(lists) == 1
+    assert "cleanup-candidate.bin" in lists[0].read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(

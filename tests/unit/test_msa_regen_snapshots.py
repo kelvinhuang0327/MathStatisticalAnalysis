@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from tools import msa_regen_snapshots as regen
+from tools import msa_write_guard
 
 DOCUMENT: dict[str, object] = {"openapi": "3.1.0", "info": {"title": "樂透"}}
 COUNTS: dict[str, object] = {"total_executable": 3, "lifecycle_status_counts": {"ONLINE": 2}}
@@ -36,6 +38,49 @@ def _root(tmp_path: Path) -> Path:
     (tmp_path / "contracts").mkdir()
     (tmp_path / "frontend" / "scripts").mkdir(parents=True)
     return tmp_path
+
+
+def _git(root: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True, check=True
+    )
+    return result.stdout.strip()
+
+
+def _init_git_repo(root: Path) -> None:
+    root.mkdir()
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.name", "synthetic")
+    _git(root, "config", "user.email", "synthetic@example.invalid")
+    (root / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(root, "add", "tracked.txt")
+    _git(root, "commit", "-m", "base")
+
+
+def test_write_guard_refuses_primary_checkout_unless_explicitly_allowed(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    assert "primary checkout" in (msa_write_guard.write_root_error(repo, cwd=repo) or "")
+    assert msa_write_guard.write_root_error(
+        repo, allow_main_checkout=True, cwd=repo
+    ) is None
+
+
+def test_write_guard_refuses_cross_worktree_target(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    other = tmp_path / "other"
+    _git(repo, "worktree", "add", "-b", "other", str(other))
+
+    error = msa_write_guard.write_root_error(repo, cwd=other)
+
+    assert error is not None
+    assert "current directory belongs to" in error
+    assert str(other) in error
+    assert str(repo) in error
 
 
 def test_rewrites_a_stale_contract_in_the_committed_format(

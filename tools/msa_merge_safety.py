@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
+from tools.msa_merge_runtime import ProgressReporter, sha256_file
+
 GIB = 1024**3
 CLONE_HEADROOM_BYTES = 2 * GIB
 
@@ -121,17 +123,19 @@ def _clonefile(source: Path, destination: Path) -> None:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return sha256_file(path)
 
 
 def _quick_check(path: Path) -> None:
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("PRAGMA query_only=ON")
-        result = connection.execute("PRAGMA quick_check").fetchone()
+        reporter = ProgressReporter("quick_check", 1)
+        reporter.attach(connection)
+        try:
+            result = connection.execute("PRAGMA quick_check").fetchone()
+            reporter.finish(1)
+        finally:
+            reporter.close()
     if result != ("ok",):
         raise ValueError("backup quick_check failed")
 

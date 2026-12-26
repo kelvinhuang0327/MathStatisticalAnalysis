@@ -30,7 +30,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import msa_run_guard
-from tools.msa_ledger_digest import build_digest, pr_lookup
+from tools.msa_ledger_digest import build_digest, parse_replacement_references, pr_lookup
 from tools.msa_ledger_resources import build_resources
 from tools.msa_reclaim_plan import LIST_CATEGORIES, WORKTREE_CATEGORIES
 
@@ -51,12 +51,18 @@ CLEAR_CATEGORIES = frozenset(
 SAVE_CATEGORIES = frozenset({"SALVAGE_NOW", "UNPUSHED", "DIRTY_NOT_SALVAGEABLE"})
 PR_FIELDS = (
     "number,title,url,state,isDraft,mergeable,reviewDecision,statusCheckRollup,"
-    "headRefName,baseRefName,updatedAt,mergedAt,closedAt"
+    "headRefName,headRefOid,baseRefName,updatedAt,mergedAt,closedAt"
+)
+PR_DETAIL_FIELDS = (
+    "number,title,body,url,state,isDraft,mergeable,reviewDecision,statusCheckRollup,"
+    "headRefName,headRefOid,baseRefName,updatedAt,mergedAt,closedAt"
 )
 PR_SUMMARY_FIELDS = (
     "number,title,url,state,isDraft,mergeable,reviewDecision,"
-    "headRefName,baseRefName,updatedAt,mergedAt,closedAt"
+    "headRefName,headRefOid,baseRefName,updatedAt,mergedAt,closedAt"
 )
+MAX_DIRECT_PR_DETAIL_READS = 20
+MAX_LINKED_PR_DETAIL_READS = 24
 JsonObject = dict[str, object]
 
 
@@ -493,9 +499,7 @@ def _linked_pr(
     return by_number.get(task_pr), task_pr not in by_number, True
 
 
-def _progress_pr_reference(
-    task: JsonObject, *, scratch_root: Path
-) -> tuple[int | None, bool]:
+def _progress_pr_reference(task: JsonObject, *, scratch_root: Path) -> tuple[int | None, bool]:
     owner = _as_object(task.get("owner")) or {}
     directories = [
         _safe_task_directory(owner.get("output_root_path"), scratch_root),
@@ -519,8 +523,7 @@ def _progress_pr_reference(
         except (OSError, UnicodeError):
             return None, True
         numbers.update(
-            int(match.group(1))
-            for match in re.finditer(r"(?i)\bPR\s+#([1-9][0-9]*)\b", content)
+            int(match.group(1)) for match in re.finditer(r"(?i)\bPR\s+#([1-9][0-9]*)\b", content)
         )
         if len(numbers) > 1:
             return None, True
@@ -643,9 +646,7 @@ def apply_live_statuses(
     for chain in records:
         members = _object_list(chain.get("members"))
         member_by_code = {
-            code: member
-            for member in members
-            if isinstance((code := member.get("code")), str)
+            code: member for member in members if isinstance((code := member.get("code")), str)
         }
         handoffs: list[JsonObject] = []
         for code, successors in successors_by_code.items():
@@ -683,17 +684,13 @@ def apply_live_statuses(
     branches: set[str] = set()
     for chain in selected:
         members = _object_list(chain.get("members"))
-        task = next(
-            (member for member in members if member.get("code") == chain.get("code")), None
-        )
+        task = next((member for member in members if member.get("code") == chain.get("code")), None)
         if task is None or _as_object(task.get("done")) is not None:
             continue
         code = task.get("code")
         owner = _as_object(task.get("owner")) or {}
         branch = owner.get("branch")
-        pr, pr_ambiguous, linked = _linked_pr(
-            task, prs=prs, scratch_root=scratch_root
-        )
+        pr, pr_ambiguous, linked = _linked_pr(task, prs=prs, scratch_root=scratch_root)
         pr_unknown = pr_ambiguous or (pr_stale and linked)
         merged_pr = (
             not pr_unknown
@@ -752,9 +749,7 @@ def apply_live_statuses(
         if task is None:
             chain["live_status"] = "查不到"
             continue
-        pr, pr_ambiguous, linked = _linked_pr(
-            task, prs=prs, scratch_root=scratch_root
-        )
+        pr, pr_ambiguous, linked = _linked_pr(task, prs=prs, scratch_root=scratch_root)
         owner = _as_object(task.get("owner")) or {}
         pr_unknown = pr_ambiguous or (pr_stale and linked)
         merged_pr = (
@@ -980,9 +975,8 @@ def _large_file_clear_items(members: list[JsonObject]) -> list[JsonObject]:
         if not safe_root:
             continue
         for raw_item in _object_list(raw_files):
-            if (
-                raw_item.get("classification") != "CLEAR_CANDIDATE"
-                or isinstance(raw_item.get("keep_reason"), str)
+            if raw_item.get("classification") != "CLEAR_CANDIDATE" or isinstance(
+                raw_item.get("keep_reason"), str
             ):
                 continue
             relative = raw_item.get("relative_path")
@@ -1060,6 +1054,8 @@ def _normalize_pr(value: object) -> JsonObject | None:
     number = row.get("number")
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         return None
+    body = row.get("body")
+    detailed = "headRefOid" in row and "statusCheckRollup" in row
     return {
         key: row.get(key)
         for key in (
@@ -1072,15 +1068,51 @@ def _normalize_pr(value: object) -> JsonObject | None:
             "reviewDecision",
             "statusCheckRollup",
             "headRefName",
+            "headRefOid",
             "baseRefName",
             "updatedAt",
             "mergedAt",
             "closedAt",
         )
+    } | {
+        "replacementReferences": parse_replacement_references(body),
+        "replacementReferencesStatus": "AVAILABLE" if isinstance(body, str) else "UNKNOWN",
+        "prDetailsStatus": "DETAILED" if detailed else "SUMMARY",
     }
 
 
-def fetch_pull_requests(repo_root: Path) -> tuple[list[JsonObject] | None, str | None]:
+def _view_pr_details(repo_root: Path, number: int) -> JsonObject | None:
+    try:
+        result = subprocess.run(
+            ["gh", "pr", "view", str(number), "--json", PR_DETAIL_FIELDS],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        loaded: Any = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    normalized = _normalize_pr(loaded)
+    if normalized is None or normalized.get("number") != number:
+        return None
+    return normalized if normalized.get("prDetailsStatus") == "DETAILED" else None
+
+
+def fetch_pull_requests(
+    repo_root: Path,
+    *,
+    linked_pr_numbers: list[int] | None = None,
+    linked_pr_branches: list[str] | None = None,
+) -> tuple[list[JsonObject] | None, str | None]:
     def query(state: str, fields: str) -> tuple[list[JsonObject] | None, str | None]:
         try:
             result = subprocess.run(
@@ -1128,6 +1160,76 @@ def fetch_pull_requests(repo_root: Path) -> tuple[list[JsonObject] | None, str |
         number = pr.get("number")
         if isinstance(number, int) and not isinstance(number, bool):
             by_number[number] = pr
+
+    detail_reads: list[int] = []
+
+    def add_details(numbers: list[int]) -> None:
+        pending: list[int] = []
+        for number in numbers:
+            if number in detail_reads or len(detail_reads) >= MAX_LINKED_PR_DETAIL_READS:
+                continue
+            current = by_number.get(number)
+            if (
+                current is not None
+                and current.get("prDetailsStatus") == "DETAILED"
+                and current.get("replacementReferencesStatus") == "AVAILABLE"
+            ):
+                continue
+            detail_reads.append(number)
+            pending.append(number)
+        if not pending:
+            return
+
+        def view(number: int) -> JsonObject | None:
+            return _view_pr_details(repo_root, number)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(pending))) as executor:
+            details = list(executor.map(view, pending))
+        for number, detail in zip(pending, details, strict=True):
+            if detail is not None:
+                by_number[number] = detail
+
+    branch_matches: dict[str, list[int]] = {}
+    requested_branches = set(linked_pr_branches or [])
+    if requested_branches:
+        for pr in by_number.values():
+            branch = pr.get("headRefName")
+            number = pr.get("number")
+            if (
+                isinstance(branch, str)
+                and branch in requested_branches
+                and isinstance(number, int)
+                and not isinstance(number, bool)
+            ):
+                branch_matches.setdefault(branch, []).append(number)
+    branch_numbers = [
+        matches[0]
+        for branch in linked_pr_branches or []
+        if len(matches := branch_matches.get(branch, [])) == 1
+    ]
+    direct_numbers: list[int] = []
+    seen_direct: set[int] = set()
+    for number in [*(linked_pr_numbers or []), *branch_numbers]:
+        if number in seen_direct:
+            continue
+        seen_direct.add(number)
+        if len(direct_numbers) >= MAX_DIRECT_PR_DETAIL_READS:
+            break
+        direct_numbers.append(number)
+    add_details(direct_numbers)
+    replacement_numbers = sorted(
+        {
+            cast(int, reference["number"])
+            for number in direct_numbers
+            if (pr := by_number.get(number)) is not None
+            for reference in _object_list(pr.get("replacementReferences"))
+            if reference.get("relation") == "superseded by"
+            and isinstance(reference.get("number"), int)
+            and not isinstance(reference.get("number"), bool)
+        }
+    )
+    add_details(replacement_numbers)
+
     prs = list(by_number.values())
     serialized = _json_roundtrip(prs)
     return cast(list[JsonObject], serialized), None
@@ -1237,9 +1339,7 @@ def _visible_cleanup_summary(
         "origin_main": snapshot.get("origin_main"),
         "items": items,
     }
-    visible = summarize_reclaim_plan(
-        filtered_plan, observed_at=observed, plan_path=Path(plan_path)
-    )
+    visible = summarize_reclaim_plan(filtered_plan, observed_at=observed, plan_path=Path(plan_path))
     visible["owner_list_status"] = statuses
     visible["omitted_items"] = omitted
     visible["main_lag"] = main_lag
@@ -1297,6 +1397,25 @@ def cleanup_is_expired(cleanup: object, now: datetime) -> bool:
     cleanup_obj = _as_object(cleanup)
     observed = _parse_time(cleanup_obj.get("observed_at")) if cleanup_obj is not None else None
     return observed is None or now.astimezone(UTC) - observed > STALE_SCAN_AGE
+
+
+def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: bool) -> str:
+    cleanup_obj = _as_object(cleanup) if cleanup is not None else None
+    observed = _parse_time(cleanup_obj.get("observed_at")) if cleanup_obj is not None else None
+    if observed is None:
+        freshness = "查不到（需要重新盤點）"
+    else:
+        age = now.astimezone(UTC) - observed
+        if age > STALE_SCAN_AGE:
+            freshness = "過期（超過 36 小時）"
+        elif age > FULL_SCAN_AGE:
+            freshness = "待刷新（超過 20 小時）"
+        else:
+            freshness = "20 小時內"
+    prefix = "最近刷新失敗；舊快照保留。" if refresh_failed else ""
+    if cleanup_obj is not None and cleanup_obj.get("status") == "PARTIAL":
+        prefix += "盤點部分完成。"
+    return f"{prefix}{freshness}"
 
 
 def evaluate_space_alerts(
@@ -1523,11 +1642,7 @@ def _worktree_heads(repo_root: Path) -> dict[str, str] | None:
             continue
         path = os.path.normpath(fields[0].removeprefix("worktree "))
         head = next(
-            (
-                field.removeprefix("HEAD ")
-                for field in fields[1:]
-                if field.startswith("HEAD ")
-            ),
+            (field.removeprefix("HEAD ") for field in fields[1:] if field.startswith("HEAD ")),
             None,
         )
         if isinstance(head, str) and re.fullmatch(r"[0-9a-fA-F]{40,64}", head):
@@ -1546,10 +1661,7 @@ def _item_path_kind(mode: int) -> str:
 
 
 def _disabled_list_statuses(reason: str) -> dict[str, JsonObject]:
-    return {
-        name: {"status": "disabled", "reason": reason}
-        for name in LIST_CATEGORIES
-    }
+    return {name: {"status": "disabled", "reason": reason} for name in LIST_CATEGORIES}
 
 
 def _load_plan_inventory(
@@ -1596,9 +1708,7 @@ def _load_plan_inventory(
         or not isinstance(failures, list)
         or (status == "COMPLETE" and failures)
         or (status == "PARTIAL" and not failures)
-        or any(
-            not isinstance(failure, dict) for failure in cast(list[object], failures)
-        )
+        or any(not isinstance(failure, dict) for failure in cast(list[object], failures))
         or plan.get("scratch_only") is not False
     ):
         return rejected("盤點格式不符")
@@ -1629,9 +1739,7 @@ def _load_plan_inventory(
             statuses[name] = {
                 "status": "disabled",
                 "reason": (
-                    reason
-                    if isinstance(reason, str) and reason.strip()
-                    else "來源失敗原因查不清"
+                    reason if isinstance(reason, str) and reason.strip() else "來源失敗原因查不清"
                 ),
             }
         else:
@@ -1760,15 +1868,16 @@ def render_page(
     weekly: object = None,
     stale_previews: list[JsonObject] | None = None,
     preview_scan_failed: bool = False,
+    cleanup_refresh_failed: bool = False,
 ) -> str:
     current_minute = _display_bucket(now)
     cleanup_obj = _as_object(cleanup)
     cleanup_groups = _as_object(cleanup_obj.get("groups")) if cleanup_obj is not None else None
     cleanup_at = cleanup_obj.get("observed_at") if cleanup_obj is not None else None
     cleanup_time = _parse_time(cleanup_at)
-    cleanup_text = _display_stamp(cleanup_at) if cleanup_time is not None else "查不到"
-    if cleanup_is_expired(cleanup, now):
-        cleanup_text += "（過期，超過 36 小時）"
+    cleanup_text = (
+        f"{_display_stamp(cleanup_at)}；" if cleanup_time is not None else ""
+    ) + cleanup_freshness_label(cleanup, now, refresh_failed=cleanup_refresh_failed)
     if pr_stale:
         pr_source = (
             f"沿用快照 {_display_stamp(pr_snapshot_at)}；狀態未更新"
@@ -1915,9 +2024,7 @@ def render_page(
         else:
             count = status.get("item_count")
             count_text = (
-                str(count)
-                if isinstance(count, int) and not isinstance(count, bool)
-                else "查不到"
+                str(count) if isinstance(count, int) and not isinstance(count, bool) else "查不到"
             )
             lines.append(f"- {title}清單可列 {count_text} 項。")
     if isinstance(clear_count, int) and clear_count == 0:
@@ -1984,13 +2091,9 @@ def render_page(
                 f"（交接鏈 `{_md(chain_code, limit=72)}`）。"
             )
         if len(handed_off) > handoff_limit:
-            lines.append(
-                f"- 另有 {len(handed_off) - handoff_limit} 筆，完整清單見 state.json。"
-            )
+            lines.append(f"- 另有 {len(handed_off) - handoff_limit} 筆，完整清單見 state.json。")
 
-    merged_without_done = [
-        row for row in records if row.get("live_status") == "PR 已合併但沒結案"
-    ]
+    merged_without_done = [row for row in records if row.get("live_status") == "PR 已合併但沒結案"]
     if merged_without_done:
         lines.extend(["", "## PR 已合併但沒結案"])
         for row in merged_without_done:
@@ -2211,9 +2314,7 @@ def live_status_snapshot(records: list[JsonObject]) -> JsonObject:
                     }
                 )
         if row.get("live_status") == "PR 已合併但沒結案":
-            merged_prs.append(
-                {"code": chain_code, "pr": row.get("merged_pr_number")}
-            )
+            merged_prs.append({"code": chain_code, "pr": row.get("merged_pr_number")})
         if row.get("interrupted_unclaimed") is True:
             interrupted.append(
                 {
@@ -2275,6 +2376,42 @@ def _write_page(path: Path, text: str) -> bool:
             os.unlink(temporary)
         raise
     return True
+
+
+def _linked_pr_numbers(tasks: list[JsonObject], *, scratch_root: Path) -> list[int]:
+    numbers: list[int] = []
+    seen: set[int] = set()
+    for task in reversed(tasks):
+        owner = _as_object(task.get("owner")) or {}
+        number = owner.get("pr")
+        if isinstance(number, int) and not isinstance(number, bool):
+            if number > 0 and number not in seen:
+                seen.add(number)
+                numbers.append(number)
+            continue
+        branch = owner.get("branch")
+        if isinstance(branch, str) and branch:
+            continue
+        progress_number, reference_unknown = _progress_pr_reference(task, scratch_root=scratch_root)
+        if not reference_unknown and progress_number is not None and progress_number not in seen:
+            seen.add(progress_number)
+            numbers.append(progress_number)
+    return numbers
+
+
+def _linked_pr_branches(tasks: list[JsonObject]) -> list[str]:
+    branches: list[str] = []
+    seen: set[str] = set()
+    for task in reversed(tasks):
+        owner = _as_object(task.get("owner")) or {}
+        number = owner.get("pr")
+        if isinstance(number, int) and not isinstance(number, bool):
+            continue
+        branch = owner.get("branch")
+        if isinstance(branch, str) and branch and branch not in seen:
+            seen.add(branch)
+            branches.append(branch)
+    return branches
 
 
 def update_page(
@@ -2340,7 +2477,14 @@ def update_page(
             legacy_no_owner_count,
             scan_issues,
         ) = scan_run_guard(scratch_root)
-        fresh_prs, _gh_error = pr_fetcher(repo_root)
+        if pr_fetcher is fetch_pull_requests:
+            fresh_prs, _gh_error = fetch_pull_requests(
+                repo_root,
+                linked_pr_numbers=_linked_pr_numbers(scanned, scratch_root=resolved_scratch),
+                linked_pr_branches=_linked_pr_branches(scanned),
+            )
+        else:
+            fresh_prs, _gh_error = pr_fetcher(repo_root)
         if fresh_prs is None:
             old_prs_value = previous.get("pull_requests")
             prs = (
@@ -2423,7 +2567,7 @@ def update_page(
             chains,
             items,
             scratch_root=scratch_root,
-            trusted=not plan_issue,
+            trusted=not plan_issue and not refresh_failed,
             worktrees=_worktree_branches(repo_root) if items else {},
         )
         cleanup_preview_issue = plan_issue
@@ -2466,6 +2610,7 @@ def update_page(
             weekly=digest.get("handoff_7d"),
             stale_previews=stale_previews,
             preview_scan_failed=preview_scan_failed,
+            cleanup_refresh_failed=refresh_failed,
         )
         changed = _write_page(page_path, page)
         next_state: JsonObject = {

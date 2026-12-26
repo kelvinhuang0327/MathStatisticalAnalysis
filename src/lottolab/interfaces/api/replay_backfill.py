@@ -8,18 +8,21 @@ bounded, read-only queries against the explicitly configured candidate store.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import os
 import stat
+import threading
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import date
 from fractions import Fraction
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
-from fastapi import APIRouter, FastAPI, Query
+from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -57,6 +60,10 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayLifecycleStatus,
     ReplayStrategyInventoryItem,
 )
+from lottolab.infrastructure.persistence.official_ranking_result_cache import (
+    OfficialRankingResultCache,
+    ranking_program_digest,
+)
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
     is_project_scratch_database_boundary,
@@ -69,6 +76,11 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     canonical_json,
     validate_database_path,
 )
+from lottolab.infrastructure.persistence.replay_history_coverage import (
+    CoverageQueryInterrupted,
+    replay_history_coverage,
+    replay_history_coverage_summary,
+)
 from lottolab.infrastructure.persistence.replay_history_default_runs import (
     default_runs,
     strategy_history_counts,
@@ -79,9 +91,12 @@ from lottolab.strategies.catalog import production_catalog
 
 _MAX_ID_LENGTH = 200
 _PERIODS = {"50": 50, "300": 300, "750": 750, "ALL": None}
+COVERAGE_QUERY_TIMEOUT_SECONDS = 30.0
 ReplayWindowDrawReader = Callable[[LotteryType, date, date], tuple[tuple[str, str], ...]]
 READ_ONLY_PREVIEW_DATABASE_ENV = "LOTTOLAB_REPLAY_BACKFILL_PREVIEW_DB"
 _READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal")
+_official_ranking_cache: OfficialRankingResultCache | None = None
+_official_ranking_cache_lock = threading.Lock()
 
 
 def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
@@ -258,6 +273,12 @@ class OfficialRankingRow(BaseModel):
     same_tickets_as: str | None = Field(
         default=None, description="Another strategy with the same evaluated tickets."
     )
+    represented_by_run_id: str | None = Field(
+        default=None, description="Run representing this shorter or identical outcome history."
+    )
+    run_outcome_conflict: bool = Field(
+        default=False, description="An overlapping run has an inconsistent period outcome."
+    )
     comparison_p_holm: float | None = Field(
         default=None,
         description=(
@@ -317,7 +338,7 @@ class OfficialRankingFamilyVerdict(BaseModel):
 
     verdict: Literal["PREDICTION_SIGNIFICANT", "LAYOUT_ONLY", "NO_EDGE", "NOT_ENOUGH_DATA"]
     alpha: float
-    ranked: int = Field(description="Ranked rows on this page, including identical tickets.")
+    ranked: int = Field(description="Ranked representative rows, including identical tickets.")
     layout_above_random: int = Field(
         description="Ranked rows whose exact expectation is above the random baseline."
     )
@@ -780,6 +801,55 @@ class ReplayBackfillCoverageResponse(BaseModel):
     hidden_after_selection_count: int = Field(default=0, ge=0)
 
 
+class ReplayBackfillCoverageSummaryResponse(BaseModel):
+    """Expected scope derived from the selected Run manifest only."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    lottery_type: LotteryType
+    expected_strategy_count: int = Field(ge=0)
+    expected_target_count: int = Field(ge=0)
+    expected_cell_count: int = Field(ge=0)
+    run_id: str | None
+    selection_end_draw_id: int | None = None
+    hidden_after_selection_count: int = Field(default=0, ge=0)
+
+
+async def _run_cancellable_coverage_query(
+    request: Request,
+    operation: Callable[[threading.Event], JsonObject],
+    *,
+    timeout_seconds: float,
+) -> JsonObject:
+    cancellation_event = threading.Event()
+    worker = asyncio.create_task(asyncio.to_thread(operation, cancellation_event))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    try:
+        while not worker.done():
+            if await request.is_disconnected():
+                cancellation_event.set()
+                with suppress(CoverageQueryInterrupted):
+                    await asyncio.shield(worker)
+                raise CoverageQueryInterrupted("cancelled")
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                cancellation_event.set()
+                with suppress(CoverageQueryInterrupted):
+                    await asyncio.shield(worker)
+                raise CoverageQueryInterrupted("timeout")
+            try:
+                await asyncio.wait_for(asyncio.shield(worker), timeout=min(0.05, remaining))
+            except TimeoutError:
+                continue
+        return await worker
+    except asyncio.CancelledError:
+        cancellation_event.set()
+        with suppress(BaseException):
+            await asyncio.shield(worker)
+        raise
+
+
 def _as_json_object(value: object) -> JsonObject | None:
     if type(value) is not dict:
         return None
@@ -1020,7 +1090,36 @@ def create_replay_backfill_router(
             if not registered or store.database.resolve() != Path(registered).resolve():
                 return _error(503, "OFFICIAL_REPLAY_DATABASE_MISMATCH")
             require_project_database_write_ready(store.database.resolve())
-            return ranking_response(store, lottery_type, window, include_excluded)
+            global _official_ranking_cache
+            selected_cache = _official_ranking_cache
+            if selected_cache is None:
+                with _official_ranking_cache_lock:
+                    selected_cache = _official_ranking_cache
+                    if selected_cache is None:
+                        source_root = Path(__file__).resolve().parents[4]
+                        project_root = canonical_project_root()
+                        cache_directory = (
+                            project_root
+                            / ".task-data"
+                            / "_scratch"
+                            / "official-ranking-result-cache"
+                        )
+                        selected_cache = OfficialRankingResultCache(
+                            cache_directory,
+                            program_digest=lambda: ranking_program_digest(
+                                source_root,
+                                manifest_path=cache_directory / ".program-inputs.json",
+                            ),
+                        )
+                        _official_ranking_cache = selected_cache
+            selected_store = store
+            return selected_cache.get_or_compute(
+                store.database.resolve(),
+                lottery_type.value,
+                window,
+                include_excluded,
+                lambda: ranking_response(selected_store, lottery_type, window, include_excluded),
+            )
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
@@ -2157,11 +2256,11 @@ def create_replay_backfill_router(
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
     @router.get(
-        "/coverage",
-        response_model=ReplayBackfillCoverageResponse,
+        "/coverage/summary",
+        response_model=ReplayBackfillCoverageSummaryResponse,
         responses={422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse}},
     )
-    def coverage(
+    def coverage_summary(
         lottery_type: LotteryType,
         run_id: Annotated[str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)] = None,
         strategy_id: Annotated[str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)] = None,
@@ -2174,7 +2273,8 @@ def create_replay_backfill_router(
         if from_date and to_date and from_date > to_date:
             return _error(422, "INVALID_DATE_RANGE")
         try:
-            result = store.backfill_coverage(
+            return replay_history_coverage_summary(
+                store,
                 lottery_type.value,
                 run_id=run_id,
                 strategy_id=strategy_id,
@@ -2182,32 +2282,59 @@ def create_replay_backfill_router(
                 to_date=None if to_date is None else to_date.isoformat(),
                 period=_PERIODS[period],
             )
-            if result is None:
-                return {
-                    "lottery_type": lottery_type.value,
-                    "expected_strategy_count": 0,
-                    "expected_target_count": 0,
-                    "expected_cell_count": 0,
-                    "completed_cell_count": 0,
-                    "failed_cell_count": 0,
-                    "closed_cell_count": 0,
-                    "complete_coverage_percent": 0.0,
-                    "missing_strategy_ids": [],
-                    "run_id": None,
-                    "selection_end_draw_id": selection_upper_bound(lottery_type.value),
-                    "hidden_after_selection_count": 0,
-                }
-            selected_run = result.get("run_id")
-            hidden_after_end = (
-                store.selection_scope(
-                    lottery_type.value, selected_run if isinstance(selected_run, str) else None
-                )[1]
-                if isinstance(store, ReplayHistoryPageStore)
-                else 0
+        except KeyError:
+            return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
+        except ValueError:
+            return _error(422, "INVALID_QUERY")
+        except Exception:
+            return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+
+    @router.get(
+        "/coverage",
+        response_model=ReplayBackfillCoverageResponse,
+        responses={
+            422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse},
+            504: {"model": ReplayBackfillErrorResponse},
+        },
+    )
+    async def coverage(
+        request: Request,
+        lottery_type: LotteryType,
+        run_id: Annotated[str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)] = None,
+        strategy_id: Annotated[str | None, Query(min_length=1, max_length=_MAX_ID_LENGTH)] = None,
+        from_date: date | None = None,
+        to_date: date | None = None,
+        period: Annotated[str, Query(pattern="^(50|300|750|ALL)$")] = "ALL",
+    ) -> JsonObject | JSONResponse:
+        if store is None:
+            return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
+        selected_store = store
+        if from_date and to_date and from_date > to_date:
+            return _error(422, "INVALID_DATE_RANGE")
+
+        def operation(cancellation_event: threading.Event) -> JsonObject:
+            return replay_history_coverage(
+                selected_store,
+                lottery_type.value,
+                run_id=run_id,
+                strategy_id=strategy_id,
+                from_date=None if from_date is None else from_date.isoformat(),
+                to_date=None if to_date is None else to_date.isoformat(),
+                period=_PERIODS[period],
+                cancellation_event=cancellation_event,
+                timeout_seconds=COVERAGE_QUERY_TIMEOUT_SECONDS,
             )
-            result["selection_end_draw_id"] = selection_upper_bound(lottery_type.value)
-            result["hidden_after_selection_count"] = hidden_after_end
-            return result
+
+        try:
+            return await _run_cancellable_coverage_query(
+                request,
+                operation,
+                timeout_seconds=COVERAGE_QUERY_TIMEOUT_SECONDS,
+            )
+        except CoverageQueryInterrupted as error:
+            if error.reason == "timeout":
+                return _error(504, "REPLAY_BACKFILL_COVERAGE_TIMEOUT")
+            return _error(499, "REPLAY_BACKFILL_COVERAGE_CANCELLED")
         except KeyError:
             return _error(404, "REPLAY_BACKFILL_RUN_NOT_FOUND")
         except ValueError:

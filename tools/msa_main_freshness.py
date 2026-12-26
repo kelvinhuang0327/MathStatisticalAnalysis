@@ -25,6 +25,7 @@ MERGE_PREFLIGHT_OPTIONS = {
 OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     "msa_merge": (
         "tools/msa_merge.py",
+        "tools/msa_merge_runtime.py",
         "tools/msa_main_freshness.py",
         "tools/msa_merge_lineage_chain.py",
         "tools/msa_merge_lineage_decisions.py",
@@ -43,6 +44,7 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     ),
     "msa_delete": (
         "tools/msa_delete.py",
+        "tools/msa_stage_superseded.py",
         "tools/msa_main_freshness.py",
         "tools/msa_scratch_clone_guard.py",
         "tools/msa_space_snapshot.py",
@@ -51,6 +53,7 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     "msa_backup_retention": (
         "tools/msa_backup_retention.py",
         "tools/msa_delete.py",
+        "tools/msa_stage_superseded.py",
         "tools/msa_main_freshness.py",
         "tools/msa_scratch_clone_guard.py",
         "tools/msa_space_snapshot.py",
@@ -89,6 +92,7 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     "msa_worktree_salvage": (
         "tools/msa_worktree_salvage.py",
         "tools/msa_delete.py",
+        "tools/msa_stage_superseded.py",
         "tools/msa_stale_clones.py",
         "tools/msa_main_freshness.py",
     ),

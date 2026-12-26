@@ -9,8 +9,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
+
+try:
+    from tools.msa_write_guard import require_safe_write_root
+except ModuleNotFoundError as exc:
+    if exc.name != "tools":
+        raise
+    from msa_write_guard import require_safe_write_root
 
 from lottolab.evidence.models import (
     DatasetSnapshot,
@@ -54,11 +62,22 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Detect stale generated files without writing them.",
     )
+    parser.add_argument(
+        "--allow-main-checkout",
+        action="store_true",
+        help="explicitly allow generated schemas to be written in the primary checkout",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
+    if not args.check:
+        try:
+            require_safe_write_root(REPO_ROOT, allow_main_checkout=args.allow_main_checkout)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     stale: list[Path] = []
     for model_type, target in SCHEMA_TARGETS:
         rendered = render_schema(model_type)

@@ -164,6 +164,7 @@ function installDefaultApi(overrides: {
   inventory?: (url: URL) => unknown
   inventoryStatus?: number
   coverage?: (url: URL) => unknown
+  coverageSummary?: (url: URL) => unknown
   predictions?: (url: URL) => unknown
   predictionStatus?: number
   uniformReference?: (url: URL) => unknown
@@ -192,6 +193,17 @@ function installDefaultApi(overrides: {
     }
     if (url.pathname === '/api/v1/replay-backfill/coverage') {
       return Promise.resolve(apiResponse(overrides.coverage?.(url) ?? coverage))
+    }
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      return Promise.resolve(apiResponse(overrides.coverageSummary?.(url) ?? {
+        lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+        expected_strategy_count: coverage.expected_strategy_count,
+        expected_target_count: coverage.expected_target_count,
+        expected_cell_count: coverage.expected_cell_count,
+        run_id: url.searchParams.get('run_id') ?? coverage.run_id,
+        selection_end_draw_id: 115000011,
+        hidden_after_selection_count: 0,
+      }))
     }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
       return Promise.resolve(apiResponse(overrides.predictions?.(url) ?? predictionPage([]), overrides.predictionStatus))
@@ -420,7 +432,8 @@ describe('Replay Backfill API UI', () => {
     expect(wrapper.text()).toContain('此策略不需要模型訓練。')
     expect(wrapper.text()).toContain('尚未執行重新訓練。')
     expect(wrapper.text()).toContain('僅有封存研究結果。')
-    expect(wrapper.text()).toContain('Partial coverage')
+    expect(wrapper.text()).toContain('完成、失敗、關閉與缺漏：尚未計算。')
+    expect(wrapper.text()).not.toContain('Partial coverage')
     expect(fetchMock.mock.calls
       .filter(([input]) => String(input).includes('/api/v1/replay-backfill/'))
       .every(([, init]) => init?.method === 'GET')).toBe(true)
@@ -628,7 +641,8 @@ describe('Replay Backfill API UI', () => {
     expect(requests.map((url) => url.searchParams.get('period'))).toEqual(['50', '300', '750', 'ALL'])
     expect(requests.every((url) => !url.searchParams.has('strategy_id'))).toBe(true)
     expect(requests.every((url) => !url.searchParams.has('cursor'))).toBe(true)
-    expect(wrapper.text()).toContain('尚無可查詢的正式Replay資料。')
+    expect(wrapper.text()).toContain('尚未計算')
+    expect(wrapper.text()).not.toContain('尚無可查詢的正式Replay資料。')
     wrapper.unmount()
   })
 
@@ -647,7 +661,7 @@ describe('Replay Backfill API UI', () => {
     wrapper.unmount()
   })
 
-  it('switches lottery type and reloads both strategy and coverage queries', async () => {
+  it('switches lottery type and reloads strategy and manifest scope queries', async () => {
     const fetchMock = installDefaultApi({
       strategies: (url) => strategyPage([
         strategy(`strategy-${url.searchParams.get('lottery_type')}`, 'NO_HISTORY', {
@@ -677,10 +691,14 @@ describe('Replay Backfill API UI', () => {
       .at(-1)
     const coverageRequest = fetchMock.mock.calls
       .map(([input]) => new URL(String(input), 'http://localhost'))
-      .filter((url) => url.pathname === '/api/v1/replay-backfill/coverage')
+      .filter((url) => url.pathname === '/api/v1/replay-backfill/coverage/summary')
       .at(-1)
     expect(strategyRequest?.searchParams.get('lottery_type')).toBe('DAILY_539')
     expect(coverageRequest?.searchParams.get('lottery_type')).toBe('DAILY_539')
+    expect(fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), 'http://localhost'))
+      .filter((url) => url.pathname === '/api/v1/replay-backfill/coverage'))
+      .toHaveLength(0)
     expect(wrapper.text()).toContain('strategy-DAILY_539')
 
     await wrapper.get('select[name="lottery_type"]').setValue('POWER_LOTTO')

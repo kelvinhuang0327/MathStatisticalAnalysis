@@ -155,6 +155,9 @@ _GUARDED_ENTRIES: dict[str, str] = {
     "tools/msa_forward_scoreboard.py": "test_forward_scoreboard_holdout_read_fails",
     "tools/msa_replay_source.py": "test_replay_source_holdout_read_fails",
     "tools/msa_forward_final_test.py": "test_forward_final_test_holdout_read_fails",
+    "tools/msa_weekly_forward_sources.py": (
+        "test_weekly_forward_sources_draw_through_refuses_holdout_ids"
+    ),
     "tools/forward_weekly_report_sources.py": "test_weekly_forward_report_holdout_read_fails",
     "tools/run_t539_p638_multiwindow_null_benchmark.py": (
         "test_multiwindow_benchmark_holdout_read_fails"
@@ -209,11 +212,18 @@ _ALLOWED_ENTRIES: dict[str, str] = {
         "imports the API app only to regenerate the OpenAPI and inventory snapshots; it "
         "queries no draw table"
     ),
+    "tools/msa_generate_page_api_fixtures.py": (
+        "generates deterministic API fixtures with synthetic repository dependencies and "
+        "an isolated temporary data directory; its only draw-history response follows "
+        "a synthetic draw committed to that temporary database"
+    ),
     "tools/msa_chain_summary.py": (
         "read-only cohort chaining summary: queries only cohort identity, "
         "execution_status and lineage decision types from the replay DB "
         "(mode=ro); it queries no draw table and reads no target draw id, "
-        "payload, ticket or winning number"
+        "payload, ticket or winning number. --list-ambiguous also runs the "
+        "official single-version activation planner, whose SQL filter returns "
+        "only run manifests whose targets all lie within the pinned selection_end"
     ),
     "tools/msa_prediction_placebo.py": (
         "read-only research CLI over caller-supplied SQLite clones; every draw and "

@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.use_cases.generate_bet import (
     GenerateOneBetInput,
@@ -838,6 +839,8 @@ def test_generate_portfolio_does_not_expose_single_ticket_adapters() -> None:
         "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
         "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
         "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
         "midfreq_fourier_2bet__source_fft_v1",
         "midfreq_fourier_mk_3bet__source_fft_v1",
         "fourier_rhythm_3bet__source_fft_v1",
@@ -846,6 +849,7 @@ def test_generate_portfolio_does_not_expose_single_ticket_adapters() -> None:
         "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
         "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
         "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
+        "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1",
     }
 
 
@@ -938,7 +942,7 @@ def test_production_catalog_wave1_descriptors_declare_expected_shapes() -> None:
         "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
     )
     for strategy_id in single_ticket_ids:
-        descriptor = catalog.get(strategy_id)
+        descriptor = registered_descriptor(catalog, strategy_id)
         assert descriptor.response_shape is ResponseShape.SINGLE_TICKET
         assert descriptor.native_ticket_count == 1
 
@@ -961,6 +965,6 @@ def test_existing_eight_shipped_descriptors_default_to_single_ticket_shape() -> 
         "biglotto_p0_2bet_bet1",
         "biglotto_p0_2bet_bet2",
     ):
-        descriptor = catalog.get(strategy_id)
+        descriptor = registered_descriptor(catalog, strategy_id)
         assert descriptor.response_shape is ResponseShape.SINGLE_TICKET
         assert descriptor.native_ticket_count == 1

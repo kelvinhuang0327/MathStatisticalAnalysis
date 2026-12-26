@@ -88,6 +88,87 @@ def run_update(
     )
 
 
+def _worktree_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
+
+
+def _clean_checkout(root: Path) -> bool:
+    return msa_update_main._clean_checkout(root)  # pyright: ignore[reportPrivateUsage]
+
+
+def _dirty_checkout_with_committed_content(
+    tmp_path: Path,
+) -> Path:
+    primary, seed = init_repo(tmp_path)
+    advance_origin(seed, {"tracked.txt": "known content\n"}, message="known content")
+    git("fetch", "origin", cwd=primary)
+    (primary / "tracked.txt").write_text("known content\n", encoding="utf-8")
+    return primary
+
+
+def test_dirty_checkout_lists_committed_content_and_safe_restore_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary = _dirty_checkout_with_committed_content(tmp_path)
+    before = _worktree_bytes(primary)
+
+    assert not _clean_checkout(primary)
+
+    output = capsys.readouterr().err
+    assert "tracked.txt: 狀態  M; 內容已在提交" in output
+    assert "(分支 " in output
+    assert "git restore --source=" in output
+    assert _worktree_bytes(primary) == before
+
+
+def test_partial_content_match_prints_no_restore_commands_and_does_not_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary = _dirty_checkout_with_committed_content(tmp_path)
+    (primary / "only-here.txt").write_text("private local bytes\n", encoding="utf-8")
+    before = _worktree_bytes(primary)
+
+    assert not _clean_checkout(primary)
+
+    output = capsys.readouterr().err
+    assert "tracked.txt: 狀態  M; 內容已在提交" in output
+    assert "only-here.txt: 狀態 ??; 內容只在這裡" in output
+    assert "git restore" not in output
+    assert "No restore or deletion commands printed" in output
+    assert _worktree_bytes(primary) == before
+
+
+def test_untracked_content_is_reported_as_only_here_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, _seed = init_repo(tmp_path)
+    (primary / "new-file.txt").write_bytes(b"untracked bytes\x00\xff")
+    before = _worktree_bytes(primary)
+
+    assert not _clean_checkout(primary)
+
+    output = capsys.readouterr().err
+    assert "new-file.txt: 狀態 ??; 內容只在這裡" in output
+    assert "git restore" not in output
+    assert _worktree_bytes(primary) == before
+
+
+def test_clean_checkout_has_no_new_output_and_does_not_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, _seed = init_repo(tmp_path)
+    before = _worktree_bytes(primary)
+
+    assert _clean_checkout(primary)
+
+    assert capsys.readouterr().err == ""
+    assert _worktree_bytes(primary) == before
+
+
 def make_recent_merge(primary: Path, seed: Path, tmp_path: Path) -> Path:
     git("checkout", "-b", "topic", cwd=seed)
     (seed / "topic.txt").write_text("topic\n", encoding="utf-8")

@@ -134,6 +134,8 @@ def _clean_checkout(main_checkout: Path) -> bool:
             "core.fsmonitor=false",
             "status",
             "--porcelain",
+            "--untracked-files=all",
+            "-z",
         ],
         main_checkout,
     )
@@ -143,14 +145,89 @@ def _clean_checkout(main_checkout: Path) -> bool:
             file=sys.stderr,
         )
         return False
-    if status.stdout:
+    entries = _parse_porcelain_status(status.stdout)
+    if entries:
         print(
             "refusing fast-forward: main checkout has modified or untracked files; "
             "no changes were made",
             file=sys.stderr,
         )
+        all_found = True
+        sources: list[tuple[str, str] | None] = []
+        for state, relative in entries:
+            source = _committed_content_source(main_checkout, relative)
+            sources.append(source)
+            if source is None:
+                all_found = False
+                content = "內容只在這裡 (沒有 ref 可還原)"
+            else:
+                commit, branch = source
+                content = f"內容已在提交 {commit[:12]} (分支 {branch})"
+            print(f"  {relative}: 狀態 {state}; {content}", file=sys.stderr)
+        if all_found:
+            print("Safe restore commands (content matches a reachable commit):", file=sys.stderr)
+            for (_state, relative), source in zip(entries, sources, strict=True):
+                assert source is not None
+                commit, _branch = source
+                print(
+                    f"  git restore --source={commit[:12]} -- {shlex.quote(relative)}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                "No restore or deletion commands printed because at least one file has "
+                "content only here.",
+                file=sys.stderr,
+            )
         return False
     return True
+
+
+def _parse_porcelain_status(output: str) -> list[tuple[str, str]]:
+    """Parse NUL-delimited porcelain status, including paths with whitespace."""
+    entries: list[tuple[str, str]] = []
+    fields = output.split("\0")
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        if len(field) < 4:
+            continue
+        state, path = field[:2], field[3:]
+        entries.append((state, path))
+        if "R" in state or "C" in state:
+            index += 1
+    return entries
+
+
+def _committed_content_source(main_checkout: Path, relative: str) -> tuple[str, str] | None:
+    path = main_checkout / relative
+    if path.is_file():
+        hashed = _git(["hash-object", "--no-filters", "--", relative], main_checkout)
+        blob = hashed.stdout.strip() if hashed.returncode == 0 else ""
+    else:
+        indexed = _git(["rev-parse", f"HEAD:{relative}"], main_checkout)
+        blob = indexed.stdout.strip() if indexed.returncode == 0 else ""
+    if not blob:
+        return None
+    commits = _git(["log", "--all", "--format=%H", "--", relative], main_checkout)
+    if commits.returncode != 0:
+        return None
+    for commit in commits.stdout.splitlines():
+        committed_blob = _git(["rev-parse", "--verify", f"{commit}:{relative}"], main_checkout)
+        if committed_blob.returncode != 0 or committed_blob.stdout.strip() != blob:
+            continue
+        branches = _git(
+            ["branch", "-a", "--contains", commit, "--format=%(refname:short)"], main_checkout
+        )
+        branch = next(
+            (line.strip() for line in branches.stdout.splitlines() if line.strip()),
+            "<reachable ref>",
+        )
+        return commit, branch
+    return None
 
 
 def _can_fast_forward(main_checkout: Path) -> bool:

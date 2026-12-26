@@ -231,3 +231,15 @@ def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
 def test_unknown_lottery_is_rejected() -> None:
     with pytest.raises(ValueError, match="unsupported lottery"):
         layout_decision_table("KENO")  # type: ignore[arg-type]
+
+
+def test_big_lotto_table_does_not_enumerate_best_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lottolab.application import layout_win_probability as probability_module
+
+    def fail_if_enumerated(ticket_count: int) -> object:
+        raise AssertionError(f"unexpected best-layout enumeration for {ticket_count} tickets")
+
+    monkeypatch.setattr(probability_module, "current_best_big_lotto", fail_if_enumerated)
+    assert len(layout_decision_table("BIG_LOTTO")) == 54

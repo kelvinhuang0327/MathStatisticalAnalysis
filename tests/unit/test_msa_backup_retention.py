@@ -461,6 +461,8 @@ def test_preview_changes_nothing_and_writes_no_log(env: Env) -> None:
     assert code == 0
     assert "只預覽，沒有刪除任何東西" in text
     assert "預估可回收私有大小" in text
+    assert "備份私有大小合計接近 0" in text
+    assert "tools/msa_clone_group_reclaim.py" in text
     assert snapshot(env.backups) == before_backups
     assert env.changelog.read_bytes() == before_changelog
     assert not env.log.exists()

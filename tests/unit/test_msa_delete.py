@@ -2125,6 +2125,8 @@ def test_private_size_preview_log_and_hardlink_deduplication(
     text = output.getvalue()
     assert "邏輯大小合計 8 B" in text
     assert "APFS 私有大小合計 4 B" in text
+    assert "批次私有大小合計接近 0" in text
+    assert "tools/msa_clone_group_reclaim.py" in text
     assert "複本之間共用的區塊不在私有大小內，實際回收以執行後的 df 差值為準。" in text
     records = _log_records(context)
     assert len(records) == 2

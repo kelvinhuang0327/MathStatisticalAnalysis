@@ -18,7 +18,7 @@ import tempfile
 import time
 import unicodedata
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -854,14 +854,15 @@ def is_compressed_file(file_flags: int) -> bool:
     return bool(file_flags & _UF_COMPRESSED)
 
 
-def read_file_physical_extents(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
-    """Return physical (device offset, length) extents without reading file data."""
+def iter_file_physical_extents(
+    file_descriptor: int, file_size: int
+) -> Iterator[tuple[int, int]]:
+    """Yield physical (device offset, length) extents without reading file data."""
     if fcntl is None or not callable(getattr(fcntl, "fcntl", None)):
         raise OSError("fcntl is unavailable")
     if file_size < 0:
         raise ValueError("file size cannot be negative")
 
-    extents: list[tuple[int, int]] = []
     file_offset = 0
     while file_offset < file_size:
         remaining = file_size - file_offset
@@ -879,11 +880,15 @@ def read_file_physical_extents(file_descriptor: int, file_size: int) -> list[tup
         if flags & ~_LOG2PHYS_HOLE_FLAG:
             raise OSError(f"F_LOG2PHYS_EXT returned unknown flags 0x{flags:x}")
         if device_offset >= 0 and not (flags & _LOG2PHYS_HOLE_FLAG):
-            extents.append((device_offset, contiguous_bytes))
+            yield device_offset, contiguous_bytes
         # A negative device offset or the hole flag represents an unallocated
         # logical range. Advance by the kernel-reported range either way.
         file_offset += contiguous_bytes
-    return extents
+
+
+def read_file_physical_extents(file_descriptor: int, file_size: int) -> list[tuple[int, int]]:
+    """Return physical (device offset, length) extents without reading file data."""
+    return list(iter_file_physical_extents(file_descriptor, file_size))
 
 
 def _collect_regular_files(

@@ -2682,6 +2682,7 @@ def test_finish_warns_when_branched_task_is_completed_without_pr(
     marker_path = isolate_guard_root / "branch-no-pr" / "DONE"
 
     assert claimed.returncode == 0
+    assert finished is not None
     assert finished.returncode == 0, finished.stderr
     assert "WARN=COMPLETED_WITHOUT_PR" in finished.stdout
     assert json.loads(marker_path.read_text(encoding="utf-8"))["outcome"] == "COMPLETED"
@@ -3033,7 +3034,8 @@ def _merged_registered_task(
     with_large_file: bool = False,
     conversation_id: str | None = None,
     finish_conversation_id: str | None = None,
-) -> tuple[Path, subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
+    finish_task: bool = True,
+) -> tuple[Path, subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None]:
     repo = _launcher_repository(tmp_path / "primary")
     branch = f"codex/{code}"
     registered_conversation = f"conversation-{code}" if conversation_id is None else conversation_id
@@ -3072,6 +3074,8 @@ def _merged_registered_task(
     assert merged.returncode == 0, merged.stderr
     merge_tip = _git(repo, "rev-parse", "HEAD")
     _git(repo, "update-ref", "refs/remotes/origin/main", merge_tip)
+    if not finish_task:
+        return repo, claimed, None
     caller_conversation = finish_conversation_id or registered_conversation
     finished = _run_guard_from_stdin(
         repo,
@@ -3094,6 +3098,7 @@ def test_finish_writes_record_when_registered_branch_merged_first(
     repo, claimed, finished = _merged_registered_task(tmp_path, code=code, outcome=outcome)
 
     assert claimed.returncode == 0
+    assert finished is not None
     assert finished.returncode == 0, finished.stderr
     marker = next((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}/DONE"))
     record = json.loads(marker.read_text(encoding="utf-8"))
@@ -3132,6 +3137,7 @@ def test_merged_finish_requires_registered_conversation_and_keeps_legacy_behavio
             "run-guard-*/merged-unauthorized"
         )
     )
+    assert unauthorized is not None
     assert unauthorized.returncode == 3
     assert "DUPLICATE_RUN=" in unauthorized.stdout
     assert not (unauthorized_task / "DONE").exists()
@@ -3144,14 +3150,42 @@ def test_merged_finish_requires_registered_conversation_and_keeps_legacy_behavio
     legacy_task = next(
         (legacy_repo / ".task-data" / "_scratch").glob("run-guard-*/merged-legacy")
     )
+    assert legacy is not None
     assert legacy.returncode == 0 and "ALREADY_DONE=" in legacy.stdout
     assert not (legacy_task / "DONE").exists()
+
+
+def test_inferred_merged_claim_still_blocks_duplicate_identifier(
+    tmp_path: Path,
+) -> None:
+    code = "merged-duplicate-claim"
+    repo, claimed, not_finished = _merged_registered_task(
+        tmp_path, code=code, finish_task=False
+    )
+    assert claimed.returncode == 0
+    assert not_finished is None
+
+    duplicate = _run_guard_from_stdin(
+        repo,
+        code,
+        "--branch",
+        f"codex/{code}",
+        "--goal",
+        f"{code} goal",
+        "--check-only",
+        extra_env={"CODEX_THREAD_ID": f"conversation-{code}"},
+    )
+
+    assert duplicate.returncode == 3
+    assert "DUPLICATE_RUN=" in duplicate.stdout
+    assert not list((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}/DONE"))
 
 
 def test_finish_scans_and_lists_large_files_after_branch_was_merged(tmp_path: Path) -> None:
     repo, _, finished = _merged_registered_task(
         tmp_path, code="merged-large-file", with_large_file=True
     )
+    assert finished is not None
     assert finished.returncode == 0, finished.stderr
     marker = next((repo / ".task-data" / "_scratch").glob("run-guard-*/merged-large-file/DONE"))
     record = json.loads(marker.read_text(encoding="utf-8"))

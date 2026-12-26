@@ -103,6 +103,7 @@ msa_start() (
 ## 資料位置
 
 - 正式庫放在主 checkout 的 `data/`，只有 G1 可以寫。雲端備份和還原的做法見 `data/databases/CLOUD_BACKUP_RESTORE.md`。
+- 閒置暫存 SQLite 庫可先用 `tools/msa_stage_compress.py` 預覽，再以 `--execute` 和終端機輸入 `y` 壓縮；以可寫方式改動已壓縮檔時，系統會把整個檔案還原成原本大小。lsof 只檢查目前使用者；root 的備份與索引唯讀程序不阻擋，唯讀 handle 可繼續讀取原 inode。
 - 任務產生的資料庫和暫存檔，放在 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/<名稱>/`。名稱不能含 `B649`（不分大小寫），路徑裡不能有叫 `LotteryNew` 的目錄。產品程式只放行這個子目錄。
 - 正式庫複本使用 `tools/msa_scratch_clone_guard.py`（同程序用臨時類別，跨程序用 `clone --holder <代號>`），不要直接用 `cp -c`；任務結束時執行 `release`，工具會直接清掉自己建立、內容未改、沒有人開啟的複本；印出 KEPT 的才在回報附上 `msa_delete` 指令。分片合併並逐列核對後，中間檔也要在回報附上 `msa_delete` 指令。
 - 不在專案外建新資料。專案外現有的路徑，沒有發布計畫就不搬。

@@ -12,7 +12,7 @@
 | `deviation_2bet` | `tools/predict_biglotto_deviation_2bet.py:73,94,158`；舊到新、50 期，熱／冷偏差門檻分別為 +1／−1 | 無 | 100 期差異 0 |
 | `dynamic_frequency_1bet` | `tools/dynamic_frequency_predictor.py:21,28,39,67`；舊到新；候選窗口 30/50/100/200/300、回看 50 期 | 無 | 100 期差異 0 |
 | `echo_2bet` | `tools/predict_biglotto_echo_2bet.py:66,87,136,214,266`；舊到新；窗口 50、echo 權重 0.25 | 無 | 100 期差異 0 |
-| `elite_7bet` | `tools/predict_biglotto_elite7.py:25,43,59,78`；原呼叫保留資料庫新到舊順序，再取尾端 50/100/100/200/100/110 期，最後加共識注 | 無 | 100 期差異 0 |
+| `elite_7bet` | `tools/predict_biglotto_elite7.py:25,43,59,78`；原呼叫保留資料庫新到舊順序，再取尾端 50/100/100/200/100/110 期，最後加共識注 | 有；統計注以歷史長度設定種子後抽樣（`lottery_api/models/unified_predictor.py:2763,2764,2777`） | 100 期差異 0 |
 | `gap_pressure_1bet` | `lottery_api/models/gap_pressure.py:25,34,129`；預測入口按日期必要時反轉為舊到新；全歷史、壓力門檻 1.3 | 無 | 100 期差異 0 |
 | `gemini_phase2_7bet` | `tools/verify_gemini_phase2_claim.py:38,76,108,137,154,184,216,250,276`；舊到新；七方法依原順序；頻率 50、趨勢 20/50、統計 100 | 票面方法無；腳本另有隨機基準模擬 | 100 期差異 0 |
 | `graph_predictor_1bet` | `ai_lab/scripts/graph_predictor.py:15,19,36,55,80,107`；舊到新、全歷史；衰減 0.02、阻尼 0.85、20 次迭代、前 15 候選 | 無 | 100 期差異 0 |

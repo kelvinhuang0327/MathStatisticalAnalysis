@@ -24,6 +24,9 @@ from lottolab.application.historical_replay_adapters import (
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.native_source_replay import NativeSourceReplay
+from lottolab.application.powerlotto_source_fft_layout import (
+    powerlotto_source_fft_layout_bindings,
+)
 from lottolab.application.selection_ledger_replay import (
     CAUSALITY_REJECTED,
     SelectionLedgerReplay,
@@ -51,8 +54,15 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayStrategySourceCount,
 )
 from lottolab.domain.strategies import ResponseShape, StrategyDescriptor
-from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_source_fft import (
+    POWERLOTTO_WAVE1_AND_SOURCE_FFT,
+)
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
 from lottolab.strategies.catalog import production_catalog
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
@@ -299,7 +309,16 @@ def _production_binding(
         if not descriptor.executable:
             raise ValueError("catalog marks strategy as not executable")
         if lottery_type is LotteryType.POWER_LOTTO and descriptor.strategy_id not in {
-            spec.strategy_id for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES)
+            spec.strategy_id
+            for spec in (
+                *POWERLOTTO_WAVE1_AND_SOURCE_FFT,
+                *WAVE2_STRATEGIES,
+                *WAVE3_STRATEGIES,
+                *WAVE4_STRATEGIES,
+                *WAVE5_STRATEGIES,
+                *WAVE6_STRATEGIES,
+                *GSV2_POWER_STRATEGIES,
+            )
         }:
             raise ValueError("no complete native second-zone replay source")
         adapter_class = registry.load_adapter(descriptor.strategy_id)
@@ -1430,6 +1449,20 @@ def _block_causality_rejected(items: Iterable[_MutableItem]) -> None:
 
 _IMPORTED_REPLAY_SOURCE_KIND = "REPLAY_BACKFILL_IMPORTED_RESULT"
 _HISTORICAL_RESEARCH_SOURCE_KIND = "HISTORICAL_RESEARCH_ARTIFACT"
+_EHG4_NATIVE_BASE_STRATEGY_IDS = frozenset(
+    {
+        "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh06_k5_event_kernel_gate_v1",
+        "research_biglotto_eh07_k5_nvar_gate_v1",
+        "research_biglotto_eh08_k5_h0_persistence_gate_v1",
+        "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh15_k5_changepoint_gate_v1",
+    }
+)
+_EHG4_NATIVE_STRATEGY_IDS = _EHG4_NATIVE_BASE_STRATEGY_IDS | frozenset(
+    f"{strategy_id}_layout" for strategy_id in _EHG4_NATIVE_BASE_STRATEGY_IDS
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1759,9 +1792,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
             "historical-research-artifact:NUMBER2_D_EH03_K5_RECURRENCE_REPLAY_20261125_R1"
         ),
         reconstruction_reason=(
-            "Historical research identity from an unverified saved-portfolio artifact. "
-            "Formal history is shown only from an exact Replay Backfill database overlay; "
-            "no current native Replay Engine binding is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1777,9 +1809,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
             "historical-research-artifact:NUMBER2_D_EH12_K5_WASSERSTEIN_REPLAY_20261125_R1"
         ),
         reconstruction_reason=(
-            "Historical research identity from an unverified saved-portfolio artifact. "
-            "Formal history is shown only from an exact Replay Backfill database overlay; "
-            "no current native Replay Engine binding is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1795,9 +1826,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
             "historical-research-artifact:NUMBER2_D_EH06_K5_EVENT_KERNEL_REPLAY_20261126_R1"
         ),
         reconstruction_reason=(
-            "Unverified five-ticket historical research identity. Formal history is shown only "
-            "from an exact Replay Backfill database overlay; no native Replay Engine binding "
-            "is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1811,9 +1841,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
         source_kind=_HISTORICAL_RESEARCH_SOURCE_KIND,
         source_locator="historical-research-artifact:NUMBER2_D_EH07_K5_NVAR_REPLAY_20261126_R1",
         reconstruction_reason=(
-            "Unverified five-ticket historical research identity. Formal history is shown only "
-            "from an exact Replay Backfill database overlay; no native Replay Engine binding "
-            "is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -1827,9 +1856,8 @@ _IMPORTED_REPLAY_IDENTITIES: tuple[_ImportedReplayIdentitySpec, ...] = (
         source_kind=_HISTORICAL_RESEARCH_SOURCE_KIND,
         source_locator="historical-research-artifact:NUMBER2_D_EH11_K5_MMD_REPLAY_20261126_R1",
         reconstruction_reason=(
-            "Unverified five-ticket historical research identity. Formal history is shown only "
-            "from an exact Replay Backfill database overlay; no native Replay Engine binding "
-            "is registered."
+            "Historical EH K5 identity served by a native Replay gate. The five-ticket "
+            "portfolio can be rebuilt from strictly prior Big Lotto draws."
         ),
         source_status="RESEARCH_STRATEGY",
         additional_source_statuses=("UNVERIFIED",),
@@ -13031,6 +13059,22 @@ def _native_engine_evidence(
                     items[key].reconstruction_reason = (
                         "Native source producer runs on strictly prior history."
                     )
+            if strategy.strategy_id in _EHG4_NATIVE_STRATEGY_IDS:
+                item = items[key]
+                implementation_locator = (
+                    f"{type(binding.implementation).__module__}."
+                    f"{type(binding.implementation).__qualname__}"
+                )
+                item.adapter_mapping = _primary_adapter_mapping(
+                    binding, lottery_type, implementation_locator
+                )
+                item.execution_capability = ReplayExecutionCapability.EXECUTABLE
+                item.replay_data_status = ReplayDataStatus.REBUILDABLE
+                item.reconstruction_reason = (
+                    "The native EH K5 gate rebuilds a five-ticket portfolio from strictly prior "
+                    "draws and the three native source adapters."
+                )
+                item.native_ticket_count = strategy.native_ticket_count
             evidence.append(
                 ReplayStrategyBindingEvidence(
                     lottery_type=lottery_type,
@@ -13111,17 +13155,8 @@ def load_replay_strategy_inventory(
             implementation_locator=implementation_locator,
         )
 
-    p638_adapter = PowerLottoReplayAdapter()
     p638_bindings = tuple(
-        ReplayStrategyBinding(
-            strategy=strategy,
-            implementation=spec,
-        )
-        for strategy, spec in zip(
-            p638_adapter.strategies,
-            WAVE1_STRATEGIES,
-            strict=True,
-        )
+        binding_from_p638_spec(spec) for spec in POWERLOTTO_WAVE1_AND_SOURCE_FFT
     )
     for binding in p638_bindings:
         implementation = binding.implementation
@@ -13137,8 +13172,37 @@ def load_replay_strategy_inventory(
             implementation_locator=implementation_locator,
         )
 
-    p638_wave2_bindings = tuple(binding_from_p638_spec(spec) for spec in WAVE2_STRATEGIES)
-    for binding in p638_wave2_bindings:
+    p638_wave_groups = (
+        (WAVE2_STRATEGIES, "powerlotto_wave2.py"),
+        (WAVE3_STRATEGIES, "powerlotto_wave3.py"),
+        (WAVE4_STRATEGIES, "powerlotto_wave4.py"),
+        (WAVE5_STRATEGIES, "powerlotto_wave5.py"),
+        (WAVE6_STRATEGIES, "powerlotto_wave6.py"),
+    )
+    p638_wave_bindings = tuple(
+        binding_from_p638_spec(spec)
+        for specs, _source_file in p638_wave_groups
+        for spec in specs
+    )
+    for specs, source_file in p638_wave_groups:
+        source_locator = f"src/lottolab/strategies/adapters/{source_file}"
+        for spec in specs:
+            binding = binding_from_p638_spec(spec)
+            implementation = binding.implementation
+            implementation_locator = (
+                f"{type(implementation).__module__}.{type(implementation).__qualname__}"
+            )
+            _add_replay_binding_item(
+                items,
+                lottery_type=LotteryType.POWER_LOTTO,
+                binding=binding,
+                source_kind="P638_REPLAY_ADAPTER",
+                source_locator=source_locator,
+                implementation_locator=implementation_locator,
+            )
+
+    p638_source_fft_layouts = powerlotto_source_fft_layout_bindings()
+    for binding in p638_source_fft_layouts:
         implementation = binding.implementation
         implementation_locator = (
             f"{type(implementation).__module__}.{type(implementation).__qualname__}"
@@ -13148,7 +13212,27 @@ def load_replay_strategy_inventory(
             lottery_type=LotteryType.POWER_LOTTO,
             binding=binding,
             source_kind="P638_REPLAY_ADAPTER",
-            source_locator="src/lottolab/strategies/adapters/powerlotto_wave2.py",
+            source_locator=(
+                "src/lottolab/application/powerlotto_source_fft_layout.py"
+                "#powerlotto_source_fft_layout_bindings"
+            ),
+            implementation_locator=implementation_locator,
+        )
+
+    p638_gsv2_bindings = tuple(
+        binding_from_p638_spec(spec) for spec in GSV2_POWER_STRATEGIES
+    )
+    for binding in p638_gsv2_bindings:
+        implementation = binding.implementation
+        implementation_locator = (
+            f"{type(implementation).__module__}.{type(implementation).__qualname__}"
+        )
+        _add_replay_binding_item(
+            items,
+            lottery_type=LotteryType.POWER_LOTTO,
+            binding=binding,
+            source_kind="P638_REPLAY_ADAPTER",
+            source_locator="src/lottolab/strategies/adapters/powerlotto_warmup_successors.py",
             implementation_locator=implementation_locator,
         )
 
@@ -13221,8 +13305,14 @@ def load_replay_strategy_inventory(
         ReplayStrategySourceCount("T539_REPLAY_ADAPTER", len(t539_bindings), len(t539_bindings)),
         ReplayStrategySourceCount(
             "P638_REPLAY_ADAPTER",
-            len(p638_bindings) + len(p638_wave2_bindings),
-            len(p638_bindings) + len(p638_wave2_bindings),
+            len(p638_bindings)
+            + len(p638_wave_bindings)
+            + len(p638_source_fft_layouts)
+            + len(p638_gsv2_bindings),
+            len(p638_bindings)
+            + len(p638_wave_bindings)
+            + len(p638_source_fft_layouts)
+            + len(p638_gsv2_bindings),
         ),
         ReplayStrategySourceCount(
             "STRATEGY_ADAPTER_CODE",

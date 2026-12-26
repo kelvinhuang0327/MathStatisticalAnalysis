@@ -10,7 +10,6 @@ export type LayoutCeilingKind = components['schemas']['LayoutCeilingKind']
 
 const LOTTERIES = ['BIG_LOTTO', 'DAILY_539', 'POWER_LOTTO'] as const satisfies readonly LayoutLottery[]
 const CEILING_KINDS = ['PROVEN_OPTIMUM', 'UPPER_BOUND'] as const satisfies readonly LayoutCeilingKind[]
-const DECISION_TICKET_COUNT = 20
 const TICKET_SHAPES: Record<LayoutLottery, { size: number; max: number; specialMax: number | null }> = {
   BIG_LOTTO: { size: 6, max: 49, specialMax: null },
   DAILY_539: { size: 5, max: 39, specialMax: null },
@@ -67,7 +66,7 @@ export function isLayoutDecisionTableResponse(
   lottery: LayoutLottery,
 ): value is LayoutDecisionTableResponse {
   if (!isRecord(value) || value.lottery !== lottery || value.win_definition !== 'ANY_PRIZE') return false
-  if (!Array.isArray(value.rows) || value.rows.length !== DECISION_TICKET_COUNT) return false
+  if (!Array.isArray(value.rows) || value.rows.length === 0) return false
   return value.rows.every((row: unknown, index) => isDecisionRow(row, lottery, index + 1))
 }
 

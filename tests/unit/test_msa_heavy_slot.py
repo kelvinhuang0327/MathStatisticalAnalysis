@@ -31,6 +31,10 @@ def _load_module() -> Any:
 
 def _environment(lock_directory: Path, *, capacity: int = 2) -> dict[str, str]:
     environment = os.environ.copy()
+    guard_root = lock_directory.parent / "guard"
+    guard_root.mkdir(parents=True, exist_ok=True)
+    environment.pop("CI", None)
+    environment.pop("PYTEST_CURRENT_TEST", None)
     environment.pop("MSA_HEAVY_SLOT_HELD", None)
     environment.pop("MSA_HEAVY_SLOT_ATTEMPTED", None)
     environment.pop("MSA_HEAVY_SLOT_WAIT_SECONDS", None)
@@ -41,7 +45,10 @@ def _environment(lock_directory: Path, *, capacity: int = 2) -> dict[str, str]:
             "MSA_HEAVY_SLOT_COUNT": str(capacity),
             "MSA_HEAVY_SLOT_POLL_SECONDS": "0.01",
             "MSA_HEAVY_SLOT_REPORT_SECONDS": "0.01",
-            "MSA_HEAVY_SLOT_WAIT_SECONDS": "30",
+            "MSA_HEAVY_SLOT_WAIT_SECONDS": "2",
+            "MSA_HEAVY_SLOT_GUARD_ROOT": str(guard_root),
+            "MSA_HEAVY_SLOT_TESTING": "1",
+            "MSA_HEAVY_SLOT_TEST_POWER_STATE": "ac",
         }
     )
     return environment
@@ -65,10 +72,22 @@ def _run_cli(
     )
 
 
-def _worker_code(state_path: Path) -> str:
+def _worker_code(state_path: Path, *, atomic: bool = True) -> str:
     return (
-        "import fcntl, json, os, sys\n"
+        "import fcntl, json, os, sys, time\n"
         f"state_path = {str(state_path)!r}\n"
+        f"atomic = {atomic!r}\n"
+        "def write_state(state):\n"
+        "    temporary_path = state_path + f'.{os.getpid()}.tmp'\n"
+        "    destination = temporary_path if atomic else state_path\n"
+        "    with open(destination, 'w', encoding='utf-8') as temporary_file:\n"
+        "        pause_ready = os.environ.pop('MSA_TEST_STATE_PAUSE_READY', None)\n"
+        "        pause_release = os.environ.pop('MSA_TEST_STATE_PAUSE_RELEASE', None)\n"
+        "        if pause_ready and pause_release:\n"
+        "            open(pause_ready, 'w').close()\n"
+        "            while not os.path.exists(pause_release): time.sleep(0.001)\n"
+        "        json.dump(state, temporary_file)\n"
+        "    if atomic: os.replace(temporary_path, state_path)\n"
         "lock = open(state_path + '.lock', 'a+', encoding='utf-8')\n"
         "fcntl.lockf(lock.fileno(), fcntl.LOCK_EX)\n"
         "try:\n"
@@ -79,7 +98,7 @@ def _worker_code(state_path: Path) -> str:
         "    state['active'] += 1\n"
         "    state['max_active'] = max(state['max_active'], state['active'])\n"
         "    state['started'].append(sys.argv[1])\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "    write_state(state)\n"
         "finally:\n"
         "    fcntl.lockf(lock.fileno(), fcntl.LOCK_UN)\n"
         "print('READY ' + sys.argv[1], flush=True)\n"
@@ -89,7 +108,7 @@ def _worker_code(state_path: Path) -> str:
         "    state = json.loads(open(state_path, encoding='utf-8').read())\n"
         "    state['active'] -= 1\n"
         "    state['completed'] += 1\n"
-        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "    write_state(state)\n"
         "finally:\n"
         "    fcntl.lockf(lock.fileno(), fcntl.LOCK_UN)\n"
     )
@@ -101,22 +120,23 @@ def _spawn_worker(
     label: str,
     *,
     capacity: int = 2,
+    wait_forever: bool = False,
 ) -> subprocess.Popen[str]:
-    return subprocess.Popen(
+    command = [sys.executable, "-B", str(TOOL), "run", "--label", label]
+    if wait_forever:
+        command.append("--wait-forever")
+    command.extend(
         [
-            sys.executable,
-            "-B",
-            str(TOOL),
-            "run",
-            "--label",
-            label,
             "--",
             sys.executable,
             "-B",
             "-c",
             _worker_code(state_path),
             label,
-        ],
+        ]
+    )
+    return subprocess.Popen(
+        command,
         env=_environment(lock_directory, capacity=capacity),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -130,6 +150,13 @@ def _read_line(process: subprocess.Popen[str]) -> str:
     assert process.stdout is not None
     line = process.stdout.readline()
     assert line, process.stderr.read() if process.stderr is not None else "process exited early"
+    return line.rstrip("\n")
+
+
+def _read_stderr_line(process: subprocess.Popen[str]) -> str:
+    assert process.stderr is not None
+    line = process.stderr.readline()
+    assert line
     return line.rstrip("\n")
 
 
@@ -157,12 +184,61 @@ def _wait_for_next_started(state_path: Path, current_count: int) -> list[str]:
     raise AssertionError(f"no worker started after {current_count} workers")
 
 
+def test_state_json_writer_never_exposes_a_truncated_file(tmp_path: Path) -> None:
+    observations: dict[bool, object] = {}
+    for atomic in (False, True):
+        state_path = tmp_path / f"state-{atomic}.json"
+        state_path.write_text(
+            '{"active": 0, "max_active": 0, "started": [], "completed": 0}',
+            encoding="utf-8",
+        )
+        ready_path = tmp_path / f"writer-ready-{atomic}"
+        release_path = tmp_path / f"writer-release-{atomic}"
+        environment = os.environ.copy()
+        environment["MSA_TEST_STATE_PAUSE_READY"] = str(ready_path)
+        environment["MSA_TEST_STATE_PAUSE_RELEASE"] = str(release_path)
+        writer = subprocess.Popen(
+            [sys.executable, "-B", "-c", _worker_code(state_path, atomic=atomic), "paused"],
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not ready_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert ready_path.exists(), "writer did not pause between open and write"
+            if atomic:
+                observations[atomic] = json.loads(state_path.read_text(encoding="utf-8"))
+            else:
+                with pytest.raises(json.JSONDecodeError):
+                    json.loads(state_path.read_text(encoding="utf-8"))
+                observations[atomic] = "JSONDecodeError"
+        finally:
+            release_path.touch()
+            assert writer.wait(timeout=5) == 0, (
+                writer.stderr.read() if writer.stderr is not None else "writer failed"
+            )
+    assert observations[False] == "JSONDecodeError"
+    assert observations[True] == {
+        "active": 0,
+        "max_active": 0,
+        "started": [],
+        "completed": 0,
+    }
+
+
 def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
     lock_directory = tmp_path / "locks"
     state_path = tmp_path / "state.json"
     processes: list[subprocess.Popen[str]] = []
     try:
-        first = [_spawn_worker(lock_directory, state_path, f"active-{index}") for index in range(2)]
+        first = [
+            _spawn_worker(lock_directory, state_path, f"active-{index}", wait_forever=True)
+            for index in range(2)
+        ]
         processes.extend(first)
         assert [_read_until(process, "READY ") for process in first] == [
             "READY active-0",
@@ -171,10 +247,12 @@ def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
 
         queued: list[subprocess.Popen[str]] = []
         for index in range(4):
-            process = _spawn_worker(lock_directory, state_path, f"queued-{index}")
+            process = _spawn_worker(
+                lock_directory, state_path, f"queued-{index}", wait_forever=True
+            )
             processes.append(process)
             queued.append(process)
-            assert _read_line(process).startswith("WAITING elapsed=")
+            assert _read_stderr_line(process).startswith("WAITING elapsed=")
 
         status = subprocess.run(
             [sys.executable, "-B", str(TOOL), "status"],
@@ -279,7 +357,7 @@ def test_sigkill_releases_slot_while_detached_child_keeps_running(tmp_path: Path
                 os.kill(child_pid, signal.SIGKILL)
 
 
-@pytest.mark.parametrize("exit_code", [0, 1, 5])
+@pytest.mark.parametrize("exit_code", [0, 1, 2, 4])
 def test_exit_code_and_stdout_stderr_are_forwarded_exactly(
     tmp_path: Path, exit_code: int
 ) -> None:
@@ -405,7 +483,7 @@ def test_status_reports_active_owner_and_fifo_waiter(tmp_path: Path) -> None:
             text=True,
             bufsize=1,
         )
-        assert _read_line(waiter).startswith("WAITING elapsed=")
+        assert _read_stderr_line(waiter).startswith("WAITING elapsed=")
 
         status = subprocess.run(
             [sys.executable, "-B", str(TOOL), "status"],
@@ -423,6 +501,7 @@ def test_status_reports_active_owner_and_fifo_waiter(tmp_path: Path) -> None:
         waiter_stdout, waiter_stderr = waiter.communicate(timeout=5)
         assert waiter.returncode == 0, waiter_stderr
         assert "WAITER_COMMAND_RAN" in waiter_stdout
+        assert "WAITING elapsed=" in waiter_stderr
     finally:
         if owner.poll() is None:
             owner.kill()
@@ -476,7 +555,7 @@ def test_read_only_lock_directory_falls_back_to_command_execution(
         check=False,
     )
     assert command.returncode == 0
-    assert "running without a slot" in command.stdout
+    assert "running without a slot" in command.stderr
     assert command.stdout.endswith("FALLBACK_RAN\n")
 
 
@@ -553,9 +632,199 @@ def test_injected_clock_times_out_with_wait_reports_and_runs_unqueued(
             check=False,
         )
         assert timeout_result.returncode == 0
-        assert "wait exceeded 0.02s" in timeout_result.stdout
+        assert "wait exceeded 0.02s" in timeout_result.stderr
         assert timeout_result.stdout.endswith("TIMEOUT_COMMAND_RAN\n")
     finally:
         if owner.poll() is None:
             _write_line(owner)
             owner.wait(timeout=5)
+
+
+def test_default_entry_wait_does_not_run_unqueued_after_thirty_minutes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_module()
+    wait_for_slot = cast(Callable[..., Any], module.wait_for_slot)
+    available = [False]
+    now = [0.0]
+    output: list[str] = []
+
+    def injected_try_lock(_descriptor: int) -> bool:
+        return available[0]
+
+    def injected_sleep(seconds: float) -> None:
+        now[0] += seconds
+        if now[0] >= 30 * 60 + 60:
+            available[0] = True
+
+    monkeypatch.setattr(module, "_try_lock", injected_try_lock)
+    lease = wait_for_slot(
+        "wait-beyond-thirty-minutes",
+        directory=tmp_path / "locks",
+        capacity=1,
+        wait_seconds=None,
+        report_seconds=5 * 60,
+        poll_seconds=60,
+        clock=lambda: now[0],
+        sleeper=injected_sleep,
+        emit=output.append,
+    )
+
+    assert lease is not None
+    assert now[0] >= 30 * 60
+    assert not any("running without a slot" in line for line in output)
+    lease.close()
+
+
+def test_pmset_parser_handles_battery_ac_missing_battery_and_bad_output() -> None:
+    from lottolab.interfaces.cli import power_status
+
+    parse_output = power_status.parse_pmset_battery_output
+    assert (
+        parse_output("Now drawing from 'Battery Power'\n-InternalBattery-0 39%; present: true")
+        == power_status.PowerStatus(True, 39)
+    )
+    assert (
+        parse_output("Now drawing from 'Battery Power'\n-InternalBattery-0 40%; present: true")
+        == power_status.PowerStatus(True, 40)
+    )
+    assert (
+        parse_output("Now drawing from 'AC Power'\n-InternalBattery-0 1%; present: true")
+        == power_status.PowerStatus()
+    )
+    assert (
+        parse_output("Now drawing from 'Battery Power'\n-InternalBattery-0 1%; present: false")
+        == power_status.PowerStatus()
+    )
+    assert parse_output("pmset unavailable") == power_status.PowerStatus()
+
+
+def test_power_reader_is_bounded_and_fails_open_on_unavailable_state() -> None:
+    from lottolab.interfaces.cli import power_status
+
+    read_power_status = power_status.read_power_status
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def battery_runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            "Now drawing from 'Battery Power'\n-InternalBattery-0 39%; present: true",
+            "",
+        )
+
+    status = read_power_status(platform="darwin", environment={}, runner=battery_runner)
+    assert status == power_status.PowerStatus(True, 39)
+    assert calls[0][0] == ["pmset", "-g", "batt"]
+    assert calls[0][1]["timeout"] == 2
+
+    def timed_out(_command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(["pmset", "-g", "batt"], 2)
+
+    assert (
+        read_power_status(platform="darwin", environment={}, runner=timed_out)
+        == power_status.PowerStatus()
+    )
+    assert (
+        read_power_status(platform="linux", environment={}, runner=battery_runner)
+        == power_status.PowerStatus()
+    )
+    assert (
+        read_power_status(platform="darwin", environment={"CI": "true"}, runner=battery_runner)
+        == power_status.PowerStatus()
+    )
+
+
+def test_power_wait_polls_once_per_minute_and_starts_after_ac_within_sixty_seconds() -> None:
+    from lottolab.interfaces.cli import power_status
+
+    wait_for_power = power_status.wait_until_power_available
+    now = [0.0]
+    reads = [0]
+    output: list[str] = []
+
+    def reader() -> Any:
+        reads[0] += 1
+        if reads[0] <= 2:
+            return power_status.PowerStatus(True, 39)
+        return power_status.PowerStatus()
+
+    def sleeper(seconds: float) -> None:
+        now[0] += seconds
+
+    status = wait_for_power(
+        reader,
+        sleeper=sleeper,
+        clock=lambda: now[0],
+        emit=output.append,
+        poll_seconds=60,
+    )
+
+    assert status == power_status.PowerStatus()
+    assert reads[0] == 3
+    assert now[0] == 120
+    assert len(output) == 1
+    assert "battery=39%" in output[0]
+
+
+def test_power_wait_reports_every_five_minutes_and_forty_percent_runs() -> None:
+    from lottolab.interfaces.cli import power_status
+
+    wait_for_power = power_status.wait_until_power_available
+    now = [0.0]
+    reads = [0]
+    output: list[str] = []
+
+    def plugged_at_six_minutes() -> Any:
+        reads[0] += 1
+        return (
+            power_status.PowerStatus(True, 39)
+            if reads[0] <= 6
+            else power_status.PowerStatus()
+        )
+
+    def sleeper(seconds: float) -> None:
+        now[0] += seconds
+
+    wait_for_power(
+        plugged_at_six_minutes,
+        sleeper=sleeper,
+        clock=lambda: now[0],
+        emit=output.append,
+        poll_seconds=60,
+    )
+    assert len(output) == 2
+    assert "elapsed=300s" in output[1]
+    assert wait_for_power(
+        lambda: power_status.PowerStatus(True, 40),
+        sleeper=lambda _seconds: pytest.fail("40% battery must not wait"),
+        clock=lambda: 0.0,
+        emit=output.append,
+    ) == power_status.PowerStatus(True, 40)
+    assert wait_for_power(
+        lambda: power_status.PowerStatus(False, 1),
+        sleeper=lambda _seconds: pytest.fail("AC power must not wait at 1%"),
+        clock=lambda: 0.0,
+        emit=output.append,
+    ) == power_status.PowerStatus(False, 1)
+
+
+def test_owner_confirmation_warning_is_stderr_only_below_forty_percent(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from lottolab.interfaces.cli import power_status
+
+    assert power_status.warn_before_owner_confirmation(
+        status_reader=lambda: power_status.PowerStatus(True, 39)
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "POWER_REMINDER battery=39%; connect power before confirming this operation\n"
+    )
+
+    assert not power_status.warn_before_owner_confirmation(
+        status_reader=lambda: power_status.PowerStatus(True, 40)
+    )
+    assert capsys.readouterr().err == ""

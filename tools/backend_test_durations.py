@@ -197,6 +197,11 @@ def build_summary(
     )
     safe_limit = max(0, min(int(limit), _TOP_FILES))
     top = rows[:safe_limit]
+    all_file_totals = [
+        [str(row["test_file"]), round(cast(float, row["observed_total_seconds"]), 3)]
+        for row in sorted(rows, key=lambda row: str(row["test_file"]))
+        if row["observed_total_seconds"] is not None
+    ]
     other_values = [
         cast(float, row["observed_total_seconds"])
         for row in rows[safe_limit:]
@@ -226,6 +231,7 @@ def build_summary(
         "file_count": len(rows),
         "top_limit": safe_limit,
         "files": top,
+        "observed_file_totals": all_file_totals,
         "other_observed_total_seconds": other_total,
         "observed_total_seconds": observed_total,
         "missing_phase_count": missing_phase_count,

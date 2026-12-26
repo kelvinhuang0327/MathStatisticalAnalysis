@@ -14,6 +14,7 @@ import {
 } from '../types'
 
 import {
+  assertB649RecordsShown,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
   type B649HistoryWindow,
@@ -323,6 +324,7 @@ export const b649Adapter: ReplayExplorerAdapter = {
           },
           signal,
         )
+        assertB649RecordsShown(page)
         records.push(...page.items)
         offset += limit
         hasMore = records.length < page.total

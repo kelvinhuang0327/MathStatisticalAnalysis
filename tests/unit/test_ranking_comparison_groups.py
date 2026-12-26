@@ -15,6 +15,7 @@ _DRAWS = ("115000001", "115000002", "115000003", "115000004")
 _WINNING = (1, 2, 3, 4, 5)
 _HIT = (1, 2, 10, 11, 12)
 _MISS = (20, 21, 22, 23, 24)
+_OTHER_MISS = (19, 20, 21, 22, 23)
 
 
 def _run(
@@ -281,3 +282,115 @@ def test_warmup_ids_do_not_split_a_group_and_missing_evidence_blocks_it() -> Non
     assert _comparison(plain)[1:] == (2, None)
     assert _comparison(unverified) == (None, None, "DRAW_EVIDENCE_UNVERIFIED")
     assert all(set(COMPARISON_FIELDS) <= row.keys() for row in rows)
+
+
+def test_identical_ticket_sequences_share_one_comparison_position() -> None:
+    rows = _rank(
+        _run("r1", "first", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "second", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r3", "third", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r4", "different-one-draw", [_HIT, _MISS, _MISS, _OTHER_MISS]),
+        _run("r5", "different-window", [_HIT, _MISS, _MISS], draws=_DRAWS[:3]),
+    )
+    identical = [rows[name] for name in ("first", "second", "third")]
+    assert {row["comparison_group_size"] for row in identical} == {2}
+    assert len({row["comparison_rank"] for row in identical}) == 1
+    assert len({row["comparison_p_holm"] for row in identical}) == 1
+    assert rows["second"]["same_tickets_as"] == "first"
+    assert rows["third"]["same_tickets_as"] == "first"
+    assert rows["first"]["same_tickets_as"] == "second"
+    assert rows["different-one-draw"]["same_tickets_as"] is None
+    assert rows["different-one-draw"]["successes"] == rows["first"]["successes"]
+    assert (
+        rows["different-one-draw"]["predictive_gain_p_value"]
+        == rows["first"]["predictive_gain_p_value"]
+    )
+    assert rows["different-window"]["comparison_group_size"] == 1
+
+
+def test_power_lotto_second_area_is_part_of_ticket_identity() -> None:
+    runs = [
+        _run("r1", "same-a", [(1, 2, 3, 4, 5, 6)] * 4, winning=(1, 2, 3, 4, 5, 6)),
+        _run("r2", "same-b", [(6, 5, 4, 3, 2, 1)] * 4, winning=(1, 2, 3, 4, 5, 6)),
+        _run("r3", "different-special", [(1, 2, 3, 4, 5, 6)] * 4, winning=(1, 2, 3, 4, 5, 6)),
+    ]
+    for index, (targets, cells) in enumerate(runs):
+        for target in targets:
+            target["special"] = "[1]"
+        for cell in cells:
+            position, main, _ = cell["tickets"][0]
+            cell["tickets"] = [(position, main, json.dumps([2 if index == 2 else 1]))]
+    rows = aggregate_ranking(
+        "POWER_LOTTO", "FULL", [t for targets, _ in runs for t in targets],
+        [c for _, cells in runs for c in cells], {},
+    )
+    by_name = {row["strategy_id"]: row for row in rows}
+    same_fingerprint = by_name["same-a"]["ticket_sequence_fingerprint"]
+    assert same_fingerprint == by_name["same-b"]["ticket_sequence_fingerprint"]
+    assert same_fingerprint != by_name["different-special"]["ticket_sequence_fingerprint"]
+    assert by_name["same-b"]["same_tickets_as"] == "same-a"
+    assert by_name["different-special"]["comparison_group_size"] == 2
+
+
+def test_single_portfolio_with_multiple_rows_has_a_shared_rank_and_p_value() -> None:
+    rows = _rank(
+        _run("r1", "first", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "second", [_HIT, _MISS, _MISS, _MISS]),
+    )
+    assert rows["first"]["comparison_group_size"] == 1
+    assert rows["first"]["comparison_rank"] == rows["second"]["comparison_rank"] == 1
+    assert rows["first"]["comparison_p_holm"] == rows["second"]["comparison_p_holm"]
+    assert rows["second"]["same_tickets_as"] == "first"
+
+
+def test_different_ticket_sequences_under_one_strategy_are_both_compared() -> None:
+    runs = (
+        _run("r1", "same-name", [_HIT, _MISS, _MISS, _MISS]),
+        _run("r2", "same-name", [_HIT, _MISS, _MISS, _HIT]),
+    )
+    rows = aggregate_ranking(
+        "DAILY_539", "FULL", [target for targets, _ in runs for target in targets],
+        [cell for _, cells in runs for cell in cells], {},
+    )
+    assert len(rows) == 2
+    assert {row["comparison_group_size"] for row in rows} == {2}
+    assert {row["comparison_rank"] for row in rows} == {1, 2}
+
+
+def test_missing_p_value_still_counts_in_ticket_comparison_family() -> None:
+    scored = _row("scored", ticket_sequence_fingerprint="a", predictive_gain_p_value=0.02)
+    unscored = _row("unscored", ticket_sequence_fingerprint="b", predictive_gain_p_value=None)
+    annotate_comparison_groups(
+        [scored, unscored], {id(scored): "evidence", id(unscored): "evidence"},
+        lottery_type="DAILY_539", window="FULL",
+    )
+    assert scored["comparison_group_size"] == 2
+    assert scored["comparison_p_holm"] == 0.04
+    assert unscored["comparison_p_holm"] is None
+
+
+def test_contained_run_evidence_flows_through_ranking() -> None:
+    short = _run("short", "same", [_HIT, _MISS], draws=_DRAWS[:2])
+    long = _run("long", "same", [_HIT, _MISS, _HIT, _MISS])
+    targets = short[0] + long[0]
+    cells = short[1] + long[1]
+    rows = aggregate_ranking("DAILY_539", "FULL", targets, cells, {})
+    by_run = {row["run_id"]: row for row in rows}
+    assert by_run["short"]["represented_by_run_id"] == "long"
+    assert by_run["long"]["represented_by_run_id"] is None
+    assert not by_run["short"]["run_outcome_conflict"]
+
+
+def test_contained_and_conflicting_runs_across_recent_windows() -> None:
+    for window in ("RECENT_750", "RECENT_300", "RECENT_50"):
+        short = _run("short", "same", [_HIT, _MISS], draws=_DRAWS[:2])
+        long = _run("long", "same", [_HIT, _MISS, _HIT, _MISS])
+        rows = aggregate_ranking("DAILY_539", window, short[0] + long[0], short[1] + long[1], {})
+        by_run = {row["run_id"]: row for row in rows}
+        assert by_run["short"]["represented_by_run_id"] == "long"
+        conflict = _run("long", "same", [_MISS, _MISS, _HIT, _MISS])
+        rows = aggregate_ranking(
+            "DAILY_539", window, short[0] + conflict[0], short[1] + conflict[1], {}
+        )
+        assert all(row["run_outcome_conflict"] for row in rows)
+        assert all(row["represented_by_run_id"] is None for row in rows)

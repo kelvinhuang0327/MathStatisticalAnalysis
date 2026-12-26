@@ -1277,3 +1277,20 @@ def test_conflicting_group_and_another_valid_group_cover_identity_once(
     assert row["valid_result_group_count"] == 1
     assert row["result_group_count"] == 2
     assert row["failure_reasons"] == ["CONFLICTING_GROUP_VALUES"]
+
+
+def test_distinct_ticket_sequences_are_separate_from_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _row("first")
+    second = _row("second")
+    first["ticket_sequence_fingerprint"] = second["ticket_sequence_fingerprint"] = "same"
+    identities = [("first", "v1"), ("second", "v1")]
+    result = _report(monkeypatch, identities, [first, second])
+    assert result["valid_covered_identities"] == 2
+    assert result["distinct_ticket_sequences"] == 1
+    second.pop("ticket_sequence_fingerprint")
+    result = _report(monkeypatch, identities, [first, second])
+    assert result["valid_covered_identities"] == 2
+    assert result["distinct_ticket_sequences"] is None
+    assert result["ranked_rows_without_ticket_fingerprint"] == 1

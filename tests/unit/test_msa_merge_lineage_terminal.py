@@ -16,8 +16,10 @@ from typing import TextIO, cast
 
 import pytest
 import tools.msa_merge as merge_module
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_merge_lineage_chain import record_latest_complete_chains
 from tools.msa_merge_lineage_terminal import (
+    TerminalEvidencePlan,
     plan_terminal_evidence_chains,
     record_terminal_evidence_chains,
 )
@@ -44,6 +46,7 @@ BIG_LOTTO_COHORT = ("BIG_LOTTO", "multi", "v1")
 
 @pytest.fixture(autouse=True)
 def synthetic_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge_module)
     monkeypatch.setattr(
         promotion,
         "load_boundaries",
@@ -148,6 +151,89 @@ def _seed_trusted_warmup_reason(connection: sqlite3.Connection, run_id: str) -> 
             run_id,
         ),
     )
+
+
+def _seed_ticket_faces(
+    connection: sqlite3.Connection,
+    run_id: str,
+    tickets_by_draw: dict[str, tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]],
+) -> None:
+    cells = connection.execute(
+        "SELECT c.cell_identity,c.target_draw_id FROM replay_backfill_run_cells rc "
+        "JOIN replay_backfill_cells c ON c.cell_identity=rc.cell_identity "
+        "WHERE rc.run_id=? AND c.execution_status='COMPLETE'",
+        (run_id,),
+    )
+    for cell_identity, draw_id in cells:
+        for position, (main_numbers, special_numbers) in enumerate(tickets_by_draw[str(draw_id)]):
+            connection.execute(
+                "INSERT INTO replay_backfill_tickets("
+                "cell_identity,ticket_position,main_numbers_json,special_numbers_json) "
+                "VALUES(?,?,?,?)",
+                (
+                    cell_identity,
+                    position,
+                    json.dumps(main_numbers),
+                    json.dumps(special_numbers),
+                ),
+            )
+
+
+def _seed_undecided_ticket_versions(
+    connection: sqlite3.Connection,
+    *,
+    new_targets: tuple[str, ...] = ("114999999", "115000001", "115000002"),
+    new_statuses: tuple[str, ...] = ("NOT_ELIGIBLE", "COMPLETE", "COMPLETE"),
+    changed_new_ticket: bool = False,
+    trusted_warmup: bool = True,
+) -> None:
+    old_targets = ("115000001", "115000002")
+    old_tickets = {
+        "115000001": (((1, 2, 3, 4, 5, 6), (7,)),),
+        "115000002": (((2, 3, 4, 5, 6, 7), (8,)),),
+    }
+    new_tickets = {
+        "115000001": (((1, 2, 3, 4, 5, 6), (7,)),),
+        "115000002": (((2, 3, 4, 5, 6, 7), (8,)),),
+    }
+    for index, (draw_id, status) in enumerate(zip(new_targets, new_statuses, strict=True)):
+        if status == "COMPLETE" and draw_id not in new_tickets:
+            first = (index % 30) + 1
+            new_tickets[draw_id] = (
+                (
+                    (
+                        first,
+                        first + 1,
+                        first + 2,
+                        first + 3,
+                        first + 4,
+                        first + 5,
+                    ),
+                    ((first + 6) % 38 + 1,),
+                ),
+            )
+    if changed_new_ticket:
+        new_tickets["115000002"] = (((2, 3, 4, 5, 6, 9), (8,)),)
+    _seed_run(
+        connection,
+        run_id="ticket-old-run",
+        created_at="2026-01-01T00:00:00Z",
+        execution_version="exec-old",
+        targets=old_targets,
+        statuses=("COMPLETE", "COMPLETE"),
+    )
+    _seed_run(
+        connection,
+        run_id="ticket-new-run",
+        created_at="2026-02-01T00:00:00Z",
+        execution_version="exec-new",
+        targets=new_targets,
+        statuses=new_statuses,
+    )
+    if trusted_warmup:
+        _seed_trusted_warmup_reason(connection, "ticket-new-run")
+    _seed_ticket_faces(connection, "ticket-old-run", old_tickets)
+    _seed_ticket_faces(connection, "ticket-new-run", new_tickets)
 
 
 def _seed_prior_and_terminal(
@@ -983,10 +1069,19 @@ def test_locked_plan_rejects_superseded_terminal_drift(
     _make_advanced_terminal_clone(target)
     actual_plan = merge_module.plan_terminal_evidence_chains
     identities: list[tuple[object, ...]] = []
+    plan_options: list[dict[str, object]] = []
     calls = 0
 
-    def plan_with_old_tip_drift(connection: sqlite3.Connection, evidence: Path):
+    def plan_with_old_tip_drift(
+        connection: sqlite3.Connection,
+        evidence: Path,
+        **options: object,
+    ) -> TerminalEvidencePlan:
         nonlocal calls
+        plan_options.append(options)
+        # Keep a synthetic candidate while the new gate's real ticket evidence is
+        # absent from this older clone fixture; the assertion below covers option
+        # consistency across preview and post-confirmation replanning.
         plan = actual_plan(connection, evidence)
         if calls == 0:
             identities.append(merge_module._terminal_plan_identity(plan))
@@ -1046,9 +1141,26 @@ def test_locked_plan_rejects_superseded_terminal_drift(
     monkeypatch.setattr(merge_module, "_backup", backup_must_not_run)
 
     with pytest.raises(ValueError, match="terminal-evidence plan changed after confirmation"):
-        merge_module._chain_terminal_evidence_cohorts(execute=True, clone_target=target)
+        merge_module._chain_terminal_evidence_cohorts(
+            execute=True,
+            clone_target=target,
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+        )
 
     assert calls == 2
+    assert plan_options == [
+        {
+            "allow_leading_warmup": True,
+            "only_strategy": ("multi",),
+            "verify_undecided_activation_compatibility": True,
+        },
+        {
+            "allow_leading_warmup": True,
+            "only_strategy": ("multi",),
+            "verify_undecided_activation_compatibility": True,
+        },
+    ]
     assert len(identities) == 2
     assert identities[0] != identities[1]
     assert not list(target.parent.glob("*.pre-lineage-terminal.sqlite3"))
@@ -1307,6 +1419,214 @@ def test_undecided_cohort_activates_leading_warmup_terminal_when_enabled(
         assert [prior.execution_version for prior in candidate.priors] == ["exec-old"]
     finally:
         connection.close()
+
+
+def test_named_leading_warmup_activation_checks_ticket_coverage_and_faces(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    try:
+        _seed_undecided_ticket_versions(connection)
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(
+            connection,
+            tmp_path / "evidence",
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+            verify_undecided_activation_compatibility=True,
+        )
+
+        assert len(plan.candidates) == 1
+        assert plan.candidates[0].effective_execution_version == "exec-new"
+        assert not plan.skipped
+    finally:
+        connection.close()
+
+
+def test_named_terminal_selection_records_only_selected_method(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    evidence = tmp_path / "evidence"
+    try:
+        _seed_undecided_ticket_versions(connection)
+        for run_id, created_at, execution_version in (
+            ("other-old-run", "2026-01-01T00:00:00Z", "other-old"),
+            ("other-new-run", "2026-02-01T00:00:00Z", "other-new"),
+        ):
+            _seed_run(
+                connection,
+                run_id=run_id,
+                created_at=created_at,
+                execution_version=execution_version,
+                strategy_id="other",
+            )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(
+            connection,
+            evidence,
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+            verify_undecided_activation_compatibility=True,
+        )
+        assert [candidate.cohort_key for candidate in plan.candidates] == [COHORT]
+
+        connection.execute("BEGIN IMMEDIATE")
+        recorded = record_terminal_evidence_chains(
+            connection,
+            evidence,
+            decision_actor="test-owner",
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+            verify_undecided_activation_compatibility=True,
+        )
+        connection.commit()
+
+        assert [candidate.cohort_key for candidate in recorded.candidates] == [COHORT]
+        decisions = connection.execute(
+            "SELECT DISTINCT strategy_id FROM replay_backfill_execution_lineage"
+        ).fetchall()
+        assert decisions == [("multi",)]
+    finally:
+        connection.close()
+
+
+def test_named_terminal_selection_rejects_unknown_method(tmp_path: Path) -> None:
+    connection = _connection()
+    try:
+        _seed_undecided_ticket_versions(connection)
+        connection.commit()
+        with pytest.raises(ValueError, match="unknown strategy"):
+            plan_terminal_evidence_chains(
+                connection,
+                tmp_path / "evidence",
+                only_strategy=("typo",),
+            )
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("new_targets", "new_statuses", "changed_ticket", "reason"),
+    [
+        (
+            ("114999999", "115000001"),
+            ("NOT_ELIGIBLE", "COMPLETE"),
+            False,
+            "COMPLETED_PERIODS_NOT_COVERED(prior=exec-old,old=2,new=1,missing=1)",
+        ),
+        (
+            ("114999999", "115000001", "115000002"),
+            ("NOT_ELIGIBLE", "COMPLETE", "COMPLETE"),
+            True,
+            "TICKET_FACE_MISMATCH(prior=exec-old,old=2,new=2,common=2,different=1)",
+        ),
+    ],
+    ids=["shorter-version", "changed-ticket"],
+)
+def test_named_leading_warmup_activation_rejects_coverage_or_ticket_mismatch(
+    tmp_path: Path,
+    new_targets: tuple[str, ...],
+    new_statuses: tuple[str, ...],
+    changed_ticket: bool,
+    reason: str,
+) -> None:
+    connection = _connection()
+    try:
+        _seed_undecided_ticket_versions(
+            connection,
+            new_targets=new_targets,
+            new_statuses=new_statuses,
+            changed_new_ticket=changed_ticket,
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(
+            connection,
+            tmp_path / "evidence",
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+            verify_undecided_activation_compatibility=True,
+        )
+
+        assert not plan.candidates
+        assert [item.reason for item in plan.skipped] == [reason]
+    finally:
+        connection.close()
+
+
+def test_named_leading_warmup_activation_rejects_middle_typed_closure(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    try:
+        _seed_undecided_ticket_versions(
+            connection,
+            new_targets=("115000001", "115000002", "115000003"),
+            new_statuses=("COMPLETE", "TYPED_CLOSURE", "COMPLETE"),
+            trusted_warmup=False,
+        )
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json='{}' WHERE run_id='ticket-old-run'"
+        )
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(
+            connection,
+            tmp_path / "evidence",
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+            verify_undecided_activation_compatibility=True,
+        )
+
+        assert not plan.candidates
+        assert len(plan.skipped) == 1
+        assert plan.skipped[0].reason.startswith("TYPED_CLOSURE(")
+        assert "typed_closure=1" in plan.skipped[0].reason
+        assert "within_selection=3" in plan.skipped[0].reason
+    finally:
+        connection.close()
+
+
+def test_named_leading_warmup_activation_rejects_untrusted_warmup_reason(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    try:
+        _seed_undecided_ticket_versions(connection, trusted_warmup=False)
+        connection.commit()
+
+        plan = plan_terminal_evidence_chains(
+            connection,
+            tmp_path / "evidence",
+            allow_leading_warmup=True,
+            only_strategy=("multi",),
+            verify_undecided_activation_compatibility=True,
+        )
+
+        assert not plan.candidates
+        assert [item.reason for item in plan.skipped] == [
+            "UNTRUSTED_LEADING_WARMUP_REASON"
+        ]
+    finally:
+        connection.close()
+
+
+def test_named_leading_warmup_requires_strategy_name_at_cli(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        merge_module.main(
+            [
+                "--chain-multi-version-cohorts",
+                "--terminal-evidence-only",
+                "--allow-leading-warmup",
+            ]
+        )
+    assert error.value.code == 2
+    assert "requires at least one --only-strategy NAME" in capsys.readouterr().err
 
 
 def _roster_digest(summary: dict[str, object]) -> str:

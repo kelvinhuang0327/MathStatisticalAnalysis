@@ -1,4 +1,693 @@
 {
   "schema": "msa-outside-denominator-classification/1",
-  "exceptions": []
+  "exceptions": [
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "b649_new_horizon_minimax_disagreement_r1",
+      "strategy_version": "v0.1",
+      "category": "匯入歷史結果",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "登記為可執行，但目前排行快照未列入分母",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5",
+      "strategy_version": "v0.2",
+      "category": "匯入歷史結果",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6",
+      "strategy_version": "v0.1",
+      "category": "匯入歷史結果",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_collaborative_hybrid__97d79db161ba",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_ml_features__3a4324bc2aa9",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_ml_forest__3a4324bc2aa9",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_ml_genetic__3a4324bc2aa9",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_monte_carlo_strategy__9d8fe030546e",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_number_pairs_strategy__72ebb17b5a96",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_statistical_analysis_strategy__a9364825de2a",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_unified_ensemble_advanced__8f1183a9d8a7",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_unified_ensemble_weighted__8f1183a9d8a7",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__frontend_wheeling_strategy__ce978baff05b",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "NATIVE_BINDING_VERSION_MISMATCH: current evidence has another strategy_version",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "登記為可執行，但目前排行快照未列入分母",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "登記為可執行，但目前排行快照未列入分母",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__zone_momentum_predict__9e89f2b41add",
+      "strategy_version": "v0.1",
+      "category": "既有目錄但未進排行分母",
+      "reason": "登記為可執行，但目前排行快照未列入分母",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__zone_momentum_predict__9e89f2b41add_layout",
+      "strategy_version": "v0.1+layout_v1",
+      "category": "可回放引擎策略未進排行分母",
+      "reason": "存在原生回放綁定，但快照未列入排行分母",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k30_fixed_414665013",
+      "strategy_version": "v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：1422/2093=67.94%，精確期望 69.05%%，預測增益 -1.11 個百分點，單尾 pooled-binomial p=0.8688；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k30_fixed_414665013",
+      "strategy_version": "v1-era2014",
+      "category": "回放候選待整理",
+      "reason": "登記來源為回放批次候選，尚未形成可執行綁定",
+      "disposition": "不補：1422/2093=67.94%，精確期望 69.05%%，預測增益 -1.11 個百分點，單尾 pooled-binomial p=0.8688；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k30_fixed_414671103",
+      "strategy_version": "v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：1417/2093=67.70%，精確期望 69.05%%，預測增益 -1.35 個百分點，單尾 pooled-binomial p=0.9123；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k30_fixed_414671103",
+      "strategy_version": "v1-era2014",
+      "category": "回放候選待整理",
+      "reason": "登記來源為回放批次候選，尚未形成可執行綁定",
+      "disposition": "不補：1417/2093=67.70%，精確期望 69.05%%，預測增益 -1.35 個百分點，單尾 pooled-binomial p=0.9123；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k3_cross_expert_fair_cover_20261119",
+      "strategy_version": "v1.0.0",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：164/1943=8.44%，精確期望 9.23%%，預測增益 -0.79 個百分點，單尾 pooled-binomial p=0.8939；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k3_hedge_official_reference_20261117",
+      "strategy_version": "v1.0.0",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：173/1943=8.90%，精確期望 9.23%%，預測增益 -0.33 個百分點，單尾 pooled-binomial p=0.7014；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k3_nonoverlap_ecp_candidate_20261116",
+      "strategy_version": "v1.0.0",
+      "category": "只有程式",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：179/1943=9.21%，精確期望 9.23%%，預測增益 -0.02 個百分點，單尾 pooled-binomial p=0.522；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k3_nonoverlap_optimizer_candidate_20261116",
+      "strategy_version": "v1.0.0",
+      "category": "只有程式",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：168/1943=8.65%，精確期望 9.23%%，預測增益 -0.58 個百分點，單尾 pooled-binomial p=0.8229；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k5_cross_repaired_frozen_20261117_r1",
+      "strategy_version": "v1.0.0",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：224/1515=14.79%，精確期望 15.30%%，預測增益 -0.51 個百分點，單尾 pooled-binomial p=0.7213；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k9_optimal_coverage_candidate",
+      "strategy_version": "v0.1-research",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補：483/2093=23.08%，精確期望 26.76%%，預測增益 -3.68 個百分點，單尾 pooled-binomial p=0.9999；排法未優於同注數最佳。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__quick_ml_corrected_successor_v1",
+      "strategy_version": "v1",
+      "category": "只有程式",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "保留分母外處置：既有版本不啟用，不補入排行；目前無法核實可取代的新版。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_asm_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_attention_replay_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_auto_optimizer_alpha_25bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_backtest_10bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_cag_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_cold_hunter_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_core_satellite_12bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_deviation_2bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_diversified_ensemble_v6_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dm_dms_2bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dynamic_frequency_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_echo_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_elite_7bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_enhanced_dual_2bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_exhaustive_audit_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_five_me_5bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_gap_pressure_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_gemini_phase2_7bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_gemini_v1_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_graph_predictor_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_high_prize_trend_7bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_hot_cooccurrence_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_hpsb_1bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_moderate_rank_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_must_hit_top6_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_mwsc_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_optimized_ensemble_1bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_p0_echo_2bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_pure_cold_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_rebound_aware_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_short_window_deviation_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_smart_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_tme_3bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_tme_optimizer_4bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_elite_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_final_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_v2_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_variant_history_11bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zdp_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zone_balance_5bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zone_momentum_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zone_split_3bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "category": "威力彩匯入歷史結果",
+      "reason": "匯入結果尚未接上現行回放綁定；相關工作處理中（PBG1）",
+      "disposition": "已由 PR #1057（PBG1，已合併）接入排行分母，不再屬於分母外。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k6",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：117/692=16.91%，逐期精確期望 18.16%，預測增益 -1.25 個百分點，Poisson-binomial 單尾 p=0.8162；6 注已知最佳排法 18.30%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k7",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：145/692=20.95%，逐期精確期望 20.97%，預測增益 -0.02 個百分點，Poisson-binomial 單尾 p=0.5189；7 注已知最佳排法 21.29%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k8",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：166/692=23.99%，逐期精確期望 23.68%，預測增益 +0.31 個百分點，Poisson-binomial 單尾 p=0.4390；8 注已知最佳排法 24.26%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k10",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：199/692=28.76%，逐期精確期望 28.81%，預測增益 -0.06 個百分點，Poisson-binomial 單尾 p=0.5274；10 注已知最佳排法 29.33%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k11",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：218/692=31.50%，逐期精確期望 31.22%，預測增益 +0.29 個百分點，Poisson-binomial 單尾 p=0.4493；11 注已知最佳排法 31.82%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k12",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：236/692=34.10%，逐期精確期望 33.55%，預測增益 +0.55 個百分點，Poisson-binomial 單尾 p=0.3937；12 注已知最佳排法 34.29%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k25",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：399/692=57.66%，逐期精確期望 57.44%，預測增益 +0.22 個百分點，Poisson-binomial 單尾 p=0.4701；25 注已知最佳排法 61.44%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__submodular_sqrt_native_k54",
+      "strategy_version": "feature-sqrt-native-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：569/692=82.23%，逐期精確期望 82.55%，預測增益 -0.32 個百分點，Poisson-binomial 單尾 p=0.6111；54 注已知最佳排法 91.81%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__prize_event_coverage_greedy_native_k6",
+      "strategy_version": "prize-event-coverage-greedy-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：114/692=16.47%，逐期精確期望 17.64%，預測增益 -1.17 個百分點，Poisson-binomial 單尾 p=0.8033；6 注已知最佳排法 18.30%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__prize_event_coverage_greedy_native_k7",
+      "strategy_version": "prize-event-coverage-greedy-v1",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "不補，已有同注數更好的排法：131/692=18.93%，逐期精確期望 20.34%，預測增益 -1.41 個百分點，Poisson-binomial 單尾 p=0.8333；7 注已知最佳排法 21.29%。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k30_fixed_random_control_20261119_r1",
+      "strategy_version": "v1.0.0",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "保留分母外處置：固定隨機基準（2093 期），用作比較基準，不補入排行。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__k5_matched_random_frozen_20261117_r1",
+      "strategy_version": "v1.0.0",
+      "category": "匯入歷史結果",
+      "reason": "NO_CURRENT_NATIVE_BINDING",
+      "disposition": "保留分母外處置：固定隨機基準（1515 期），用作比較基準，不補入排行。"
+    }
+  ]
 }

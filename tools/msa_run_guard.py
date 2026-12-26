@@ -20,7 +20,7 @@ import time
 import unicodedata
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from functools import lru_cache
 from pathlib import Path
 from typing import NoReturn, cast
@@ -30,6 +30,29 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 ROOT_OVERRIDE_ENV = "MSA_RUN_GUARD_ROOT"
 TEST_NOW_OVERRIDE_ENV = "MSA_RUN_GUARD_NOW"
 TEST_FREE_BYTES_OVERRIDE_ENV = "MSA_RUN_GUARD_FREE_BYTES"
+CODEX_SESSIONS_ROOT_ENV = "CODEX_SESSIONS_ROOT"
+CODEX_TAIL_STEPS = tuple(mib * 1024 * 1024 for mib in (1, 2, 4, 8))
+RESUME_TRIGGERS = frozenset(("resume_interrupted_task", "app_update_resume"))
+RESUME_GRACE_MINUTES = 30
+RESUME_BLOCKED_EXIT = 4
+OWNER_STOP_PATTERN = re.compile(
+    r"(?<!沒有)(?<!沒)(?<!未)(?:owner|擁有者|使用者)(?:明確)?"
+    r"(?:要求|指示|下令|叫)(?:我|本任務|本對話)?(?:先)?(?:停止|停下|中止|暫停|停)"
+    r"|owner(?:has)?(?:asked|requested|told|instructed)(?:me|us)?(?:to)?(?:stop|halt|pause)",
+    re.IGNORECASE,
+)
+# Steps only the Owner can take. Vague wording such as "needs Owner to look at the
+# result" or agent work such as "push" and "merge latest main" must not match.
+OWNER_ACTION_PATTERN = re.compile(
+    r"輸入\s*y\b|--execute|在終端機|(?:合併|merge)\s*(?:PR\b|#\d)|接上電源|清空垃圾桶|重開機|"
+    r"重新啟動\s*Mac|(?:換|切換)網路|登入|(?<!已)(?:授權|核准)|指定接手|決定是否|選擇|"
+    r"提供.{0,20}(?:密碼|金鑰|憑證|帳號)|"
+    r"(?:owner|請).{0,20}(?:釋出|騰出|清出).{0,20}(?:空間|GiB)|"
+    r"\b(?:(?:log|sign)\s+in|authorize|decide\s+whether|choose|type\s+y)\b|"
+    r"\bprovide\b.{0,30}(?:password|key|token|credential)|"
+    r"\bowner\s+frees?\s+(?:at\s+least\s+)?[\d.]+\s*GiB",
+    re.IGNORECASE,
+)
 LOOKBACK_DAYS = 7
 SIMILARITY_THRESHOLD_NUMERATOR = 3
 SIMILARITY_THRESHOLD_DENOMINATOR = 5
@@ -98,16 +121,13 @@ def _print_free_space(free_bytes: int | None, *, warn_low_space: bool = True) ->
 
 def _print_free_space_delta(start_bytes: object, finish_bytes: int | None) -> None:
     if not isinstance(start_bytes, int) or finish_bytes is None:
-        print(
-            "FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN "
-            "(全機差值\uFF0C不等於本任務用量)"
-        )
+        print("FREE_GIB_DELTA=UNKNOWN FREE_BYTES_DELTA=UNKNOWN (全機差值\uff0c不等於本任務用量)")
         return
     delta_bytes = finish_bytes - start_bytes
     print(
         f"FREE_GIB_DELTA={delta_bytes / GIB_BYTES:+.2f} "
         f"FREE_BYTES_DELTA={delta_bytes:+d} "
-        "(全機差值\uFF0C不等於本任務用量)"
+        "(全機差值\uff0c不等於本任務用量)"
     )
 
 
@@ -147,6 +167,7 @@ class _GuardArguments(argparse.Namespace):
     reason: str | None
     finish: str | None
     result: str | None
+    review_path: list[str] | None
     outcome: str | None
     finish_for_other: bool
     amend: bool
@@ -289,9 +310,7 @@ def _build_parser() -> _GuardParser:
         "--reason",
         help="reason recorded with --release or --finish",
     )
-    parser.add_argument(
-        "--finish", metavar="CODE", help="record the outcome of an active task"
-    )
+    parser.add_argument("--finish", metavar="CODE", help="record the outcome of an active task")
     parser.add_argument(
         "--finish-for-other",
         action="store_true",
@@ -307,6 +326,15 @@ def _build_parser() -> _GuardParser:
         help=(
             "PR number (123 or '#123'), this repository's PR URL, or an existing path "
             "under .task-data/_scratch (with --finish)"
+        ),
+    )
+    parser.add_argument(
+        "--review-path",
+        action="append",
+        metavar="PATH",
+        help=(
+            "record one exact source filename or one absolute path under the main "
+            ".task-data/_scratch tree for later review; this never authorizes deletion"
         ),
     )
     parser.add_argument(
@@ -454,6 +482,94 @@ def _conversation_id() -> str | None:
     if claude_id:
         return f"claude:{claude_id}"
     return None
+
+
+def _last_turn_start(window: bytes, default_zone: tzinfo | None) -> tuple[datetime, str] | None:
+    """Return time and trigger of the newest complete task_started line in ``window``.
+
+    Only the event type, the trigger name and the timestamp are matched; message
+    content is never decoded. A line cut off at either edge is skipped.
+    """
+    end = len(window)
+    while (hit := window.rfind(b'"task_started"', 0, end)) >= 0:
+        begin = window.rfind(b"\n", 0, hit) + 1
+        stop = window.find(b"\n", hit)
+        line = window[begin : len(window) if stop < 0 else stop]
+        end = begin
+        if not line.rstrip().endswith(b"}") or not re.search(
+            rb'"type"\s*:\s*"event_msg"', line
+        ):
+            continue
+        if not re.search(rb'"type"\s*:\s*"task_started"', line):
+            continue
+        timestamp_match = re.search(rb'"timestamp"\s*:\s*"([^"\\]*)"', line)
+        trigger_match = re.search(rb'"turn_trigger"\s*:\s*"([^"\\]*)"', line)
+        if timestamp_match is None or trigger_match is None:
+            continue
+        try:
+            timestamp = timestamp_match.group(1).decode("ascii")
+            trigger = trigger_match.group(1).decode("ascii")
+            started_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=default_zone)
+        return started_at, trigger
+    return None
+
+
+def _recent_codex_resume(now: datetime) -> tuple[bool | None, str | None, float | None]:
+    """Read this Codex conversation log from its tail for a recent automatic resume.
+
+    The window grows up to 8 MiB until a turn start is visible. ``None`` means the
+    record cannot be classified; callers must fail open and warn.
+    """
+    conversation_id = os.environ.get("CODEX_THREAD_ID")
+    if not conversation_id or re.fullmatch(r"[A-Za-z0-9-]{1,128}", conversation_id) is None:
+        return None, None, None
+    latest: tuple[datetime, str] | None = None
+    try:
+        sessions_root = Path(
+            os.environ.get(CODEX_SESSIONS_ROOT_ENV) or Path.home() / ".codex" / "sessions"
+        )
+        # A log continued under the same conversation is named <id>_<segment id>.
+        # One directory walk: listing dominates the cost when the machine is busy.
+        own_log = re.compile(rf"-{conversation_id}(?:_[^.]*)?\.jsonl$")
+        candidates = [
+            path
+            for path in sessions_root.glob(f"*/*/*/rollout-*-{conversation_id}*.jsonl")
+            if own_log.search(path.name)
+        ]
+        if len(candidates) != 1:
+            return None, None, None
+        with candidates[0].open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            for limit in CODEX_TAIL_STEPS:
+                stream.seek(max(0, size - limit))
+                latest = _last_turn_start(stream.read(min(size, limit)), now.tzinfo)
+                if latest is not None or limit >= size:
+                    break
+    except (OSError, RuntimeError):
+        return None, None, None
+    if latest is None:
+        return None, None, None
+    elapsed = (now.astimezone(latest[0].tzinfo) - latest[0]).total_seconds() / 60
+    if elapsed < 0:
+        return None, latest[1], elapsed
+    return latest[1] in RESUME_TRIGGERS, latest[1], elapsed
+
+
+def _owner_incomplete_exit(reason: str | None, next_step: str | None, next_by: str) -> bool:
+    """Allow an early incomplete finish only for an Owner stop or an Owner-only step."""
+    if reason is None or not reason.strip():
+        return False
+    if OWNER_STOP_PATTERN.search(re.sub(r"\s+", "", reason)):
+        return True
+    return (
+        next_by == "owner"
+        and next_step is not None
+        and OWNER_ACTION_PATTERN.search(next_step) is not None
+    )
 
 
 def _print_duplicate(path: Path) -> None:
@@ -1040,8 +1156,15 @@ def _dirty_path_activity(
         return _changed_at(directory.stat(), for_record=True)
 
 
-def _worktree_activity(branch: str, now_epoch: float, *, for_record: bool = False) -> float | None:
-    worktree = _matching_worktree(branch)
+def _worktree_activity(
+    branch: str,
+    now_epoch: float,
+    *,
+    for_record: bool = False,
+    worktree_path: Path | None = None,
+    path_resolved: bool = False,
+) -> float | None:
+    worktree = worktree_path if path_resolved else _matching_worktree(branch)
     if worktree is None:
         return None
     if not worktree.is_dir():
@@ -1389,6 +1512,79 @@ def _finish_result(value: str, scratch_root: Path) -> str:
     )
 
 
+_REVIEW_SOURCE_SUFFIXES = frozenset(
+    {
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cs",
+        ".css",
+        ".go",
+        ".h",
+        ".hpp",
+        ".html",
+        ".java",
+        ".js",
+        ".jsx",
+        ".kt",
+        ".lua",
+        ".mjs",
+        ".php",
+        ".pl",
+        ".py",
+        ".pyi",
+        ".rb",
+        ".rs",
+        ".scss",
+        ".sh",
+        ".sql",
+        ".swift",
+        ".ts",
+        ".tsx",
+        ".vue",
+    }
+)
+
+
+def _normalize_review_path(value: str, *, scratch_root: Path) -> str:
+    """Validate a review-only exact source path or an absolute scratch path."""
+    if (
+        not value
+        or value != value.strip()
+        or value.startswith("-")
+        or "\\" in value
+        or re.search(r"[\x00-\x1f\x7f]", value) is not None
+        or any(character in value for character in "*?[]")
+    ):
+        raise ValueError("review path must be a literal path without controls or glob syntax")
+
+    supplied = Path(value)
+    if ".." in supplied.parts or os.path.normpath(value) != value:
+        raise ValueError("review path must not contain parent or redundant path components")
+    if supplied.is_absolute():
+        try:
+            relative = supplied.relative_to(scratch_root.absolute())
+        except ValueError as exc:
+            raise ValueError(
+                "absolute review path must be a strict descendant of main .task-data/_scratch"
+            ) from exc
+        if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+            raise ValueError("absolute review path must name one exact scratch item")
+        if relative.parts[0].startswith("run-guard-") or any(
+            part.casefold() == "ledger" for part in relative.parts
+        ):
+            raise ValueError("run-guard and ledger internals cannot be review targets")
+        return os.fspath(supplied)
+
+    if not supplied.parts or any(part in {"", ".", ".."} for part in supplied.parts):
+        raise ValueError("source review path must be a repo-relative exact filename")
+    if any(part.casefold() in {"data", ".git", ".task-data"} for part in supplied.parts):
+        raise ValueError("data, .git, and .task-data paths cannot be review targets")
+    if supplied.suffix.casefold() not in _REVIEW_SOURCE_SUFFIXES:
+        raise ValueError("repo-relative review path must name a source file")
+    return supplied.as_posix()
+
+
 def _result_points_to_run_guard(value: str, scratch_root: Path) -> bool:
     """Return whether a path result names a run-guard directory or its contents."""
     number = value.removeprefix("#")
@@ -1709,6 +1905,12 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
             print(f"ALREADY_DONE={path}")
             return 0
         raise
+    review_values = cast(list[str] | None, getattr(args, "review_path", None))
+    review_paths = [
+        _normalize_review_path(value, scratch_root=scratch_root)
+        for value in review_values or []
+    ]
+    review_paths = list(dict.fromkeys(review_paths))
     if not result.isdecimal() and args.outcome is None:
         _print_outcome_retry_commands(identifier, result)
         return 2
@@ -1741,6 +1943,32 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
 
     outcome = args.outcome or "COMPLETED"
     next_by = args.next_by or "agent"
+    resume_warning: str | None = None
+    if outcome != "COMPLETED" and registered_conversation is not None:
+        if registered_conversation.startswith("codex:"):
+            is_recent_resume, trigger, elapsed_minutes = _recent_codex_resume(now)
+            if is_recent_resume is None:
+                resume_warning = "WARN=CODEX_RESUME_STATUS_UNKNOWN; incomplete finish allowed."
+            elif (
+                is_recent_resume
+                and elapsed_minutes is not None
+                and elapsed_minutes < RESUME_GRACE_MINUTES
+                and not _owner_incomplete_exit(args.reason, args.next, next_by)
+            ):
+                output_root = _output_path_for_owner(owner, roots[0].parent) or path
+                print("INCOMPLETE_FINISH_BLOCKED=recent automatic Codex resume")
+                print(f"RESUME_TRIGGER={trigger}")
+                print(f"RESUMED_MINUTES_AGO={elapsed_minutes:.2f}")
+                print(f"PROGRESS_PATH={output_root / 'progress.md'}")
+                print("NEXT=接著做")
+                print(
+                    "EXIT=只有 Owner 要求停止(--reason 寫明)、或下一步只有 Owner 能做"
+                    "(--reason 加 --next-by owner、--next 寫出 Owner 動作)才可現在結案。"
+                )
+                print(f"ERROR_CODE={RESUME_BLOCKED_EXIT}")
+                return RESUME_BLOCKED_EXIT
+        else:
+            resume_warning = "WARN=CODEX_RESUME_STATUS_UNKNOWN; incomplete finish allowed."
     free_bytes_at_finish = _read_free_bytes()
     record: dict[str, object] = {
         "finished_at": now.isoformat(),
@@ -1753,6 +1981,8 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         "free_bytes_at_finish": free_bytes_at_finish,
         "large_files": [],
     }
+    if review_paths:
+        record["review_paths"] = review_paths
     if current_conversation is not None:
         record["conversation_id"] = current_conversation
     if args.finish_for_other:
@@ -1768,6 +1998,8 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         print(f"ERROR=cannot write completion marker in {path}: {exc}", file=sys.stderr)
         return 1
     print(f"FINISHED={path}")
+    if resume_warning is not None:
+        print(resume_warning)
     if previous_marker is not None:
         print(f"AMENDED_PREVIOUS_DONE={previous_marker}")
     owner = _read_owner(path)
@@ -2243,6 +2475,8 @@ def _reason_for_result(
         if mode == "release":
             return "RELEASED", _find_display_path(output, "RELEASED=")
         return "FINISHED", _find_display_path(output, "FINISHED=")
+    if exit_code == RESUME_BLOCKED_EXIT:
+        return "RESUME_FINISH_BLOCKED", None
     if exit_code == 1:
         return "IO_ERROR", None
     if exit_code == 2:
@@ -2411,6 +2645,7 @@ def main() -> NoReturn:
         reason=None,
         finish=None,
         result=None,
+        review_path=None,
         outcome=None,
         finish_for_other=False,
         amend=False,
@@ -2441,6 +2676,8 @@ def main() -> NoReturn:
             parser.error("--next-by requires --next")
         if args.outcome is not None and args.finish is None:
             parser.error("--outcome can only be used with --finish")
+        if args.review_path and args.finish is None:
+            parser.error("--review-path can only be used with --finish")
         if args.finish_for_other and args.finish is None:
             parser.error("--finish-for-other can only be used with --finish")
         if args.amend and args.finish is None:

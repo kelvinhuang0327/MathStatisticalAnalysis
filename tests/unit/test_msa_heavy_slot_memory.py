@@ -1,0 +1,449 @@
+"""Memory gate of the heavy-slot queue; every reading here is synthetic."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lottolab.interfaces.cli import memory_status
+from lottolab.interfaces.cli.memory_status import MemoryStatus, ProgramMemory
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOL = ROOT / "tools" / "msa_heavy_slot.py"
+
+
+def _load_module() -> Any:
+    spec = importlib.util.spec_from_file_location("msa_heavy_slot_memory_tested", TOOL)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _environment(tmp_path: Path, memory_file: Path, *, wait_seconds: str = "") -> dict[str, str]:
+    (tmp_path / "guard").mkdir(exist_ok=True)
+    environment = os.environ.copy()
+    for key in (
+        "CI",
+        "PYTEST_CURRENT_TEST",
+        "MSA_HEAVY_SLOT_HELD",
+        "MSA_HEAVY_SLOT_ATTEMPTED",
+        "MSA_HEAVY_SLOT_WAIT_SECONDS",
+    ):
+        environment.pop(key, None)
+    environment.update(
+        {
+            "MSA_HEAVY_SLOT_DIR": str(tmp_path / "locks"),
+            "MSA_HEAVY_SLOT_COUNT": "1",
+            "MSA_HEAVY_SLOT_POLL_SECONDS": "0.01",
+            "MSA_HEAVY_SLOT_REPORT_SECONDS": "600",
+            "MSA_HEAVY_SLOT_GUARD_ROOT": str(tmp_path / "guard"),
+            "MSA_HEAVY_SLOT_TESTING": "1",
+            "MSA_HEAVY_SLOT_TEST_POWER_STATE": "ac",
+            "MSA_HEAVY_SLOT_TEST_MEMORY_FILE": str(memory_file),
+            "MSA_HEAVY_SLOT_TEST_MEMORY_POLL_SECONDS": "0.05",
+        }
+    )
+    if wait_seconds:
+        environment["MSA_HEAVY_SLOT_WAIT_SECONDS"] = wait_seconds
+    return environment
+
+
+def _set_memory(memory_file: Path, value: str) -> None:
+    temporary = memory_file.with_suffix(".tmp")
+    temporary.write_text(value, encoding="utf-8")
+    temporary.replace(memory_file)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.on_sleep: Callable[[float], None] = lambda _now: None
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.on_sleep(self.now)
+
+
+@contextmanager
+def _busy_slot(directory: Path, number: int = 1) -> Generator[None]:
+    """Hold a slot from another process, as running heavy work would."""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import fcntl, json, os, sys\n"
+            "d = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o666)\n"
+            "fcntl.lockf(d, fcntl.LOCK_EX)\n"
+            "os.write(d, json.dumps({'label': 'running-work', 'pid': os.getpid()}).encode())\n"
+            "print('HELD', flush=True)\n"
+            "sys.stdin.readline()\n",
+            str(directory / f"slot-{number}.lock"),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline() == "HELD\n"
+        yield
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def _events(directory: Path) -> list[dict[str, Any]]:
+    path = directory / "memory-events.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _no_leftovers(directory: Path) -> None:
+    assert list(directory.glob("wait-*.lock")) == []
+
+
+def _acquire(
+    module: Any,
+    directory: Path,
+    clock: _Clock,
+    reader: Callable[[], MemoryStatus],
+    output: list[str],
+    **overrides: Any,
+) -> Any:
+    arguments: dict[str, Any] = {
+        "directory": directory,
+        "capacity": 3,
+        "wait_seconds": None,
+        "report_seconds": 10**9,
+        "poll_seconds": 1,
+        "respect_memory": True,
+        "memory_reader": reader,
+        "program_reader": lambda: [
+            ProgramMemory(f"program-{index}", 100 - index) for index in range(12)
+        ],
+        "memory_limit_seconds": 100,
+        "clock": clock,
+        "sleeper": clock.sleep,
+        "emit": output.append,
+    }
+    arguments.update(overrides)
+    return module.wait_for_slot("memory-waiter", **arguments)
+
+
+def test_ample_memory_runs_silently_without_an_event(tmp_path: Path) -> None:
+    module = _load_module()
+    output: list[str] = []
+    with _busy_slot(tmp_path):
+        clock = _Clock()
+        lease = _acquire(module, tmp_path, clock, lambda: MemoryStatus(25), output)
+    assert lease is not None and lease.slot_number == 2
+    lease.close()
+    assert (clock.now, output, _events(tmp_path)) == (0.0, [], [])
+
+
+def test_low_memory_with_idle_queue_grants_one_and_records_it(tmp_path: Path) -> None:
+    module = _load_module()
+    output: list[str] = []
+    clock = _Clock()
+    lease = _acquire(module, tmp_path, clock, lambda: MemoryStatus(15), output)
+    assert lease is not None and clock.now == 0.0 and output == []
+    lease.close()
+    (event,) = _events(tmp_path)
+    assert (event["event"], event["available_percent"], event["active"]) == ("granted", 15, [])
+    assert [item["name"] for item in event["programs"]] == [f"program-{i}" for i in range(10)]
+    assert set(event["programs"][0]) == {"name", "mb"}
+
+
+@pytest.mark.parametrize(("percentage", "busy"), [(15, True), (5, True), (5, False)])
+def test_low_memory_holds_new_work_until_the_limit(
+    tmp_path: Path, percentage: int, busy: bool
+) -> None:
+    module = _load_module()
+    output: list[str] = []
+    clock = _Clock()
+    context = _busy_slot(tmp_path) if busy else nullcontext()
+    with context, pytest.raises(module.MemoryWaitExceeded):
+        _acquire(
+            module,
+            tmp_path,
+            clock,
+            lambda: MemoryStatus(percentage),
+            output,
+            wait_seconds=1,
+        )
+    assert clock.now >= 100
+    _no_leftovers(tmp_path)
+    assert not any("running without a slot" in line for line in output)
+    assert output[0].startswith(f"MEMORY_WAIT available={percentage}%")
+    assert "program-4" in output[0] and "program-5" not in output[0]
+    assert [event["event"] for event in _events(tmp_path)] == ["waiting", "gave_up"]
+    assert _events(tmp_path)[0]["active"] == (["running-work"] if busy else [])
+
+
+def test_unreadable_memory_keeps_current_behaviour_with_one_note(tmp_path: Path) -> None:
+    module = _load_module()
+    output: list[str] = []
+    with _busy_slot(tmp_path):
+        clock = _Clock()
+        lease = _acquire(
+            module, tmp_path, clock, lambda: MemoryStatus(reason="synthetic failure"), output
+        )
+    assert lease is not None and lease.slot_number == 2
+    lease.close()
+    assert output == ["MEMORY_GATE unavailable: synthetic failure; continuing without it"]
+
+
+def test_recovered_memory_grants_the_slot_and_reads_every_five_seconds(tmp_path: Path) -> None:
+    module = _load_module()
+    output: list[str] = []
+    clock = _Clock()
+    read_times: list[float] = []
+
+    def reader() -> MemoryStatus:
+        read_times.append(clock.now)
+        return MemoryStatus(5 if clock.now < 12 else 25)
+
+    lease = _acquire(module, tmp_path, clock, reader, output, wait_seconds=1, poll_seconds=0.5)
+    assert lease is not None
+    lease.close()
+    assert read_times == [0.0, 5.0, 10.0, 15.0]
+    assert clock.now == 15.0
+    assert not any("running without a slot" in line for line in output)
+    _no_leftovers(tmp_path)
+
+
+def test_report_and_event_repeat_every_five_minutes(tmp_path: Path) -> None:
+    module = _load_module()
+    output: list[str] = []
+    clock = _Clock()
+    lease = _acquire(
+        module,
+        tmp_path,
+        clock,
+        lambda: MemoryStatus(5 if clock.now < 700 else 25),
+        output,
+        memory_limit_seconds=None,
+    )
+    assert lease is not None
+    lease.close()
+    assert [line.split("elapsed=")[1].split("s")[0] for line in output] == ["0", "300", "600"]
+    assert [event["event"] for event in _events(tmp_path)] == ["waiting"] * 3
+
+
+def test_event_log_keeps_the_newer_half(tmp_path: Path) -> None:
+    module = _load_module()
+    path = tmp_path / "memory-events.jsonl"
+    path.write_text(
+        "".join(json.dumps({"old": i, "pad": "x" * 1000}) + "\n" for i in range(1100)),
+        encoding="utf-8",
+    )
+    module.record_memory_event(
+        tmp_path, event="waiting", percentage=5, active=[], programs=[], emit=print
+    )
+    events = _events(tmp_path)
+    assert path.stat().st_size <= 1024 * 1024
+    assert events[0]["old"] > 400 and events[-1]["event"] == "waiting"
+    assert events[-2]["old"] == 1099
+
+
+@pytest.mark.parametrize("wait_forever", [False, True])
+def test_cli_exit_75_at_the_limit_only_without_wait_forever(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_forever: bool
+) -> None:
+    module = _load_module()
+    ran: list[list[str]] = []
+    memory = ["5"]
+
+    def reader() -> MemoryStatus:
+        return MemoryStatus(int(memory[0]))
+
+    for key in ("CI", "MSA_HEAVY_SLOT_HELD", "MSA_HEAVY_SLOT_ATTEMPTED"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path / "locks"))
+    monkeypatch.setenv("MSA_HEAVY_SLOT_GUARD_ROOT", str(tmp_path / "guard"))
+    monkeypatch.setenv("MSA_HEAVY_SLOT_WAIT_SECONDS", "0.01")
+    monkeypatch.setenv("MSA_HEAVY_SLOT_POLL_SECONDS", "0.01")
+    monkeypatch.setattr(module, "DEFAULT_MEMORY_LIMIT_SECONDS", 0.2)
+    monkeypatch.setattr(module, "_memory_poll_seconds", lambda: 0.01)
+    monkeypatch.setattr(module, "read_memory_status", reader)
+
+    def record_exec(command: list[str], *, slot_held: bool) -> None:
+        ran.append(list(command))
+
+    monkeypatch.setattr(module, "_exec_command", record_exec)
+    real_sleep = time.sleep
+    started = time.monotonic()
+
+    def sleeper(seconds: float) -> None:
+        if time.monotonic() - started > 0.6:
+            memory[0] = "25"
+        real_sleep(seconds)
+
+    original = module.wait_for_slot
+
+    def wait_with_sleeper(label: str, **arguments: Any) -> Any:
+        return original(label, sleeper=sleeper, **arguments)
+
+    monkeypatch.setattr(module, "wait_for_slot", wait_with_sleeper)
+    rc = module.main(["run", "--label", "limit", *(["--wait-forever"] * wait_forever), "--", "x"])
+
+    if wait_forever:
+        assert (rc, ran) == (0, [["x"]])
+        assert time.monotonic() - started > 0.6
+    else:
+        assert (rc, ran) == (75, [])
+    _no_leftovers(tmp_path / "locks")
+
+
+def _spawn(tmp_path: Path, memory_file: Path, label: str, **options: str) -> subprocess.Popen[str]:
+    order = tmp_path / "order.txt"
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            label,
+            "--",
+            sys.executable,
+            "-B",
+            "-c",
+            f"with open({str(order)!r}, 'a') as f: f.write({label!r} + '\\n')",
+        ],
+        env=_environment(tmp_path, memory_file, **options),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _wait_until_held(process: subprocess.Popen[str]) -> None:
+    assert process.stderr is not None
+    line = process.stderr.readline()
+    assert line.startswith("MEMORY_WAIT "), line
+
+
+def test_cli_low_memory_outlasts_the_ordinary_timeout(tmp_path: Path) -> None:
+    memory_file = tmp_path / "memory"
+    _set_memory(memory_file, "5")
+    process = _spawn(tmp_path, memory_file, "held", wait_seconds="1")
+    try:
+        _wait_until_held(process)
+        time.sleep(2.0)
+        assert process.poll() is None, "low memory let the ordinary timeout run the command"
+        assert not (tmp_path / "order.txt").exists()
+        _set_memory(memory_file, "25")
+        _, stderr = process.communicate(timeout=20)
+        assert process.returncode == 0, stderr
+        assert "running without a slot" not in stderr
+        assert (tmp_path / "order.txt").read_text() == "held\n"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def test_cli_fifo_order_survives_low_memory_and_a_killed_waiter(tmp_path: Path) -> None:
+    memory_file = tmp_path / "memory"
+    _set_memory(memory_file, "5")
+    processes: list[subprocess.Popen[str]] = []
+    try:
+        for label in ("doomed", "first", "second", "third"):
+            processes.append(_spawn(tmp_path, memory_file, label))
+            _wait_until_held(processes[-1])
+        processes[0].kill()
+        processes[0].wait()
+        assert not (tmp_path / "order.txt").exists()
+        _set_memory(memory_file, "25")
+        for process in processes[1:]:
+            _, stderr = process.communicate(timeout=20)
+            assert process.returncode == 0, stderr
+        assert (tmp_path / "order.txt").read_text().split() == ["first", "second", "third"]
+        _no_leftovers(tmp_path / "locks")
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def test_memory_reader_fails_open_and_needs_no_subprocess() -> None:
+    read = memory_status.read_memory_status
+    assert read(platform="darwin", environment={}, reader=lambda: 33) == MemoryStatus(33)
+    assert read(platform="linux", environment={}, reader=lambda: 33).percentage is None
+    assert read(platform="darwin", environment={"CI": "1"}, reader=lambda: 33).reason
+
+    def broken() -> int:
+        raise OSError("synthetic sysctl failure")
+
+    assert read(platform="darwin", environment={}, reader=broken) == MemoryStatus(
+        reason="synthetic sysctl failure"
+    )
+    assert read(platform="darwin", environment={}, reader=lambda: 101).percentage is None
+
+
+def test_top_programs_are_summed_by_name_with_compressed_footprint() -> None:
+    output = (
+        "Processes: 3 total\nPhysMem: 15G used\n\nPID    MEM  \n"
+        "10     2G+\n11     512M\n12     1536M-\n13     900K\n"
+    )
+    assert memory_status.parse_top_memory("no table") == []
+
+    def runner(command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        assert command[:3] == ["/usr/bin/top", "-l", "1"]
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    programs = memory_status.read_top_programs(
+        2,
+        environment={},
+        runner=runner,
+        name_reader=lambda _pids: {10: "Python", 11: "Python", 12: "codex", 13: "tiny"},
+    )
+    assert programs == [ProgramMemory("Python", 2560), ProgramMemory("codex", 1536)]
+
+    def failing(command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(command, 10)
+
+    assert memory_status.read_top_programs(environment={}, runner=failing) == []
+
+
+def test_busy_probe_never_unlocks_the_granted_slot(tmp_path: Path) -> None:
+    module = _load_module()
+    clock = _Clock()
+    lease = _acquire(module, tmp_path, clock, lambda: MemoryStatus(15), [])
+    assert lease is not None
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import fcntl, os, sys\n"
+            "d = os.open(sys.argv[1], os.O_RDWR)\n"
+            "fcntl.lockf(d, fcntl.LOCK_EX | fcntl.LOCK_NB)\n",
+            str(tmp_path / f"slot-{lease.slot_number}.lock"),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    lease.close()
+    assert probe.returncode != 0

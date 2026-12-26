@@ -1,0 +1,788 @@
+{
+  "bh_4": {
+    "research_bocpd_conditional_portfolio_k2": 0.582734,
+    "research_bocpd_conditional_portfolio_k3": 0.582734,
+    "research_causal_hypergeometric_transition_k2": 0.80379,
+    "research_causal_hypergeometric_transition_k3": 0.80379
+  },
+  "bocpd_first_evaluated_draw": "104000037",
+  "bocpd_warmup": 878,
+  "conclusion": "B",
+  "diagnosis_expectation_rule_o_for_all_periods": {
+    "research_bocpd_conditional_portfolio_k2": {
+      "evaluated": 1215,
+      "expected_successes": 45.25448,
+      "p_one_sided": 1.16101e-06,
+      "predictive_gain_pp": 2.859714,
+      "successes": 80,
+      "z": 5.263934
+    },
+    "research_bocpd_conditional_portfolio_k3": {
+      "evaluated": 1215,
+      "expected_successes": 67.829588,
+      "p_one_sided": 2.06058e-09,
+      "predictive_gain_pp": 4.293861,
+      "successes": 120,
+      "z": 6.519118
+    },
+    "research_causal_hypergeometric_transition_k2": {
+      "evaluated": 2092,
+      "expected_successes": 77.919648,
+      "p_one_sided": 0.00593883,
+      "predictive_gain_pp": 1.103267,
+      "successes": 101,
+      "z": 2.66478
+    },
+    "research_causal_hypergeometric_transition_k3": {
+      "evaluated": 2092,
+      "expected_successes": 116.789711,
+      "p_one_sided": 0.000148555,
+      "predictive_gain_pp": 1.922098,
+      "successes": 157,
+      "z": 3.829209
+    }
+  },
+  "diagnosis_holm_4": {
+    "research_bocpd_conditional_portfolio_k2": 3.48303e-06,
+    "research_bocpd_conditional_portfolio_k3": 8.24232e-09,
+    "research_causal_hypergeometric_transition_k2": 0.00593883,
+    "research_causal_hypergeometric_transition_k3": 0.00029711
+  },
+  "draw_data_sha256": "6c1272826c0fa86247d07773d56e79378bddd516df73b82e3ba2fdec312e34ae",
+  "draws_read": 2093,
+  "family": {
+    "base_ids_without_layout": 1396,
+    "identities": 1666,
+    "method": "BIG_LOTTO rows; every inventoried strategy gets an exact-expectation predictive gain in the official ranking",
+    "pr1044_number_signal_strategies": 314,
+    "source": "tests/snapshots/replay_strategy_inventory_identities.jsonl (replay_strategy_inventory snapshot on main)",
+    "strategy_ids": 1572
+  },
+  "family_corrections_best_case": {
+    "base_ids_without_layout": {
+      "bh": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "holm": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "m": 1396
+    },
+    "identities": {
+      "bh": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "holm": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "m": 1666
+    },
+    "pr1044_number_signal_strategies": {
+      "bh": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "holm": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "m": 314
+    },
+    "strategy_ids": {
+      "bh": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "holm": {
+        "research_bocpd_conditional_portfolio_k2": 1.0,
+        "research_bocpd_conditional_portfolio_k3": 1.0,
+        "research_causal_hypergeometric_transition_k2": 1.0,
+        "research_causal_hypergeometric_transition_k3": 1.0
+      },
+      "m": 1572
+    }
+  },
+  "first_draw": "96000001",
+  "holm_4": {
+    "research_bocpd_conditional_portfolio_k2": 0.926808,
+    "research_bocpd_conditional_portfolio_k3": 0.926808,
+    "research_causal_hypergeometric_transition_k2": 1.0,
+    "research_causal_hypergeometric_transition_k3": 1.0
+  },
+  "last_draw": "115000011",
+  "lottery_type": "BIG_LOTTO",
+  "placebo_shuffled_real": {
+    "family_max_z": {
+      "observed": 0.776424,
+      "p_ge_observed": 0.59041,
+      "percentile": 41.0
+    },
+    "research_bocpd_conditional_portfolio_k2": {
+      "null_mean_z": 0.089647,
+      "null_p95_z": 1.78877,
+      "null_sd_z": 1.009411,
+      "observed_z": 0.596654,
+      "p_ge_observed": 0.292707,
+      "percentile": 70.8
+    },
+    "research_bocpd_conditional_portfolio_k3": {
+      "null_mean_z": 0.075343,
+      "null_p95_z": 1.767491,
+      "null_sd_z": 1.017222,
+      "observed_z": 0.776424,
+      "p_ge_observed": 0.23976,
+      "percentile": 76.1
+    },
+    "research_causal_hypergeometric_transition_k2": {
+      "null_mean_z": -0.00529,
+      "null_p95_z": 1.655828,
+      "null_sd_z": 1.025764,
+      "observed_z": -0.809718,
+      "p_ge_observed": 0.786214,
+      "percentile": 21.4
+    },
+    "research_causal_hypergeometric_transition_k3": {
+      "null_mean_z": -0.031212,
+      "null_p95_z": 1.676826,
+      "null_sd_z": 1.022595,
+      "observed_z": -0.527515,
+      "p_ge_observed": 0.657343,
+      "percentile": 34.3
+    },
+    "seed": 20261226,
+    "simulations": 1000
+  },
+  "placebo_uniform_random": {
+    "family_max_z": {
+      "observed": 0.776424,
+      "p_ge_observed": 0.552448,
+      "percentile": 44.8
+    },
+    "research_bocpd_conditional_portfolio_k2": {
+      "null_mean_z": -0.016213,
+      "null_p95_z": 1.669558,
+      "null_sd_z": 0.975542,
+      "observed_z": 0.596654,
+      "p_ge_observed": 0.238761,
+      "percentile": 76.2
+    },
+    "research_bocpd_conditional_portfolio_k3": {
+      "null_mean_z": -0.012168,
+      "null_p95_z": 1.569277,
+      "null_sd_z": 0.956183,
+      "observed_z": 0.776424,
+      "p_ge_observed": 0.180819,
+      "percentile": 82.0
+    },
+    "research_causal_hypergeometric_transition_k2": {
+      "null_mean_z": 0.059473,
+      "null_p95_z": 1.650907,
+      "null_sd_z": 0.97142,
+      "observed_z": -0.809718,
+      "p_ge_observed": 0.83017,
+      "percentile": 17.0
+    },
+    "research_causal_hypergeometric_transition_k3": {
+      "null_mean_z": 0.038756,
+      "null_p95_z": 1.758468,
+      "null_sd_z": 1.014332,
+      "observed_z": -0.527515,
+      "p_ge_observed": 0.712288,
+      "percentile": 28.8
+    },
+    "seed": 20261225,
+    "simulations": 1000
+  },
+  "power": {
+    "research_bocpd_conditional_portfolio_k2": {
+      "alpha_0_005": {
+        "extra_periods_needed": 38645,
+        "mde_pp": 2.3594,
+        "periods_needed_for_observed_gain": 39860
+      },
+      "family_bonferroni_1572": {
+        "extra_periods_needed": 78756,
+        "mde_pp": 3.342,
+        "periods_needed_for_observed_gain": 79971
+      }
+    },
+    "research_bocpd_conditional_portfolio_k3": {
+      "alpha_0_005": {
+        "extra_periods_needed": 22324,
+        "mde_pp": 2.8381,
+        "periods_needed_for_observed_gain": 23539
+      },
+      "family_bonferroni_1572": {
+        "extra_periods_needed": 46011,
+        "mde_pp": 4.02,
+        "periods_needed_for_observed_gain": 47226
+      }
+    },
+    "research_causal_hypergeometric_transition_k2": {
+      "alpha_0_005": {
+        "extra_periods_needed": null,
+        "mde_pp": 1.6597,
+        "periods_needed_for_observed_gain": null
+      },
+      "family_bonferroni_1572": {
+        "extra_periods_needed": null,
+        "mde_pp": 2.3509,
+        "periods_needed_for_observed_gain": null
+      }
+    },
+    "research_causal_hypergeometric_transition_k3": {
+      "alpha_0_005": {
+        "extra_periods_needed": null,
+        "mde_pp": 2.0009,
+        "periods_needed_for_observed_gain": null
+      },
+      "family_bonferroni_1572": {
+        "extra_periods_needed": null,
+        "mde_pp": 2.8342,
+        "periods_needed_for_observed_gain": null
+      }
+    }
+  },
+  "pr1073_comparison": [
+    {
+      "field": "evaluated",
+      "match": true,
+      "pr1073": 1215,
+      "recheck": 1215,
+      "strategy_id": "research_bocpd_conditional_portfolio_k2"
+    },
+    {
+      "field": "warmup_or_no_history",
+      "match": true,
+      "pr1073": 878,
+      "recheck": 878,
+      "strategy_id": "research_bocpd_conditional_portfolio_k2"
+    },
+    {
+      "field": "failed",
+      "match": true,
+      "pr1073": 0,
+      "recheck": 0,
+      "strategy_id": "research_bocpd_conditional_portfolio_k2"
+    },
+    {
+      "field": "actual_above_exact_expectation",
+      "match": true,
+      "pr1073": true,
+      "recheck": true,
+      "strategy_id": "research_bocpd_conditional_portfolio_k2"
+    },
+    {
+      "field": "holm4_one_sided_p_below_0_005",
+      "match": false,
+      "pr1073": true,
+      "recheck": false,
+      "strategy_id": "research_bocpd_conditional_portfolio_k2"
+    },
+    {
+      "field": "evaluated",
+      "match": true,
+      "pr1073": 1215,
+      "recheck": 1215,
+      "strategy_id": "research_bocpd_conditional_portfolio_k3"
+    },
+    {
+      "field": "warmup_or_no_history",
+      "match": true,
+      "pr1073": 878,
+      "recheck": 878,
+      "strategy_id": "research_bocpd_conditional_portfolio_k3"
+    },
+    {
+      "field": "failed",
+      "match": true,
+      "pr1073": 0,
+      "recheck": 0,
+      "strategy_id": "research_bocpd_conditional_portfolio_k3"
+    },
+    {
+      "field": "actual_above_exact_expectation",
+      "match": true,
+      "pr1073": true,
+      "recheck": true,
+      "strategy_id": "research_bocpd_conditional_portfolio_k3"
+    },
+    {
+      "field": "holm4_one_sided_p_below_0_005",
+      "match": false,
+      "pr1073": true,
+      "recheck": false,
+      "strategy_id": "research_bocpd_conditional_portfolio_k3"
+    },
+    {
+      "field": "evaluated",
+      "match": true,
+      "pr1073": 2092,
+      "recheck": 2092,
+      "strategy_id": "research_causal_hypergeometric_transition_k2"
+    },
+    {
+      "field": "warmup_or_no_history",
+      "match": true,
+      "pr1073": 1,
+      "recheck": 1,
+      "strategy_id": "research_causal_hypergeometric_transition_k2"
+    },
+    {
+      "field": "failed",
+      "match": true,
+      "pr1073": 0,
+      "recheck": 0,
+      "strategy_id": "research_causal_hypergeometric_transition_k2"
+    },
+    {
+      "field": "actual_above_exact_expectation",
+      "match": false,
+      "pr1073": true,
+      "recheck": false,
+      "strategy_id": "research_causal_hypergeometric_transition_k2"
+    },
+    {
+      "field": "holm4_one_sided_p_below_0_005",
+      "match": false,
+      "pr1073": true,
+      "recheck": false,
+      "strategy_id": "research_causal_hypergeometric_transition_k2"
+    },
+    {
+      "field": "evaluated",
+      "match": true,
+      "pr1073": 2092,
+      "recheck": 2092,
+      "strategy_id": "research_causal_hypergeometric_transition_k3"
+    },
+    {
+      "field": "warmup_or_no_history",
+      "match": true,
+      "pr1073": 1,
+      "recheck": 1,
+      "strategy_id": "research_causal_hypergeometric_transition_k3"
+    },
+    {
+      "field": "failed",
+      "match": true,
+      "pr1073": 0,
+      "recheck": 0,
+      "strategy_id": "research_causal_hypergeometric_transition_k3"
+    },
+    {
+      "field": "actual_above_exact_expectation",
+      "match": false,
+      "pr1073": true,
+      "recheck": false,
+      "strategy_id": "research_causal_hypergeometric_transition_k3"
+    },
+    {
+      "field": "holm4_one_sided_p_below_0_005",
+      "match": false,
+      "pr1073": true,
+      "recheck": false,
+      "strategy_id": "research_causal_hypergeometric_transition_k3"
+    }
+  ],
+  "regeneration_check": {
+    "bocpd_adapter_check": "sample",
+    "bocpd_mismatches": [],
+    "bocpd_targets_checked_per_method": 26,
+    "hypergeometric": "every target generated by the adapter itself"
+  },
+  "selection_end": "115000011",
+  "stability": {
+    "research_bocpd_conditional_portfolio_k2": {
+      "before_bocpd_window": {
+        "evaluated": 0
+      },
+      "bocpd_window_targets_index_ge_warmup": {
+        "evaluated": 1215,
+        "expected_successes": 74.995004,
+        "p_one_sided": 0.291367,
+        "predictive_gain_pp": 0.411934,
+        "successes": 80,
+        "z": 0.596654
+      },
+      "halves": [
+        {
+          "evaluated": 168,
+          "expected_successes": 10.36968,
+          "p_one_sided": 0.056763,
+          "predictive_gain_pp": 3.351381,
+          "successes": 16,
+          "targets": "96000001–105000095",
+          "z": 1.805033
+        },
+        {
+          "evaluated": 1047,
+          "expected_successes": 64.625325,
+          "p_one_sided": 0.550153,
+          "predictive_gain_pp": -0.059725,
+          "successes": 64,
+          "targets": "105000096–115000011",
+          "z": -0.080304
+        }
+      ],
+      "quarters": [
+        {
+          "evaluated": 0,
+          "targets": "96000001–101000001"
+        },
+        {
+          "evaluated": 168,
+          "expected_successes": 10.36968,
+          "p_one_sided": 0.056763,
+          "predictive_gain_pp": 3.351381,
+          "successes": 16,
+          "targets": "101000002–105000095",
+          "z": 1.805033
+        },
+        {
+          "evaluated": 524,
+          "expected_successes": 32.343525,
+          "p_one_sided": 0.622012,
+          "predictive_gain_pp": -0.256398,
+          "successes": 31,
+          "targets": "105000096–110000068",
+          "z": -0.243886
+        },
+        {
+          "evaluated": 523,
+          "expected_successes": 32.2818,
+          "p_one_sided": 0.473602,
+          "predictive_gain_pp": 0.137323,
+          "successes": 33,
+          "targets": "110000069–115000011",
+          "z": 0.130497
+        }
+      ]
+    },
+    "research_bocpd_conditional_portfolio_k3": {
+      "before_bocpd_window": {
+        "evaluated": 0
+      },
+      "bocpd_window_targets_index_ge_warmup": {
+        "evaluated": 1215,
+        "expected_successes": 112.165774,
+        "p_one_sided": 0.231702,
+        "predictive_gain_pp": 0.644792,
+        "successes": 120,
+        "z": 0.776424
+      },
+      "halves": [
+        {
+          "evaluated": 168,
+          "expected_successes": 15.509342,
+          "p_one_sided": 0.144274,
+          "predictive_gain_pp": 2.673011,
+          "successes": 20,
+          "targets": "96000001–105000095",
+          "z": 1.196868
+        },
+        {
+          "evaluated": 1047,
+          "expected_successes": 96.656433,
+          "p_one_sided": 0.375734,
+          "predictive_gain_pp": 0.319347,
+          "successes": 100,
+          "targets": "105000096–115000011",
+          "z": 0.356967
+        }
+      ],
+      "quarters": [
+        {
+          "evaluated": 0,
+          "targets": "96000001–101000001"
+        },
+        {
+          "evaluated": 168,
+          "expected_successes": 15.509342,
+          "p_one_sided": 0.144274,
+          "predictive_gain_pp": 2.673011,
+          "successes": 20,
+          "targets": "101000002–105000095",
+          "z": 1.196868
+        },
+        {
+          "evaluated": 524,
+          "expected_successes": 48.374375,
+          "p_one_sided": 0.716013,
+          "predictive_gain_pp": -0.643965,
+          "successes": 45,
+          "targets": "105000096–110000068",
+          "z": -0.509236
+        },
+        {
+          "evaluated": 523,
+          "expected_successes": 48.282058,
+          "p_one_sided": 0.173059,
+          "predictive_gain_pp": 1.284501,
+          "successes": 55,
+          "targets": "110000069–115000011",
+          "z": 1.014791
+        }
+      ]
+    },
+    "research_causal_hypergeometric_transition_k2": {
+      "before_bocpd_window": {
+        "evaluated": 877,
+        "expected_successes": 34.231747,
+        "p_one_sided": 0.470687,
+        "predictive_gain_pp": 0.0876,
+        "successes": 35,
+        "z": 0.13402
+      },
+      "bocpd_window_targets_index_ge_warmup": {
+        "evaluated": 1215,
+        "expected_successes": 74.995004,
+        "p_one_sided": 0.872361,
+        "predictive_gain_pp": -0.74033,
+        "successes": 66,
+        "z": -1.072309
+      },
+      "halves": [
+        {
+          "evaluated": 1045,
+          "expected_successes": 44.601426,
+          "p_one_sided": 0.270162,
+          "predictive_gain_pp": 0.420916,
+          "successes": 49,
+          "targets": "96000001–105000095",
+          "z": 0.674
+        },
+        {
+          "evaluated": 1047,
+          "expected_successes": 64.625325,
+          "p_one_sided": 0.957686,
+          "predictive_gain_pp": -1.205857,
+          "successes": 52,
+          "targets": "105000096–115000011",
+          "z": -1.621347
+        }
+      ],
+      "quarters": [
+        {
+          "evaluated": 522,
+          "expected_successes": 19.442665,
+          "p_one_sided": 0.23428,
+          "predictive_gain_pp": 0.681482,
+          "successes": 23,
+          "targets": "96000001–101000001",
+          "z": 0.822222
+        },
+        {
+          "evaluated": 523,
+          "expected_successes": 25.158761,
+          "p_one_sided": 0.460015,
+          "predictive_gain_pp": 0.160849,
+          "successes": 26,
+          "targets": "101000002–105000095",
+          "z": 0.17218
+        },
+        {
+          "evaluated": 524,
+          "expected_successes": 32.343525,
+          "p_one_sided": 0.753024,
+          "predictive_gain_pp": -0.638077,
+          "successes": 29,
+          "targets": "105000096–110000068",
+          "z": -0.60694
+        },
+        {
+          "evaluated": 523,
+          "expected_successes": 32.2818,
+          "p_one_sided": 0.967537,
+          "predictive_gain_pp": -1.774723,
+          "successes": 23,
+          "targets": "110000069–115000011",
+          "z": -1.686507
+        }
+      ]
+    },
+    "research_causal_hypergeometric_transition_k3": {
+      "before_bocpd_window": {
+        "evaluated": 877,
+        "expected_successes": 51.295527,
+        "p_one_sided": 0.423121,
+        "predictive_gain_pp": 0.194353,
+        "successes": 53,
+        "z": 0.245467
+      },
+      "bocpd_window_targets_index_ge_warmup": {
+        "evaluated": 1215,
+        "expected_successes": 112.165774,
+        "p_one_sided": 0.803837,
+        "predictive_gain_pp": -0.67208,
+        "successes": 104,
+        "z": -0.809283
+      },
+      "halves": [
+        {
+          "evaluated": 1045,
+          "expected_successes": 66.804868,
+          "p_one_sided": 0.558611,
+          "predictive_gain_pp": -0.077021,
+          "successes": 66,
+          "targets": "96000001–105000095",
+          "z": -0.101977
+        },
+        {
+          "evaluated": 1047,
+          "expected_successes": 96.656433,
+          "p_one_sided": 0.741829,
+          "predictive_gain_pp": -0.540251,
+          "successes": 91,
+          "targets": "105000096–115000011",
+          "z": -0.603893
+        }
+      ],
+      "quarters": [
+        {
+          "evaluated": 522,
+          "expected_successes": 29.141601,
+          "p_one_sided": 0.537555,
+          "predictive_gain_pp": -0.027127,
+          "successes": 29,
+          "targets": "96000001–101000001",
+          "z": -0.026995
+        },
+        {
+          "evaluated": 523,
+          "expected_successes": 37.663267,
+          "p_one_sided": 0.569072,
+          "predictive_gain_pp": -0.12682,
+          "successes": 37,
+          "targets": "101000002–105000095",
+          "z": -0.112468
+        },
+        {
+          "evaluated": 524,
+          "expected_successes": 48.374375,
+          "p_one_sided": 0.935582,
+          "predictive_gain_pp": -1.789003,
+          "successes": 39,
+          "targets": "105000096–110000068",
+          "z": -1.414711
+        },
+        {
+          "evaluated": 523,
+          "expected_successes": 48.282058,
+          "p_one_sided": 0.307947,
+          "predictive_gain_pp": 0.710888,
+          "successes": 52,
+          "targets": "110000069–115000011",
+          "z": 0.56162
+        }
+      ]
+    }
+  },
+  "summary": {
+    "research_bocpd_conditional_portfolio_k2": {
+      "baseline_pct": 6.094555,
+      "evaluated": 1215,
+      "exact_expectation": "220923/3579191",
+      "exact_expectation_pct": 6.172428,
+      "expected_successes": 74.995004,
+      "failed": 0,
+      "missing": 0,
+      "p_one_sided": 0.291367,
+      "predictive_gain_pp": 0.411934,
+      "rate_ci95_pct": [
+        5.2552,
+        8.1281
+      ],
+      "rate_pct": 6.584362,
+      "structural_gain_pp": 0.077874,
+      "successes": 80,
+      "warmup_excluded": 878,
+      "z": 0.596654
+    },
+    "research_bocpd_conditional_portfolio_k3": {
+      "baseline_pct": 9.001095,
+      "evaluated": 1215,
+      "exact_expectation": "330422/3579191",
+      "exact_expectation_pct": 9.231751,
+      "expected_successes": 112.165774,
+      "failed": 0,
+      "missing": 0,
+      "p_one_sided": 0.231702,
+      "predictive_gain_pp": 0.644792,
+      "rate_ci95_pct": [
+        8.2565,
+        11.6936
+      ],
+      "rate_pct": 9.876543,
+      "structural_gain_pp": 0.230655,
+      "successes": 120,
+      "warmup_excluded": 878,
+      "z": 0.776424
+    },
+    "research_causal_hypergeometric_transition_k2": {
+      "baseline_pct": 5.161166,
+      "evaluated": 2092,
+      "exact_expectation": "248782167/4764879364",
+      "exact_expectation_pct": 5.221164,
+      "expected_successes": 109.226751,
+      "failed": 0,
+      "missing": 0,
+      "p_one_sided": 0.80379,
+      "predictive_gain_pp": -0.393248,
+      "rate_ci95_pct": [
+        3.9493,
+        5.8356
+      ],
+      "rate_pct": 4.827916,
+      "structural_gain_pp": 0.059998,
+      "successes": 101,
+      "warmup_excluded": 1,
+      "z": -0.809718
+    },
+    "research_causal_hypergeometric_transition_k3": {
+      "baseline_pct": 7.635709,
+      "evaluated": 2092,
+      "exact_expectation": "2047707259/26206836502",
+      "exact_expectation_pct": 7.813638,
+      "expected_successes": 163.461301,
+      "failed": 0,
+      "missing": 0,
+      "p_one_sided": 0.712463,
+      "predictive_gain_pp": -0.308858,
+      "rate_ci95_pct": [
+        6.412,
+        8.7183
+      ],
+      "rate_pct": 7.50478,
+      "structural_gain_pp": 0.177928,
+      "successes": 157,
+      "warmup_excluded": 1,
+      "z": -0.527515
+    }
+  },
+  "task": "BHX1",
+  "tickets_sha256": {
+    "research_bocpd_conditional_portfolio_k2": "c205d556fa00b4397c2c0d36ad21517a69381ca953078dcd1d6f679a2c095b47",
+    "research_bocpd_conditional_portfolio_k3": "6fa850d09ca14f6341191c6f29cb88af995a221a532e1aed3c6afca928ce7c42",
+    "research_causal_hypergeometric_transition_k2": "aef0fac75d0ca84a002d5e0bc5eccae7accab5f94d45ff8f22b92e9084a49d40",
+    "research_causal_hypergeometric_transition_k3": "791f94647751173778ef212819eb99a6081d8f41c46343fe87c6932610327e0c"
+  }
+}

@@ -69,6 +69,21 @@ def d_source_files_remain_read_only() -> Iterator[None]:
     assert _pinned_csv_hashes() == before
 
 
+@pytest.fixture(autouse=True)
+def selection_end_at_pinned_history_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover the pinned CSV read model, whose history ends at 115000069.
+
+    The real selection end is earlier, so the routes withhold the aggregates
+    (see tests/unit/test_result_pages_selection_end.py). Set the end to the
+    history's last draw so the read-model contract stays covered.
+    """
+
+    def history_end(lottery: str) -> int:
+        return 115000069
+
+    monkeypatch.setattr(research_backtests, "read_selection_end", history_end)
+
+
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[JsonTestClient]:
     monkeypatch.delenv(research_backtests.MANIFEST_PATH_ENV, raising=False)

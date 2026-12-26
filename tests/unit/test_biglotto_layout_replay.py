@@ -67,18 +67,34 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         for spec in FIXED_LAYOUT_REFERENCE_SPECS
         if spec.lottery_type is LotteryType.BIG_LOTTO and spec.ticket_count <= 10
     }
+    # The 25-ticket parent has its own layout adapter, so its source-order
+    # sibling keeps that layout's version scheme.
+    expected_layout_identities |= {
+        (
+            "legacy_biglotto__auto_optimizer_alpha__7eaa9572e384__source_order_v1_layout",
+            "v1+source_order_v1",
+        )
+    }
     assert {
         (sid, b.strategy.strategy_version) for sid, b in by_id.items() if sid.endswith("_layout")
     } == expected_layout_identities
-    assert Counter(p.native_ticket_count for p in selection_parents.values()) == {
+    source_order_parents = {sid for sid in selection_parents if sid.endswith("__source_order_v1")}
+    # 30 parents, less three outside the default inventory and two above 10 tickets,
+    # plus the catalog-registered backtest_sum_constraint source-order successor.
+    assert len(source_order_parents) == 26
+    assert Counter(
+        p.native_ticket_count
+        for sid, p in selection_parents.items()
+        if sid not in source_order_parents
+    ) == {
         1: 57,
-        2: 25,
-        3: 26,
+        2: 27,
+        3: 28,
         4: 7,
-        5: 22,
+        5: 29,
         6: 3,
-        7: 9,
-        8: 3,
+        7: 11,
+        8: 4,
         10: 3,
     }
     for sid, strategy in selection_parents.items():
@@ -190,7 +206,10 @@ def test_registered_layout_replay_keeps_ranked_prize_imports_in_research_allowli
         for binding in bindings
         if isinstance(binding.implementation, BigLottoLayoutAdapter)
     }
-    assert registered_adapter_modules == {"lottolab.application.biglotto_layout_replay"}
+    assert registered_adapter_modules == {
+        "lottolab.application.biglotto_layout_replay",
+        "lottolab.application.biglotto_source_order_v1",
+    }
 
     ranked_prize_importers: set[str] = set()
     source_parent = source_root.parent

@@ -1303,8 +1303,7 @@ onBeforeUnmount(() => {
 
       <p v-if="runsState === 'loading'" class="research-state">Loading persisted run metadata…</p>
       <div v-else-if="runsState === 'not-configured'" class="research-state research-state--notice">
-        <strong>Historical database configuration required.</strong>
-        <span>Set <code>LOTTOLAB_HISTORICAL_RESULTS_DB</code> to one existing database and restart the local runtime.</span>
+        <span>尚缺既有 Historical Results 資料庫；請設定 <code>LOTTOLAB_HISTORICAL_RESULTS_DB</code>。</span>
         <button class="button button--quiet" type="button" @click="loadRuns()">Retry</button>
       </div>
       <div v-else-if="runsState === 'empty'" class="research-state">

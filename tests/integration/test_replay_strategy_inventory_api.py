@@ -13,6 +13,7 @@ from tools import msa_regen_snapshots as regen
 
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_flr2_registration import FIXED_LAYOUT_FLR2_SPECS
+from lottolab.application.fixed_layout_flr5_registration import FIXED_LAYOUT_FLR5_SPECS
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
 )
@@ -23,6 +24,10 @@ from lottolab.interfaces.api.replay_backfill import create_replay_backfill_route
 from lottolab.interfaces.api.replay_strategy_inventory import (
     create_replay_strategy_inventory_router,
 )
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
 
 pytestmark = pytest.mark.synthetic
 
@@ -201,12 +206,13 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         assert row["native_ticket_count"] == 5
         assert row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
         assert row["source_statuses"] == ["RESEARCH_STRATEGY", "UNVERIFIED"]
-        assert row["replay_data_status"] == "NO_HISTORY"
+        assert row["replay_data_status"] == "REBUILDABLE"
         assert row["historical_data_count"] == 0
         assert row["historical_execution_count"] == 0
-        assert row["execution_capability"] == "UNAVAILABLE"
-        assert row["adapter_mapping"] is None
-        assert row["backfill_runnable"] is False
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_native_binding"] is True
+        assert row["backfill_runnable"] is True
 
     research_source_counts = [
         row
@@ -259,12 +265,13 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         assert row["native_ticket_count"] == 5
         assert row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
         assert row["source_statuses"] == ["RESEARCH_STRATEGY", "UNVERIFIED"]
-        assert row["replay_data_status"] == "NO_HISTORY"
+        assert row["replay_data_status"] == "REBUILDABLE"
         assert row["historical_data_count"] == 0
         assert row["historical_execution_count"] == 0
-        assert row["execution_capability"] == "UNAVAILABLE"
-        assert row["adapter_mapping"] is None
-        assert row["backfill_runnable"] is False
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_native_binding"] is True
+        assert row["backfill_runnable"] is True
 
     research_source_counts = [
         row
@@ -287,7 +294,7 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
 
 
 
-def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
+def test_l8d1_history_only_identities_are_visible_and_new_power_specs_execute() -> None:
     response = _client().get("/api/v1/replay-strategy-inventory")
 
     assert response.status_code == 200
@@ -303,7 +310,7 @@ def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
         (row["lottery_type"], row["strategy_id"], row["strategy_version"]) for row in rows
     }
     assert rows and len(rows) == len(identities), "duplicate history-only strategy identities"
-    assert {row["lottery_type"] for row in rows} == {"BIG_LOTTO", "POWER_LOTTO"}
+    assert {row["lottery_type"] for row in rows} == {"BIG_LOTTO"}
     assert all(row["lifecycle_status"] == "UNREGISTERED_IDENTIFIED" for row in rows)
     assert all(row["replay_data_status"] == "NO_HISTORY" for row in rows)
     assert all(row["execution_capability"] == "UNAVAILABLE" for row in rows)
@@ -315,6 +322,16 @@ def test_l8d1_history_only_identities_are_visible_but_not_executable() -> None:
         == row["strategy_id"].startswith("research_")
         for row in rows
     )
+    wave3_to_wave6 = (*WAVE3_STRATEGIES, *WAVE4_STRATEGIES, *WAVE5_STRATEGIES, *WAVE6_STRATEGIES)
+    by_identity = {
+        (row["lottery_type"], row["strategy_id"], row["strategy_version"]): row
+        for row in payload["strategies"]
+    }
+    for spec in wave3_to_wave6:
+        row = by_identity[("POWER_LOTTO", spec.strategy_id, spec.strategy_version)]
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_runnable"] is True
     replaced = {
         row["strategy_id"]: row["display_name"]
         for row in rows
@@ -358,13 +375,15 @@ def test_replay_strategy_inventory_api_lists_each_registered_successor_once() ->
     )
 
 
-def test_replay_strategy_inventory_api_lists_all_40_fixed_layout_references() -> None:
+def test_replay_strategy_inventory_api_lists_fixed_layout_references() -> None:
     response = _client().get("/api/v1/replay-strategy-inventory")
     assert response.status_code == 200
     rows = response.json()["strategies"]
     expected = {
         (spec.lottery_type.value, spec.strategy_id, spec.strategy_version)
-        for spec in (*FIXED_LAYOUT_REFERENCE_SPECS, *FIXED_LAYOUT_FLR2_SPECS)
+        for spec in (
+            *FIXED_LAYOUT_REFERENCE_SPECS, *FIXED_LAYOUT_FLR2_SPECS, *FIXED_LAYOUT_FLR5_SPECS
+        )
     }
     registered = {
         (row["lottery_type"], row["strategy_id"], row["strategy_version"]): row

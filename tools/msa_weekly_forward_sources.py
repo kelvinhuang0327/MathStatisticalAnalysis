@@ -21,6 +21,7 @@ from typing import cast
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, random_win_probability
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.application.other_lottery_win_probability_audit import (
     random_win_probability as other_random_win_probability,
 )
@@ -187,7 +188,14 @@ def _draw_through(database: Path, as_of: date) -> tuple[tuple[str, str], ...]:
                     (lottery, upper_bound, TAIPEI_FORWARD_START.isoformat(), as_of.isoformat()),
                 ).fetchone()
                 if row is not None and type(row[0]) is str:
-                    result.append((lottery, row[0]))
+                    visible = guard_draw_read(
+                        lottery,
+                        (row[0],),
+                        entry_point="tools/msa_weekly_forward_sources.py",
+                        mode=DrawReadMode.EXPERIMENT,
+                    )
+                    if visible:
+                        result.append((lottery, visible[0]))
     except sqlite3.Error:
         return ()
     return tuple(result)

@@ -1452,6 +1452,7 @@ def test_smoke_verifies_health_proxy_catalog_openapi_and_local_listeners(
                             "/api/experiment-results/ranking-exclusions": {"post": {}},
                             "/api/b649/canonical-forecast/current": {"get": {}},
                             "/api/b649/native-forecast/current": {"get": {}},
+                            "/api/forward-results/latest": {"get": {}},
                             "/api/v1/strategies": {"get": {}},
                                 "/api/v1/strategy-overview": {"get": {}},
                                 "/api/v1/strategy-evidence": {"get": {}},

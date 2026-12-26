@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -120,7 +120,7 @@ def test_incomplete_newer_run_is_ignored_and_latest_source_failure_is_explicit(
 
 def test_nine_day_old_result_is_returned_for_the_page_to_mark_stale(tmp_path: Path) -> None:
     output_root = tmp_path / "weekly"
-    generated_at = datetime.now(UTC) - timedelta(days=9)
+    generated_at = datetime(2026, 12, 17, 10, 0, tzinfo=UTC)
     _write_result(
         output_root,
         "run-20261226T100000-1-000001",

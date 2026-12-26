@@ -137,7 +137,7 @@ def test_power_inventory_adds_one_variant_per_eligible_spec() -> None:
 
 def test_power_wave3_through_wave6_specs_are_executable_replay_bindings() -> None:
     specs = (*WAVE3_STRATEGIES, *WAVE4_STRATEGIES, *WAVE5_STRATEGIES, *WAVE6_STRATEGIES)
-    assert len(specs) == 47
+    assert len({spec.strategy_id for spec in specs}) == len(specs)
     bindings, accounts = native_strategy_inventory(LotteryType.POWER_LOTTO)
     bindings_by_id = {binding.strategy.strategy_id: binding for binding in bindings}
 

@@ -360,7 +360,11 @@ def test_real_pty_confirmation_timeout_returns_without_mutation(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     primary, seed = init_repo(tmp_path)
-    advance_origin(seed, {"tools/change.py": "new helper\n"}, message="tools update")
+    advance_origin(
+        seed,
+        {"tools/blocked_worker.py": "import time\ntime.sleep(61)\n"},
+        message="tools update to active blocker",
+    )
     blocker = subprocess.Popen(
         [sys.executable, str(primary / "tools" / "blocked_worker.py")],
         cwd=primary,
@@ -437,8 +441,8 @@ def test_real_pty_confirmation_timeout_returns_without_mutation(
         elapsed = time.monotonic() - started
         wait_elapsed = time.monotonic() - prompt_started if prompt_started is not None else elapsed
         rendered = output.decode(errors="replace")
-        assert exit_code == 1
-        assert prompt_started is not None
+        assert exit_code == 1, rendered
+        assert prompt_started is not None, rendered
         assert "Continue with fast-forward? [y/N]" in rendered
         assert "最多等待 1 秒" in rendered
         assert "timed out after 1 秒" in rendered

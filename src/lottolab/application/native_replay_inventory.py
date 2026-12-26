@@ -867,6 +867,23 @@ def native_strategy_inventory(
                         Path(dependency_file).read_bytes()
                     ).hexdigest()
                 fingerprint_payload["dependency_sha256"] = dependency_sha
+            if sid == (
+                "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d"
+                "__source_parity_v1"
+            ):
+                from lottolab.strategies.adapters.biglotto_wave3 import _ticket
+                from lottolab.strategies.adapters.biglotto_wave10 import (
+                    BigLottoDiversifiedEnsembleV6Adapter,
+                )
+
+                for dependency in (BigLottoDiversifiedEnsembleV6Adapter, _ticket, CausalDrawRow):
+                    dependency_file = inspect.getsourcefile(dependency)
+                    if dependency_file is None:
+                        raise ValueError("V6 source-parity dependency source is unavailable")
+                    dependency_sha[dependency.__module__] = hashlib.sha256(
+                        Path(dependency_file).read_bytes()
+                    ).hexdigest()
+                fingerprint_payload["dependency_sha256"] = dependency_sha
             if seed_contract is not None:
                 fingerprint_payload["seed_contract"] = seed_contract
             if unseeded_live_rng:

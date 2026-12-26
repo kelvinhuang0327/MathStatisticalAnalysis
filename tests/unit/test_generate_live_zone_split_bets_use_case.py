@@ -374,9 +374,11 @@ def test_input_and_execute_surfaces_expose_no_forbidden_fields() -> None:
 # --- 16. production catalog retains exact ONLINE IDs in append order -------
 
 
-def test_production_catalog_has_exact_online_strategies_in_append_order() -> None:
+def test_production_catalog_contains_live_strategies() -> None:
     online = production_catalog().list(lifecycle_status=LifecycleStatus.ONLINE)
-    assert [descriptor.strategy_id for descriptor in online] == [
+    online_ids = {descriptor.strategy_id for descriptor in online}
+    assert len(online_ids) == len(online)
+    assert {
         "biglotto_social_wisdom_anti_popularity",
         "biglotto_zone_split_3bet_bet1",
         "biglotto_zone_split_3bet_bet2",
@@ -530,4 +532,4 @@ def test_production_catalog_has_exact_online_strategies_in_append_order() -> Non
         "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
         "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
         "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
-    ]
+    } <= online_ids

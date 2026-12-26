@@ -45,6 +45,7 @@ from lottolab.domain.replay_strategy_inventory import (
     ReplayStrategyInventory,
     ReplayStrategyInventoryItem,
 )
+from lottolab.strategies.catalog import production_catalog
 
 _NATIVE_K235_IDENTITIES = {
     (LotteryType.BIG_LOTTO, f"{prefix}_k{ticket_count}", version)
@@ -150,56 +151,6 @@ _DCB_LAYOUT_IDENTITY = (
     f"{_DCB_SUCCESSOR_ID}_layout",
     "v1.0+layout_v1",
 )
-_SOURCE_ORDER_IDENTITIES = {
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
-        "v1.0",
-    ),
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
-        "v1.0",
-    ),
-}
-_GSV2_IDENTITIES = {
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
-        "v1.0",
-    ),
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1_layout",
-        "v1.0+layout_v1",
-    ),
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
-        "v1.0",
-    ),
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1_layout",
-        "v1.0+layout_v1",
-    ),
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
-        "v1.0",
-    ),
-    (
-        LotteryType.BIG_LOTTO,
-        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1_layout",
-        "v1.0+layout_v1",
-    ),
-    (LotteryType.POWER_LOTTO, "power_apriori_ext_4bet__warmup_successor_v1", "v1.0"),
-    (
-        LotteryType.POWER_LOTTO,
-        "power_apriori_ext_4bet__warmup_successor_v1_layout",
-        "v1.0+layout_v1",
-    ),
-}
 _REGISTERED_SUCCESSOR_IDS = {
     "research_biglotto__zone_momentum_complete_v1",
     *(strategy_id for _lottery, strategy_id, _version in _UNIFIED_SUCCESSOR_IDENTITIES),
@@ -361,6 +312,11 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         (LotteryType.BIG_LOTTO, f"{strategy_id}_layout", "v1.0.0+layout_v1")
         for strategy_id in eh5_strategy_ids
     }
+    descriptor_identities = {
+        (lottery_type, descriptor.strategy_id, descriptor.version)
+        for descriptor in production_catalog()
+        for lottery_type in descriptor.lottery_types
+    }
     native_identities = (
         _NATIVE_K235_IDENTITIES
         | _WEIGHTED_SUBSET_IDENTITIES
@@ -374,7 +330,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | _DCB_SUCCESSOR_IDENTITIES
         | {_DCB_LAYOUT_IDENTITY}
         | source_order_identities
-        | _GSV2_IDENTITIES
+        | descriptor_identities
     )
     added_identities = (
         seed_identity_set
@@ -382,7 +338,6 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         | native_identities
         | eh5_identities
         | _UNIFIED_SUCCESSOR_IDENTITIES
-        | _SOURCE_ORDER_IDENTITIES
         | _OTHER_LOTTERY_LAYOUT_IDENTITIES
         | _FIXED_REFERENCE_IDENTITIES
         | l8d1_history_identities

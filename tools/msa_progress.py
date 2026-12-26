@@ -8,7 +8,6 @@ import argparse
 import json
 import mmap
 import os
-import re
 import sqlite3
 import subprocess
 import sys
@@ -28,8 +27,12 @@ Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 EXCLUSION_POLICY_SCHEMA = "msa-ranking-coverage-exclusions/1"
 INCOMPLETE_CELL_STATUSES = frozenset({"FAILED", "MISSING", "PARTIAL"})
-_SOURCE_SUFFIX = re.compile(
-    r"(?:__source_order_v1|__source_parity_v1|__source_v1|__source_fft_v1|_sourcefix)$"
+_SOURCE_SUFFIXES = (
+    "__source_order_v1",
+    "__source_parity_v1",
+    "__source_v1",
+    "__source_fft_v1",
+    "_sourcefix",
 )
 
 
@@ -185,7 +188,7 @@ def load_exclusions(path: Path) -> tuple[set[Identity], int]:
         if identity in identities:
             raise ProgressError(f"排除清單有重複身分：{identity[1]}")
         identities.add(identity)
-    return identities, len(entries)
+    return identities, len(cast(list[object], entries))
 
 
 def read_formal_inventory(
@@ -203,6 +206,7 @@ def read_formal_inventory(
         raise ProgressError(f"正式回放庫不存在或無法讀取：{database}: {exc}") from exc
     before = (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
     uri = database.resolve().as_uri() + "?mode=ro"
+    connection: sqlite3.Connection | None = None
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=1.0)
         connection.execute("PRAGMA query_only=ON")
@@ -212,15 +216,15 @@ def read_formal_inventory(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )
         }
-        required = {"replay_backfill_strategy_inventory", "replay_backfill_runs"}
+        required = {"replay_backfill_execution_lineage", "replay_backfill_runs"}
         if not required.issubset(tables):
-            raise ProgressError("正式回放庫缺少策略清單或回放紀錄表")
+            raise ProgressError("正式回放庫缺少啟用沿革或回放紀錄表")
         activated = {
             (str(lottery), str(strategy_id), str(strategy_version))
             for lottery, strategy_id, strategy_version in connection.execute(
                 "SELECT DISTINCT lottery_type,strategy_id,strategy_version "
-                "FROM replay_backfill_strategy_inventory "
-                "WHERE executable=1 AND available_target_count>0"
+                "FROM replay_backfill_execution_lineage "
+                "WHERE decision_type='ACTIVATE'"
             )
         }
         imported_run_ids = {
@@ -229,7 +233,7 @@ def read_formal_inventory(
     except (OSError, sqlite3.Error) as exc:
         raise ProgressError(f"無法唯讀查詢正式回放庫：{exc}") from exc
     finally:
-        if "connection" in locals():
+        if connection is not None:
             connection.close()
     if lease_path.exists():
         raise ImportInProgressError(
@@ -311,58 +315,6 @@ def _skip_json_value(text: str, position: int, decoder: json.JSONDecoder) -> int
     return end
 
 
-def _read_filtered_object(
-    text: str,
-    position: int,
-    decoder: json.JSONDecoder,
-    selected_names: set[str],
-) -> tuple[dict[str, object], int]:
-    """Decode selected fields from one object and skip all other values."""
-    while position < len(text) and text[position].isspace():
-        position += 1
-    if position >= len(text) or text[position] != "{":
-        raise ValueError("array item must be an object")
-    position += 1
-    fields: dict[str, object] = {}
-    while True:
-        while position < len(text) and text[position].isspace():
-            position += 1
-        if position < len(text) and text[position] == "}":
-            return fields, position + 1
-        if position >= len(text) or text[position] != '"':
-            raise ValueError("object key is not a string")
-        key_value, position = decoder.raw_decode(text, position)
-        if not isinstance(key_value, str):
-            raise ValueError("object key is not a string")
-        key = key_value
-        if key in fields:
-            raise ValueError(f"object has duplicate field: {key}")
-        while position < len(text) and text[position].isspace():
-            position += 1
-        if position >= len(text) or text[position] != ":":
-            raise ValueError("object key is missing a colon")
-        position += 1
-        while position < len(text) and text[position].isspace():
-            position += 1
-        if key in selected_names:
-            value, position = decoder.raw_decode(text, position)
-            fields[key] = value
-        else:
-            position = _skip_json_value(text, position, decoder)
-        while position < len(text) and text[position].isspace():
-            position += 1
-        if position < len(text) and text[position] == ",":
-            position += 1
-            while position < len(text) and text[position].isspace():
-                position += 1
-            if position >= len(text) or text[position] == "}":
-                raise ValueError("object has a trailing comma")
-            continue
-        if position < len(text) and text[position] == "}":
-            return fields, position + 1
-        raise ValueError("object value is not followed by a comma or closing brace")
-
-
 def _read_filtered_object_array(
     text: str,
     position: int,
@@ -401,6 +353,58 @@ def _read_filtered_object_array(
         if position < len(text) and text[position] == "]":
             return values, position + 1
         raise ValueError("array value is not followed by a comma or closing bracket")
+
+
+def _read_filtered_object(
+    text: str,
+    position: int,
+    decoder: json.JSONDecoder,
+    selected_names: set[str],
+) -> tuple[dict[str, object], int]:
+    """Decode selected object fields and skip large unneeded child values."""
+    while position < len(text) and text[position].isspace():
+        position += 1
+    if position >= len(text) or text[position] != "{":
+        raise ValueError("array item must be an object")
+    position += 1
+    fields: dict[str, object] = {}
+    while True:
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if position < len(text) and text[position] == "}":
+            return fields, position + 1
+        if position >= len(text) or text[position] != '"':
+            raise ValueError("object key is not a string")
+        key_value, position = decoder.raw_decode(text, position)
+        if not isinstance(key_value, str):
+            raise ValueError("object key is not a string")
+        key = key_value
+        if key in fields:
+            raise ValueError(f"object has duplicate field: {key}")
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if position >= len(text) or text[position] != ":":
+            raise ValueError("object key is missing a colon")
+        position += 1
+        if key in selected_names:
+            while position < len(text) and text[position].isspace():
+                position += 1
+            value, position = decoder.raw_decode(text, position)
+            fields[key] = value
+        else:
+            position = _skip_json_value(text, position, decoder)
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if position < len(text) and text[position] == ",":
+            position += 1
+            while position < len(text) and text[position].isspace():
+                position += 1
+            if position >= len(text) or text[position] == "}":
+                raise ValueError("object has a trailing comma")
+            continue
+        if position < len(text) and text[position] == "}":
+            return fields, position + 1
+        raise ValueError("object value is not followed by a comma or closing brace")
 
 
 def read_manifest_fields(path: Path) -> dict[str, object]:
@@ -498,37 +502,28 @@ def _peek_manifest_header(path: Path) -> tuple[object | None, object | None]:
             prefix = stream.read(8192).decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise ValueError(f"無法讀取檔頭：{exc}") from exc
-    decoder = json.JSONDecoder()
     position = 0
     while position < len(prefix) and prefix[position].isspace():
         position += 1
     if position >= len(prefix) or prefix[position] != "{":
         raise ValueError("MERGE_PENDING 根節點必須是 JSON 物件")
-    position += 1
-    values: dict[str, object] = {}
-    for _ in range(4):
-        while position < len(prefix) and prefix[position].isspace():
-            position += 1
-        if position >= len(prefix) or prefix[position] != '"':
-            break
-        key, position = decoder.raw_decode(prefix, position)
-        if not isinstance(key, str):
-            break
-        while position < len(prefix) and prefix[position].isspace():
-            position += 1
-        if position >= len(prefix) or prefix[position] != ":":
-            raise ValueError("MERGE_PENDING 欄位缺少冒號")
-        position += 1
-        while position < len(prefix) and prefix[position].isspace():
-            position += 1
-        value, position = decoder.raw_decode(prefix, position)
-        values[key] = value
-        if key in {"manifest_version", "operation"}:
-            if key == "manifest_version" and value != 2:
-                return value, values.get("operation")
-        else:
-            break
-    return values.get("manifest_version"), values.get("operation")
+    decoder = json.JSONDecoder()
+
+    def field_value(name: str) -> object | None:
+        marker = json.dumps(name).encode("utf-8").decode("utf-8")
+        field_start = prefix.find(marker, position)
+        if field_start < 0:
+            return None
+        colon = prefix.find(":", field_start + len(marker))
+        if colon < 0:
+            raise ValueError(f"MERGE_PENDING 欄位 {name} 缺少冒號")
+        value_start = colon + 1
+        while value_start < len(prefix) and prefix[value_start].isspace():
+            value_start += 1
+        value, _end = decoder.raw_decode(prefix, value_start)
+        return value
+
+    return field_value("manifest_version"), field_value("operation")
 
 
 def _peek_manifest_run_ids(path: Path) -> tuple[str, ...]:
@@ -573,12 +568,15 @@ def _peek_manifest_run_ids(path: Path) -> tuple[str, ...]:
                     elif byte == ord("]"):
                         depth -= 1
                         if depth == 0:
-                            raw_ids = json.loads(mapped[array_start : position + 1])
-                            if not isinstance(raw_ids, list) or any(
+                            decoded_ids: object = json.loads(mapped[array_start : position + 1])
+                            if not isinstance(decoded_ids, list):
+                                raise ValueError("run_ids 必須是陣列")
+                            raw_ids = cast(list[object], decoded_ids)
+                            if any(
                                 not isinstance(run_id, str) or not run_id for run_id in raw_ids
                             ):
                                 raise ValueError("run_ids 有無效值")
-                            return tuple(raw_ids)
+                            return tuple(cast(str, run_id) for run_id in raw_ids)
                     position += 1
                 raise ValueError("run_ids 陣列未關閉")
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -696,7 +694,10 @@ def inspect_stage_manifest(
                 statuses = cast(dict[str, object], status_counts)
                 if any(type(value) is not int or value < 0 for value in statuses.values()):
                     complete = False
-                if any(int(statuses.get(status, 0)) > 0 for status in INCOMPLETE_CELL_STATUSES):
+                if any(
+                    cast(int, statuses.get(status, 0)) > 0
+                    for status in INCOMPLETE_CELL_STATUSES
+                ):
                     complete = False
             else:
                 complete = False
@@ -796,23 +797,26 @@ def _scan_one_directory(directory: Path) -> tuple[list[Path], list[Path], str | 
     return manifests, child_directories, None
 
 
-def discover_manifests(scratch_root: Path, *, max_directory_depth: int = 3) -> list[Path]:
+def discover_manifests(scratch_root: Path, *, max_directory_depth: int = 5) -> list[Path]:
     """Find manifests without opening them, using concurrent bounded directory scans."""
     found: list[Path] = []
-    pending = [scratch_root]
+    pending: list[Path] = [scratch_root]
     errors: list[str] = []
     with ThreadPoolExecutor(max_workers=16) as executor:
         for depth in range(max_directory_depth + 1):
             if not pending:
                 break
-            results = list(executor.map(_scan_one_directory, pending))
-            pending = []
+            results: list[tuple[list[Path], list[Path], str | None]] = list(
+                executor.map(_scan_one_directory, pending)
+            )
+            next_pending: list[Path] = []
             for manifests, child_directories, error in results:
                 found.extend(manifests)
                 if error is not None:
                     errors.append(error)
                 if depth < max_directory_depth:
-                    pending.extend(child_directories)
+                    next_pending.extend(child_directories)
+            pending = next_pending
     if errors:
         shown = "; ".join(errors[:5])
         extra = len(errors) - 5
@@ -822,34 +826,37 @@ def discover_manifests(scratch_root: Path, *, max_directory_depth: int = 3) -> l
     return sorted(set(found), key=lambda item: item.as_posix())
 
 
-def _method_key(identity: Identity) -> tuple[str, str]:
-    lottery, strategy_id, _version = identity
-    return lottery, _SOURCE_SUFFIX.sub("", strategy_id)
+def method_count(
+    identities: Iterable[Identity],
+    *,
+    paired_replacements: set[tuple[Identity, Identity]] | None = None,
+) -> int:
+    """Count one current method per source replacement pair in the denominator."""
+    values = set(identities)
+    pairs = replacement_pairs(values) if paired_replacements is None else paired_replacements
+    replaced_ids = {old_identity for old_identity, _new_identity in pairs}
+    return len(values - replaced_ids)
 
 
-def _method_count(identities: Iterable[Identity]) -> int:
-    return len({_method_key(identity) for identity in identities})
-
-
-def _replacement_pairs(identities: Iterable[Identity]) -> set[tuple[Identity, Identity]]:
+def replacement_pairs(identities: Iterable[Identity]) -> set[tuple[Identity, Identity]]:
     """Return old/new identity pairs implied by the documented source suffixes."""
-    grouped: dict[tuple[str, str], list[Identity]] = {}
-    for identity in identities:
-        lottery, strategy_id, _version = identity
-        grouped.setdefault((lottery, _SOURCE_SUFFIX.sub("", strategy_id)), []).append(identity)
+    values = set(identities)
+    identity_by_id: dict[tuple[str, str], Identity] = {}
+    for identity in sorted(values):
+        identity_by_id.setdefault((identity[0], identity[1]), identity)
     pairs: set[tuple[Identity, Identity]] = set()
-    for values in grouped.values():
-        old = [
-            identity
-            for identity in values
-            if _SOURCE_SUFFIX.sub("", identity[1]) == identity[1]
-        ]
-        revised = [identity for identity in values if identity not in old]
-        pairs.update(
-            (old_identity, revised_identity)
-            for old_identity in old
-            for revised_identity in revised
-        )
+    for revised_identity in values:
+        lottery, strategy_id, _version = revised_identity
+        base_id = strategy_id
+        for suffix in _SOURCE_SUFFIXES:
+            if suffix in strategy_id:
+                base_id = strategy_id.replace(suffix, "")
+                break
+        if base_id == strategy_id:
+            continue
+        old_identity = identity_by_id.get((lottery, base_id))
+        if old_identity is not None:
+            pairs.add((old_identity, revised_identity))
     return pairs
 
 
@@ -872,6 +879,7 @@ def build_report(
     matched_exclusions = executable & exclusions
     denominator_identities = executable - exclusions
     enabled = (enabled_from_database & executable) - exclusions
+    denominator_replacements = replacement_pairs(denominator_identities)
     known_pending: set[Identity] = set()
     files: list[dict[str, object]] = []
     issues: list[dict[str, object]] = []
@@ -894,13 +902,15 @@ def build_report(
             continue
         if not not_imported:
             continue
-        run_id_to_identity = set().union(
-            *(stage.identities_by_run.get(run_id, frozenset()) for run_id in sorted(not_imported))
-        )
-        unknown = run_id_to_identity - executable
-        known = run_id_to_identity & denominator_identities
-        already_enabled = known & enabled
-        additions = known - enabled - known_pending
+        run_id_to_identity: set[Identity] = set()
+        for run_id in sorted(not_imported):
+            run_id_to_identity.update(stage.identities_by_run.get(run_id, frozenset()))
+        unknown: set[Identity] = run_id_to_identity - executable
+        excluded: set[Identity] = run_id_to_identity & exclusions & executable
+        known: set[Identity] = run_id_to_identity & denominator_identities
+        already_enabled: set[Identity] = known & enabled
+        already_pending: set[Identity] = known & known_pending
+        additions: set[Identity] = known - enabled - known_pending
         known_pending.update(known)
         files.append(
             {
@@ -910,6 +920,8 @@ def build_report(
                 "strategy_count_in_file": len(run_id_to_identity),
                 "new_strategy_count": len(additions),
                 "already_enabled_count": len(already_enabled),
+                "already_pending_count": len(already_pending),
+                "excluded_count": len(excluded),
                 "outside_current_list": sorted(
                     {identity[1] for identity in unknown}
                 ),
@@ -934,13 +946,14 @@ def build_report(
     if ranking_snapshot is not None:
         raw_ranked = ranking_snapshot.get("ranked_identities")
         if isinstance(raw_ranked, list):
-            ranked_ids = {
-                cast(Identity, tuple(value))
-                for value in cast(list[object], raw_ranked)
-                if isinstance(value, list)
-                and len(value) == 3
-                and all(isinstance(part, str) for part in value)
-            }
+            ranked_ids: set[Identity] = set()
+            for value in cast(list[object], raw_ranked):
+                if not isinstance(value, list):
+                    continue
+                parts = cast(list[object], value)
+                if len(parts) != 3 or not all(isinstance(part, str) for part in parts):
+                    continue
+                ranked_ids.add((cast(str, parts[0]), cast(str, parts[1]), cast(str, parts[2])))
             ranked_ids &= denominator_identities
             ranked = {
                 "count": len(ranked_ids),
@@ -962,10 +975,15 @@ def build_report(
         "enabled": len(enabled),
         "denominator": len(denominator_identities),
         "percent": _pct(len(enabled), len(denominator_identities)),
-        "enabled_methods": _method_count(enabled),
-        "denominator_methods": _method_count(denominator_identities),
-        "method_percent": _pct(_method_count(enabled), _method_count(denominator_identities)),
-        "replacement_pairs": len(_replacement_pairs(denominator_identities)),
+        "enabled_methods": method_count(enabled, paired_replacements=denominator_replacements),
+        "denominator_methods": method_count(
+            denominator_identities, paired_replacements=denominator_replacements
+        ),
+        "method_percent": _pct(
+            method_count(enabled, paired_replacements=denominator_replacements),
+            method_count(denominator_identities, paired_replacements=denominator_replacements),
+        ),
+        "replacement_pairs": len(denominator_replacements),
     }
     result: dict[str, object] = {
         "schema": "msa-progress/1",
@@ -985,16 +1003,21 @@ def build_report(
             "by_lottery": denominator_by_lottery,
         },
         "enabled": {
-            "definition": "正式回放庫有 executable=1 且 available_target_count>0 的目前策略",
+            "definition": "正式回放庫 replay_backfill_execution_lineage 的 ACTIVATE 決策",
             "count": len(enabled),
             "by_lottery": enabled_by_lottery,
-            "method_count": _method_count(enabled),
+            "method_count": method_count(enabled, paired_replacements=denominator_replacements),
         },
         "methods": {
-            "enabled": _method_count(enabled),
-            "denominator": _method_count(denominator_identities),
-            "percent": _pct(_method_count(enabled), _method_count(denominator_identities)),
-            "replacement_pairs": len(_replacement_pairs(denominator_identities)),
+            "enabled": method_count(enabled, paired_replacements=denominator_replacements),
+            "denominator": method_count(
+                denominator_identities, paired_replacements=denominator_replacements
+            ),
+            "percent": _pct(
+                method_count(enabled, paired_replacements=denominator_replacements),
+                method_count(denominator_identities, paired_replacements=denominator_replacements),
+            ),
+            "replacement_pairs": len(denominator_replacements),
         },
         "ranking_snapshot": {
             "status": snapshot_status,
@@ -1009,11 +1032,7 @@ def build_report(
         ],
         "summary": summary,
     }
-    # Keep every emitted JSON report JSON-compatible before any output.
-    normalized = json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False))
-    if not isinstance(normalized, dict):
-        raise ProgressError("progress report could not be normalized as JSON")
-    return cast(dict[str, object], normalized)
+    return result
 
 
 def render_text(report: Mapping[str, object]) -> str:
@@ -1054,6 +1073,8 @@ def render_text(report: Mapping[str, object]) -> str:
     for item in cast(list[dict[str, object]], report["pending_files"]):
         lines.append(
             f"待匯入 {item['file']}：新增 {item['new_strategy_count']} 組；"
+            f"已啟用 {item['already_enabled_count']} 組、排除 {item['excluded_count']} 組；"
+            f"和前面檔案重複 {item['already_pending_count']} 組；"
             f"匯入後 {item['cumulative_enabled']}／{denominator['count']}＝"
             f"{_pct_text(item['cumulative_percent'])}。"
         )

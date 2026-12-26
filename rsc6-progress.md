@@ -9,3 +9,7 @@ Isolated the copied harness cache directory under the RSC6 output root to keep a
 Restored pre-existing branch progress.md after detecting unrelated content; RSC6 tracked progress now lives in worktree rsc6-progress.md and is pushed in 8c105c9e.
 Pre-push hooks passed on progress documentation commit: Ruff and Pyright 0 errors; branch pushed.
 Second POWER_LOTTO/FULL attempt failed at process start before calculation with a cache-module import error; direct preflight confirms the worktree package imports correctly. Requeue via the prepared run_one_acceptance.zsh wrapper to set PYTHONPATH inside the actual task process.
+A1 POWER_LOTTO FULL: no-cache status=200 bytes=1567318 sha256=3ae09962dbf0254f34d821b8e76291cfb4690410ccf62bab1abf273a46a4cb65 seconds=665.880
+A1 POWER_LOTTO FULL: first status=200 miss_before=True bytes=1567318 sha256=3ae09962dbf0254f34d821b8e76291cfb4690410ccf62bab1abf273a46a4cb65 seconds=18.951
+A1 POWER_LOTTO FULL: second status=200 seconds=0.088 byte_identical=True difference_bytes=0
+K1 POWER_LOTTO FULL PASS: no-cache=665.880s, cache miss=18.951s, second hit=0.088s; 1,567,318 bytes all match, SHA-256 3ae09962dbf0254f34d821b8e76291cfb4690410ccf62bab1abf273a46a4cb65.

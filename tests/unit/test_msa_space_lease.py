@@ -1329,33 +1329,36 @@ def test_equal_created_at_yield_order_is_stable_and_check_leaves_lease_bytes_unc
 def test_two_process_checks_choose_same_yield_set_without_changing_lease_files(
     tmp_path: Path,
 ) -> None:
-    paths = [
-        write_lease(tmp_path, code, 1, created_at=f"2025-01-0{day}T00:00:00+08:00")
-        for day, code in enumerate(("early", "middle", "late"), start=1)
-    ]
-    original = [path.read_bytes() for path in paths]
     child_code = (
         "from tools import msa_space_lease as lease; "
         "lease._read_available_bytes=lambda: int(2.6 * lease.GIB); "
         "raise SystemExit(lease.main(['check','--code',CODE]))"
     )
-    env = os.environ.copy()
-    env["MSA_SPACE_LEASE_ROOT"] = str(tmp_path)
-    children = [
-        subprocess.Popen(
-            [sys.executable, "-c", child_code.replace("CODE", repr(code))],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        for code in ("early", "late")
-    ]
-    results = [(*child.communicate(timeout=10), child.returncode) for child in children]
+    for attempt in range(20):
+        root = tmp_path / f"race-{attempt}"
+        root.mkdir()
+        paths = [
+            write_lease(root, code, 1, created_at=f"2025-01-0{day}T00:00:00+08:00")
+            for day, code in enumerate(("early", "middle", "late"), start=1)
+        ]
+        original = [path.read_bytes() for path in paths]
+        env = os.environ.copy()
+        env["MSA_SPACE_LEASE_ROOT"] = str(root)
+        children = [
+            subprocess.Popen(
+                [sys.executable, "-c", child_code.replace("CODE", repr(code))],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            for code in ("early", "late")
+        ]
+        results = [(*child.communicate(timeout=10), child.returncode) for child in children]
 
-    assert [result[2] for result in results] == [0, 5]
-    assert all("yield_codes=late" in result[0] for result in results)
-    assert [path.read_bytes() for path in paths] == original
+        assert [result[2] for result in results] == [0, 5], f"attempt={attempt}"
+        assert all("yield_codes=late" in result[0] for result in results), f"attempt={attempt}"
+        assert [path.read_bytes() for path in paths] == original, f"attempt={attempt}"
 
 
 @pytest.mark.parametrize("stop_reason", ["floor", "own-overrun", "heavy-limit"])
@@ -2230,6 +2233,7 @@ def test_idle_lease_check_reactivates_and_checks_capacity(
     write_guard_claim(guard_root, "returned", now - dt.timedelta(hours=1))
     if other_need is not None:
         write_lease(tmp_path, "other-heavy", other_need)
+        assert check("other-heavy") == 0
 
     assert check("returned") == expected_rc
     output = capsys.readouterr().out

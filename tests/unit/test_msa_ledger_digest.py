@@ -111,8 +111,22 @@ def test_pr_staleness_does_not_create_ci_alert_and_unknown_resource_is_held() ->
 def test_hold_reason_counts_reconcile_without_changing_resource_eligibility() -> None:
     now = datetime(2026, 12, 26, 12, tzinfo=UTC)
     resources = [
-        {"code": "a", "path": "/a", "status": "HOLD", "reason": "重複路徑"},
-        {"code": "b", "path": "/b", "status": "HOLD", "reason": "重複路徑"},
+        {
+            "code": "a",
+            "path": "/a",
+            "status": "HOLD",
+            "reason": "重複路徑",
+            "reason_code": "DUPLICATE_INVENTORY_PATH",
+            "required_release_evidence": ["來源盤點列", "去重對帳"],
+        },
+        {
+            "code": "b",
+            "path": "/b",
+            "status": "HOLD",
+            "reason": "重複路徑",
+            "reason_code": "DUPLICATE_INVENTORY_PATH",
+            "required_release_evidence": ["來源盤點列", "去重對帳"],
+        },
         {"code": "c", "path": "/c", "status": "HOLD", "reason": "  "},
         {"code": "d", "path": "/d", "status": "UNKNOWN", "reason": "狀態未分類"},
         {"code": "e", "path": "/e", "status": "SAVE_FIRST", "reason": "需先保存"},
@@ -124,6 +138,28 @@ def test_hold_reason_counts_reconcile_without_changing_resource_eligibility() ->
 
     assert summary["hold_reason_counts"] == {"原因未知": 1, "狀態未分類": 1, "重複路徑": 2}
     assert sum(summary["hold_reason_counts"].values()) == summary["resource_counts"]["HOLD"] == 4
+    assert summary["hold_reason_breakdown"] == {
+        "denominator": 4,
+        "unclassified_count": 2,
+        "by_reason_code": {
+            "DUPLICATE_INVENTORY_PATH": {
+                "count": 2,
+                "ratio": 0.5,
+                "required_release_evidence": ["來源盤點列", "去重對帳"],
+            },
+            "UNCLASSIFIED_HOLD_REASON": {
+                "count": 2,
+                "ratio": 0.5,
+                "required_release_evidence": ["原始盤點列、精確路徑、任務身份與可追溯的解鎖證據"],
+            },
+        },
+    }
+    assert (
+        sum(item["count"] for item in summary["hold_reason_breakdown"]["by_reason_code"].values())
+        == summary["hold_reason_breakdown"]["denominator"]
+    )
+    assert digest["resources"][0]["reason_code"] == "DUPLICATE_INVENTORY_PATH"
+    assert digest["resources"][0]["required_release_evidence"] == ["來源盤點列", "去重對帳"]
     assert [resource["status"] for resource in digest["resources"]] == [
         "HOLD",
         "HOLD",

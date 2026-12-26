@@ -3123,8 +3123,9 @@ def test_finish_writes_record_when_registered_branch_merged_first(
 
 
 def test_merged_finish_requires_registered_conversation_and_keeps_legacy_behavior(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     unauthorized_root = tmp_path / "unauthorized"
     unauthorized_root.mkdir()
     unauthorized_repo, _, unauthorized = _merged_registered_task(

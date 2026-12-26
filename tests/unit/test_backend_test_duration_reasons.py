@@ -128,6 +128,17 @@ def test_all_three_phases_remain_complete_and_report_missing_counts_as_zero() ->
         "setup_failed_call_missing": 0,
         "unexplained": 0,
     }
+
+
+def test_duration_summary_accepts_the_sixth_configured_shard() -> None:
+    summary = durations.build_summary(
+        [_event("setup"), _event("call", 1.5), _event("teardown", 0.5)],
+        shard="shard-6",
+        exit_code=0,
+    )
+
+    assert summary["complete"] is True
+    assert summary["shard"] == "shard-6"
     assert summary["files"][0]["observed_total_seconds"] == 2.25
 
 

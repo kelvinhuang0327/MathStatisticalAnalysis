@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any, cast
 
 try:
+    from tools.backend_shard_config import SHARD_IDS
     from tools.msa_pytest_counts_summary import summarize_envelope
 except ModuleNotFoundError as exc:
     if exc.name != "tools":
         raise
+    from backend_shard_config import SHARD_IDS
     from msa_pytest_counts_summary import summarize_envelope
 
 WRAPPER_PREFIX = "MSA_SHARD_WRAPPER_JSON="
@@ -22,7 +24,7 @@ WRAPPER_SOURCE = "msa_backend_test_shard_wrapper"
 ENVELOPE_SOURCE = "msa_focused_pytest_dispatch"
 SHA_PATTERN = re.compile(r"[0-9a-fA-F]{40}\Z")
 LOG_TIMESTAMP_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
-SHARDS = frozenset({f"shard-{index}" for index in range(1, 6)})
+SHARDS = frozenset(SHARD_IDS)
 MISSING_PHASE_REASON_KEYS = frozenset(
     {"setup_skipped_call_missing", "setup_failed_call_missing", "unexplained"}
 )

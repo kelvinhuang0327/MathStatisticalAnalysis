@@ -814,12 +814,16 @@ def classify_copy_safety(
     candidates: Sequence[Candidate],
     output_dir: Path,
     *,
+    extent_files: Sequence[ExtentFile] | None = None,
     now: dt.datetime | None = None,
     open_status: Callable[
         [Sequence[Path], Path], dict[Path, tuple[bool | None, str | None]]
     ] = msa_scratch_clone_guard.lsof_status,
 ) -> list[Candidate]:
     """Keep recent or open clone files out of the delete list, failing closed."""
+    extents_by_path = (
+        {item.path: item for item in extent_files} if extent_files is not None else None
+    )
     clone_groups: dict[str, list[Candidate]] = {}
     for item in candidates:
         if item.clone_key is not None and item.category in {
@@ -902,6 +906,13 @@ def classify_copy_safety(
         elif recent:
             reason = "clone assets or containing directory had activity within 48 hours"
             category, disposition = "held_copy", "HELD"
+        elif extents_by_path is not None and any(
+            (extent := extents_by_path.get(str(item.path))) is None
+            or extent.extents is None
+            for item in items
+        ):
+            reason = "physical extent map is UNKNOWN; clone cannot enter the delete list"
+            category, disposition = "unknown_copy", "UNKNOWN"
         else:
             reason = "clone is unchanged or holder-released; msa_delete preview required"
             category, disposition = original.category, "DELETE"
@@ -1588,7 +1599,7 @@ def run(root: Path, output_dir: Path) -> dict[str, object]:
     started = time.perf_counter()
     files = measure_extent_files(paths)
     candidates = classify_unrecorded_copies(candidates, files)
-    candidates = classify_copy_safety(candidates, output_dir)
+    candidates = classify_copy_safety(candidates, output_dir, extent_files=files)
     after_issue = (
         msa_scratch_clone_guard._active_merge_write_issue(formal_path)  # pyright: ignore[reportPrivateUsage]
         or msa_scratch_clone_guard._active_wal_issue(formal_path)  # pyright: ignore[reportPrivateUsage]

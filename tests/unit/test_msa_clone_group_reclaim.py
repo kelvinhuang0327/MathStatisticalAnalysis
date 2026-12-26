@@ -388,7 +388,8 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
     opened = tmp_path / "opened.sqlite3"
     recent = tmp_path / "recent.sqlite3"
     unknown = tmp_path / "unknown.sqlite3"
-    for path in (opened, recent, unknown):
+    unreadable = tmp_path / "unreadable.sqlite3"
+    for path in (opened, recent, unknown, unreadable):
         path.write_bytes(b"clone")
     candidates = [
         reclaim.Candidate(
@@ -400,6 +401,15 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
         reclaim.Candidate(
             unknown, "unknown_copy", "UNKNOWN", "extent unavailable", clone_key=str(unknown)
         ),
+        reclaim.Candidate(
+            unreadable,
+            "released_copy",
+            "DELETE",
+            "released holder",
+            "D",
+            "RELEASED",
+            str(unreadable),
+        ),
     ]
 
     def open_status(
@@ -410,7 +420,19 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
             for path in paths
         }
 
-    classified = reclaim.classify_copy_safety(candidates, output_dir, open_status=open_status)
+    extent_files = [
+        reclaim.ExtentFile(str(opened), 1, 5, ((0, 5),)),
+        reclaim.ExtentFile(str(recent), 1, 5, ((10, 15),)),
+        reclaim.ExtentFile(str(unknown), 1, 5, None, "extent unavailable"),
+        reclaim.ExtentFile(str(unreadable), 1, 5, None, "extent unavailable"),
+    ]
+    classified = reclaim.classify_copy_safety(
+        candidates,
+        output_dir,
+        extent_files=extent_files,
+        now=datetime(2030, 1, 1, tzinfo=UTC),
+        open_status=open_status,
+    )
     by_path = {item.path: item for item in classified}
     assert by_path[opened].category == "held_copy"
     assert by_path[opened].process_open is True
@@ -418,6 +440,8 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
     assert by_path[recent].last_activity is not None
     assert by_path[unknown].category == "unknown_copy"
     assert by_path[unknown].disposition == "UNKNOWN"
+    assert by_path[unreadable].category == "unknown_copy"
+    assert by_path[unreadable].disposition == "UNKNOWN"
     assert not any(item.category in {"released_copy", "unrecorded_copy"} for item in classified)
 
 

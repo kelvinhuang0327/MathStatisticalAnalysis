@@ -24,15 +24,16 @@ from typing import Any, cast
 import pytest
 
 try:
+    from tools.backend_shard_config import SHARD_COUNT, SHARD_IDS
     from tools.msa_shard_evidence import build_wrapper_record
 except ModuleNotFoundError as exc:
     if exc.name != "tools":
         raise
+    from backend_shard_config import SHARD_COUNT, SHARD_IDS
     from msa_shard_evidence import build_wrapper_record
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMINGS_PATH = Path(__file__).with_name("backend_test_timings.json")
-SHARD_IDS = ("shard-1", "shard-2", "shard-3", "shard-4", "shard-5")
 CERTIFICATE_FILES = (
     "tests/unit/test_b649_three_max_profiles_shared_certificate_r2.py",
     "tests/unit/test_b649_min_s2_owner_a_exact_bound_r1.py",
@@ -210,11 +211,16 @@ def build_assignment_plan(
     timings: dict[str, float],
     test_files: set[str] | list[str] | tuple[str, ...],
     defaulted_files: set[str] | frozenset[str] = frozenset(),
+    *,
+    shard_ids: tuple[str, ...] | None = None,
 ) -> ShardPlan:
+    active_shards = SHARD_IDS if shard_ids is None else shard_ids
+    if not active_shards or len(set(active_shards)) != len(active_shards):
+        raise ValueError("Shard IDs must be a non-empty unique tuple")
     certificate_set = set(CERTIFICATE_FILES)
     current_files = set(test_files)
-    assignments: dict[str, list[str]] = {shard_id: [] for shard_id in SHARD_IDS}
-    loads = {shard_id: 0.0 for shard_id in SHARD_IDS}
+    assignments: dict[str, list[str]] = {shard_id: [] for shard_id in active_shards}
+    loads = {shard_id: 0.0 for shard_id in active_shards}
     known_files = current_files - certificate_set - defaulted_files
     known_files.intersection_update(timings)
     untimed_files = tuple(sorted(current_files - certificate_set - known_files))
@@ -226,7 +232,7 @@ def build_assignment_plan(
 
     for path in sorted(known_files, key=lambda path: (-timings[path], path)):
         shard_id = min(
-            SHARD_IDS,
+            active_shards,
             key=lambda candidate: (loads[candidate], len(assignments[candidate]), candidate),
         )
         assignments[shard_id].append(path)
@@ -238,12 +244,12 @@ def build_assignment_plan(
             duration = default_seconds
         if duration == 0:
             shard_id = min(
-                SHARD_IDS,
+                active_shards,
                 key=lambda candidate: (len(assignments[candidate]), loads[candidate], candidate),
             )
         else:
             shard_id = min(
-                SHARD_IDS,
+                active_shards,
                 key=lambda candidate: (loads[candidate], len(assignments[candidate]), candidate),
             )
         assignments[shard_id].append(path)
@@ -274,7 +280,7 @@ def _report_shard_estimate_summary(
         shard_id: sum(
             timings.get(path, plan.default_seconds) for path in plan.assignments[shard_id]
         )
-        for shard_id in SHARD_IDS
+        for shard_id in plan.assignments
     }
     slowest = max(estimates.values(), default=0.0)
     fastest = min(estimates.values(), default=0.0)
@@ -285,7 +291,9 @@ def _report_shard_estimate_summary(
         if fastest > 0
         else "1.000"
     )
-    estimate_text = ",".join(f"{shard_id}:{estimates[shard_id]:.1f}" for shard_id in SHARD_IDS)
+    estimate_text = ",".join(
+        f"{shard_id}:{estimates[shard_id]:.1f}" for shard_id in plan.assignments
+    )
     print(
         f"SHARD_ESTIMATE_SECONDS={estimate_text} "
         f"SLOWEST_FASTEST_RATIO={ratio} NO_RECORD_FILES={no_record_file_count}"
@@ -648,7 +656,7 @@ def read_ci_duration_records(
     run_refs = sorted(run_shards)
     if len(run_refs) < 3:
         raise ValueError(
-            "At least three successful CI runs with five shard records each are required"
+            f"At least three successful CI runs with {SHARD_COUNT} shard records each are required"
         )
     expected_shards = set(SHARD_IDS)
     for run_id, run_attempt in run_refs:
@@ -657,10 +665,102 @@ def read_ci_duration_records(
             missing = ",".join(sorted(expected_shards - run_shards[run_key])) or "NONE"
             extra = ",".join(sorted(run_shards[run_key] - expected_shards)) or "NONE"
             raise ValueError(
-                f"CI run {run_id} attempt {run_attempt} must contain all five shard records; "
+                f"CI run {run_id} attempt {run_attempt} must contain all {SHARD_COUNT} "
+                "shard records; "
                 f"missing={missing}, extra={extra}"
             )
     return observed, run_refs, record_count
+
+
+def read_ci_shard_run_totals(
+    record_paths: list[Path],
+) -> list[tuple[int, int, dict[str, float]]]:
+    """Read complete current-shard totals for read-only drift recommendations."""
+    if not record_paths:
+        raise ValueError("At least one successful CI run record is required")
+
+    totals_by_run: dict[tuple[int, int], dict[str, float]] = {}
+    for record_path in record_paths:
+        try:
+            lines = record_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise ValueError(f"Could not read CI duration records at {record_path}: {exc}") from exc
+
+        for line_number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            location = f"{record_path}:{line_number}"
+            try:
+                raw_entry: Any = json.loads(line)
+                entry_value: Any = json.loads(json.dumps(raw_entry, allow_nan=False))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid JSON CI duration record at {location}: {exc}") from exc
+            if not isinstance(entry_value, dict):
+                raise ValueError(f"CI duration record at {location} must be an object")
+            entry = cast(dict[str, Any], entry_value)
+            run_id = entry.get("run_id")
+            run_attempt = entry.get("run_attempt", 1)
+            shard = entry.get("shard")
+            record_value = entry.get("record")
+            if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id < 1:
+                raise ValueError(f"Invalid CI run_id at {location}: {run_id!r}")
+            if (
+                isinstance(run_attempt, bool)
+                or not isinstance(run_attempt, int)
+                or run_attempt < 1
+            ):
+                raise ValueError(f"Invalid CI run_attempt at {location}: {run_attempt!r}")
+            if not isinstance(shard, str) or shard not in SHARD_IDS:
+                raise ValueError(f"Invalid CI shard at {location}: {shard!r}")
+            if not isinstance(record_value, dict):
+                raise ValueError(f"Missing CI duration object at {location}")
+            record = cast(dict[str, Any], record_value)
+            duration = record.get("observed_total_seconds")
+            if (
+                record.get("schema_version") != 1
+                or record.get("shard") != shard
+                or record.get("complete") is not True
+                or isinstance(record.get("pytest_exit_code"), bool)
+                or record.get("pytest_exit_code") != 0
+                or isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(float(duration))
+                or float(duration) < 0
+            ):
+                raise ValueError(
+                    f"CI duration record at {location} is incomplete or unsuccessful"
+                )
+
+            run_key = (run_id, run_attempt)
+            run_totals = totals_by_run.setdefault(run_key, {})
+            if shard in run_totals:
+                raise ValueError(
+                    f"Duplicate CI shard record for run {run_id} attempt {run_attempt}: {shard}"
+                )
+            run_totals[shard] = float(duration)
+
+    if not totals_by_run:
+        raise ValueError("At least one successful CI run record is required")
+    expected_shards = set(SHARD_IDS)
+    for run_id, run_attempt in sorted(totals_by_run):
+        run_key = (run_id, run_attempt)
+        actual_shards = set(totals_by_run[run_key])
+        if actual_shards != expected_shards:
+            missing = ",".join(sorted(expected_shards - actual_shards)) or "NONE"
+            extra = ",".join(sorted(actual_shards - expected_shards)) or "NONE"
+            raise ValueError(
+                f"CI run {run_id} attempt {run_attempt} must contain all {SHARD_COUNT} "
+                f"shard records; missing={missing}, extra={extra}"
+            )
+    return [
+        (run_id, run_attempt, totals_by_run[(run_id, run_attempt)])
+        for run_id, run_attempt in sorted(totals_by_run)
+    ]
+
+
+def should_rebuild_timing_table(over_threshold: list[bool]) -> bool:
+    """Recommend a refresh only after the latest three complete runs drift."""
+    return len(over_threshold) >= 3 and all(over_threshold[-3:])
 
 
 def _refresh_timings_from_ci(record_paths: list[Path]) -> int:
@@ -709,7 +809,8 @@ def _refresh_timings_from_ci(record_paths: list[Path]) -> int:
     payload["source_run_ids"] = [run_id for run_id, _ in run_refs]
     payload["source_run_attempts"] = [run_attempt for _, run_attempt in run_refs]
     payload["source_record_count"] = record_count
-    payload["source_step"] = "Run backend test shard 1..5"
+    payload["source_shard_count"] = SHARD_COUNT
+    payload["source_step"] = f"Run backend test shard 1..{SHARD_COUNT}"
     payload.pop("defaulted_file_shard_bias", None)
     payload.pop("defaulted_file_shard_bias_source", None)
     for obsolete_key in ("source_run_id", "source_head", "source_url"):
@@ -755,6 +856,16 @@ def main() -> int:
             "median observed duration for each file and the measured-file median for missing files"
         ),
     )
+    actions.add_argument(
+        "--drift",
+        nargs="+",
+        type=Path,
+        metavar="CI_JSONL",
+        help=(
+            "recommend a timing refresh only after the latest three complete runs "
+            "exceed estimates by 30%"
+        ),
+    )
     args = parser.parse_args()
 
     if args.check:
@@ -764,6 +875,41 @@ def main() -> int:
         if args.refresh_timings:
             return _refresh_timings_from_ci(args.refresh_timings)
         return _refresh_timings()
+
+    if args.drift is not None:
+        try:
+            run_totals = read_ci_shard_run_totals(args.drift)
+            timing_payload = _load_timing_payload()
+            timings = _load_timings(timing_payload)
+            defaulted_files = _load_defaulted_files(timing_payload)
+            plan = build_assignment_plan(timings, set(timings), defaulted_files)
+        except (RuntimeError, ValueError) as exc:
+            print(f"::error::Could not evaluate shard timing drift: {exc}", file=sys.stderr)
+            return 1
+
+        estimates = {
+            shard_id: sum(
+                timings.get(path, plan.default_seconds) for path in plan.assignments[shard_id]
+            )
+            for shard_id in SHARD_IDS
+        }
+        over_threshold: list[bool] = []
+        for run_id, run_attempt, actual_totals in run_totals:
+            slowest_shard = max(SHARD_IDS, key=lambda shard_id: (actual_totals[shard_id], shard_id))
+            actual_seconds = actual_totals[slowest_shard]
+            estimated_seconds = estimates[slowest_shard]
+            over = actual_seconds > estimated_seconds * 1.3
+            over_threshold.append(over)
+            print(
+                f"DRIFT_RUN={run_id}:{run_attempt} SLOWEST_SHARD={slowest_shard} "
+                f"ACTUAL_SECONDS={actual_seconds:.1f} ESTIMATE_SECONDS={estimated_seconds:.1f} "
+                f"OVER_30_PERCENT={'YES' if over else 'NO'}"
+            )
+        if should_rebuild_timing_table(over_threshold):
+            print("DRIFT_RECOMMENDATION=REBUILD_TIMINGS")
+        else:
+            print("DRIFT_RECOMMENDATION=NO_CHANGE")
+        return 0
 
     if args.run_certificates:
         missing = [path for path in CERTIFICATE_FILES if not (ROOT / path).is_file()]

@@ -8,11 +8,12 @@ from typing import Any, cast
 import pytest
 from tools import msa_ci_shard_gate as gate
 from tools import msa_shard_evidence as evidence
+from tools.backend_shard_config import SHARD_COUNT, SHARD_IDS
 
 RUN_ID = 123456789
 RUN_ATTEMPT = 2
 TEST_SHA = "a" * 40
-SHARD_COUNTS = {f"shard-{index}": index + 1 for index in range(1, 6)}
+SHARD_COUNTS = {shard: index + 1 for index, shard in enumerate(SHARD_IDS)}
 CERTIFICATE_COUNTS = {
     "tests/unit/test_certificate_a.py": 2,
     "tests/unit/test_certificate_b.py": 3,
@@ -217,7 +218,7 @@ def test_five_shards_pass_and_reconcile_certificates_to_check_total() -> None:
     passed_shards = sum(
         line.startswith("SHARD_EVIDENCE=shard-") and "STATUS=PASS" in line for line in output
     )
-    assert passed_shards == 5
+    assert passed_shards == SHARD_COUNT
     assert any(
         line.startswith("BACKEND_NODE_RECONCILIATION=PASS SHARDS=") for line in output
     )
@@ -310,12 +311,14 @@ def test_wrong_run_attempt_fails_shard_identity_check() -> None:
 
 def test_failed_evidence_read_fails_closed_for_named_shard() -> None:
     logs = _logs()
-    logs.pop("backend-shard-5")
+    shard = SHARD_IDS[-1]
+    job_name = f"backend-{shard}"
+    logs.pop(job_name)
 
-    exit_code, output = _evaluate(logs, {"backend-shard-5": "HTTP 403"})
+    exit_code, output = _evaluate(logs, {job_name: "HTTP 403"})
 
     assert exit_code == 1
-    assert "::error::SHARD_EVIDENCE=shard-5 STATUS=FAIL REASON=evidence_read_failed" in output
+    assert f"::error::SHARD_EVIDENCE={shard} STATUS=FAIL REASON=evidence_read_failed" in output
 
 
 def test_gh_job_log_columns_are_removed_before_evidence_parsing() -> None:

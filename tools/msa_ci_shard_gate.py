@@ -11,13 +11,15 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 
 try:
+    from tools.backend_shard_config import SHARD_IDS
     from tools.msa_shard_evidence import analyze_job_log
 except ModuleNotFoundError as exc:
     if exc.name != "tools":
         raise
+    from backend_shard_config import SHARD_IDS
     from msa_shard_evidence import analyze_job_log
 
-SHARD_NAMES = tuple(f"shard-{index}" for index in range(1, 6))
+SHARD_NAMES = SHARD_IDS
 SHARD_JOBS = {f"backend-{shard}": shard for shard in SHARD_NAMES}
 REQUIRED_JOB_NAMES = (
     "backend-integrity",

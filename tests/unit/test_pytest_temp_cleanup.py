@@ -288,6 +288,7 @@ def test_cleanup_failure_does_not_change_test_exit_code(
         cwd=ROOT,
         env={
             **os.environ,
+            "MSA_PYTHON_EXECUTABLE": sys.executable,
             "TMPDIR": str(scratch),
             "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
             "PYTEST_ADDOPTS": "",

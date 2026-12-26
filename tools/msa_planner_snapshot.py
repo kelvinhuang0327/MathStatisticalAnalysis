@@ -343,7 +343,13 @@ def snapshot(max_age: float, refresh: bool) -> dict[str, Any]:
                 if time.monotonic() >= deadline - 6:
                     raise TimeoutError("timed out waiting for the snapshot lock") from None
                 time.sleep(0.05)
-        commit = main_commit()
+        try:
+            commit = main_commit()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            remaining = min(TIMEOUT, max(0.0, deadline - time.monotonic() - 1))
+            result = compute("UNKNOWN", remaining)
+            result["main_commit_reason"] = f"{type(exc).__name__}: {exc}"
+            return result
         prior = read_cache()
         try:
             changed = (CACHE / "snapshot.json").stat().st_mtime_ns >= started
@@ -355,8 +361,18 @@ def snapshot(max_age: float, refresh: bool) -> dict[str, Any]:
         if remaining <= 0:
             raise TimeoutError("no time remaining to collect the snapshot")
         result = compute(commit, remaining)
-        if main_commit() != commit:
-            raise RuntimeError("origin/main changed while collecting; snapshot was not saved")
+        try:
+            final_commit = main_commit()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result["main_commit"] = "UNKNOWN"
+            result["main_commit_reason"] = f"{type(exc).__name__}: {exc}"
+            return result
+        if final_commit != commit:
+            result["main_commit"] = "UNKNOWN"
+            result["main_commit_reason"] = (
+                "origin/main changed while collecting; snapshot not saved"
+            )
+            return result
         tmp = CACHE / f".snapshot-{os.getpid()}.tmp"
         tmp.write_text(
             json.dumps(result, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8"

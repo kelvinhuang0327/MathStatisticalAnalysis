@@ -268,3 +268,40 @@ def test_source_launch_failure_is_isolated(monkeypatch: pytest.MonkeyPatch) -> N
     assert result["broken"]["value"] == "UNKNOWN"
     assert "simulated process exhaustion" in result["broken"]["reason"]
     assert result["good"]["value"] == 2
+
+
+@pytest.mark.parametrize("failure", ["initial", "final", "changed"])
+def test_main_failure_preserves_other_fields_without_reusing_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    tool = load_tool()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    old = {"created_at": tool.stamp(), "main_commit": "old", "fields": {"stale": True}}
+    cache_file = cache / "snapshot.json"
+    cache_file.write_text(json.dumps(old), encoding="utf-8")
+    before = cache_file.read_bytes()
+    monkeypatch.setattr(tool, "CACHE", cache)
+    calls = 0
+
+    def read_main() -> str:
+        nonlocal calls
+        calls += 1
+        if failure == "initial" or (failure == "final" and calls == 2):
+            raise OSError("simulated git failure")
+        return "different" if failure == "changed" and calls == 2 else "new"
+
+    def collect(commit: str, budget: float = 30) -> dict[str, Any]:
+        return {
+            "created_at": tool.stamp(),
+            "main_commit": commit,
+            "fields": {"space": {"at": tool.stamp(), "value": 123}},
+        }
+
+    monkeypatch.setattr(tool, "main_commit", read_main)
+    monkeypatch.setattr(tool, "compute", collect)
+    result = tool.snapshot(600, False)
+    assert result["main_commit"] == "UNKNOWN"
+    assert result["main_commit_reason"]
+    assert result["fields"]["space"]["value"] == 123
+    assert cache_file.read_bytes() == before

@@ -1861,6 +1861,25 @@ def test_failed_cleanup_refresh_hides_previously_valid_cleanable_preview(
     _scratch, _directory, _plan, cleanup = _write_inventory(
         repo, observed, [_inventory_item(candidate, "SCRATCH_DELETE_NOW")]
     )
+    guard = scratch / "run-guard-20261224" / "task-a"
+    guard.mkdir(parents=True)
+    (guard / "owner.json").write_text(
+        json.dumps(
+            {"code": "task-a", "created_at": now.isoformat(), "output_root_path": str(candidate)}
+        ),
+        encoding="utf-8",
+    )
+    (guard / "DONE").write_text(
+        json.dumps(
+            {
+                "code": "task-a",
+                "finished_at": now.isoformat(),
+                "outcome": "COMPLETED",
+                "result": str(candidate),
+            }
+        ),
+        encoding="utf-8",
+    )
     ledger_dir = scratch / "ledger"
     ledger_dir.mkdir()
     state_path = ledger_dir / "state.json"
@@ -1896,6 +1915,13 @@ def test_failed_cleanup_refresh_hides_previously_valid_cleanable_preview(
     assert state["cleanup"] == cleanup
     assert state["refresh_failed"] is True
     assert state["plan_issue"] == ""
+    resource_rows = state["digest"]["resources"]
+    candidate_rows = [row for row in resource_rows if row["path"] == str(candidate)]
+    assert len(candidate_rows) == 1
+    assert candidate_rows[0]["status"] == "HOLD"
+    assert not any(row["status"] == "PREVIEW_ONLY" for row in resource_rows)
+    active_alert_keys = state["digest"]["state"]["active_alert_keys"]
+    assert not any(str(candidate) in key and ":PREVIEW_ONLY:" in key for key in active_alert_keys)
 
 
 def test_page_stays_under_line_limit_and_reports_omitted_chains(tmp_path: Path) -> None:

@@ -6,13 +6,10 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
-import multiprocessing as mp
 import os
-import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -58,6 +55,8 @@ def collect_git() -> dict[str, Any]:
 
 
 def collect_space() -> dict[str, Any]:
+    import shutil
+
     return {
         "available_bytes": shutil.disk_usage(MAIN).free,
         "swap": run("sysctl", "-n", "vm.swapusage", timeout=5).strip(),
@@ -214,6 +213,8 @@ SOURCES = {
 
 
 def worker(name: str, connection: Any, read_end: Any = None, parent_pid: int | None = None) -> None:
+    import threading
+
     # A forked writer must not retain its own read end. Otherwise a dead
     # coordinator leaves the pipe writable forever and prevents lock recovery.
     if read_end is not None:
@@ -252,6 +253,8 @@ def worker(name: str, connection: Any, read_end: Any = None, parent_pid: int | N
 
 
 def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
+    import multiprocessing as mp
+
     context = mp.get_context("fork")
     jobs: dict[str, tuple[Any, Any]] = {}
     end = time.monotonic() + budget

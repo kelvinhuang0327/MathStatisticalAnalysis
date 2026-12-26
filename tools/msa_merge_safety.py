@@ -171,6 +171,27 @@ def sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _renamex(source: Path, destination: Path, flags: int) -> None:
+    """Use Darwin's atomic rename variants, refusing unsupported filesystems."""
+    if sys.platform != "darwin":
+        raise OSError(errno.ENOTSUP, "atomic preview exchange requires macOS")
+    library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    renamex = library.renamex_np
+    renamex.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    renamex.restype = ctypes.c_int
+    if renamex(os.fsencode(source), os.fsencode(destination), flags | 0x10) != 0:
+        error_number = ctypes.get_errno() or errno.EIO
+        raise OSError(error_number, os.strerror(error_number), str(source), str(destination))
+
+
+def _exchange_files(first: Path, second: Path) -> None:
+    _renamex(first, second, 0x02)  # RENAME_SWAP
+
+
+def _rename_exclusive(source: Path, destination: Path) -> None:
+    _renamex(source, destination, 0x04)  # RENAME_EXCL
+
+
 def promote_preview_with_backup(
     target: Path,
     preview: Path,
@@ -189,6 +210,8 @@ def promote_preview_with_backup(
     for candidate in (target, preview):
         if candidate.is_symlink() or not candidate.is_file():
             raise ValueError(f"replacement input is not a regular file: {candidate}")
+    if original_sha256 == preview_sha256:
+        raise ValueError("preview has no distinguishable changes to promote")
     for candidate in (backup, marker):
         if candidate.exists() or candidate.is_symlink():
             raise FileExistsError(candidate)
@@ -204,6 +227,7 @@ def promote_preview_with_backup(
     sync_file_for_replacement(target)
     sync_directory(preview.parent)
     sync_directory(target.parent)
+    sync_directory(backup.parent)
     payload = json.dumps(
         {"target": str(target), "backup": str(backup), "preview": str(preview),
          "before_sha256": original_sha256, "after_sha256": preview_sha256},
@@ -225,24 +249,29 @@ def promote_preview_with_backup(
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
     try:
         replacement_started = False
+        logged = False
         try:
-            os.link(target, backup, follow_symlinks=False)
-            sync_directory(backup.parent)
-            if _sha256(target) != original_sha256 or _sha256(backup) != original_sha256:
-                raise ValueError("target or backup changed before replacement")
+            if _sha256(target) != original_sha256:
+                raise ValueError("target changed before replacement")
             if _sha256(preview) != preview_sha256:
                 raise ValueError("preview changed before replacement")
             replacement_started = True
-            os.replace(preview, target)
+            _exchange_files(preview, target)
             sync_directory(target.parent)
-            if _sha256(target) != preview_sha256:
+            if _sha256(target) != preview_sha256 or _sha256(preview) != original_sha256:
                 raise ValueError("replacement hash mismatch")
             record()
+            logged = True
+            _rename_exclusive(preview, backup)
+            sync_directory(backup.parent)
+            sync_directory(preview.parent)
         except BaseException as exc:
-            if replacement_started:
+            if replacement_started and not logged:
                 current = _sha256(target)
                 if current == preview_sha256:
-                    os.replace(backup, target)
+                    if _sha256(preview) != original_sha256:
+                        raise RuntimeError("rollback preview does not match old database") from exc
+                    _exchange_files(preview, target)
                     sync_directory(target.parent)
                     if _sha256(target) != original_sha256:
                         raise RuntimeError("automatic replacement rollback hash mismatch") from exc

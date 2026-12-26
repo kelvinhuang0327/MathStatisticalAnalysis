@@ -10,7 +10,6 @@ import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 from tools import msa_merge_safety
@@ -72,7 +71,7 @@ def test_promote_keeps_old_reader_and_rolls_back_record_failure(
             assert fresh.execute("SELECT COUNT(*) FROM sample").fetchone() == (2,)
 
 
-@pytest.mark.parametrize("point", ["before-link", "after-link", "before-record", "after-record"])
+@pytest.mark.parametrize("point", ["before-swap", "after-swap", "before-record", "after-record"])
 def test_promotion_sigkill_leaves_identifiable_old_or_new_database(
     tmp_path: Path, point: str
 ) -> None:
@@ -89,13 +88,19 @@ def test_promotion_sigkill_leaves_identifiable_old_or_new_database(
     after = hashlib.sha256(preview.read_bytes()).hexdigest()
 
     def worker() -> None:
-        real_link = os.link
+        real_exchange = msa_merge_safety._exchange_files
 
-        def link(source: Any, destination: Any, *args: Any, **kwargs: Any) -> None:
-            if Path(destination) == backup and point == "before-link":
+        def exchange(first: Path, second: Path) -> None:
+            if point == "before-swap":
                 os.kill(os.getpid(), signal.SIGKILL)
-            real_link(source, destination, *args, **kwargs)
-            if Path(destination) == backup and point == "after-link":
+            if sys.platform == "darwin":
+                real_exchange(first, second)
+            else:
+                temporary = tmp_path / "exchange-temporary"
+                first.replace(temporary)
+                second.replace(first)
+                temporary.replace(second)
+            if point == "after-swap":
                 os.kill(os.getpid(), signal.SIGKILL)
 
         def no_sync(_path: Path) -> None:
@@ -108,7 +113,7 @@ def test_promotion_sigkill_leaves_identifiable_old_or_new_database(
             if point == "after-record":
                 os.kill(os.getpid(), signal.SIGKILL)
 
-        os.link = link
+        msa_merge_safety._exchange_files = exchange
         msa_merge_safety.sync_file_for_replacement = no_sync
         msa_merge_safety.sync_directory = no_sync
         msa_merge_safety.promote_preview_with_backup(
@@ -121,7 +126,7 @@ def test_promotion_sigkill_leaves_identifiable_old_or_new_database(
     process.join(15)
     assert process.exitcode == -signal.SIGKILL
     assert marker.is_file()
-    expected = before if point in ("before-link", "after-link") else after
+    expected = before if point == "before-swap" else after
     assert hashlib.sha256(target.read_bytes()).hexdigest() == expected
     with sqlite3.connect(target) as connection:
         assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]

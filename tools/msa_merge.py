@@ -172,11 +172,14 @@ if __package__:
         BackupArtifact,
         IntegrityEvidence,
         _clonefile,
+        _exchange_files,
+        _rename_exclusive,
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
         promote_preview_with_backup,
         restore_backup,
+        sync_directory,
         verify_database_integrity,
     )
     from .msa_merge_space import (
@@ -203,11 +206,14 @@ else:
         BackupArtifact,
         IntegrityEvidence,
         _clonefile,
+        _exchange_files,
+        _rename_exclusive,
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
         promote_preview_with_backup,
         restore_backup,
+        sync_directory,
         verify_database_integrity,
     )
     from tools.msa_merge_space import (
@@ -310,8 +316,17 @@ def _interrupt_to_exception() -> Generator[None]:
             signal.signal(signum, handler)
 
 
+def _promotion_recovery_marker(target: Path) -> Path:
+    directory = target.parent
+    if target.parent.name == "databases" and target.parent.parent.name == "data":
+        root = canonical_project_root()
+        if target.parent == root / "data" / "databases":
+            directory = root / ".task-data" / "_scratch" / "msa-merge-promotion-recovery"
+    return directory / f".{target.name}.promote-recovery.json"
+
+
 def _check_recovery_needed(target: Path, lease: Path | None = None) -> None:
-    marker = target.parent / f".{target.name}.promote-recovery.json"
+    marker = _promotion_recovery_marker(target)
     if marker.exists() or marker.is_symlink():
         raise ValueError("preview promotion recovery marker exists; run --recover-check")
     journal = Path(f"{target}-journal")
@@ -325,7 +340,7 @@ def _recover_check(target: Path, lease: Path, lock: Path, log: Path, backups: Pa
     """Inspect recovery evidence without opening SQLite or creating any files."""
     journal = Path(f"{target}-journal")
     print(f"Target: {target}")
-    marker = target.parent / f".{target.name}.promote-recovery.json"
+    marker = _promotion_recovery_marker(target)
     if marker.is_symlink():
         print("Preview promotion: unknown (recovery marker is a symlink); stop and inspect")
     elif marker.exists():
@@ -342,18 +357,90 @@ def _recover_check(target: Path, lease: Path, lock: Path, log: Path, backups: Pa
                 raise ValueError("marker fields are invalid")
             current = _sha256(target)
             print(f"Preview promotion target SHA-256: {current}")
+            preview_raw = payload.get("preview")
+            backup_raw = payload.get("backup")
+            if not isinstance(preview_raw, str) or not isinstance(backup_raw, str):
+                raise ValueError("marker paths are invalid")
+            preview = Path(preview_raw)
+            backup = Path(backup_raw)
+            if (
+                preview.parent != target.parent
+                or not preview.name.startswith(f".{target.name}.atomic-preview-")
+                or not backup.is_absolute()
+                or backup.parent not in {target.parent, target.parent / "backups"}
+                or not backup.name.startswith(f"{target.name}.")
+                or not backup.name.endswith(".sqlite3")
+            ):
+                raise ValueError("marker paths do not match the target")
+            old_location = "unavailable"
+            for candidate in (preview, backup):
+                if (
+                    candidate.is_file()
+                    and not candidate.is_symlink()
+                    and _sha256(candidate) == before
+                ):
+                    old_location = str(candidate)
+                    break
+            logged = False
+            if log.is_file() and not log.is_symlink():
+                lines = log.read_text(encoding="utf-8").splitlines()
+                if lines:
+                    last_record: object = json.loads(lines[-1])
+                    if isinstance(last_record, dict):
+                        entry = cast(dict[str, object], last_record)
+                        logged = (
+                            entry.get("target") == str(target)
+                            and entry.get("before_sha256") == before
+                            and entry.get("after_sha256") == after
+                        )
+            print(f"Preview promotion changelog matches: {logged}; old database: {old_location}")
             if current == before:
                 print("Preview promotion: target is the old database; "
                       "inspect marker and backup before retrying.")
             elif current == after:
-                print("Preview promotion: target is the new database; "
-                      "compare the changelog and backup before retrying.")
+                if logged:
+                    print("Preview promotion: target is new and recorded; "
+                          "finish preserving the old backup before retrying.")
+                else:
+                    print("Preview promotion: target is new but not recorded; "
+                          "restore the old database before retrying.")
             else:
                 print("Preview promotion: target matches neither database; "
                       "stop and inspect backup.")
             print(f"Preview promotion marker: {marker}; backup: {payload.get('backup')}")
+            root = canonical_project_root()
+            command = [str(root / ".venv/bin/python"), "-B", "tools/msa_merge.py",
+                       "--recover-preview-promotion"]
+            if target.parent != root / "data" / "databases":
+                command += ["--clone-target", str(target)]
+            print(f"Next: cd {shlex.quote(str(root))} && {shlex.join(command)}")
+            print("After reviewing the preview, append --execute and enter y in the terminal.")
         except (OSError, ValueError, UnicodeError) as exc:
             print(f"Preview promotion: unknown ({exc}); stop and inspect")
+    else:
+        preparations = sorted(marker.parent.glob(f"{marker.name}.preparing-*.json"))
+        if preparations:
+            try:
+                current = _sha256(target)
+                for preparation in preparations:
+                    if preparation.is_symlink() or preparation.stat().st_size > 16384:
+                        raise ValueError("unsafe preparation marker")
+                    raw: object = json.loads(preparation.read_text(encoding="utf-8"))
+                    if not isinstance(raw, dict):
+                        raise ValueError("invalid preparation marker")
+                    data = cast(dict[str, object], raw)
+                    before = data.get("before_sha256")
+                    if (
+                        data.get("target") != str(target)
+                        or not isinstance(before, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", before)
+                    ):
+                        raise ValueError("invalid preparation marker fields")
+                    state = "old database" if current == before else "unknown database"
+                    print(f"Preview preparation: target is the {state}; marker: {preparation}")
+                    print("Next: confirm no writer is running; inspect the marker and preview.")
+            except (OSError, ValueError, UnicodeError) as exc:
+                print(f"Preview preparation: unknown ({exc}); stop and inspect")
     print(f"Journal exists: {journal.exists() or journal.is_symlink()}")
     if journal.is_symlink():
         print("Journal header: unknown (symlink)")
@@ -1837,7 +1924,7 @@ def _recovery_target(clone_target: Path | None, root: Path) -> Path:
     if clone_target is not None and not is_project_scratch_database_boundary(target, root):
         raise ValueError("--clone-target must be inside the ignored project scratch directory")
     info = target.stat()
-    marker = target.parent / f".{target.name}.promote-recovery.json"
+    marker = _promotion_recovery_marker(target)
     if not S_ISREG(info.st_mode) or info.st_uid != os.getuid():
         raise ValueError("recovery target is not an owner-owned regular file")
     if info.st_nlink != 1 and not (
@@ -1845,6 +1932,134 @@ def _recovery_target(clone_target: Path | None, root: Path) -> Path:
     ):
         raise ValueError("recovery target has unexpected hardlinks")
     return target
+
+
+class _PromotionRecovery(NamedTuple):
+    marker_sha256: str
+    before_sha256: str
+    after_sha256: str
+    preview: Path
+    backup: Path
+    action: Literal["rollback", "finish_backup", "none"]
+
+
+def _inspect_promotion_recovery(target: Path, log: Path) -> _PromotionRecovery:
+    marker = _promotion_recovery_marker(target)
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 16384:
+        raise ValueError("promotion recovery marker is missing or unsafe")
+    marker_hash = _sha256(marker)
+    raw: object = json.loads(marker.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("promotion recovery marker is invalid")
+    data = cast(dict[str, object], raw)
+    before = data.get("before_sha256")
+    after = data.get("after_sha256")
+    preview_raw = data.get("preview")
+    backup_raw = data.get("backup")
+    if (
+        data.get("target") != str(target)
+        or not isinstance(before, str)
+        or not isinstance(after, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", before)
+        or not re.fullmatch(r"[0-9a-f]{64}", after)
+        or before == after
+        or not isinstance(preview_raw, str)
+        or not isinstance(backup_raw, str)
+    ):
+        raise ValueError("promotion recovery marker fields are invalid or ambiguous")
+    preview, backup = Path(preview_raw), Path(backup_raw)
+    if (
+        preview.parent != target.parent
+        or not preview.name.startswith(f".{target.name}.atomic-preview-")
+        or backup.parent not in {target.parent, target.parent / "backups"}
+        or not backup.name.startswith(f"{target.name}.")
+        or not backup.name.endswith(".sqlite3")
+        or any(item.is_symlink() for item in (preview, backup, backup.parent))
+    ):
+        raise ValueError("promotion recovery paths are unsafe")
+    logged = False
+    if log.is_symlink():
+        raise ValueError("changelog is a symlink")
+    if log.exists():
+        lines = log.read_text(encoding="utf-8").splitlines()
+        if lines:
+            last: object = json.loads(lines[-1])
+            if not isinstance(last, dict):
+                raise ValueError("last changelog entry is invalid")
+            entry = cast(dict[str, object], last)
+            logged = (
+                entry.get("target") == str(target)
+                and entry.get("before_sha256") == before
+                and entry.get("after_sha256") == after
+            )
+    current = _sha256(target)
+    if current == before:
+        if logged:
+            raise ValueError("old target conflicts with the recorded new database")
+        action: Literal["rollback", "finish_backup", "none"] = "none"
+    elif current == after and preview.is_file() and _sha256(preview) == before:
+        info = preview.stat()
+        if not S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError("recovery preview is not an owner-owned single-link file")
+        if backup.exists():
+            raise ValueError("backup already exists while old database is still in preview")
+        action = "finish_backup" if logged else "rollback"
+    elif current == after and logged and backup.is_file() and _sha256(backup) == before:
+        info = backup.stat()
+        if not S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError("recovery backup is not an owner-owned single-link file")
+        action = "none"
+    else:
+        raise ValueError("target, backup, preview and changelog cannot be reconciled")
+    if _sha256(marker) != marker_hash:
+        raise ValueError("promotion recovery marker changed during inspection")
+    return _PromotionRecovery(marker_hash, before, after, preview, backup, action)
+
+
+def _recover_promotion(target: Path, lease: Path, log: Path, *, execute: bool) -> int:
+    plan = _inspect_promotion_recovery(target, log)
+    print(f"Promotion recovery action: {plan.action}")
+    if not execute or plan.action == "none":
+        print("Preview only; no database or marker was changed.")
+        if plan.action == "none":
+            print(f"Next: preview tools/msa_delete.py {_promotion_recovery_marker(target)}")
+        return 0
+    if not sys.stdin.isatty():
+        raise ValueError("interactive terminal confirmation is required")
+    require_project_database_write_ready(target)
+    if confirm_owner_write(
+        "Recover preview promotion? [y/N] ", notification_message=notification_text(0, 0)
+    ) != "y":
+        print("Cancelled")
+        return 1
+    with _interrupt_to_exception(), _acquire_writer_lock(target):
+        if lease.exists() or lease.is_symlink():
+            _, _, lease_data = _lease_snapshot(lease)
+            if _lease_creator_state(lease_data) == "not recorded (old lease format)":
+                raise ValueError("cannot prove the lease creator is gone")
+        require_project_database_write_ready(target)
+        for suffix in ("-journal", "-wal", "-shm"):
+            if os.path.lexists(f"{target}{suffix}"):
+                raise ValueError("target has SQLite sidecars; refusing recovery")
+        if _inspect_promotion_recovery(target, log) != plan:
+            raise ValueError("promotion recovery evidence changed after confirmation")
+        with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True, timeout=5)) as guard:
+            if guard.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("promotion recovery requires DELETE journal mode")
+            guard.execute("BEGIN IMMEDIATE")
+            if plan.action == "rollback":
+                _exchange_files(plan.preview, target)
+                sync_directory(target.parent)
+                if _sha256(target) != plan.before_sha256:
+                    raise RuntimeError("recovered target hash does not match the old database")
+            else:
+                _rename_exclusive(plan.preview, plan.backup)
+                sync_directory(plan.preview.parent)
+                sync_directory(plan.backup.parent)
+                if _sha256(plan.backup) != plan.before_sha256:
+                    raise RuntimeError("recovered backup hash does not match the old database")
+    print("Recovery action completed; inspect and retire the marker with tools/msa_delete.py.")
+    return 0
 
 
 def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = None) -> int:
@@ -3277,6 +3492,9 @@ def _inspect_previews(directory: Path, *, locked_database: str | None = None) ->
         match = members[0][1]
         database = match["database"]
         blockers: list[str] = []
+        promotion_marker = _promotion_recovery_marker(directory / database)
+        if promotion_marker.exists() or promotion_marker.is_symlink():
+            blockers.append("preview promotion recovery marker exists")
         if open_names is None:
             blockers.append("lsof could not prove which files are open")
         elif any(path.name in open_names for path, _, _ in members):
@@ -3515,12 +3733,26 @@ def _committed_atomic_import_preview(
     target_before_rows: dict[str, int],
     allow_identical_overlap: bool,
     clone_only: bool,
+    target_before_sha256: str,
 ) -> Generator[
     tuple[Path, dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]
 ]:
     """Keep one fully imported preview alive until its caller finishes with it."""
     preview_path = target.parent / _atomic_preview_name(target.name)
+    recovery = _promotion_recovery_marker(target)
+    if recovery.parent.is_symlink():
+        raise ValueError("recovery directory is a symlink")
+    recovery.parent.mkdir(parents=True, exist_ok=True)
+    preparation = recovery.with_name(f"{recovery.name}.preparing-{uuid.uuid4().hex}.json")
     try:
+        with preparation.open("x", encoding="utf-8") as stream:
+            json.dump(
+                {"target": str(target), "preview": str(preview_path),
+                 "before_sha256": target_before_sha256, "creator_pid": os.getpid()},
+                stream, sort_keys=True,
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
         _clonefile(target, preview_path)
         os.chmod(preview_path, 0o600)
         with closing(sqlite3.connect(preview_path)) as preview:
@@ -3565,10 +3797,14 @@ def _committed_atomic_import_preview(
             signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM, signal.SIGINT}
         )
         try:
-            for suffix in ("", "-journal", "-wal", "-shm"):
-                artifact = Path(f"{preview_path}{suffix}")
-                if artifact.is_file() or artifact.is_symlink():
-                    artifact.unlink()
+            marker = _promotion_recovery_marker(target)
+            if not marker.exists() and not marker.is_symlink():
+                for suffix in ("", "-journal", "-wal", "-shm"):
+                    artifact = Path(f"{preview_path}{suffix}")
+                    if artifact.is_file() or artifact.is_symlink():
+                        artifact.unlink()
+            if preparation.is_file() and not preparation.is_symlink():
+                preparation.unlink()
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
@@ -3685,6 +3921,10 @@ def _merge_and_activate_single_version_cohorts_impl(
                 target_before_rows=target_before_rows,
                 allow_identical_overlap=allow_identical_overlap,
                 clone_only=clone_target is not None,
+                target_before_sha256=(
+                    prepared_target_snapshot.sha256
+                    if prepared_target_snapshot is not None else _sha256(target)
+                ),
             )
         )
         preview_before_confirmation_sha256 = _sha256(preview_path)
@@ -3863,7 +4103,7 @@ def _merge_and_activate_single_version_cohorts_impl(
                     "before_sha256": prepared_target_snapshot.sha256,
                     "after_sha256": integrity.database_sha256,
                     "backup": str(backup),
-                    "backup_kind": "hardlink",
+                    "backup_kind": "atomic_exchange",
                     "stage": str(source),
                     "stage_sha256": stage_hash,
                     "stage_size": source.stat().st_size,
@@ -3906,9 +4146,13 @@ def _merge_and_activate_single_version_cohorts_impl(
                 if backup.parent.is_symlink():
                     raise ValueError("backup directory is a symlink")
                 backup.parent.mkdir(parents=True, exist_ok=True)
+                marker = _promotion_recovery_marker(target)
+                if marker.parent.is_symlink():
+                    raise ValueError("recovery directory is a symlink")
+                marker.parent.mkdir(parents=True, exist_ok=True)
                 promote_preview_with_backup(
                     target, preview_path, backup,
-                    target.parent / f".{target.name}.promote-recovery.json",
+                    marker,
                     original_sha256=prepared_target_snapshot.sha256,
                     preview_sha256=integrity.database_sha256,
                     record=append_verified_record,
@@ -3935,7 +4179,7 @@ def _merge_and_activate_single_version_cohorts_impl(
             print(
                 "Merged and activated single-version cohorts using verified preview; "
                 f"added: {json.dumps(predicted_result['added_rows'])}; "
-                f"activated: {len(recorded.candidates)}; backup: {backup} (hardlink)"
+                f"activated: {len(recorded.candidates)}; backup: {backup} (atomic exchange)"
             )
             print(completion_note(estimate, backup))
             print(
@@ -4104,6 +4348,10 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
     mode.add_argument(
         "--recover-check", action="store_true", help="Inspect recovery evidence without writing"
+    )
+    mode.add_argument(
+        "--recover-preview-promotion", action="store_true",
+        help="Inspect or recover an interrupted preview promotion with Owner confirmation",
     )
     mode.add_argument(
         "--status", action="store_true", help="Show the latest merge execution status"
@@ -4297,6 +4545,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
     clone_target_mode = (
         args.source is not None
         or args.recover_check
+        or args.recover_preview_promotion
         or args.install_lineage_schema
         or cohort_mode
         or bool(args.activate_run)
@@ -4312,6 +4561,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         or args.activate_run
         or args.and_activate_single_version_cohorts
         or args.clean_stale_previews
+        or args.recover_preview_promotion
         or args.clear_stale_lease
         or args.source is not None
     ):
@@ -4344,6 +4594,28 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             return 1
     if warn_stale_previews:
         _warn_stale_previews(args.clone_target)
+    if args.recover_preview_promotion:
+        if args.check:
+            parser.error("--recover-preview-promotion cannot be combined with --check")
+        try:
+            root = canonical_project_root()
+            target = _recovery_target(args.clone_target, root)
+            directory = root / "data" / "databases" if args.clone_target is None else target.parent
+            locks = directory / "locks" if args.clone_target is None else directory
+            log = directory / (
+                "MERGE_CHANGELOG.jsonl"
+                if args.clone_target is None else "clone-merge-changelog.jsonl"
+            )
+            if args.execute:
+                freshness_status = check_main_freshness("msa_merge", argv)
+                if freshness_status:
+                    return freshness_status
+            return _recover_promotion(
+                target, locks / f"{target.name}.lease.json", log, execute=args.execute
+            )
+        except Exception as exc:
+            print(f"msa_merge: {exc}", file=sys.stderr)
+            return 1
     if args.recover_check:
         if args.check or args.execute:
             parser.error("--recover-check cannot be combined with --check or --execute")
@@ -4775,6 +5047,7 @@ def _owner_execution_request(arguments: list[str]) -> tuple[bool, str]:
     parser.add_argument("--extend-existing-chains", action="store_true")
     parser.add_argument("--activate-run")
     parser.add_argument("--and-activate-single-version-cohorts", action="store_true")
+    parser.add_argument("--recover-preview-promotion", action="store_true")
     parser.add_argument("--clean-stale-previews", action="store_true")
     parser.add_argument("--clear-stale-lease", action="store_true")
     try:
@@ -4789,6 +5062,7 @@ def _owner_execution_request(arguments: list[str]) -> tuple[bool, str]:
         or args.extend_existing_chains
         or args.activate_run
         or args.and_activate_single_version_cohorts
+        or args.recover_preview_promotion
         or args.clean_stale_previews
         or args.clear_stale_lease
     )

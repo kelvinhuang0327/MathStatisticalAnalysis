@@ -38,6 +38,9 @@ designed_empty_reason = cast(
 route_document_url = cast(
     Callable[[str, str, str], str], subject.__dict__.get("route_document_url")
 )
+ordered_routes = cast(
+    Callable[[tuple[str, ...], bool], tuple[str, ...]], subject.__dict__.get("ordered_routes")
+)
 official_local_start_environment = cast(
     Callable[[Path, dict[str, str] | None], dict[str, str]],
     subject.__dict__.get("official_local_start_environment"),
@@ -145,6 +148,13 @@ def test_each_route_document_url_forces_a_distinct_full_load() -> None:
     assert first.endswith("?msa_page_audit=run-0#/t539-replay")
     assert second.endswith("?msa_page_audit=run-1#/future-modules")
     assert first.split("#", maxsplit=1)[0] != second.split("#", maxsplit=1)[0]
+
+
+def test_route_batch_can_run_in_reverse_order() -> None:
+    routes = ("data-operations", "history", "ranking-matrix")
+
+    assert ordered_routes(routes, False) == routes
+    assert ordered_routes(routes, True) == tuple(reversed(routes))
 
 
 def test_no_visible_rows_reason_identifies_successful_request_without_exposing_period_id() -> None:

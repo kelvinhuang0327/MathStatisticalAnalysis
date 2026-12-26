@@ -339,6 +339,10 @@ def route_document_url(base_url: str, route: str, load_token: str) -> str:
     return f"{base}/?msa_page_audit={load_token}#/{route}"
 
 
+def ordered_routes(routes: tuple[str, ...], reverse: bool) -> tuple[str, ...]:
+    return tuple(reversed(routes)) if reverse else routes
+
+
 def _local_runtime_action(action: Literal["start", "stop"]) -> int:
     """Start or stop only the official controller's own fixed-port services."""
 
@@ -1084,6 +1088,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-url", default="http://127.0.0.1:5173")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--route", action="append", default=[])
+    parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--timeout-ms", type=int, default=MAX_TIMEOUT_MS)
     parser.add_argument("--fault", choices=("malformed", "hang"))
     parser.add_argument("--local-runtime-action", choices=("start", "stop"))
@@ -1106,7 +1111,8 @@ async def async_main(args: argparse.Namespace) -> int:
     repository_root = Path(__file__).resolve().parents[1]
     routes = app_routes(repository_root / "frontend/src/App.vue")
     route_args = cast(list[str], args.route)
-    requested_routes = tuple(route_args) if route_args else routes
+    selected_routes = tuple(route_args) if route_args else routes
+    requested_routes = ordered_routes(selected_routes, bool(args.reverse))
     unknown_routes = sorted(set(requested_routes) - set(routes))
     if unknown_routes:
         raise ValueError(f"unknown App.vue routes: {', '.join(unknown_routes)}")

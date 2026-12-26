@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
@@ -388,8 +388,7 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
     opened = tmp_path / "opened.sqlite3"
     recent = tmp_path / "recent.sqlite3"
     unknown = tmp_path / "unknown.sqlite3"
-    unreadable = tmp_path / "unreadable.sqlite3"
-    for path in (opened, recent, unknown, unreadable):
+    for path in (opened, recent, unknown):
         path.write_bytes(b"clone")
     candidates = [
         reclaim.Candidate(
@@ -401,15 +400,6 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
         reclaim.Candidate(
             unknown, "unknown_copy", "UNKNOWN", "extent unavailable", clone_key=str(unknown)
         ),
-        reclaim.Candidate(
-            unreadable,
-            "released_copy",
-            "DELETE",
-            "released holder",
-            "D",
-            "RELEASED",
-            str(unreadable),
-        ),
     ]
 
     def open_status(
@@ -420,19 +410,7 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
             for path in paths
         }
 
-    extent_files = [
-        reclaim.ExtentFile(str(opened), 1, 5, ((0, 5),)),
-        reclaim.ExtentFile(str(recent), 1, 5, ((10, 15),)),
-        reclaim.ExtentFile(str(unknown), 1, 5, None, "extent unavailable"),
-        reclaim.ExtentFile(str(unreadable), 1, 5, None, "extent unavailable"),
-    ]
-    classified = reclaim.classify_copy_safety(
-        candidates,
-        output_dir,
-        extent_files=extent_files,
-        now=datetime(2030, 1, 1, tzinfo=UTC),
-        open_status=open_status,
-    )
+    classified = reclaim.classify_copy_safety(candidates, output_dir, open_status=open_status)
     by_path = {item.path: item for item in classified}
     assert by_path[opened].category == "held_copy"
     assert by_path[opened].process_open is True
@@ -440,9 +418,33 @@ def test_open_recent_and_unknown_clone_files_do_not_enter_delete_list(
     assert by_path[recent].last_activity is not None
     assert by_path[unknown].category == "unknown_copy"
     assert by_path[unknown].disposition == "UNKNOWN"
-    assert by_path[unreadable].category == "unknown_copy"
-    assert by_path[unreadable].disposition == "UNKNOWN"
     assert not any(item.category in {"released_copy", "unrecorded_copy"} for item in classified)
+
+
+def test_released_clone_with_unknown_extents_is_not_deletable(tmp_path: Path) -> None:
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    clone = tmp_path / "unreadable.sqlite3"
+    clone.write_bytes(b"clone")
+    candidate = reclaim.Candidate(
+        clone, "released_copy", "DELETE", "released holder", "D", "RELEASED", str(clone)
+    )
+
+    def closed(
+        paths: Sequence[Path], _output: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        return {path: (False, None) for path in paths}
+
+    classified = reclaim.classify_copy_safety(
+        [candidate],
+        output_dir,
+        extent_files=[reclaim.ExtentFile(str(clone), 1, 5, None, "extent unavailable")],
+        now=datetime.now(UTC) + timedelta(hours=49),
+        open_status=closed,
+    )
+
+    assert classified[0].category == "unknown_copy"
+    assert classified[0].disposition == "UNKNOWN"
 
 
 def test_owner_markdown_orders_release_delete_and_backup_stages(tmp_path: Path) -> None:

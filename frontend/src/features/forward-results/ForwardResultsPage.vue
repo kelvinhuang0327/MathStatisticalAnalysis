@@ -199,6 +199,7 @@ onBeforeUnmount(() => {
 .forward-results {
   display: grid;
   gap: 20px;
+  min-width: 0;
   padding: 32px 0 48px;
 }
 
@@ -263,10 +264,12 @@ onBeforeUnmount(() => {
 .forward-results__source,
 .forward-results__unavailable,
 .forward-results__stale {
+  min-width: 0;
   padding: 18px;
   border: 1px solid #d4dee7;
   border-radius: 12px;
   background: #fff;
+  color: #1f2d3d;
 }
 
 .forward-results__summary dl {
@@ -291,6 +294,7 @@ onBeforeUnmount(() => {
 .forward-results__sources {
   display: grid;
   gap: 16px;
+  min-width: 0;
 }
 
 .forward-results__source-header {
@@ -321,6 +325,7 @@ onBeforeUnmount(() => {
 }
 
 .forward-results__table-scroll {
+  min-width: 0;
   overflow-x: auto;
   border-radius: 8px;
 }
@@ -349,6 +354,7 @@ onBeforeUnmount(() => {
 
 .forward-results td {
   white-space: nowrap;
+  color: #1f2d3d;
 }
 
 .forward-results__unavailable,

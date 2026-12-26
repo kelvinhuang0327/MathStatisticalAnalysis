@@ -1949,6 +1949,7 @@
 {"fingerprint":"7b6e936e144a582612c7b5bca409c05306b601e1f1f9c81e997d49b5abe291cc","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_deviation_2bet","strategy_version":"v0.1-p638-wave3"}
 {"fingerprint":"3504ac7cb89a0e386a7a109dd15d782c927d5b3122a7061f962530315bbaffef","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_deviation_2bet_layout","strategy_version":"v0.1-p638-wave3+layout_v1"}
 {"fingerprint":"c3c70304d2b1816917c60b81bb32374c2c6260c30a9b7fe4e0d5288816284b7b","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_diversified_ensemble_v6_3bet","strategy_version":"v0.1-p638-wave5"}
+{"fingerprint":"ffa85e2c25f188ab5d1559d130f4d907e3bdda490cf0b6e3143a9df4b50b84a1","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_diversified_ensemble_v6_3bet__source_parity_v1","strategy_version":"v1-source-tail-order-p638"}
 {"fingerprint":"962ca304a43b2e5e7ed1713ebfa4a6e9b747d58837c10205c3fa338fe84caefb","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_diversified_ensemble_v6_3bet_layout","strategy_version":"v0.1-p638-wave5+layout_v1"}
 {"fingerprint":"6393d6ca6ded0a814a070a157fbbddec0aa76f3102cd47f7eb9bd94dc605566d","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_dm_dms_2bet","strategy_version":"v0.1-p638-wave6"}
 {"fingerprint":"594a9ea94cdbf90ba33ce5b416b5470bddb25b91067c176e092901c86d05dda8","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_dm_dms_2bet__source_v1","strategy_version":"v1-source-draw-order-p638"}
@@ -1989,6 +1990,7 @@
 {"fingerprint":"4296b81ce0b894aa88ecde4820ef652dd310f961314c1d6c1a5d14e0064bfd27","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_moderate_rank_1bet","strategy_version":"v0.1-p638-wave6"}
 {"fingerprint":"31aa3d9ad94bbc9c41490de41adc20eb7eaaccbc6f38cd3f7bf384f18baf6a74","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_must_hit_top6_1bet","strategy_version":"v0.1-p638-wave3"}
 {"fingerprint":"7ef0233821d6ae1f5ddd2a4f7d372954f41d27317e707abe2684f6d418fb1c62","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet","strategy_version":"v0.1-p638-wave5"}
+{"fingerprint":"76532d08390e221fef2f6f1ca4bdc84bcb160d1cb9c8fc426f3e45e208c183c1","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet__source_parity_v1","strategy_version":"v1-source-default-numpy-p638"}
 {"fingerprint":"9dbd6af37ce21392b826dcb5f593367c2b43265a067635a3eb0eb8f7c618d6ca","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet_layout","strategy_version":"v0.1-p638-wave5+layout_v1"}
 {"fingerprint":"b37c739651b7910d4761f0aa5bb619deef18386848a2d85dbca4da0c2787d6e2","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_optimized_ensemble_1bet","strategy_version":"v0.1-p638-wave4"}
 {"fingerprint":"0e96eceb1f0963ab0bc91afc40d87d1253429643b5218ad796e1404618282700","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_p0_echo_2bet","strategy_version":"v0.1-p638-wave3"}

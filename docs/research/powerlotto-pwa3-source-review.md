@@ -27,4 +27,6 @@
 | `short_window_deviation_1bet` | `lottery_api/models/cold_hunter_predictor.py:30,125`；新到舊；預設 50 期、遺漏權重 0.25 | 無 | 100 期差異 0 |
 | `smart_2bet` | `tools/predict_big_lotto_smart_2bet.py:17,24,39,46,61`；資料庫新到舊；第一注頻率窗口 50，第二注偏差用全歷史 | 無 | 100 期差異 0 |
 
+對照組使用相同 100 期：`power_biglotto_asm_3bet` 原始來源與產品有 100 期不同；`power_biglotto_backtest_10bet` 原始流程在產品設定下差異為 0。後者來源 `tools/backtest_10bet_biglotto.py:14,24,30,38,47` 依序呼叫七種方法並加三個趨勢變體；產品固定趨勢 λ 為 0.01、統計方法的和值倍率為 0.4、奇偶容差為 2（見 `src/lottolab/strategies/adapters/powerlotto_biglotto_core.py:147,440`）。若只調整趨勢，來源因設定載入回退而在統計注有 25 期差異；對照重跑才另外套入產品的完整統計設定。這個設定調整僅用於指定的對照組。
+
 上述僅是來源對票；不代表策略具備預測力。七種原本通過的方法及本次新增方法的啟用，必須以隔離暫存庫、逐列核對及正式匯入檢查為準。

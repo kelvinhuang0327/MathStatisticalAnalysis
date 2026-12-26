@@ -28,6 +28,10 @@ response_is_not_configured = cast(
 )
 finish_request = cast(Callable[[object, float], None], subject.__dict__["_finish_request"])
 request_record_type = cast(Callable[..., object], subject.__dict__["RequestRecord"])
+page_state_type = cast(Callable[..., object], subject.__dict__["PageState"])
+no_visible_rows_reason = cast(
+    Callable[[str, object], str], subject.__dict__["_no_visible_rows_reason"]
+)
 
 
 class _RequestRecordLike(Protocol):
@@ -106,6 +110,33 @@ def test_classify_page_requires_visible_data_rows() -> None:
 
     assert result == "打不開"
     assert "真實資料列" in reason
+
+
+def test_no_visible_rows_reason_identifies_successful_request_without_exposing_period_id() -> None:
+    request = request_record_type(
+        url="http://127.0.0.1:8000/api/v1/t539-historical/runs/T539_EXTEND_115000296_c159da43/success-windows",
+        started_at=0.0,
+        status=200,
+    )
+    state = page_state_type(route="t539-strategy-analysis", requests={"1": request})
+
+    reason = no_visible_rows_reason("t539-strategy-analysis", state)
+
+    assert "/api/v1/t539-historical/runs/<period-id>/success-windows HTTP 200" in reason
+    assert "115000296" not in reason
+
+
+def test_no_visible_rows_reason_explains_pages_without_automatic_data_requests() -> None:
+    static_reason = no_visible_rows_reason(
+        "future-modules", page_state_type(route="future-modules")
+    )
+    interactive_reason = no_visible_rows_reason(
+        "live-zone-split-bets", page_state_type(route="live-zone-split-bets")
+    )
+
+    assert "FutureModulesPage.vue" in static_reason
+    assert "尚未發出 /api/v1/live-zone-split-bets" in interactive_reason
+    assert "Generate" in interactive_reason
 
 
 def test_classify_page_accepts_clean_visible_data_rows() -> None:

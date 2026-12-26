@@ -621,6 +621,43 @@ def _request_path(record: RequestRecord) -> str:
     return _url_path(record.url)
 
 
+def _safe_request_path(record: RequestRecord) -> str:
+    """Hide period-bearing path segments while retaining the endpoint shape."""
+    return re.sub(r"(?<=/)[^/]*\d{9}[^/]*(?=/|$)", "<period-id>", _request_path(record))
+
+
+def _no_visible_rows_reason(route: str, state: PageState) -> str:
+    api_requests = [
+        request
+        for request in state.requests.values()
+        if urlsplit(request.url).path.startswith("/api/") and request.status is not None
+    ]
+    if api_requests:
+        unique: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        for request in api_requests:
+            item = (_safe_request_path(request), request.status or 0)
+            if item in seen:
+                continue
+            seen.add(item)
+            unique.append(item)
+        summaries = [f"{path} HTTP {status}" for path, status in unique[:3]]
+        remaining = len(unique) - len(summaries)
+        suffix = f"; 另有 {remaining} 個 API 請求" if remaining else ""
+        return "沒有看見可見的真實資料列; 已完成資料請求: " + ", ".join(summaries) + suffix
+    if route == "future-modules":
+        return (
+            "沒有看見可見的真實資料列; 此路由是 FutureModulesPage.vue 靜態路線圖, "
+            "未發出資料 API 請求"
+        )
+    if route == "live-zone-split-bets":
+        return (
+            "沒有看見可見的真實資料列; 頁面尚未發出 /api/v1/live-zone-split-bets, "
+            "需按 Generate 才會產生結果"
+        )
+    return "沒有看見可見的真實資料列; 頁面沒有發出資料 API 請求"
+
+
 def _result_for_route(
     route: str,
     state: PageState,
@@ -646,6 +683,8 @@ def _result_for_route(
         timed_out=timed_out,
         pending_request=pending_request,
     )
+    if result == "打不開" and reason == "沒有看見可見的真實資料列":
+        reason = _no_visible_rows_reason(route, state)
     latest_note = "最新開獎或前瞻頁" if route in LATEST_ROUTES else ""
     if snapshot.max_period is not None and snapshot.max_period > _cutoff(route):
         note = "較新期號; " + latest_note if latest_note else "超過挑選期終點"

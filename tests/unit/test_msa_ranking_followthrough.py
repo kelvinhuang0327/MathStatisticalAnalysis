@@ -174,6 +174,23 @@ def test_total_delta_mutation_is_detected(monkeypatch: pytest.MonkeyPatch) -> No
         test_permutation_scores_subtract_structure_each_period()
 
 
+def test_fast_permutation_scores_match_draw_weighted_comparisons() -> None:
+    c = panel()
+    # Exercise unequal coverage across the two cost groups.
+    keep = ~((c["cell_draw"] % 37 == 0) & (c["cell_ticket_counts"] == 2))
+    for field in ("cell_draw", "cell_strategy", "cell_ticket_counts", "expected_old",
+                  "expected_current", "cell_successes"):
+        c[field] = c[field][keep]
+    groups = rft.make_groups(c, "DAILY_539")
+    comparisons = rft.walk(groups, c["cell_successes"])
+    actual = rft.z_scores(groups, c["cell_successes"])
+    for key, parts in comparisons.items():
+        if parts:
+            prediction = (rft.paired(parts, "selected") - rft.paired(parts, "baseline")
+                          - rft.paired(parts, "structure"))
+            assert actual[key] == pytest.approx(rft.statistic(prediction)[0], abs=1e-9)
+
+
 def test_holm_adjustment_and_distinct_standard_errors() -> None:
     assert rft.holm([0.01, 0.02, 0.9]) == pytest.approx([0.03, 0.04, 0.9])
     c = panel(120, 6)
@@ -181,3 +198,40 @@ def test_holm_adjustment_and_distinct_standard_errors() -> None:
     row = rft.summarize((50, "structure", 1), parts, np.arange(10, dtype=float), c["draw_ids"])
     assert row["prediction_z"] != row["z"]
     assert row["prediction_ci95_pp"] != row["ci95_pp"]
+
+
+def test_fast_top_five_matches_stable_sort_with_ties_and_missing_values() -> None:
+    rng = np.random.default_rng(712)
+    for columns in (6, 16, 25, 100):
+        scores = rng.integers(-5, 6, (80, columns)).astype(float)
+        eligible = rng.random(scores.shape) > 0.2
+        eligible[0] = False
+        eligible[1, :5] = False
+        scores[2, 0] = np.nan
+        scores[3, 1] = np.inf
+        expected = np.argsort(np.where(eligible, -scores.round(12), np.inf), axis=1, stable=True)
+        np.testing.assert_array_equal(rft.top_five(scores, eligible), expected[:, :5])
+
+
+def test_parallel_permutations_match_serial_seed_order() -> None:
+    c = panel(9, 6)
+    c.update(
+        draw_main_masks=np.array([6, 24, 96] * 3, np.uint64),
+        draw_specials=np.zeros(9, int),
+        ticket_masks=np.tile(np.array([6, 24, 96, 6, 24, 96], np.uint64), 9),
+        ticket_specials=np.zeros(54, int),
+        ticket_offsets=np.arange(55),
+        cell_missing_counts=np.zeros(6, int),
+        strategy_ids=np.arange(6),
+        cutoff_violations=np.array(0),
+        hit_mismatches=np.array(0),
+    )
+    tickets = rft.Tickets.prepare("DAILY_539", c)
+    groups = rft.make_groups(c, "DAILY_539")
+    seed = 20261223
+    expected: list[float] = []
+    for index in range(32):
+        order = np.random.default_rng([seed, index]).permutation(len(c["draw_ids"]))
+        scores = rft.z_scores(groups, tickets.score(order))
+        expected.append(max(scores.values(), default=0.0))
+    np.testing.assert_array_equal(rft.permute(tickets, groups, 32, seed, None), expected)

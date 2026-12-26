@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import NormalDist
@@ -120,8 +121,23 @@ def cumulative(values: Float) -> Float:
 
 def top_five(scores: Float, eligible: Bool) -> Int:
     # Columns follow sorted strategy IDs. Round away cumulative FP noise at ties.
-    ordered = np.argsort(np.where(eligible, -scores.round(12), np.inf), axis=1, stable=True)
-    return ordered[:, :5].copy()
+    if scores.shape[1] < 16:
+        ordered = np.argsort(np.where(eligible, -scores.round(12), np.inf), axis=1, stable=True)
+        return ordered[:, :5].copy()
+    fallback = (eligible.sum(axis=1) < 5) | ~np.isfinite(scores).all(axis=1)
+    remaining = np.where(eligible, scores.round(12), -np.inf)
+    rows = np.arange(len(scores))
+    ordered = np.empty((len(scores), 5), dtype=np.int64)
+    for i in range(5):
+        ordered[:, i] = np.argmax(remaining, axis=1)
+        remaining[rows, ordered[:, i]] = -np.inf
+    if np.any(fallback):
+        ordered[fallback] = np.argsort(
+            np.where(eligible[fallback], -scores[fallback].round(12), np.inf),
+            axis=1,
+            stable=True,
+        )[:, :5]
+    return ordered
 
 
 def group_mean(values: Float, eligible: Bool) -> Float:
@@ -269,13 +285,42 @@ def statistic(delta: Float) -> tuple[float, float]:
 
 
 def z_scores(groups: list[Group], wins: Bool) -> dict[Key, float]:
-    return {
-        key: statistic(
-            paired(parts, "selected") - paired(parts, "baseline") - paired(parts, "structure")
-        )[0]
-        for key, parts in walk(groups, wins).items()
-        if parts
-    }
+    # Permutations need only the prediction statistic. Aggregate its draw-level
+    # contributions once instead of retaining and joining three separate panels.
+    pieces: dict[Key, list[tuple[Int, Float]]] = {key: [] for key in SETTINGS}
+    for group in groups:
+        cells = group.cell_index
+        actual = np.where(cells >= 0, wins[cells], False).astype(float)
+        prefix = cumulative(actual)
+        for history in group.histories:
+            rows = history.rows
+            past = prior(prefix, rows, history.window) / history.denominator
+            today = actual[rows]
+            base = group_mean(today, history.eligible)
+            for metric, order in (
+                ("success", top_five(past, history.eligible)),
+                ("prediction", top_five(past - history.past_expected, history.eligible)),
+                ("structure", history.layout_order),
+            ):
+                selected = np.take_along_axis(today, order, axis=1)
+                expected = group.expected[rows[:, None], order]
+                for k in (1, 5):
+                    chosen = selected[:, 0] if k == 1 else selected.mean(axis=1)
+                    layout = expected[:, :k].mean(axis=1) - history.baseline_expected
+                    pieces[history.window, metric, k].append((rows, chosen - base - layout))
+    result: dict[Key, float] = {}
+    for key, parts in pieces.items():
+        if not parts:
+            continue
+        if len(parts) == 1:
+            prediction = parts[0][1]
+        else:
+            rows = np.concatenate([part[0] for part in parts])
+            counts = np.bincount(rows)
+            sums = np.bincount(rows, weights=np.concatenate([part[1] for part in parts]))
+            prediction = sums[counts > 0] / counts[counts > 0]
+        result[key] = statistic(prediction)[0]
+    return result
 
 
 def adjusted_p(null_max: Float, observed: float) -> float:
@@ -381,18 +426,23 @@ def permute(
             raise ValueError("checkpoint inputs changed, choose a fresh checkpoint")
         maxima = saved["maxima"]
     last = time.monotonic()
-    for index in range(len(maxima), simulations):
+    def one_maximum(index: int) -> float:
         rng = np.random.default_rng([seed, index])
         order = rng.permutation(len(c["draw_ids"]))
         scores = z_scores(groups, tickets.score(order))
-        maxima.append(max(scores.values(), default=0.0))
-        if time.monotonic() - last >= 45 or len(maxima) == simulations:
-            if checkpoint:
-                temp = checkpoint.with_suffix(".partial")
-                temp.write_text(json.dumps(dict(identity=identity, maxima=maxima)))
-                temp.replace(checkpoint)
-            print(f"{tickets.lottery} {len(maxima)}/{simulations}", flush=True)
-            last = time.monotonic()
+        return max(scores.values(), default=0.0)
+
+    # map yields in index order, so checkpoints and seeded results are stable.
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        for maximum in executor.map(one_maximum, range(len(maxima), simulations)):
+            maxima.append(maximum)
+            if time.monotonic() - last >= 45 or len(maxima) == simulations:
+                if checkpoint:
+                    temp = checkpoint.with_suffix(".partial")
+                    temp.write_text(json.dumps(dict(identity=identity, maxima=maxima)))
+                    temp.replace(checkpoint)
+                print(f"{tickets.lottery} {len(maxima)}/{simulations}", flush=True)
+                last = time.monotonic()
     return np.asarray(maxima)
 
 

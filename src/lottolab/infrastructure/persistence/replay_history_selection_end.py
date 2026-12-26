@@ -20,6 +20,26 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 class ReplayHistoryPageStore(SQLiteBackfillStore):
     """Limit scoped targets before applying recent-period selection."""
 
+    def coverage_scope_target_ids(
+        self,
+        run_id: str,
+        lottery_type: str,
+        manifest: JsonObject,
+        *,
+        from_date: str | None,
+        to_date: str | None,
+        period: int | None,
+    ) -> list[str]:
+        """Expose the page's cutoff-aware scope to the coverage query module."""
+        return self._scope_target_ids(
+            run_id,
+            lottery_type,
+            manifest,
+            from_date=from_date,
+            to_date=to_date,
+            period=period,
+        )
+
     def selection_scope(self, lottery_type: str, run_id: str | None) -> tuple[int, int]:
         """Return the configured end and number of run targets hidden after it."""
         bound = selection_upper_bound(lottery_type)

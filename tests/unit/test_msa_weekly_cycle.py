@@ -257,6 +257,14 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
     assert "115000307" in summary and "115000314" in summary
     assert "0／1" in summary
     assert "20.0000% (1/5)" in summary
+    results_path = summary_path.with_name("forward-results.json")
+    results_document = json.loads(results_path.read_text(encoding="utf-8"))
+    assert results_document["run_mode"] == "preview"
+    assert len(results_document["sources"]) == 3
+    weekly_row = results_document["sources"][0]["rows"][0]
+    weekly_markdown_row = next(line for line in summary.splitlines() if line.startswith("| 無 |"))
+    assert weekly_markdown_row == "| " + " | ".join(weekly_row) + " |"
+    assert list(summary_path.parent.glob(".forward-results-*.tmp")) == []
 
 
 def test_summary_starts_with_full_owner_sync_instruction() -> None:
@@ -467,6 +475,107 @@ def _loader(*missing: tuple[LotteryType, date]) -> msa_forward_next.DrawLoader:
         )
 
     return load
+
+
+def test_read_only_local_preview_uses_official_db_without_clone_or_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_root = tmp_path / "main"
+    scratch_root = main_root / ".task-data" / "_scratch"
+    scratch_root.mkdir(parents=True)
+    database = main_root / "data" / "databases" / "lottolab.db"
+    database.parent.mkdir(parents=True)
+    database.write_bytes(b"official snapshot")
+    records = main_root / ".task-data" / "forward-weekly-any-prize" / "records.jsonl"
+    records.parent.mkdir(parents=True)
+    records.write_text("{}\n", encoding="utf-8")
+    database_before = database.read_bytes()
+    records_before = records.read_bytes()
+    def fake_main_root(_root: Path) -> Path:
+        return main_root
+
+    monkeypatch.setattr(msa_weekly_cycle, "main_checkout_root", fake_main_root)
+
+    source_summary = msa_weekly_cycle.msa_weekly_forward_sources.ForwardSourceSummary(
+        sections=(
+            "## 來源一：每週登記\n\n| 彩種 | 成績 |\n| --- | --- |\n| 大樂透 | 0／0 |\n\n"
+            "## 來源二：即時預測排程\n\n| 彩種 | 成績 |\n| --- | --- |\n| 今彩 539 | 1／2 |\n\n"
+            "## 來源三：7 個凍結候選\n\n| 彩種 | 成績 |\n| --- | --- |\n| 威力彩 | 2／3 |"
+        ),
+        failures=(),
+        sources=(
+            msa_weekly_cycle.msa_weekly_forward_sources.ForwardSourceBlock(
+                "weekly_registration", "每週登記", ("彩種", "成績"), (("大樂透", "0／0"),)
+            ),
+            msa_weekly_cycle.msa_weekly_forward_sources.ForwardSourceBlock(
+                "immediate_schedule", "即時預測排程", ("彩種", "成績"), (("今彩 539", "1／2"),)
+            ),
+            msa_weekly_cycle.msa_weekly_forward_sources.ForwardSourceBlock(
+                "frozen_candidates", "7 個凍結候選", ("彩種", "成績"), (("威力彩", "2／3"),)
+            ),
+        ),
+        draw_through=(
+            ("BIG_LOTTO", "115000011"),
+            ("DAILY_539", "115000102"),
+            ("POWER_LOTTO", "114000065"),
+        ),
+    )
+
+    def collect_read_only(
+        **kwargs: object,
+    ) -> msa_weekly_cycle.msa_weekly_forward_sources.ForwardSourceSummary:
+        assert kwargs["database"] == database
+        return source_summary
+
+    monkeypatch.setattr(
+        msa_weekly_cycle.msa_weekly_forward_sources,
+        "collect_forward_sources",
+        collect_read_only,
+    )
+    calls: list[str] = []
+
+    def local_tools_only(
+        command: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        tool_name = Path(command[1]).name
+        calls.append(tool_name)
+        if tool_name == "msa_forward_settle.py":
+            assert command[command.index("--draw-db") + 1] == str(database)
+            Path(command[command.index("--output") + 1]).write_text("", encoding="utf-8")
+        elif tool_name == "msa_forward_weekly_report.py":
+            return subprocess.CompletedProcess(command, 0, '{"summary": []}', "")
+        else:
+            raise AssertionError(f"unexpected tool in local read-only preview: {tool_name}")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    summary_path = msa_weekly_cycle.run_cycle(
+        output_root=scratch_root / "weekly-cycle",
+        records_path=records,
+        database_path=database,
+        week=date(2026, 12, 28),
+        budgets=(100,),
+        as_of=date(2026, 12, 23),
+        write=False,
+        runner=local_tools_only,
+        now=NOON,
+        draw_loader=_loader(),
+        read_only_local_preview=True,
+    )
+
+    assert calls == ["msa_forward_settle.py", "msa_forward_weekly_report.py"]
+    assert database.read_bytes() == database_before
+    assert records.read_bytes() == records_before
+    assert not (summary_path.parent / "private").exists()
+    summary = summary_path.read_text(encoding="utf-8")
+    assert "本機正式開獎庫唯讀；未連線官網核對" in summary
+    document = json.loads(
+        summary_path.with_name("forward-results.json").read_text(encoding="utf-8")
+    )
+    assert document["run_mode"] == "preview"
+    assert [source["rows"][0][1] for source in document["sources"]] == ["0／0", "1／2", "2／3"]
+    assert json.loads(summary_path.with_name("weekly-report.json").read_text(encoding="utf-8"))[
+        "official_check"
+    ] == "NOT_CHECKED"
 
 
 def _planned_record() -> dict[str, object]:

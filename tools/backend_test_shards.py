@@ -24,6 +24,13 @@ from typing import Any, cast
 import pytest
 
 try:
+    from tools.msa_write_guard import require_safe_write_root
+except ModuleNotFoundError as exc:
+    if exc.name != "tools":
+        raise
+    from msa_write_guard import require_safe_write_root
+
+try:
     from tools.msa_shard_evidence import build_wrapper_record
 except ModuleNotFoundError as exc:
     if exc.name != "tools":
@@ -755,12 +762,22 @@ def main() -> int:
             "median observed duration for each file and the measured-file median for missing files"
         ),
     )
+    parser.add_argument(
+        "--allow-main-checkout",
+        action="store_true",
+        help="explicitly allow the timing inventory to be written in the primary checkout",
+    )
     args = parser.parse_args()
 
     if args.check:
         return check_integrity()
 
     if args.refresh_timings is not None:
+        try:
+            require_safe_write_root(ROOT, allow_main_checkout=args.allow_main_checkout)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.refresh_timings:
             return _refresh_timings_from_ci(args.refresh_timings)
         return _refresh_timings()

@@ -7,18 +7,21 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
 
 from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, random_win_probability
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.read_guard import guard_draw_read
 from lottolab.application.other_lottery_win_probability_audit import (
     random_win_probability as other_random_win_probability,
 )
@@ -30,11 +33,37 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
 @dataclass(frozen=True, slots=True)
+class ForwardSourceBlock:
+    """One source's already formatted rows and an optional source failure."""
+
+    source_id: str
+    title: str
+    columns: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+    error: str | None = None
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ForwardSourceSummary:
     """Rendered forward sections plus source failures that require a nonzero exit."""
 
     sections: str
     failures: tuple[str, ...]
+    sources: tuple[ForwardSourceBlock, ...]
+    draw_through: tuple[tuple[str, str], ...]
+
+    def as_document(self, *, generated_at: str, run_mode: str) -> dict[str, object]:
+        """Return the structured sidecar from the same formatted source rows."""
+
+        return {
+            "schema_version": 1,
+            "generated_at": generated_at,
+            "run_mode": run_mode,
+            "disclaimer": "只供追蹤，不能據此宣稱策略有效",
+            "draw_through": dict(self.draw_through),
+            "sources": [asdict(source) for source in self.sources],
+        }
 
 
 class ForwardSourceError(ValueError):
@@ -57,6 +86,16 @@ def _safe_reason(value: str) -> str:
     line = next((item.strip() for item in reversed(value.splitlines()) if item.strip()), value)
     line = re.sub(r"\b\d{6,}\b", "[期號隱去]", line)
     return line[:240] or "工具沒有提供錯誤內容"
+
+
+def _api_safe_reason(value: str) -> str:
+    """Keep source diagnostics useful without returning machine-local paths."""
+
+    return re.sub(
+        r"/(?:Users|private|tmp|var|Volumes|home)/[^\s,;()]+",
+        "[本機路徑隱去]",
+        _safe_reason(value),
+    )
 
 
 def _text(value: object, field: str) -> str:
@@ -121,12 +160,53 @@ def _format_expected(total: Fraction, count: int) -> str:
     return f"{float(total / count):.4%}"
 
 
+def _table_row(cells: Sequence[str]) -> str:
+    return "| " + " | ".join(cells) + " |"
+
+
+def _draw_through(database: Path, as_of: date) -> tuple[tuple[str, str], ...]:
+    """Read only the latest forward draw within each experiment selection bound."""
+
+    result: list[tuple[str, str]] = []
+    uri = f"file:{database.resolve()}?mode=ro"
+    try:
+        with sqlite3.connect(uri, uri=True) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"):
+                upper_bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+                row = connection.execute(
+                    """
+                    SELECT draw_number
+                    FROM draws
+                    WHERE lottery_type = ?
+                      AND CAST(draw_number AS INTEGER) <= ?
+                      AND draw_date >= ?
+                      AND draw_date <= ?
+                    ORDER BY CAST(draw_number AS INTEGER) DESC
+                    LIMIT 1
+                    """,
+                    (lottery, upper_bound, TAIPEI_FORWARD_START.isoformat(), as_of.isoformat()),
+                ).fetchone()
+                if row is not None and type(row[0]) is str:
+                    visible = guard_draw_read(
+                        lottery,
+                        (row[0],),
+                        entry_point="tools/msa_weekly_forward_sources.py",
+                        mode=DrawReadMode.EXPERIMENT,
+                    )
+                    if visible:
+                        result.append((lottery, visible[0]))
+    except sqlite3.Error:
+        return ()
+    return tuple(result)
+
+
 def _format_weekly_records(
     records_json: bytes,
     settled_records: Sequence[dict[str, object]],
     *,
     as_of: date,
-) -> list[str]:
+) -> tuple[list[str], tuple[tuple[str, ...], ...]]:
     registered: list[dict[str, object]] = []
     for line_number, line in enumerate(records_json.decode("utf-8").splitlines(), start=1):
         if not line.strip():
@@ -221,12 +301,21 @@ def _format_weekly_records(
         "| 彩種 | 串流 | 票數 | 成功期數 | 評估期數 | 缺漏 | 等開獎 | 精確期望 | 隨機基準 |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    result_rows: list[tuple[str, ...]] = []
     if not grouped:
-        lines.append(
-            "| 無 | 無 | 無 | 無（尚無前瞻登記） | 無（尚無前瞻登記） | "
-            "無（沒有前瞻資料） | 無（沒有前瞻資料） | 無（沒有已評估期） | "
-            "無（沒有票數可計算） |"
+        cells = (
+            "無",
+            "無",
+            "無",
+            "無（尚無前瞻登記）",
+            "無（尚無前瞻登記）",
+            "無（沒有前瞻資料）",
+            "無（沒有前瞻資料）",
+            "無（沒有已評估期）",
+            "無（沒有票數可計算）",
         )
+        lines.append(_table_row(cells))
+        result_rows.append(cells)
     for (lottery, stream, ticket_count), row in sorted(grouped.items()):
         evaluated = cast(int, row["evaluated"])
         expected_count = cast(int, row["expected_count"])
@@ -237,14 +326,20 @@ def _format_weekly_records(
         evaluated_text = (
             str(evaluated) if evaluated else "無（尚無已評估期）"
         )
-        lines.append(
-            f"| {lottery} | {stream} | "
-            f"{ticket_count if ticket_count else '無（票數未提供）'} | "
-            f"{success_text} | {evaluated_text} | {row['missing']} | {row['pending']} | "
-            f"{_format_expected(cast(Fraction, row['expected']), expected_count)} | "
-            f"{f'{float(baseline):.4%}' if baseline is not None else '無（票數未提供）'} |"
+        cells = (
+            lottery,
+            stream,
+            str(ticket_count) if ticket_count else "無（票數未提供）",
+            success_text,
+            evaluated_text,
+            str(row["missing"]),
+            str(row["pending"]),
+            _format_expected(cast(Fraction, row["expected"]), expected_count),
+            f"{float(baseline):.4%}" if baseline is not None else "無（票數未提供）",
         )
-    return lines
+        result_rows.append(cells)
+        lines.append(_table_row(cells))
+    return lines, tuple(result_rows)
 
 
 def _read_json_process(
@@ -308,7 +403,7 @@ def _ticket_counts(records_path: Path) -> dict[str, list[int]]:
 
 def _immediate_lines(
     scoreboard: dict[str, object], manifest: dict[str, object], export_root: Path
-) -> list[str]:
+) -> tuple[list[str], tuple[tuple[str, ...], ...], tuple[str, ...]]:
     groups = [
         _object(value, "scoreboard group")
         for value in _array(scoreboard.get("groups"), "groups")
@@ -345,14 +440,23 @@ def _immediate_lines(
     streams = [
         _text(value, "manifest stream") for value in _array(streams_value, "streams")
     ]
+    result_rows: list[tuple[str, ...]] = []
+    notes: list[str] = []
     for stream in sorted(set(streams) | set(by_stream)):
         group = by_stream.get(stream)
         if group is None:
-            lines.append(
-                f"| BIG_LOTTO | {stream} | 無（沒有已評估期） | 無（沒有已評估期） | "
-                f"{missing_by_stream.get(stream, 0)} | {pending_by_stream.get(stream, 0)} | "
-                "無（沒有已評估期） | 無（沒有可用票數） |"
+            cells = (
+                "BIG_LOTTO",
+                stream,
+                "無（沒有已評估期）",
+                "無（沒有已評估期）",
+                str(missing_by_stream.get(stream, 0)),
+                str(pending_by_stream.get(stream, 0)),
+                "無（沒有已評估期）",
+                "無（沒有可用票數）",
             )
+            result_rows.append(cells)
+            lines.append(_table_row(cells))
             continue
         evaluated = _int(group.get("evaluated_draws"), "evaluated_draws")
         successes = _int(group.get("wins"), "wins")
@@ -370,25 +474,41 @@ def _immediate_lines(
         missing = _int(group.get("missing_draws"), "missing_draws") + missing_by_stream.get(
             stream, 0
         )
-        lines.append(
-            f"| BIG_LOTTO | {stream} | "
-            f"{_format_count(successes, evaluated=evaluated, reason='尚無已評估期')} | "
-            f"{evaluated if evaluated else '無（尚無已評估期）'} | {missing} | "
-            f"{pending_by_stream.get(stream, 0)} | "
-            f"{_percent(exact) if evaluated else '無（尚無已評估期）'} | {baseline_text} |"
+        cells = (
+            "BIG_LOTTO",
+            stream,
+            _format_count(successes, evaluated=evaluated, reason="尚無已評估期"),
+            str(evaluated) if evaluated else "無（尚無已評估期）",
+            str(missing),
+            str(pending_by_stream.get(stream, 0)),
+            _percent(exact) if evaluated else "無（尚無已評估期）",
+            baseline_text,
         )
+        result_rows.append(cells)
+        lines.append(_table_row(cells))
     if not set(streams) and not by_stream:
-        lines.append(
-            "| BIG_LOTTO | 無 | 無（尚無資料） | 無（尚無資料） | 無（沒有串流） | "
-            "無（沒有待開獎串流） | 無（沒有已評估期） | 無（沒有票數） |"
+        cells = (
+            "BIG_LOTTO",
+            "無",
+            "無（尚無資料）",
+            "無（尚無資料）",
+            "無（沒有串流）",
+            "無（沒有待開獎串流）",
+            "無（沒有已評估期）",
+            "無（沒有票數）",
         )
+        result_rows.append(cells)
+        lines.append(_table_row(cells))
     if unassigned_missing:
         lines.append("")
         lines.append(f"- 未對應到串流的缺漏：{unassigned_missing} 筆。")
-    return lines
+        notes.append(f"未對應到串流的缺漏：{unassigned_missing} 筆。")
+    return lines, tuple(result_rows), tuple(notes)
 
 
-def _frozen_lines(frozen: dict[str, object]) -> list[str]:
+def _frozen_lines(
+    frozen: dict[str, object],
+) -> tuple[list[str], tuple[tuple[str, ...], ...]]:
     candidates = [
         _object(value, "candidate")
         for value in _array(frozen.get("candidates"), "candidates")
@@ -399,6 +519,7 @@ def _frozen_lines(frozen: dict[str, object]) -> list[str]:
         "| 彩種 | 候選 | 成功期數 | 評估期數 | 缺漏 | 等開獎 | 精確期望 | 隨機基準 |",
         "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
+    result_rows: list[tuple[str, ...]] = []
     for candidate in candidates:
         lottery = _text(candidate.get("lottery_type"), "candidate.lottery_type")
         strategy = _text(candidate.get("strategy_id"), "candidate.strategy_id")
@@ -415,24 +536,38 @@ def _frozen_lines(frozen: dict[str, object]) -> list[str]:
         baseline = candidate.get("random_baseline")
         count_note = "尚無已評估期" if evaluated == 0 else ""
         missing_text = str(missing) if evaluated else f"無（{count_note}）"
-        lines.append(
-            f"| {lottery} | {strategy} | "
-            f"{_format_count(successes, evaluated=evaluated, reason=count_note)} | "
-            f"{evaluated if evaluated else f'無（{count_note}）'} | {missing_text} | {pending} | "
-            f"{_percent(expected) if evaluated else f'無（{count_note}）'} | {_percent(baseline)} |"
+        cells = (
+            lottery,
+            strategy,
+            _format_count(successes, evaluated=evaluated, reason=count_note),
+            str(evaluated) if evaluated else f"無（{count_note}）",
+            missing_text,
+            pending,
+            _percent(expected) if evaluated else f"無（{count_note}）",
+            _percent(baseline),
         )
+        result_rows.append(cells)
+        lines.append(_table_row(cells))
     if not candidates:
-        lines.append(
-            "| 無 | 無 | 無（沒有候選資料） | 無（沒有候選資料） | 無（沒有候選資料） | "
-            "無（沒有待開獎資料） | 無（沒有候選資料） | 無（沒有候選資料） |"
+        cells = (
+            "無",
+            "無",
+            "無（沒有候選資料）",
+            "無（沒有候選資料）",
+            "無（沒有候選資料）",
+            "無（沒有待開獎資料）",
+            "無（沒有候選資料）",
+            "無（沒有候選資料）",
         )
+        lines.append(_table_row(cells))
+        result_rows.append(cells)
     lines.extend(
         (
             "",
             "以上三個區塊各自統計，不可加總；同一期不同串流的票面可能重疊。",
         )
     )
-    return lines
+    return lines, tuple(result_rows)
 
 
 def collect_forward_sources(
@@ -455,6 +590,8 @@ def collect_forward_sources(
     failures: list[str] = []
 
     immediate_error: str | None = None
+    immediate_rows: tuple[tuple[str, ...], ...] = ()
+    immediate_notes: tuple[str, ...] = ()
     scoreboard: dict[str, object] | None = None
     manifest: dict[str, object] | None = None
     if not loop_root.is_dir():
@@ -512,7 +649,7 @@ def collect_forward_sources(
     else:
         assert scoreboard is not None and manifest is not None
         try:
-            immediate_lines = _immediate_lines(
+            immediate_lines, immediate_rows, immediate_notes = _immediate_lines(
                 scoreboard, manifest, run_root / "immediate-forward-export"
             )
         except ForwardSourceError as error:
@@ -526,6 +663,7 @@ def collect_forward_sources(
             ]
 
     frozen_error: str | None = None
+    frozen_rows: tuple[tuple[str, ...], ...] = ()
     frozen: dict[str, object] | None = None
     frozen_started = time.monotonic()
     frozen_command = (
@@ -544,7 +682,7 @@ def collect_forward_sources(
             runner=runner,
             started_at=frozen_started,
         )
-        frozen_lines = _frozen_lines(frozen)
+        frozen_lines, frozen_rows = _frozen_lines(frozen)
     except ForwardSourceError as error:
         frozen_error = str(error)
         failures.append(f"凍結候選：{frozen_error}")
@@ -555,9 +693,14 @@ def collect_forward_sources(
             "",
         ]
 
+    weekly_error: str | None = None
+    weekly_rows: tuple[tuple[str, ...], ...] = ()
     try:
-        weekly_lines = _format_weekly_records(records_json, settled_records, as_of=as_of)
+        weekly_lines, weekly_rows = _format_weekly_records(
+            records_json, settled_records, as_of=as_of
+        )
     except (ForwardSourceError, UnicodeDecodeError, ValueError) as error:
+        weekly_error = str(error)
         weekly_lines = [
             "## 來源一：每週登記",
             "",
@@ -565,6 +708,62 @@ def collect_forward_sources(
             "",
         ]
         failures.append(f"每週登記：{_safe_reason(str(error))}")
+
+    weekly_columns = (
+        "彩種",
+        "串流",
+        "票數",
+        "成功期數",
+        "評估期數",
+        "缺漏",
+        "等開獎",
+        "精確期望",
+        "隨機基準",
+    )
+    immediate_columns = (
+        "彩種",
+        "串流",
+        "成功期數",
+        "評估期數",
+        "缺漏",
+        "等開獎",
+        "精確期望",
+        "隨機基準",
+    )
+    frozen_columns = (
+        "彩種",
+        "候選",
+        "成功期數",
+        "評估期數",
+        "缺漏",
+        "等開獎",
+        "精確期望",
+        "隨機基準",
+    )
+    sources = (
+        ForwardSourceBlock(
+            "weekly_registration",
+            "每週登記",
+            weekly_columns,
+            weekly_rows,
+            _api_safe_reason(weekly_error) if weekly_error is not None else None,
+        ),
+        ForwardSourceBlock(
+            "immediate_schedule",
+            "即時預測排程",
+            immediate_columns,
+            immediate_rows,
+            _api_safe_reason(immediate_error) if immediate_error is not None else None,
+            tuple(_api_safe_reason(note) for note in immediate_notes),
+        ),
+        ForwardSourceBlock(
+            "frozen_candidates",
+            "7 個凍結候選",
+            frozen_columns,
+            frozen_rows,
+            _api_safe_reason(frozen_error) if frozen_error is not None else None,
+        ),
+    )
 
     sections = [
         "",
@@ -574,4 +773,9 @@ def collect_forward_sources(
         "",
         *frozen_lines,
     ]
-    return ForwardSourceSummary("\n".join(sections).rstrip(), tuple(failures))
+    return ForwardSourceSummary(
+        "\n".join(sections).rstrip(),
+        tuple(failures),
+        sources,
+        _draw_through(database, as_of),
+    )

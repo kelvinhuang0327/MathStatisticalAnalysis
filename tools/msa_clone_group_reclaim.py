@@ -1009,7 +1009,11 @@ def _minimal_candidate_groups(
             while endings and endings[0][0] <= start:
                 _end, ended_index = heapq.heappop(endings)
                 active.discard(ended_index)
-            for active_index in active:
+            if active:
+                # Every active file covers this coordinate and is already in one
+                # connected component: each later interval was unioned with an
+                # overlapping active interval when it started. One union is enough.
+                active_index = next(iter(active))
                 if active_index != file_index:
                     union(file_index, active_index)
             active.add(file_index)

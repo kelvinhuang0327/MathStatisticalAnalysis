@@ -1187,7 +1187,7 @@ function resolveExactReplayHistoryLink(link: ExactReplayHistoryIdentity): void {
     queryBackfillPredictions()
   } catch (error) {
     resetBackfillToDefault()
-    activeTab.value = 'overview'
+    activeTab.value = 'backfill'
     replayLinkMessage.value =
       `找不到這個版本：無法確認 Run ${link.runId}、策略 ${link.strategyId}、版本 ${link.strategyVersion}（${requestErrorMessage(error, '查詢失敗')}）。`
   }

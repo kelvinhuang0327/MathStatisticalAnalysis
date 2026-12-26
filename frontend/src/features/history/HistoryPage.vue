@@ -141,7 +141,8 @@ async function loadHistoricalImports(): Promise<void> {
     if (unmounted || generation !== importsGeneration || isAbort(error)) return
     imports.value = null
     importsState.value =
-      error instanceof HistoricalImportsRequestError && error.errorCode === 'NOT_CONFIGURED'
+      error instanceof HistoricalImportsRequestError &&
+      error.errorCode?.toUpperCase().includes('NOT_CONFIGURED') === true
         ? 'not-configured'
         : 'error'
     importsMessage.value =

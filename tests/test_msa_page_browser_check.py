@@ -1,8 +1,9 @@
 import importlib.util
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 subject_path = Path(__file__).resolve().parents[1] / "tools/msa_page_browser_check.py"
 subject_spec = importlib.util.spec_from_file_location(
@@ -15,6 +16,23 @@ subject_spec.loader.exec_module(subject)
 app_routes = cast(Callable[[Path], tuple[str, ...]], subject.__dict__["app_routes"])
 classify_page = cast(Callable[..., tuple[str, str]], subject.__dict__["classify_page"])
 cutoff_for_route = cast(Callable[[str], int], subject.__dict__["_cutoff"])
+console_error_location = cast(
+    Callable[[str, dict[str, object]], str | None],
+    subject.__dict__["_console_error_location"],
+)
+period_re = cast(re.Pattern[str], subject.__dict__["PERIOD_RE"])
+extract_periods = cast(Callable[[str], tuple[int, ...]], subject.__dict__["_extract_periods"])
+has_page_error_alert = cast(Callable[[object], bool], subject.__dict__["_has_page_error_alert"])
+response_is_not_configured = cast(
+    Callable[[object], bool], subject.__dict__["_response_is_not_configured"]
+)
+finish_request = cast(Callable[[object, float], None], subject.__dict__["_finish_request"])
+request_record_type = cast(Callable[..., object], subject.__dict__["RequestRecord"])
+
+
+class _RequestRecordLike(Protocol):
+    @property
+    def seconds(self) -> float: ...
 
 
 def test_app_routes_extracts_canonical_names_and_aliases(tmp_path: Path) -> None:
@@ -100,6 +118,61 @@ def test_classify_page_accepts_clean_visible_data_rows() -> None:
         timed_out=False,
         pending_request=None,
     ) == ("正常", "")
+
+
+def test_console_error_location_ignores_network_log_entries() -> None:
+    assert (
+        console_error_location(
+            "Log.entryAdded",
+            {
+                "entry": {
+                    "level": "error",
+                    "source": "network",
+                    "url": "http://127.0.0.1:8000/api/v1/historical-results/runs",
+                    "lineNumber": 0,
+                }
+            },
+        )
+        is None
+    )
+
+
+def test_period_detection_ignores_unlabelled_nine_digit_ids() -> None:
+    assert period_re.findall("strategy id 895052122") == []
+
+
+def test_extract_periods_keeps_draw_tokens_and_ignores_unrelated_ids() -> None:
+    assert extract_periods("B649115000011 T539_EXTEND_115000296 id 895052122") == (
+        115000011,
+        115000296,
+    )
+
+
+def test_not_configured_api_error_code_is_recognized() -> None:
+    assert response_is_not_configured(
+        '{"error_code":"HISTORICAL_RESULTS_NOT_CONFIGURED","message":"not configured"}'
+    )
+    assert not response_is_not_configured(
+        '{"error_code":"SOURCE_UNAVAILABLE","message":"not configured"}'
+    )
+    assert not response_is_not_configured('{"broken":')
+
+
+def test_alert_detection_ignores_required_field_validation() -> None:
+    assert not has_page_error_alert([{"text": "Date is required.", "className": "field-error"}])
+    assert has_page_error_alert([{"text": "Could not load the page.", "className": ""}])
+    assert has_page_error_alert([{"text": "Load failed.", "className": "state-panel--error"}])
+
+
+def test_request_duration_freezes_at_page_close() -> None:
+    record = cast(
+        _RequestRecordLike,
+        request_record_type("http://127.0.0.1/api/rankings", 10.0),
+    )
+    finish_request(record, 70.0)
+    finish_request(record, 180.0)
+
+    assert record.seconds == 60.0
 
 
 def test_historical_base_data_uses_its_default_t539_cutoff() -> None:

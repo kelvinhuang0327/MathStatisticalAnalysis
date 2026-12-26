@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import binascii
 import csv
 import json
 import os
@@ -39,9 +40,20 @@ from websockets.asyncio.client import ClientConnection, connect
 
 MAX_TIMEOUT_MS = 60_000
 ROUTE_RE = re.compile(r"\broute\s*===\s*['\"]([^'\"]+)['\"]")
-PERIOD_RE = re.compile(r"(?<!\d)(\d{9})(?!\d)")
+PERIOD_RE = re.compile(
+    r"(?:\b(?:B649|T539|P638)\s*(\d{9})\b"
+    r"|\bT539_[A-Z_]*?(\d{9})\b"
+    r"|(?:期號|期別|period(?:\s*(?:id|number))?|draw(?:\s*(?:id|number))?)"
+    r"\s*[:#\uFF1A]?\s*(\d{9}))",
+    re.IGNORECASE,
+)
 MISSING_SOURCE_RE = re.compile(
     r"not configured|尚未設定|未設定.*(資料來源|資料庫|storage)|(資料來源|資料庫).*尚未設定",
+    re.IGNORECASE,
+)
+PAGE_ERROR_ALERT_RE = re.compile(
+    r"error|failed|failure|invalid response|could not|couldn't|unable to|"
+    r"錯誤|失敗|無法.*(?:載入|讀取|取得)|未能.*(?:載入|讀取|取得)",
     re.IGNORECASE,
 )
 EMPTY_ROW_RE = re.compile(r"no (?:data|results|records)|尚無.*(資料|紀錄)|沒有資料", re.I)
@@ -69,6 +81,7 @@ class RequestRecord:
     ended_at: float | None = None
     status: int | None = None
     failure: str | None = None
+    source_not_configured: bool = False
 
     @property
     def seconds(self) -> float:
@@ -192,6 +205,71 @@ def _as_mapping(value: object) -> Mapping[str, object] | None:
     return None
 
 
+def _extract_periods(text: str) -> tuple[int, ...]:
+    values = {
+        int(group)
+        for match in PERIOD_RE.finditer(text)
+        for group in match.groups()
+        if group is not None
+    }
+    return tuple(sorted(values))
+
+
+def _has_page_error_alert(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    for item in cast(list[object], value):
+        alert = _as_mapping(item)
+        if alert is None:
+            continue
+        class_name = str(alert.get("className", ""))
+        if "page-load-error" in class_name or "state-panel--error" in class_name:
+            return True
+        text = str(alert.get("text", ""))
+        if PAGE_ERROR_ALERT_RE.search(text):
+            return True
+    return False
+
+
+def _response_is_not_configured(body: object) -> bool:
+    if not isinstance(body, str):
+        return False
+    try:
+        payload: object = json.loads(body)
+    except json.JSONDecodeError:
+        return False
+    response = _as_mapping(payload)
+    if response is None:
+        return False
+    code = response.get("error_code")
+    return isinstance(code, str) and "NOT_CONFIGURED" in code.upper()
+
+
+def _finish_request(record: RequestRecord, ended_at: float) -> None:
+    if record.ended_at is None:
+        record.ended_at = ended_at
+
+
+async def _response_is_not_configured_for_request(
+    cdp: CdpClient, request_id: str, session_id: str
+) -> bool:
+    try:
+        response = await cdp.command(
+            "Network.getResponseBody", {"requestId": request_id}, session_id, timeout=1
+        )
+    except Exception:
+        return False
+    body = response.get("body")
+    if not isinstance(body, str):
+        return False
+    if response.get("base64Encoded") is True:
+        try:
+            body = base64.b64decode(body).decode("utf-8", errors="replace")
+        except (ValueError, binascii.Error):
+            return False
+    return _response_is_not_configured(body)
+
+
 def classify_page(
     *,
     rows: int,
@@ -310,10 +388,21 @@ async def _event_loop(
                 else None
             )
             if record is not None:
-                record.ended_at = time.monotonic()
                 if method == "Network.loadingFailed":
                     error_text = params.get("errorText")
                     record.failure = str(error_text or "request failed")
+                elif (
+                    isinstance(request_id, str)
+                    and record.status is not None
+                    and record.status >= 400
+                ):
+                    if urlsplit(record.url).path.startswith("/api/"):
+                        record.source_not_configured = (
+                            await _response_is_not_configured_for_request(
+                                cdp, request_id, session_id
+                            )
+                        )
+                _finish_request(record, time.monotonic())
         elif method in {"Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded"}:
             if state is not None:
                 error_location = _console_error_location(method, params)
@@ -375,7 +464,11 @@ def _console_error_location(method: str, params: Mapping[str, object]) -> str | 
         return "console.error"
     if method == "Log.entryAdded":
         entry = _as_mapping(params.get("entry"))
-        if entry is not None and entry.get("level") == "error":
+        if (
+            entry is not None
+            and entry.get("level") == "error"
+            and entry.get("source") != "network"
+        ):
             return f"{_url_path(str(entry.get('url', 'browser log')))}:{entry.get('lineNumber', 0)}"
     return None
 
@@ -414,22 +507,24 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
           return visible(element) && (!semanticRow || hasCells) &&
             !/no (data|results|records)|尚無.*(資料|紀錄)|沒有資料/i.test(element.innerText);
         });
-      const periods = [...text.matchAll(/(?<!\d)(\d{9})(?!\d)/g)]
-        .map((match) => Number(match[1])).filter((value) => Number.isSafeInteger(value));
       const alerts = [...document.querySelectorAll(
         '[role="alert"], .page-load-error, .state-panel--error')]
-        .some(visible);
+        .filter(visible)
+        .map((element) => ({
+          text: element.innerText ?? '',
+          className: typeof element.className === 'string' ? element.className : '',
+        }));
       const loading = [...document.querySelectorAll(
         '[aria-busy="true"], .page-load-message, .skeleton-loader')]
         .some(visible) || /載入中|Loading(?:…|\.{1,3})/i.test(text);
       return {
         rows: new Set(rowElements).size,
+        bodyText: text,
         missing: new RegExp(
           'not configured|尚未設定|未設定.*(資料來源|資料庫|storage)|' +
           '(資料來源|資料庫).*尚未設定', 'i').test(text),
-        alert: alerts,
+        alerts,
         loading,
-        maxPeriod: periods.length ? Math.max(...periods) : null,
       };
     })()"""
     raw = await _evaluate(cdp, session_id, expression)
@@ -437,13 +532,14 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
         return PageSnapshot(0, False, False, True, None)
     value = cast(dict[str, object], raw)
     rows = value.get("rows")
-    period = value.get("maxPeriod")
+    body_text = value.get("bodyText")
+    periods = _extract_periods(body_text) if isinstance(body_text, str) else ()
     return PageSnapshot(
         data_rows=int(rows) if isinstance(rows, (int, float)) else 0,
         source_not_configured=value.get("missing") is True,
-        alert_visible=value.get("alert") is True,
+        alert_visible=_has_page_error_alert(value.get("alerts")),
         loading_visible=value.get("loading") is True,
-        max_period=int(period) if isinstance(period, (int, float)) else None,
+        max_period=max(periods) if periods else None,
     )
 
 
@@ -542,7 +638,8 @@ def _result_for_route(
     error_pair = (request_errors[0][0], request_errors[0][1]) if request_errors else None
     result, reason = classify_page(
         rows=snapshot.data_rows,
-        source_not_configured=snapshot.source_not_configured,
+        source_not_configured=snapshot.source_not_configured
+        or any(request.source_not_configured for request in state.requests.values()),
         alert_visible=snapshot.alert_visible,
         console_error=state.console_errors[0] if state.console_errors else None,
         request_error=error_pair,
@@ -645,7 +742,10 @@ async def _inspect_routes(
             snapshot, timed_out, pending_request = await _wait_for_page(
                 cdp, session_id, state, timeout_ms
             )
-            elapsed = time.monotonic() - started
+            page_finished_at = time.monotonic()
+            for request_record in state.requests.values():
+                _finish_request(request_record, page_finished_at)
+            elapsed = page_finished_at - started
             screenshot_path = screenshot_dir / f"{route}.png"
             await _screenshot(
                 cdp,

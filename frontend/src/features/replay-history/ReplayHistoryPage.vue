@@ -31,6 +31,7 @@ import {
 import type { LotteryType } from '../../api/strategies'
 import {
   getReplayBackfillCoverage,
+  getReplayBackfillCoverageSummary,
   getReplayBackfillStrategyHistoryCounts,
   getMainThreeSummary,
   getUniformEightSummary,
@@ -43,6 +44,7 @@ import {
   REPLAY_BACKFILL_LOTTERY_TYPES,
   REPLAY_BACKFILL_PERIODS,
   ReplayBackfillRequestError,
+  type ReplayBackfillCoverageSummary,
   type ReplayBackfillCoverage,
   type ReplayBackfillDataStatus,
   type ReplayBackfillLotteryType,
@@ -201,6 +203,10 @@ const STRATEGY_RUN_DISCOVERY_LIMIT = 50
 const coverageState = ref<LoadState>('idle')
 const coverageError = ref('')
 const coverage = ref<ReplayBackfillCoverage | null>(null)
+const coverageSummaryState = ref<LoadState>('idle')
+const coverageSummaryError = ref('')
+const coverageSummary = ref<ReplayBackfillCoverageSummary | null>(null)
+const coverageElapsedSeconds = ref(0)
 
 const backfillPredictionsState = ref<LoadState>('idle')
 const backfillPredictionsError = ref('')
@@ -279,6 +285,8 @@ let strategyLookupTimer: ReturnType<typeof setTimeout> | undefined
 let strategyLookupGeneration = 0
 let strategyInventoryController: AbortController | undefined
 let backfillCoverageController: AbortController | undefined
+let backfillCoverageSummaryController: AbortController | undefined
+let backfillCoverageTimer: ReturnType<typeof setInterval> | undefined
 let backfillPredictionsController: AbortController | undefined
 let strategyRunDiscoveryController: AbortController | undefined
 let uniformReferenceController: AbortController | undefined
@@ -286,6 +294,7 @@ let mainThreeController: AbortController | undefined
 let backfillStrategyGeneration = 0
 let strategyInventoryGeneration = 0
 let backfillCoverageGeneration = 0
+let backfillCoverageSummaryGeneration = 0
 let backfillPredictionsGeneration = 0
 let strategyRunDiscoveryGeneration = 0
 let uniformReferenceGeneration = 0
@@ -1002,8 +1011,25 @@ watch([backfillInitialized, backfillLotteryType, backfillRunId, backfillStrategy
 watch(backfillRunId, () => {
   if (!backfillInitialized.value) return
   void loadStrategyCatalog(true)
-  void loadCoverage()
 })
+
+watch(
+  [
+    backfillInitialized,
+    backfillLotteryType,
+    backfillRunId,
+    backfillStrategyId,
+    backfillFromDate,
+    backfillToDate,
+    backfillPeriod,
+    effectiveRunId,
+  ],
+  () => {
+    if (!backfillInitialized.value) return
+    resetCoverageRequests()
+    void refreshCoverageScope()
+  },
+)
 
 watch(
   [backfillLotteryType, strategyRunDiscoveryStrategyId, strategyRunDiscoveryVersion],
@@ -1018,10 +1044,15 @@ watch(backfillLotteryType, () => {
   backfillInitialized.value = true
   void loadStrategyInventory()
   void loadStrategyCatalog(true)
-  void loadCoverage()
 })
 
 function requestErrorMessage(error: unknown, fallback: string): string {
+  if (
+    error instanceof ReplayBackfillRequestError && error.status === 504 &&
+    error.errorCode === 'REPLAY_BACKFILL_COVERAGE_TIMEOUT'
+  ) {
+    return '覆蓋統計超過 30 秒，查詢已停止。'
+  }
   if (error instanceof ReplayBackfillRequestError && error.status === 503) {
     const status = error.message.includes('HTTP 503') ? '' : 'HTTP 503，'
     return `${error.message}（${status}服務暫不可用）`
@@ -1111,7 +1142,7 @@ function applyStrategyRun(item: ReplayBackfillStrategyRunItem): void {
   } finally {
     applyingStrategyRun = false
   }
-  if (runIsUnchanged && backfillInitialized.value) void loadCoverage()
+  if (runIsUnchanged && backfillInitialized.value) void refreshCoverageScope()
 }
 
 function discoveryDateLabel(value: string | null): string {
@@ -1201,16 +1232,99 @@ async function loadStrategyInventory(): Promise<void> {
   }
 }
 
-async function loadCoverage(): Promise<void> {
+function stopCoverageTimer(): void {
+  if (backfillCoverageTimer !== undefined) clearInterval(backfillCoverageTimer)
+  backfillCoverageTimer = undefined
+}
+
+function resetCoverageRequests(): void {
+  backfillCoverageSummaryController?.abort()
+  backfillCoverageSummaryGeneration += 1
+  backfillCoverageController?.abort()
+  backfillCoverageGeneration += 1
+  stopCoverageTimer()
+  coverageElapsedSeconds.value = 0
+  coverageSummary.value = null
+  coverageSummaryState.value = 'idle'
+  coverageSummaryError.value = ''
+  coverage.value = null
+  coverageState.value = 'idle'
+  coverageError.value = ''
+}
+
+async function loadCoverageSummary(): Promise<void> {
+  backfillCoverageSummaryController?.abort()
+  const controller = new AbortController()
+  backfillCoverageSummaryController = controller
+  const generation = ++backfillCoverageSummaryGeneration
+  const strategyId = backfillStrategyId.value.trim()
+  coverageSummaryState.value = 'loading'
+  coverageSummaryError.value = ''
+  coverageSummary.value = null
+  try {
+    const result = await getReplayBackfillCoverageSummary(
+      backfillLotteryType.value,
+      controller.signal,
+      effectiveRunId.value,
+      {
+        strategyId: strategyId || undefined,
+        fromDate: backfillFromDate.value || undefined,
+        toDate: backfillToDate.value || undefined,
+        period: backfillPeriod.value,
+      },
+    )
+    if (controller.signal.aborted || generation !== backfillCoverageSummaryGeneration) return
+    coverageSummary.value = result
+    coverageSummaryState.value = 'ready'
+  } catch (error) {
+    if (controller.signal.aborted || generation !== backfillCoverageSummaryGeneration) return
+    coverageSummaryError.value = requestErrorMessage(error, '無法載入 Run manifest 範圍')
+    coverageSummaryState.value = 'error'
+  }
+}
+
+async function refreshCoverageScope(): Promise<void> {
+  const strategyId = backfillStrategyId.value.trim()
+  const summaryRequest = loadCoverageSummary()
+  const generation = backfillCoverageSummaryGeneration
+  await summaryRequest
+  if (
+    generation !== backfillCoverageSummaryGeneration ||
+    coverageSummaryState.value !== 'ready' ||
+    !coverageSummary.value?.run_id ||
+    !strategyId ||
+    strategyId !== backfillStrategyId.value.trim()
+  ) return
+  await loadCoverage(strategyId)
+}
+
+async function loadCoverage(strategyId?: string): Promise<void> {
   backfillCoverageController?.abort()
   const controller = new AbortController()
   backfillCoverageController = controller
   const generation = ++backfillCoverageGeneration
+  const requestedRunId = effectiveRunId.value || coverageSummary.value?.run_id || ''
   coverageState.value = 'loading'
   coverageError.value = ''
   coverage.value = null
+  stopCoverageTimer()
+  coverageElapsedSeconds.value = 0
+  const startedAt = Date.now()
+  backfillCoverageTimer = setInterval(() => {
+    coverageElapsedSeconds.value = Math.floor((Date.now() - startedAt) / 1000)
+  }, 1000)
   try {
-    const result = await getReplayBackfillCoverage(backfillLotteryType.value, controller.signal, backfillRunId.value)
+    const result = await getReplayBackfillCoverage(
+      backfillLotteryType.value,
+      controller.signal,
+      requestedRunId,
+      {
+        strategyId,
+        fromDate: backfillFromDate.value || undefined,
+        toDate: backfillToDate.value || undefined,
+        period: backfillPeriod.value,
+      },
+    )
     if (controller.signal.aborted || generation !== backfillCoverageGeneration) return
     coverage.value = result
     coverageState.value = 'ready'
@@ -1218,7 +1332,18 @@ async function loadCoverage(): Promise<void> {
     if (controller.signal.aborted || generation !== backfillCoverageGeneration) return
     coverageError.value = requestErrorMessage(error, '無法載入回放覆蓋資料')
     coverageState.value = 'error'
+  } finally {
+    if (generation === backfillCoverageGeneration) stopCoverageTimer()
   }
+}
+
+function cancelCoverageCalculation(): void {
+  backfillCoverageController?.abort()
+  backfillCoverageGeneration += 1
+  stopCoverageTimer()
+  coverage.value = null
+  coverageError.value = ''
+  coverageState.value = 'idle'
 }
 
 function activateBackfill(): void {
@@ -1227,7 +1352,6 @@ function activateBackfill(): void {
   backfillInitialized.value = true
   void loadStrategyInventory()
   void loadStrategyCatalog(true)
-  void loadCoverage()
 }
 
 onMounted(() => {
@@ -2851,13 +2975,60 @@ function predictedNumbers(value: number[] | null | undefined): string {
 
       <section class="panel replay-backfill-section" aria-labelledby="backfill-coverage-title">
         <h3 id="backfill-coverage-title">2. Coverage and data status</h3>
+        <p v-if="coverageSummaryState === 'loading'" class="state-panel" data-testid="backfill-coverage-summary-loading">
+          正在讀取 Run manifest 的預期範圍；尚未查詢完成、失敗、關閉或缺漏格數。
+        </p>
+        <p v-else-if="coverageSummaryState === 'error'" class="state-panel state-panel--error" role="alert" data-testid="backfill-coverage-summary-error">
+          {{ coverageSummaryError }}
+        </p>
+        <div
+          v-else-if="coverageSummaryState === 'ready' && coverageSummary"
+          class="state-panel"
+          data-testid="backfill-coverage-summary"
+        >
+          <p data-testid="backfill-coverage-scope">
+            覆蓋統計範圍：{{ backfillStrategyId.trim() ? '這個策略' : '整批策略' }}；
+            <template v-if="backfillStrategyId.trim()">Strategy ID：<code>{{ backfillStrategyId.trim() }}</code>；</template>
+            實際使用 Run：<code>{{ coverageSummary.run_id ?? '尚無可計算的 Run' }}</code>。
+          </p>
+          <dl v-if="coverageSummary.run_id" class="source-facts replay-backfill-coverage-facts">
+            <div><dt>預期策略數</dt><dd>{{ coverageSummary.expected_strategy_count }}</dd></div>
+            <div><dt>預期期數</dt><dd>{{ coverageSummary.expected_target_count }}</dd></div>
+            <div><dt>預期 cell 總數</dt><dd>{{ coverageSummary.expected_cell_count }}</dd></div>
+          </dl>
+          <p v-if="(coverageSummary.hidden_after_selection_count ?? 0) > 0" class="replay-backfill-reason">
+            另有 {{ coverageSummary.hidden_after_selection_count ?? 0 }} 期不顯示（超過挑選期終點）。
+          </p>
+        </div>
         <p v-if="coverageState === 'loading'" class="state-panel" data-testid="backfill-coverage-loading">
-          Loading replay coverage…
+          正在計算{{ backfillStrategyId.trim() ? '這個策略' : '整批策略' }}的覆蓋統計；
+          Run <code>{{ (coverageSummary?.run_id ?? effectiveRunId) || 'API 選取的 Run' }}</code>；
+          已等 {{ coverageElapsedSeconds }} 秒。
+          <button class="button button--quiet" type="button" @click="cancelCoverageCalculation">
+            取消計算
+          </button>
         </p>
         <div v-else-if="coverageState === 'error'" class="state-panel state-panel--error" role="alert" data-testid="backfill-coverage-error">
           {{ coverageError }}
+          <p data-testid="backfill-coverage-error-not-computed">
+            完成、失敗、關閉與缺漏：尚未計算。
+          </p>
         </div>
-        <template v-else-if="coverageState === 'ready' && coverage">
+        <p v-else-if="coverageState === 'idle'" class="state-panel" data-testid="backfill-coverage-not-computed">
+          完成、失敗、關閉與缺漏：尚未計算。
+        </p>
+        <div v-if="!backfillStrategyId.trim()" class="filter-actions">
+          <button
+            class="button button--primary"
+            type="button"
+            data-testid="backfill-coverage-calculate-all"
+            :disabled="coverageSummaryState === 'loading' || coverageState === 'loading' || !coverageSummary?.run_id"
+            @click="loadCoverage()"
+          >
+            計算整批
+          </button>
+        </div>
+        <template v-if="coverageState === 'ready' && coverage">
           <div v-if="coverage.completed_cell_count === 0 && backfillPredictions.length === 0 && backfillPredictionsState !== 'error'" class="state-panel" data-testid="backfill-no-formal-data">
             尚無可查詢的正式Replay資料。
           </div>
@@ -2886,7 +3057,8 @@ function predictedNumbers(value: number[] | null | undefined): string {
             <div><dt>Coverage run</dt><dd><code>{{ coverage.run_id ?? '尚無回放' }}</code></dd></div>
           </dl>
           <p class="replay-backfill-reason" data-testid="backfill-coverage-version-scope">
-            Coverage 是目前 Run 範圍的統計，不會因 Strategy version 篩選而變成版本專屬 coverage。
+            Coverage 目前依{{ backfillStrategyId.trim() ? '這個策略 ID' : '整批策略' }}與此 Run 計算；
+            不會因 Strategy version 篩選而變成版本專屬 coverage。
           </p>
           <p v-if="coverage.missing_strategy_ids.length" class="replay-backfill-reason">
             Missing strategy IDs: {{ coverage.missing_strategy_ids.join(', ') }}

@@ -103,6 +103,7 @@ function installDefaultApi(overrides: {
   inventoryStatus?: number
   coverage?: (url: URL) => unknown
   coverageStatus?: number
+  coverageSummary?: (url: URL) => unknown
   counts?: (url: URL) => unknown
   predictions?: (url: URL) => unknown
   predictionStatus?: number
@@ -132,6 +133,17 @@ function installDefaultApi(overrides: {
         overrides.coverage?.(url) ?? coverage(),
         overrides.coverageStatus ?? 200,
       ))
+    }
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      return Promise.resolve(apiResponse(overrides.coverageSummary?.(url) ?? {
+        lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+        expected_strategy_count: coverage().expected_strategy_count,
+        expected_target_count: coverage().expected_target_count,
+        expected_cell_count: coverage().expected_cell_count,
+        run_id: url.searchParams.get('run_id') ?? 'cov-run-1',
+        selection_end_draw_id: 115000011,
+        hidden_after_selection_count: 0,
+      }))
     }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
       const predResult = overrides.predictions ? overrides.predictions(url) : predictionPage([])

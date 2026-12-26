@@ -135,6 +135,17 @@ function installApi(hasHistoryOverlay: boolean) {
         }),
       )
     }
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      return Promise.resolve(apiResponse({
+        lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+        expected_strategy_count: 2,
+        expected_target_count: hasHistoryOverlay ? 730 : 0,
+        expected_cell_count: hasHistoryOverlay ? 1460 : 0,
+        run_id: 'k30-test-run',
+        selection_end_draw_id: 115000011,
+        hidden_after_selection_count: 0,
+      }))
+    }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
       return Promise.resolve(
         apiResponse({

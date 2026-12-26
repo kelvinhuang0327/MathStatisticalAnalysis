@@ -52,6 +52,15 @@ export type ReplayBackfillStrategyHistoryCounts =
   components['schemas']['ReplayBackfillStrategyHistoryCountsResponse']
 
 export type ReplayBackfillCoverage = components['schemas']['ReplayBackfillCoverageResponse']
+export type ReplayBackfillCoverageSummary =
+  components['schemas']['ReplayBackfillCoverageSummaryResponse']
+
+export interface ReplayBackfillCoverageScope {
+  strategyId?: string
+  fromDate?: string
+  toDate?: string
+  period?: ReplayBackfillPeriod
+}
 
 export type K3ComparisonStrategy = 'optimizer' | 'ecp'
 export interface K3ComparisonRow {
@@ -457,6 +466,16 @@ function isCoverage(value: unknown): value is ReplayBackfillCoverage {
     value.missing_strategy_ids.every(isString) &&
     isNullableString(value.run_id)
   )
+}
+
+function isCoverageSummary(value: unknown): value is ReplayBackfillCoverageSummary {
+  return isRecord(value) && isLotteryType(value.lottery_type) &&
+    isNonNegativeSafeInteger(value.expected_strategy_count) &&
+    isNonNegativeSafeInteger(value.expected_target_count) &&
+    isNonNegativeSafeInteger(value.expected_cell_count) &&
+    isNullableString(value.run_id) &&
+    isNullableNonNegativeSafeInteger(value.selection_end_draw_id) &&
+    isNonNegativeSafeInteger(value.hidden_after_selection_count)
 }
 
 const STRATEGY_RUN_ITEM_KEYS = [
@@ -957,13 +976,38 @@ export async function getReplayBackfillCoverage(
   lotteryType: ReplayBackfillLotteryType,
   signal?: AbortSignal,
   runId?: string,
+  scope: ReplayBackfillCoverageScope = {},
 ): Promise<ReplayBackfillCoverage> {
   const params = new URLSearchParams({ lottery_type: lotteryType })
   if (runId?.trim()) params.set('run_id', runId.trim())
+  if (scope.strategyId?.trim()) params.set('strategy_id', scope.strategyId.trim())
+  if (scope.fromDate) params.set('from_date', scope.fromDate)
+  if (scope.toDate) params.set('to_date', scope.toDate)
+  if (scope.period !== undefined) params.set('period', String(scope.period))
   return getJson(
     `/api/v1/replay-backfill/coverage?${params.toString()}`,
     signal,
     isCoverage,
+    (response, status) => assertRequestedRunIdMatches(response, runId, status),
+  )
+}
+
+export async function getReplayBackfillCoverageSummary(
+  lotteryType: ReplayBackfillLotteryType,
+  signal?: AbortSignal,
+  runId?: string,
+  scope: ReplayBackfillCoverageScope = {},
+): Promise<ReplayBackfillCoverageSummary> {
+  const params = new URLSearchParams({ lottery_type: lotteryType })
+  if (runId?.trim()) params.set('run_id', runId.trim())
+  if (scope.strategyId?.trim()) params.set('strategy_id', scope.strategyId.trim())
+  if (scope.fromDate) params.set('from_date', scope.fromDate)
+  if (scope.toDate) params.set('to_date', scope.toDate)
+  if (scope.period !== undefined) params.set('period', String(scope.period))
+  return getJson(
+    `/api/v1/replay-backfill/coverage/summary?${params.toString()}`,
+    signal,
+    isCoverageSummary,
     (response, status) => assertRequestedRunIdMatches(response, runId, status),
   )
 }

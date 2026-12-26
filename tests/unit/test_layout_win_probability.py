@@ -192,3 +192,19 @@ def test_invalid_queries_are_rejected() -> None:
     for bad in (0, 101):
         with pytest.raises(ValueError, match=r"1\.\.100"):
             layout_win_probability("BIG_LOTTO", bad)
+
+
+def test_known_one_hundred_percent_is_a_proven_optimum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lottolab.application import layout_win_probability as probability_module
+
+    def certain_layout(lottery: str, ticket_count: int) -> tuple[Fraction, str]:
+        del lottery, ticket_count
+        return Fraction(1), "synthetic"
+
+    monkeypatch.setattr(probability_module, "_best_known", certain_layout)
+    assert probability_module.layout_ceiling("BIG_LOTTO", 54) == (
+        Fraction(1),
+        "PROVEN_OPTIMUM",
+    )

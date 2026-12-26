@@ -1,8 +1,8 @@
 {
   "schema": "msa-ranking-coverage-exclusions/1",
   "decided_by": "Owner",
-  "decided_on": "2026-12-23",
-  "decision": "以下 21 個策略移出完成率分母：17 個依設計或資料缺陷進不了 FULL 排行，另 4 個用到未來資料，成績不能代表當時可做的預測。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
+  "decided_on": "2026-12-26",
+  "decision": "以下 54 個策略移出完成率分母：17 個依設計或資料缺陷進不了 FULL 排行，4 個用到未來資料，33 個已證實和原始程式出票不同、從未啟用，且已有登記的修正版。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
   "exclusions": [
     {
       "lottery_type": "BIG_LOTTO",
@@ -129,6 +129,204 @@
       "strategy_id": "legacy_biglotto__historical_audit_rigorous__bfb679104f60",
       "strategy_version": "legacy-source-49a25effa62f-bfb679104f60",
       "reason": "用到未來資料：每期都套用同一份配方 tools/data/best_config_BIG_LOTTO.json，而配方是用資料庫最後一段期別的命中率挑出來的（2026-02-24 進版）；更早的期別在當時不可能有這份配方。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__predict_biglotto_7bets__778d3a46678e",
+      "strategy_version": "legacy-source-49a25effa62f-778d3a46678e",
+      "reason": "和原始程式出票不同（對票 100 期有 79 期不同），從未啟用；已由修正版 legacy_biglotto__predict_biglotto_7bets__778d3a46678e__source_order_v1 取代。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__predict_biglotto_radical__1f1c6e060b19",
+      "strategy_version": "legacy-source-49a25effa62f-1f1c6e060b19",
+      "reason": "和原始程式出票不同（對票 100 期有 50 期不同），從未啟用；已由修正版 legacy_biglotto__predict_biglotto_radical__1f1c6e060b19__source_order_v1 取代。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__verify_gemini_3bet_claim__05734b9e2afe",
+      "strategy_version": "legacy-source-49a25effa62f-05734b9e2afe",
+      "reason": "和原始程式出票不同（對票 100 期有 97 期不同），從未啟用；已由修正版 legacy_biglotto__verify_gemini_3bet_claim__05734b9e2afe__source_order_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_asm_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_asm_3bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_asm_3bet_layout",
+      "strategy_version": "v0.1-p638-wave5+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_asm_3bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_auto_optimizer_alpha_25bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_auto_optimizer_alpha_25bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_auto_optimizer_alpha_25bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_auto_optimizer_alpha_25bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_cag_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_cag_3bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_cag_3bet_layout",
+      "strategy_version": "v0.1-p638-wave5+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_cag_3bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dm_dms_2bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "reason": "和原始程式出票不同（對票 20 期有 18 期不同），從未啟用；已由修正版 power_biglotto_dm_dms_2bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dm_dms_2bet_layout",
+      "strategy_version": "v0.1-p638-wave6+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 18 期不同），從未啟用；已由修正版 power_biglotto_dm_dms_2bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "reason": "和原始程式出票不同（對票 20 期有 11 期不同），從未啟用；已由修正版 power_biglotto_dms_1bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "reason": "和原始程式出票不同（對票 20 期有 18 期不同），從未啟用；已由修正版 power_biglotto_dms_3bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_dms_3bet_layout",
+      "strategy_version": "v0.1-p638-wave5+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 18 期不同），從未啟用；已由修正版 power_biglotto_dms_3bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_enhanced_dual_2bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "reason": "和原始程式出票不同（對票 20 期有 4 期不同），從未啟用；已由修正版 power_biglotto_enhanced_dual_2bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_enhanced_dual_2bet_layout",
+      "strategy_version": "v0.1-p638-wave5+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 4 期不同），從未啟用；已由修正版 power_biglotto_enhanced_dual_2bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_gemini_v1_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "和原始程式出票不同（對票 20 期有 18 期不同），從未啟用；已由修正版 power_biglotto_gemini_v1_2bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_gemini_v1_2bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 18 期不同），從未啟用；已由修正版 power_biglotto_gemini_v1_2bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_hpsb_1bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "reason": "和原始程式出票不同（對票 20 期有 11 期不同），從未啟用；已由修正版 power_biglotto_hpsb_1bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_tme_optimizer_4bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_tme_optimizer_4bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_tme_optimizer_4bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_tme_optimizer_4bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_elite_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_two_bet_elite_2bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_elite_2bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_two_bet_elite_2bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_two_bet_optimizer_2bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_2bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_two_bet_optimizer_2bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_v2_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_two_bet_optimizer_v2_2bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_optimizer_v2_2bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_two_bet_optimizer_v2_2bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_variant_history_11bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "和原始程式出票不同（對票 20 期有 4 期不同），從未啟用；已由修正版 power_biglotto_variant_history_11bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_variant_history_11bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 4 期不同），從未啟用；已由修正版 power_biglotto_variant_history_11bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zdp_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "reason": "和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_zdp_3bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zdp_3bet_layout",
+      "strategy_version": "v0.1-p638-wave5+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 20 期不同），從未啟用；已由修正版 power_biglotto_zdp_3bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zone_balance_5bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "reason": "和原始程式出票不同（對票 20 期有 11 期不同），從未啟用；已由修正版 power_biglotto_zone_balance_5bet__source_v1 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_zone_balance_5bet_layout",
+      "strategy_version": "v0.1-p638-wave3+layout_v1",
+      "reason": "母策略和原始程式出票不同（對票 20 期有 11 期不同），從未啟用；已由修正版 power_biglotto_zone_balance_5bet__source_v1_layout 取代。"
     }
   ]
 }

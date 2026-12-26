@@ -18,3 +18,12 @@ A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.103
 A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.105
 K2 POWER_LOTTO FULL PASS: three fresh-process cache hits 0.106s, 0.103s, and 0.105s; all under 2s and SHA-256 matches K1.
 K4 PASS: actual uvicorn service bound to 127.0.0.1; two POWER_LOTTO/FULL requests took 0.094s and 0.085s, returned identical 1,567,318-byte body SHA-256 3ae09962dbf0254f34d821b8e76291cfb4690410ccf62bab1abf273a46a4cb65; the harness shut down its own server.
+POWER_LOTTO/RECENT_50 via TestClient stalled for >24m with 25s CPU and no replay DB fd or outputs; stopped only the RSC6-owned process. Replaced the acceptance harness client with an actual uvicorn server bound to 127.0.0.1, matching the K4 path that completed successfully.
+A1 POWER_LOTTO RECENT_50: no-cache status=200 bytes=222851 sha256=e36ef68c9994bbcaa085e5666fba3813bfa870da617ab58b1f5880af19acf7d2 seconds=2.715
+A1 POWER_LOTTO RECENT_50: first status=200 miss_before=True bytes=222851 sha256=e36ef68c9994bbcaa085e5666fba3813bfa870da617ab58b1f5880af19acf7d2 seconds=0.594
+A1 POWER_LOTTO RECENT_50: second status=200 seconds=0.072 byte_identical=True difference_bytes=0
+A2 restart POWER_LOTTO RECENT_50: cache_file_before=True status=200 seconds=0.077
+A2 restart POWER_LOTTO RECENT_50: cache_file_before=True status=200 seconds=0.074
+A2 restart POWER_LOTTO RECENT_50: cache_file_before=True status=200 seconds=0.079
+K1 POWER_LOTTO RECENT_50 PASS: no-cache=2.715s, cache miss=0.594s, second hit=0.072s; 222,851-byte responses all match, SHA-256 e36ef68c9994bbcaa085e5666fba3813bfa870da617ab58b1f5880af19acf7d2.
+K2 POWER_LOTTO RECENT_50 PASS: fresh-process hits 0.077s, 0.074s, and 0.079s; all under 2s.

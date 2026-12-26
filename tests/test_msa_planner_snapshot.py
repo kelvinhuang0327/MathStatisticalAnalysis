@@ -240,3 +240,31 @@ def test_invalidation_negative_controls_detect_removed_guard(tmp_path: Path, rem
     tool.__dict__["valid"] = without_main if removed == "main" else without_age
     with pytest.raises(AssertionError):
         _exercise_invalidation(tool, tmp_path)
+
+
+def test_source_launch_failure_is_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = load_tool()
+    real_context = mp.get_context("fork")
+
+    class FailedProcess:
+        def start(self) -> None:
+            raise OSError("simulated process exhaustion")
+
+    class Context:
+        def Pipe(self, duplex: bool) -> Any:
+            return real_context.Pipe(duplex)
+
+        def Process(self, **kwargs: Any) -> Any:
+            if kwargs["args"][0] == "broken":
+                return FailedProcess()
+            return real_context.Process(**kwargs)
+
+    def context_for(method: str) -> Context:
+        return Context()
+
+    monkeypatch.setattr(mp, "get_context", context_for)
+    monkeypatch.setattr(tool, "SOURCES", {"broken": lambda: 1, "good": lambda: 2})
+    result = tool.compute("commit")["fields"]
+    assert result["broken"]["value"] == "UNKNOWN"
+    assert "simulated process exhaustion" in result["broken"]["reason"]
+    assert result["good"]["value"] == 2

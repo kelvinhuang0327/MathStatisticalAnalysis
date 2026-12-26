@@ -257,14 +257,28 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
 
     context = mp.get_context("fork")
     jobs: dict[str, tuple[Any, Any]] = {}
+    result: dict[str, Any] = {"created_at": stamp(), "main_commit": commit, "fields": {}}
     end = time.monotonic() + budget
     for name in SOURCES:
-        receive, send = context.Pipe(duplex=False)
-        proc = context.Process(target=worker, args=(name, send, receive, os.getpid()), daemon=True)
-        proc.start()
-        send.close()
-        jobs[name] = (proc, receive)
-    result: dict[str, Any] = {"created_at": stamp(), "main_commit": commit, "fields": {}}
+        receive = send = None
+        try:
+            receive, send = context.Pipe(duplex=False)
+            proc = context.Process(
+                target=worker, args=(name, send, receive, os.getpid()), daemon=True
+            )
+            proc.start()
+            send.close()
+            jobs[name] = (proc, receive)
+        except (OSError, RuntimeError) as exc:
+            if receive is not None:
+                receive.close()
+            if send is not None:
+                send.close()
+            result["fields"][name] = {
+                "at": stamp(),
+                "value": "UNKNOWN",
+                "reason": f"source launch failed: {exc}",
+            }
     pending = set(jobs)
     while pending and time.monotonic() < end:
         for name in list(pending):

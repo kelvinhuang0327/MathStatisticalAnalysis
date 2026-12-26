@@ -618,8 +618,7 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
           '\\s*[:#\\uFF1A]?\\s*(\\d{9})(?!\\d)|(?:第\\s*)?(\\d{9})\\s*期',
         'ig');
       const periodsIn = (value) => [...value.matchAll(periodPattern)]
-        .map((match) => Number(match[1] ?? match[2]))
-        .filter(Number.isSafeInteger);
+        .map((match) => match[0]);
       const periodCandidates = [...content.querySelectorAll('*')]
         .filter(visible)
         .map((element) => ({ element, text: element.innerText ?? '' }))
@@ -632,7 +631,7 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
           const classes = [...element.classList].filter(Boolean).slice(0, 3).join('.');
           const hint = `${element.tagName.toLowerCase()}` +
             (element.id ? `#${element.id}` : '') + (classes ? `.${classes}` : '');
-          return [{ text: candidate.text, element: hint }];
+          return candidate.periods.map((text) => ({ text, element: hint }));
         });
       const cutoffNotice = /大樂透成績只顯示到挑選期終點|挑選期終點之後的成績不顯示/i.test(text);
       return {

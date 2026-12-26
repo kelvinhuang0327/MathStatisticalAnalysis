@@ -4006,6 +4006,28 @@ _PRODUCTION_DESCRIPTORS = (
         minimum_native_ticket_count=6,
         maximum_native_ticket_count=8,
     ),
+    StrategyDescriptor(
+        strategy_id="legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1",
+        strategy_name="大樂透多樣化集成 V6（原始同票版）",  # noqa: RUF001
+        version="v1",
+        lottery_types=(LotteryType.BIG_LOTTO,),
+        lifecycle_status=LifecycleStatus.ONLINE,
+        executable=True,
+        adapter_path=(
+            "lottolab.strategies.adapters.biglotto_v6_source_parity:"
+            "BigLottoDiversifiedEnsembleV6SourceParityAdapter"
+        ),
+        min_history=1,
+        provenance=(
+            "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+            "legacy_source:tools/biglotto_diversified_ensemble_v6.py",
+            "legacy_source_sha256:8caaac8fcb5d1976174e6def13bf01d47e0fb00edb6d555d838c662bb5daaf2d",
+            "legacy_symbol:DiversifiedEnsemble.predict_3bets",
+            "source_parity_parent:legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d",
+        ),
+        response_shape=ResponseShape.PORTFOLIO,
+        native_ticket_count=3,
+    ),
 )
 
 

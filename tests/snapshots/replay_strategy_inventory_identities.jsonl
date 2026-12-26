@@ -199,6 +199,8 @@
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble__36dbfc14b360","strategy_version":"legacy-source-49a25effa62f-36dbfc14b360"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d","strategy_version":"legacy-source-49a25effa62f-8caaac8fcb5d"}
 {"fingerprint":"662e9b0a5da00c6ad6908fc2295308d686955e0860b8593aab8f66f0b0166539","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d","strategy_version":"v0.1"}
+{"fingerprint":"28494bbfc8faf0f7bc5b6424169882b39cd117d74848a576df0210b247dbfe74","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1","strategy_version":"v1"}
+{"fingerprint":"9e06777f64e694c7a903269c8efc46a69e85ecfe1a30e2c98528ab13c1776a4b","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1_layout","strategy_version":"v1+layout_v1"}
 {"fingerprint":"1c5ca90edcead29da59186bf5865ac66eb7c416fbcbf2b33f69b380d12acf2da","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d_layout","strategy_version":"v0.1+layout_v1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6_backup__8caaac8fcb5d","strategy_version":"legacy-source-49a25effa62f-8caaac8fcb5d"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_special_v4__00256ce82d7c","strategy_version":"legacy-source-49a25effa62f-00256ce82d7c"}

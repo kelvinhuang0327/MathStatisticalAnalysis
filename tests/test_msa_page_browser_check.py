@@ -142,7 +142,7 @@ def test_period_detection_ignores_unlabelled_nine_digit_ids() -> None:
 
 
 def test_extract_periods_keeps_draw_tokens_and_ignores_unrelated_ids() -> None:
-    assert extract_periods("B649115000011 T539_EXTEND_115000296 id 895052122") == (
+    assert extract_periods("B649115000011 T539_EXTEND_115000296_c159da43 id 895052122") == (
         115000011,
         115000296,
     )

@@ -41,8 +41,8 @@ from websockets.asyncio.client import ClientConnection, connect
 MAX_TIMEOUT_MS = 60_000
 ROUTE_RE = re.compile(r"\broute\s*===\s*['\"]([^'\"]+)['\"]")
 PERIOD_RE = re.compile(
-    r"(?:\b(?:B649|T539|P638)\s*(\d{9})\b"
-    r"|\bT539_[A-Z_]*?(\d{9})\b"
+    r"(?:\b(?:B649|T539|P638)\s*(\d{9})(?=[A-Z_-]|\b|$)"
+    r"|\bT539_[A-Z_]*?(\d{9})(?=[A-Z_]|$)"
     r"|(?:期號|期別|period(?:\s*(?:id|number))?|draw(?:\s*(?:id|number))?)"
     r"\s*[:#\uFF1A]?\s*(\d{9}))",
     re.IGNORECASE,

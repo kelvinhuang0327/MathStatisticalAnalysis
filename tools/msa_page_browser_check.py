@@ -32,19 +32,23 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 from websockets.asyncio.client import ClientConnection, connect
 
+from lottolab.application.local_runtime import (
+    B649_GOALC_HEALTH_PATH_ENV,
+    default_b649_goalc_health_path,
+)
+
 MAX_TIMEOUT_MS = 60_000
 ROUTE_RE = re.compile(r"\broute\s*===\s*['\"]([^'\"]+)['\"]")
 PERIOD_RE = re.compile(
-    r"(?:\b(?:B649|T539|P638)\s*(\d{9})(?=[A-Z_-]|\b|$)"
-    r"|\bT539_[A-Z_]*?(\d{9})(?=[A-Z_]|$)"
-    r"|(?:期號|期別|period(?:\s*(?:id|number))?|draw(?:\s*(?:id|number))?)"
-    r"\s*[:#\uFF1A]?\s*(\d{9}))",
+    r"(?:(?:期號|期別|期|period(?:\s*(?:id|number))?|draw(?:\s*(?:id|number))?)"
+    r"\s*[:#\uFF1A]?\s*(?P<labelled>\d{9})(?!\d)"
+    r"|(?:第\s*)?(?P<suffix>\d{9})\s*期)",
     re.IGNORECASE,
 )
 MISSING_SOURCE_RE = re.compile(
@@ -72,6 +76,8 @@ class PageSnapshot:
     alert_visible: bool
     loading_visible: bool
     max_period: int | None
+    max_period_element: str | None
+    cutoff_notice_visible: bool
 
 
 @dataclass(slots=True)
@@ -107,6 +113,7 @@ class PageResult:
     data_rows: int
     reason: str
     max_period: int | None
+    max_period_element: str | None
     note: str
     screenshot: str
     requests: tuple[RequestRecord, ...]
@@ -209,7 +216,7 @@ def _extract_periods(text: str) -> tuple[int, ...]:
     values = {
         int(group)
         for match in PERIOD_RE.finditer(text)
-        for group in match.groups()
+        for group in match.groupdict().values()
         if group is not None
     }
     return tuple(sorted(values))
@@ -279,10 +286,11 @@ def classify_page(
     request_error: tuple[str, int] | None,
     timed_out: bool,
     pending_request: str | None,
+    designed_empty_reason: str | None = None,
 ) -> tuple[str, str]:
-    """Map observed browser state to the four requested outcomes."""
+    """Map observed browser state to the requested five outcomes."""
     if timed_out or pending_request is not None:
-        request = pending_request or "未完成請求"
+        request = _safe_request_path_text(pending_request) if pending_request else "未完成請求"
         return "太慢", f"等待逾時; 仍未完成請求: {request}"
     if source_not_configured:
         request = request_error[0] if request_error is not None else "資料來源設定"
@@ -294,9 +302,92 @@ def classify_page(
         return "打不開", f"請求 HTTP {status}: {path}"
     if alert_visible:
         return "打不開", "頁面顯示錯誤訊息, role=alert"
+    if designed_empty_reason is not None:
+        return "依設計不顯示資料", designed_empty_reason
     if rows < 1:
         return "打不開", "沒有看見可見的真實資料列"
     return "正常", ""
+
+
+def official_local_start_environment(
+    repository_root: Path,
+    inherited_environment: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the environment used by the documented local runtime controller."""
+
+    environment = dict(os.environ if inherited_environment is None else inherited_environment)
+    environment.setdefault(
+        B649_GOALC_HEALTH_PATH_ENV,
+        str(default_b649_goalc_health_path(repository_root)),
+    )
+    return environment
+
+
+def official_local_runtime_command(action: Literal["start", "status", "stop"]) -> tuple[str, ...]:
+    """Return the installed project CLI command used by ``lottolab local``."""
+
+    executable = Path(sys.prefix) / "bin" / "lottolab"
+    if not executable.is_file():
+        raise FileNotFoundError("the active virtual environment has no lottolab executable")
+    return (str(executable), "local", action)
+
+
+def route_document_url(base_url: str, route: str, load_token: str) -> str:
+    """Build a unique document URL so each hash route gets a full page load."""
+
+    base = base_url.rstrip("/")
+    return f"{base}/?msa_page_audit={load_token}#/{route}"
+
+
+def _local_runtime_action(action: Literal["start", "stop"]) -> int:
+    """Start or stop only the official controller's own fixed-port services."""
+
+    repository_root = Path(sys.prefix).parent
+    environment = official_local_start_environment(repository_root)
+    status = subprocess.run(
+        official_local_runtime_command("status"),
+        cwd=repository_root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    status_text = status.stdout.strip()
+    if action == "start":
+        if status.returncode != 0 or "state=stopped" not in status_text:
+            raise RuntimeError(
+                "refusing to reuse or replace a local service that is not stopped: "
+                + (status_text or status.stderr.strip())
+            )
+        if "both ports are free" not in status_text:
+            raise RuntimeError(
+                "local runtime status did not confirm that both fixed ports are free"
+            )
+    elif status.returncode != 0 or "state=running ownership=verified" not in status_text:
+        raise RuntimeError(
+            "refusing to stop a local service not verified as controller-owned: "
+            + (status_text or status.stderr.strip())
+        )
+
+    completed = subprocess.run(
+        official_local_runtime_command(action),
+        cwd=repository_root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    output = completed.stdout.strip()
+    if completed.returncode != 0:
+        raise RuntimeError(output or completed.stderr.strip() or f"local {action} failed")
+    if action == "start" and "state=running ownership=verified" not in output:
+        raise RuntimeError("official local start did not report verified running ownership")
+    if action == "stop" and "state=stopped" not in output:
+        raise RuntimeError("official local stop did not report stopped state")
+    print(output)
+    return 0
 
 
 def _chrome_binary() -> str:
@@ -500,7 +591,8 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
       const text = document.body?.innerText ?? '';
       const content = document.querySelector('main') || document.body;
       const rowElements = [...content.querySelectorAll(
-        'tbody tr, [role="row"], .data-row, .strategy-card, .b649-current-forecast__ticket')]
+        'tbody tr, [role="row"], [role="listitem"], [role="gridcell"], li, '
+        '.data-row, .strategy-card, .b649-current-forecast__ticket, [class*="card"]')]
         .filter((element) => {
           const semanticRow = element.matches('tr, [role="row"]');
           const hasCells = element.querySelector('td, [role="cell"]');
@@ -517,29 +609,66 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
       const loading = [...document.querySelectorAll(
         '[aria-busy="true"], .page-load-message, .skeleton-loader')]
         .some(visible) || /載入中|Loading(?:…|\.{1,3})/i.test(text);
+      const periodPattern = new RegExp(
+        '(?:期號|期別|期|period\\s*(?:id|number)?|draw\\s*(?:id|number)?)' +
+          '\\s*[:#\\uFF1A]?\\s*(\\d{9})(?!\\d)|(?:第\\s*)?(\\d{9})\\s*期',
+        'ig');
+      const periodsIn = (value) => [...value.matchAll(periodPattern)]
+        .map((match) => Number(match[1] ?? match[2]))
+        .filter(Number.isSafeInteger);
+      const periodCandidates = [...content.querySelectorAll('*')]
+        .filter(visible)
+        .map((element) => ({ element, text: element.innerText ?? '' }))
+        .map((candidate) => ({ ...candidate, periods: periodsIn(candidate.text) }))
+        .filter((candidate) => candidate.periods.length > 0)
+        .filter((candidate) => ![...candidate.element.children].some((child) =>
+          visible(child) && periodsIn(child.innerText ?? '').length > 0))
+        .flatMap((candidate) => {
+          const element = candidate.element;
+          const classes = [...element.classList].filter(Boolean).slice(0, 3).join('.');
+          const hint = `${element.tagName.toLowerCase()}` +
+            (element.id ? `#${element.id}` : '') + (classes ? `.${classes}` : '');
+          return candidate.periods.map((period) => ({ period, element: hint }));
+        });
+      const cutoffNotice = /大樂透成績只顯示到挑選期終點|挑選期終點之後的成績不顯示/i.test(text);
       return {
         rows: new Set(rowElements).size,
-        bodyText: text,
         missing: new RegExp(
           'not configured|尚未設定|未設定.*(資料來源|資料庫|storage)|' +
           '(資料來源|資料庫).*尚未設定', 'i').test(text),
         alerts,
         loading,
+        periods: periodCandidates,
+        cutoffNotice,
       };
     })()"""
     raw = await _evaluate(cdp, session_id, expression)
     if not isinstance(raw, dict):
-        return PageSnapshot(0, False, False, True, None)
+        return PageSnapshot(0, False, False, True, None, None, False)
     value = cast(dict[str, object], raw)
     rows = value.get("rows")
-    body_text = value.get("bodyText")
-    periods = _extract_periods(body_text) if isinstance(body_text, str) else ()
+    raw_periods = value.get("periods")
+    period_observations: list[tuple[int, str]] = []
+    if isinstance(raw_periods, list):
+        for observation in cast(list[object], raw_periods):
+            item = _as_mapping(observation)
+            if item is None:
+                continue
+            period = item.get("period")
+            element = item.get("element")
+            if isinstance(period, int) and isinstance(element, str):
+                period_observations.append((period, element))
+    max_period_observation = max(period_observations, default=None, key=lambda item: item[0])
     return PageSnapshot(
         data_rows=int(rows) if isinstance(rows, (int, float)) else 0,
         source_not_configured=value.get("missing") is True,
         alert_visible=_has_page_error_alert(value.get("alerts")),
         loading_visible=value.get("loading") is True,
-        max_period=max(periods) if periods else None,
+        max_period=max_period_observation[0] if max_period_observation is not None else None,
+        max_period_element=(
+            max_period_observation[1] if max_period_observation is not None else None
+        ),
+        cutoff_notice_visible=value.get("cutoffNotice") is True,
     )
 
 
@@ -551,7 +680,7 @@ async def _wait_for_page(
 ) -> tuple[PageSnapshot, bool, str | None]:
     deadline = time.monotonic() + timeout_ms / 1000
     stable_polls = 0
-    last_snapshot = PageSnapshot(0, False, False, True, None)
+    last_snapshot = PageSnapshot(0, False, False, True, None, None, False)
     while time.monotonic() < deadline:
         last_snapshot = await _snapshot(cdp, session_id)
         pending = [record for record in state.requests.values() if record.ended_at is None]
@@ -621,9 +750,13 @@ def _request_path(record: RequestRecord) -> str:
     return _url_path(record.url)
 
 
+def _safe_request_path_text(path: str) -> str:
+    return re.sub(r"(?<=/)[^/]*\d{9}[^/]*(?=/|$)", "<period-id>", path)
+
+
 def _safe_request_path(record: RequestRecord) -> str:
     """Hide period-bearing path segments while retaining the endpoint shape."""
-    return re.sub(r"(?<=/)[^/]*\d{9}[^/]*(?=/|$)", "<period-id>", _request_path(record))
+    return _safe_request_path_text(_request_path(record))
 
 
 def _no_visible_rows_reason(route: str, state: PageState) -> str:
@@ -658,6 +791,22 @@ def _no_visible_rows_reason(route: str, state: PageState) -> str:
     return "沒有看見可見的真實資料列; 頁面沒有發出資料 API 請求"
 
 
+def _designed_empty_reason(route: str, cutoff_notice_visible: bool) -> str | None:
+    if route == "future-modules":
+        return "此路由是 FutureModulesPage.vue 靜態路線圖，不提供動態資料列。"  # noqa: RUF001
+    if route == "live-zone-split-bets":
+        return "開頁不會產生投注結果；必須按 Generate 才會呼叫生成 API。"  # noqa: RUF001
+    if cutoff_notice_visible and route in {
+        "replay-overview",
+        "all-strategy-replay",
+        "b649-replay",
+        "b649-multi-ticket-records",
+        "b649-owner-ranking",
+    }:
+        return "頁面依大樂透挑選期終點隱藏含後續期別的整批紀錄。"
+    return None
+
+
 def _result_for_route(
     route: str,
     state: PageState,
@@ -668,7 +817,7 @@ def _result_for_route(
     screenshot: str,
 ) -> PageResult:
     request_errors = [
-        (_request_path(request), request.status)
+        (_safe_request_path(request), request.status)
         for request in state.requests.values()
         if request.status is not None and request.status >= 400
     ]
@@ -682,12 +831,19 @@ def _result_for_route(
         request_error=error_pair,
         timed_out=timed_out,
         pending_request=pending_request,
+        designed_empty_reason=_designed_empty_reason(route, snapshot.cutoff_notice_visible),
     )
     if result == "打不開" and reason == "沒有看見可見的真實資料列":
         reason = _no_visible_rows_reason(route, state)
     latest_note = "最新開獎或前瞻頁" if route in LATEST_ROUTES else ""
     if snapshot.max_period is not None and snapshot.max_period > _cutoff(route):
-        note = "較新期號; " + latest_note if latest_note else "超過挑選期終點"
+        note_parts = [
+            "超過挑選期終點",
+            f"畫面元素={snapshot.max_period_element or '未辨識'}",
+        ]
+        if latest_note:
+            note_parts.append(latest_note)
+        note = "; ".join(note_parts)
     else:
         note = latest_note
     return PageResult(
@@ -697,6 +853,7 @@ def _result_for_route(
         data_rows=snapshot.data_rows,
         reason=reason,
         max_period=snapshot.max_period,
+        max_period_element=snapshot.max_period_element,
         note=note,
         screenshot=screenshot,
         requests=tuple(state.requests.values()),
@@ -773,11 +930,18 @@ async def _inspect_routes(
         results: list[PageResult] = []
         screenshot_dir = output_dir / "screenshots"
         screenshot_dir.mkdir(parents=True, exist_ok=True)
-        for route in routes:
+        load_id = time.monotonic_ns()
+        for index, route in enumerate(routes):
             state = PageState(route)
             state_holder[0] = state
             started = time.monotonic()
-            await cdp.command("Page.navigate", {"url": f"{base}/#/{route}"}, session_id)
+            with suppress(RuntimeError, TimeoutError):
+                await cdp.command("Page.stopLoading", session_id=session_id, timeout=2)
+            await cdp.command(
+                "Page.navigate",
+                {"url": route_document_url(base, route, f"{load_id}-{index}")},
+                session_id,
+            )
             snapshot, timed_out, pending_request = await _wait_for_page(
                 cdp, session_id, state, timeout_ms
             )
@@ -847,7 +1011,18 @@ async def _inspect_routes(
 def _write_outputs(output_dir: Path, results: tuple[PageResult, ...]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     pages_path = output_dir / "pages.csv"
-    fields = ("頁名", "路由", "結果", "秒數", "資料列數", "原因", "最高期號", "備註", "截圖")
+    fields = (
+        "頁名",
+        "路由",
+        "結果",
+        "秒數",
+        "資料列數",
+        "原因",
+        "最高期號",
+        "期號畫面元素",
+        "備註",
+        "截圖",
+    )
     with pages_path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
@@ -861,6 +1036,7 @@ def _write_outputs(output_dir: Path, results: tuple[PageResult, ...]) -> None:
                     "資料列數": result.data_rows,
                     "原因": result.reason,
                     "最高期號": result.max_period if result.max_period is not None else "",
+                    "期號畫面元素": result.max_period_element or "",
                     "備註": result.note,
                     "截圖": Path(result.screenshot).name,
                 }
@@ -871,7 +1047,7 @@ def _write_outputs(output_dir: Path, results: tuple[PageResult, ...]) -> None:
         writer.writeheader()
         for result in slowest:
             slow_request = max(result.requests, key=lambda item: item.seconds, default=None)
-            request = _request_path(slow_request) if slow_request is not None else "無網路請求"
+            request = _safe_request_path(slow_request) if slow_request is not None else "無網路請求"
             recommendation = (
                 "將該查詢分頁或快取, 並讓已完成區塊先顯示。"
                 if request.startswith("/api/")
@@ -910,6 +1086,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--route", action="append", default=[])
     parser.add_argument("--timeout-ms", type=int, default=MAX_TIMEOUT_MS)
     parser.add_argument("--fault", choices=("malformed", "hang"))
+    parser.add_argument("--local-runtime-action", choices=("start", "stop"))
     args = parser.parse_args()
     if not 100 <= args.timeout_ms <= MAX_TIMEOUT_MS:
         parser.error("--timeout-ms must be between 100 and 60000")
@@ -921,6 +1098,11 @@ def parse_args() -> argparse.Namespace:
 
 
 async def async_main(args: argparse.Namespace) -> int:
+    runtime_action = cast(Literal["start", "stop"] | None, args.local_runtime_action)
+    if runtime_action is not None:
+        if cast(str | None, args.fault) is not None:
+            raise ValueError("local runtime actions cannot be combined with fault injection")
+        return _local_runtime_action(runtime_action)
     repository_root = Path(__file__).resolve().parents[1]
     routes = app_routes(repository_root / "frontend/src/App.vue")
     route_args = cast(list[str], args.route)

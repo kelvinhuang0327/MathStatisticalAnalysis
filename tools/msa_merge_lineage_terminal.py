@@ -142,6 +142,8 @@ def plan_terminal_evidence_chains(
     *,
     allow_leading_warmup: bool = False,
     independent_rosters: dict[ExecutionCohortKey, dict[str, object]] | None = None,
+    only_strategy: tuple[str, ...] = (),
+    verify_undecided_activation_compatibility: bool = False,
 ) -> TerminalEvidencePlan:
     """Plan terminal-evidence decisions for multi-version cohorts in one read snapshot."""
     owns_snapshot = not connection.in_transaction
@@ -153,6 +155,10 @@ def plan_terminal_evidence_chains(
             evidence_directory,
             allow_leading_warmup=allow_leading_warmup,
             independent_rosters=independent_rosters,
+            only_strategy=only_strategy,
+            verify_undecided_activation_compatibility=(
+                verify_undecided_activation_compatibility
+            ),
         )
     except BaseException:
         if owns_snapshot and connection.in_transaction:
@@ -169,6 +175,8 @@ def _plan_in_snapshot(
     *,
     allow_leading_warmup: bool = False,
     independent_rosters: dict[ExecutionCohortKey, dict[str, object]] | None = None,
+    only_strategy: tuple[str, ...] = (),
+    verify_undecided_activation_compatibility: bool = False,
 ) -> TerminalEvidencePlan:
     verify_execution_lineage_schema(connection)
     versions_by_cohort: dict[ExecutionCohortKey, set[str]] = {}
@@ -178,6 +186,7 @@ def _plan_in_snapshot(
     ):
         key = cast(ExecutionCohortKey, (lottery_type, strategy_id, strategy_version))
         versions_by_cohort.setdefault(key, set()).add(cast(str, execution_version))
+    selected_keys = _selected_cohort_keys(versions_by_cohort, only_strategy)
     decisions: dict[ExecutionCohortKey, list[RawExecutionDecisionRow]] = {}
     for row in connection.execute(
         "SELECT decision_type,execution_version,replacement_execution_version,"
@@ -191,7 +200,11 @@ def _plan_in_snapshot(
     skipped: list[SkippedCohort] = []
     scopes: dict[ExecutionCohortKey, _Scope] = {}
     for key, versions in sorted(versions_by_cohort.items()):
+        if selected_keys is not None and key not in selected_keys:
+            continue
         if len(versions) < 2:
+            if selected_keys is not None:
+                skipped.append(SkippedCohort(key, "NOT_MULTI_VERSION_COHORT"))
             continue
         rows = decisions.get(key)
         if not rows:
@@ -275,9 +288,18 @@ def _plan_in_snapshot(
         if (key, terminal_version) in untrusted_warmup_versions:
             skipped.append(SkippedCohort(key, "UNTRUSTED_LEADING_WARMUP_REASON"))
             continue
+        bound = bounds[key[0]]
+        if bound is None:
+            skipped.append(SkippedCohort(key, "NO_EXPERIMENT_BOUNDARY"))
+            continue
         terminal_run = evidence.get((key, terminal_version))
         if terminal_run is None:
-            skipped.append(SkippedCohort(key, "NO_MATCHING_RUN_MANIFEST"))
+            reason = "NO_MATCHING_RUN_MANIFEST"
+            if allow_leading_warmup:
+                reason = _typed_closure_reason(
+                    connection, key, scope.versions, selection_end=bound
+                ) or reason
+            skipped.append(SkippedCohort(key, reason))
             continue
         terminal_complete = terminal_run.complete and (
             not allow_leading_warmup
@@ -287,15 +309,16 @@ def _plan_in_snapshot(
             ).eligible
         )
         if not terminal_complete:
-            skipped.append(SkippedCohort(key, "NO_COMPLETE_EXECUTION"))
+            reason = "NO_COMPLETE_EXECUTION"
+            if allow_leading_warmup:
+                reason = _typed_closure_reason(
+                    connection, key, scope.versions, selection_end=bound
+                ) or reason
+            skipped.append(SkippedCohort(key, reason))
             continue
         before = order_keys[order[-2]]
         if before[0] and before[1:] == (terminal_run.created_at, terminal_run.run_id):
             skipped.append(SkippedCohort(key, "LATEST_COMPLETE_RUN_TIED"))
-            continue
-        bound = bounds[key[0]]
-        if bound is None:
-            skipped.append(SkippedCohort(key, "NO_EXPERIMENT_BOUNDARY"))
             continue
         terminal = _terminal_link(terminal_version, terminal_run, evidence_directory)
         statistics = _version_statistics(connection, key, bound)
@@ -351,9 +374,202 @@ def _plan_in_snapshot(
             if blocked is not None:
                 skipped.append(SkippedCohort(key, blocked))
                 continue
+        if verify_undecided_activation_compatibility and candidate.activate_terminal:
+            blocked = _undecided_activation_compatibility_reason(
+                connection,
+                key,
+                terminal_version,
+                tuple(prior.execution_version for prior in priors),
+                selection_end=bound,
+            )
+            if blocked is not None:
+                skipped.append(SkippedCohort(key, blocked))
+                continue
         candidates.append(candidate)
     skipped.sort(key=lambda item: item.cohort_key)
     return TerminalEvidencePlan(tuple(candidates), tuple(skipped))
+
+
+def _selected_cohort_keys(
+    versions_by_cohort: dict[ExecutionCohortKey, set[str]],
+    names: tuple[str, ...],
+) -> set[ExecutionCohortKey] | None:
+    """Resolve a named selection to cohort keys and reject unknown or overlapping names."""
+    if not names:
+        return None
+    if any(not name.strip() for name in names):
+        raise ValueError("strategy selection refused: method names must not be empty")
+    selected: set[ExecutionCohortKey] = set()
+    for name in names:
+        matches = {
+            key for key in versions_by_cohort if name in (key[1], "|".join(key))
+        }
+        if not matches:
+            raise ValueError(f"strategy selection refused: {name}: unknown strategy")
+        repeated = selected & matches
+        if repeated:
+            repeated_name = "|".join(sorted(repeated)[0])
+            raise ValueError(f"strategy selection refused: {name}: repeats {repeated_name}")
+        selected.update(matches)
+    return selected
+
+
+def _selection_status_counts(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+    execution_version: str,
+    selection_end: int,
+) -> dict[str, int]:
+    """Count statuses only for valid target IDs at or before the selection end."""
+    rows = connection.execute(
+        "SELECT execution_status,COUNT(*) FROM replay_backfill_cells "
+        "WHERE lottery_type=? AND strategy_id=? AND strategy_version=? "
+        "AND execution_version=? AND typeof(target_draw_id)='text' "
+        "AND length(target_draw_id) IN (8,9) AND instr(target_draw_id,char(0))=0 "
+        "AND target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(target_draw_id AS INTEGER) BETWEEN 1 AND ? "
+        "GROUP BY execution_status",
+        (*key, execution_version, selection_end),
+    )
+    return {cast(str, status): int(count) for status, count in rows}
+
+
+def _typed_closure_reason(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+    versions: frozenset[str],
+    *,
+    selection_end: int,
+) -> str | None:
+    for version in sorted(versions):
+        status_counts = _selection_status_counts(connection, key, version, selection_end)
+        typed_closure = status_counts.get("TYPED_CLOSURE", 0)
+        if typed_closure:
+            return (
+                "TYPED_CLOSURE"
+                f"(version={version},complete={status_counts.get('COMPLETE', 0)},"
+                f"not_eligible={status_counts.get('NOT_ELIGIBLE', 0)},"
+                f"typed_closure={typed_closure},failed={status_counts.get('FAILED', 0)},"
+                f"within_selection={sum(status_counts.values())})"
+            )
+    return None
+
+
+def _complete_ticket_faces(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+    execution_version: str,
+    selection_end: int,
+) -> tuple[dict[int, tuple[tuple[int, object, object], ...]], int, int]:
+    """Return per-draw ticket positions and number JSON, bounded by the selection end."""
+    rows = connection.execute(
+        "SELECT c.target_draw_id,c.cell_identity,t.ticket_position,"
+        "t.main_numbers_json,t.special_numbers_json "
+        "FROM replay_backfill_cells c LEFT JOIN replay_backfill_tickets t "
+        "ON t.cell_identity=c.cell_identity "
+        "WHERE c.lottery_type=? AND c.strategy_id=? AND c.strategy_version=? "
+        "AND c.execution_version=? AND c.execution_status='COMPLETE' "
+        "AND typeof(c.target_draw_id)='text' AND length(c.target_draw_id) IN (8,9) "
+        "AND instr(c.target_draw_id,char(0))=0 AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(c.target_draw_id AS INTEGER) BETWEEN 1 AND ? "
+        "ORDER BY CAST(c.target_draw_id AS INTEGER),c.cell_identity,t.ticket_position",
+        (*key, execution_version, selection_end),
+    )
+    faces: dict[int, list[tuple[int, object, object]]] = {}
+    cell_by_draw: dict[int, str] = {}
+    missing_ticket_rows = 0
+    duplicate_periods = 0
+    for raw_draw, raw_cell, raw_position, raw_main, raw_special in rows:
+        draw = int(cast(str, raw_draw))
+        cell_identity = cast(str, raw_cell)
+        previous_cell = cell_by_draw.get(draw)
+        if previous_cell is not None and previous_cell != cell_identity:
+            duplicate_periods += 1
+            continue
+        cell_by_draw[draw] = cell_identity
+        draw_faces = faces.setdefault(draw, [])
+        if raw_position is None or raw_main is None or raw_special is None:
+            continue
+        try:
+            main_numbers: object = json.loads(cast(str, raw_main))
+            special_numbers: object = json.loads(cast(str, raw_special))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            missing_ticket_rows += 1
+            continue
+        draw_faces.append((int(cast(int, raw_position)), main_numbers, special_numbers))
+    for draw in cell_by_draw:
+        if not faces.get(draw):
+            missing_ticket_rows += 1
+    return (
+        {
+            draw: tuple(sorted(draw_faces, key=lambda face: face[0]))
+            for draw, draw_faces in faces.items()
+        },
+        missing_ticket_rows,
+        duplicate_periods,
+    )
+
+
+def _undecided_activation_compatibility_reason(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+    terminal_version: str,
+    prior_versions: tuple[str, ...],
+    *,
+    selection_end: int,
+) -> str | None:
+    """Require the selected version to cover and exactly match every prior ticket face."""
+    terminal, terminal_ticket_errors, terminal_duplicate_periods = _complete_ticket_faces(
+        connection, key, terminal_version, selection_end
+    )
+    if terminal_duplicate_periods:
+        return (
+            "DUPLICATE_COMPLETE_PERIODS"
+            f"(version={terminal_version},duplicate={terminal_duplicate_periods},"
+            f"complete={len(terminal)})"
+        )
+    if not terminal:
+        return f"NO_COMPLETE_SELECTION_PERIODS(version={terminal_version},complete=0)"
+    if terminal_ticket_errors:
+        return (
+            "TICKET_ROWS_MISSING"
+            f"(version={terminal_version},complete={len(terminal)},"
+            f"missing={terminal_ticket_errors})"
+        )
+    for prior_version in prior_versions:
+        prior, prior_ticket_errors, prior_duplicate_periods = _complete_ticket_faces(
+            connection, key, prior_version, selection_end
+        )
+        if prior_duplicate_periods:
+            return (
+                "DUPLICATE_COMPLETE_PERIODS"
+                f"(version={prior_version},duplicate={prior_duplicate_periods},"
+                f"complete={len(prior)})"
+            )
+        if not prior:
+            return f"NO_PRIOR_COMPLETE_SELECTION_PERIODS(version={prior_version},complete=0)"
+        if prior_ticket_errors:
+            return (
+                "TICKET_ROWS_MISSING"
+                f"(version={prior_version},complete={len(prior)},"
+                f"missing={prior_ticket_errors})"
+            )
+        missing = prior.keys() - terminal.keys()
+        if missing:
+            return (
+                "COMPLETED_PERIODS_NOT_COVERED"
+                f"(prior={prior_version},old={len(prior)},new={len(terminal)},"
+                f"missing={len(missing)})"
+            )
+        common = prior.keys() & terminal.keys()
+        different = sum(prior[draw] != terminal[draw] for draw in common)
+        if different:
+            return (
+                "TICKET_FACE_MISMATCH"
+                f"(prior={prior_version},old={len(prior)},new={len(terminal)},"
+                f"common={len(common)},different={different})"
+            )
+    return None
 
 
 def _independent_roster_reason(
@@ -694,6 +910,8 @@ def record_terminal_evidence_chains(
     decision_actor: str = "msa_merge",
     allow_leading_warmup: bool = False,
     independent_rosters: dict[ExecutionCohortKey, dict[str, object]] | None = None,
+    only_strategy: tuple[str, ...] = (),
+    verify_undecided_activation_compatibility: bool = False,
 ) -> TerminalEvidencePlan:
     """Materialise the evidence, record each planned cohort, then read it back."""
     if not connection.in_transaction:
@@ -705,6 +923,10 @@ def record_terminal_evidence_chains(
         evidence_directory,
         allow_leading_warmup=allow_leading_warmup,
         independent_rosters=independent_rosters,
+        only_strategy=only_strategy,
+        verify_undecided_activation_compatibility=(
+            verify_undecided_activation_compatibility
+        ),
     )
     if plan.candidates:
         prepare_evidence_directory(evidence_directory)

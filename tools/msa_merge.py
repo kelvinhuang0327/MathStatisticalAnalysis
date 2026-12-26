@@ -2670,7 +2670,13 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
     )
 
 
-def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None) -> int:
+def _chain_terminal_evidence_cohorts(
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    allow_leading_warmup: bool = False,
+    only_strategy: tuple[str, ...] = (),
+) -> int:
     root = canonical_project_root()
     registry_sha256: str | None = None
     if clone_target is None:
@@ -2715,9 +2721,20 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
             raise ValueError("clone holder version does not match target")
     elif not writable:
         raise PermissionError(f"target is not writable: {target}")
+    def plan_terminal(connection: sqlite3.Connection) -> TerminalEvidencePlan:
+        if allow_leading_warmup or only_strategy:
+            return plan_terminal_evidence_chains(
+                connection,
+                evidence_directory,
+                allow_leading_warmup=allow_leading_warmup,
+                only_strategy=only_strategy,
+                verify_undecided_activation_compatibility=True,
+            )
+        return plan_terminal_evidence_chains(connection, evidence_directory)
+
     with closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
-        plan = plan_terminal_evidence_chains(connection, evidence_directory)
+        plan = plan_terminal(connection)
     print(f"Target: {target}")
     _print_terminal_plan(plan)
     if not execute:
@@ -2732,7 +2749,21 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
     def replan_terminal() -> TerminalEvidencePlan:
         with closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
-            return plan_terminal_evidence_chains(connection, evidence_directory)
+            return plan_terminal(connection)
+
+    def record_terminal(connection: sqlite3.Connection) -> TerminalEvidencePlan:
+        if allow_leading_warmup or only_strategy:
+            return record_terminal_evidence_chains(
+                connection,
+                evidence_directory,
+                decision_actor="msa_merge",
+                allow_leading_warmup=allow_leading_warmup,
+                only_strategy=only_strategy,
+                verify_undecided_activation_compatibility=True,
+            )
+        return record_terminal_evidence_chains(
+            connection, evidence_directory, decision_actor="msa_merge"
+        )
 
     def terminal_details(recorded: TerminalEvidencePlan) -> dict[str, Any]:
         return {
@@ -2758,9 +2789,7 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
         plan=plan,
         plan_identity=_terminal_plan_identity,
         replan=replan_terminal,
-        record=lambda connection: record_terminal_evidence_chains(
-            connection, evidence_directory, decision_actor="msa_merge"
-        ),
+        record=record_terminal,
         task_id="chain-multi-version-cohorts-terminal-evidence",
         operation="chain_multi_version_cohorts_terminal_evidence",
         confirmation="Write terminal-evidence lineage decisions? [y/N] ",
@@ -2775,10 +2804,20 @@ def _chain_terminal_evidence_cohorts(*, execute: bool, clone_target: Path | None
 
 
 def _chain_multi_version_cohorts(
-    *, execute: bool, clone_target: Path | None, terminal_evidence_only: bool = False
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    terminal_evidence_only: bool = False,
+    allow_leading_warmup: bool = False,
+    only_strategy: tuple[str, ...] = (),
 ) -> int:
     if terminal_evidence_only:
-        return _chain_terminal_evidence_cohorts(execute=execute, clone_target=clone_target)
+        return _chain_terminal_evidence_cohorts(
+            execute=execute,
+            clone_target=clone_target,
+            allow_leading_warmup=allow_leading_warmup,
+            only_strategy=only_strategy,
+        )
     root = canonical_project_root()
     registry_sha256: str | None = None
     if clone_target is None:
@@ -3728,6 +3767,14 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             "are retired with identity-only evidence"
         ),
     )
+    parser.add_argument(
+        "--allow-leading-warmup",
+        action="store_true",
+        help=(
+            "With terminal evidence and named --only-strategy selections: allow trusted, "
+            "leading NOT_ELIGIBLE insufficient-history warmup cells"
+        ),
+    )
     parser.add_argument("--lottery-type", choices=("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"))
     parser.add_argument(
         "--check",
@@ -3796,10 +3843,16 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             ),
         )
     args = parser.parse_args(argv)
-    if (args.only_strategy or args.exclude_strategy) and not args.activate_single_version_cohorts:
+    named_selection_mode = args.activate_single_version_cohorts or (
+        args.chain_multi_version_cohorts and args.terminal_evidence_only
+    )
+    if (args.only_strategy or args.exclude_strategy) and not named_selection_mode:
         parser.error(
-            "--only-strategy and --exclude-strategy require --activate-single-version-cohorts"
+            "--only-strategy and --exclude-strategy require "
+            "--activate-single-version-cohorts or terminal-evidence chain mode"
         )
+    if args.exclude_strategy and args.chain_multi_version_cohorts:
+        parser.error("--exclude-strategy is only available with --activate-single-version-cohorts")
     if args.clear_stale_lease and args.check:
         parser.error("--clear-stale-lease cannot be combined with --check")
     if args.clone_target is not None and args.check and args.source is not None:
@@ -3825,6 +3878,10 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         parser.error("--and-activate-single-version-cohorts requires --source")
     if args.terminal_evidence_only and not args.chain_multi_version_cohorts:
         parser.error("--terminal-evidence-only requires --chain-multi-version-cohorts")
+    if args.allow_leading_warmup and not args.terminal_evidence_only:
+        parser.error("--allow-leading-warmup requires --terminal-evidence-only")
+    if args.allow_leading_warmup and not args.only_strategy:
+        parser.error("--allow-leading-warmup requires at least one --only-strategy NAME")
     cohort_mode = (
         args.activate_single_version_cohorts
         or args.chain_multi_version_cohorts
@@ -3995,6 +4052,8 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 execute=args.execute,
                 clone_target=args.clone_target,
                 terminal_evidence_only=args.terminal_evidence_only,
+                allow_leading_warmup=args.allow_leading_warmup,
+                only_strategy=tuple(args.only_strategy),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)

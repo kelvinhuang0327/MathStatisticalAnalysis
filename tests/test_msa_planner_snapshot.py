@@ -230,6 +230,8 @@ def test_invalidation_negative_controls_detect_removed_guard(tmp_path: Path, rem
     original = tool.valid
 
     def without_main(snapshot: Any, commit: str, age: float) -> bool:
+        if not isinstance(snapshot, dict):
+            return False
         return bool(original(snapshot, snapshot["main_commit"], age))
 
     def without_age(snapshot: Any, commit: str, age: float) -> bool:

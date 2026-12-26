@@ -368,6 +368,48 @@ def test_fixed_geometry_expectation_does_not_change_rank_presence(tmp_path: Path
     }
 
 
+def test_preview_never_emits_fixed_expectation_metrics_as_numbers(
+    tmp_path: Path, capsys: Any
+) -> None:
+    database = tmp_path / "fixed-expectation-output.sqlite3"
+    _create_stage(database)
+    with sqlite3.connect(database) as connection:
+        for lottery in LOTTERY_DATA:
+            draw_id = "114000050" if lottery == "POWER_LOTTO" else _draw_ids(450, 1)[0]
+            _add_run(
+                connection,
+                run_id=f"fixed-{lottery}",
+                lottery=lottery,
+                strategy_id=f"fixed-{lottery}",
+                draw_ids=[draw_id],
+                statuses={draw_id: "COMPLETE"},
+            )
+
+    assert preview.main([str(database), "--json", "--include-recount-reference"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["big_lotto_gain_metrics_status"] == "預覽未計算"
+    metrics = (
+        "exact_expectation",
+        "structural_gain",
+        "predictive_gain",
+        "predictive_gain_ci_low",
+        "predictive_gain_ci_high",
+        "predictive_gain_p_value",
+        "predictive_gain_p_holm",
+    )
+    rows = payload["databases"][0]["recount_reference_rows"]
+    rows_by_lottery = {row["lottery"]: row for row in rows}
+    assert set(rows_by_lottery) == set(LOTTERY_DATA)
+    assert all(rows_by_lottery["BIG_LOTTO"][field] is None for field in metrics)
+    assert all(rows_by_lottery[lottery]["exact_expectation"] is not None
+               for lottery in ("DAILY_539", "POWER_LOTTO"))
+
+    assert preview.main([str(database)]) == 0
+    text = capsys.readouterr().out
+    assert "預覽未計算" in text
+    assert "0.02" not in text
+
+
 def _activate_lineage(database: Path) -> None:
     """Give every single-execution cohort an explicit root, as the official database has."""
     with sqlite3.connect(database) as connection:
@@ -497,7 +539,13 @@ def test_compare_reports_lost_kept_added_and_undetermined(tmp_path: Path, capsys
     # Without the option there is no warning at all.
     assert preview.main([str(stage), "--json"]) == 0
     plain = json.loads(capsys.readouterr().out)
-    assert set(plain) == {"summary", "databases", "assertion_passed"}
+    assert set(plain) == {
+        "summary",
+        "big_lotto_gain_metrics_status",
+        "databases",
+        "assertion_passed",
+    }
+    assert plain["big_lotto_gain_metrics_status"] == "預覽未計算"
 
     assert preview.main([str(stage), "--official-database", str(official), "--json"]) == 1
     payload = json.loads(capsys.readouterr().out)

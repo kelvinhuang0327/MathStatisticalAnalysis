@@ -108,6 +108,38 @@ def test_pr_staleness_does_not_create_ci_alert_and_unknown_resource_is_held() ->
     assert digest["resources"][0]["status"] == "HOLD"
 
 
+def test_hold_reason_counts_reconcile_without_changing_resource_eligibility() -> None:
+    now = datetime(2026, 12, 26, 12, tzinfo=UTC)
+    resources = [
+        {"code": "a", "path": "/a", "status": "HOLD", "reason": "重複路徑"},
+        {"code": "b", "path": "/b", "status": "HOLD", "reason": "重複路徑"},
+        {"code": "c", "path": "/c", "status": "HOLD", "reason": "  "},
+        {"code": "d", "path": "/d", "status": "UNKNOWN", "reason": "狀態未分類"},
+        {"code": "e", "path": "/e", "status": "SAVE_FIRST", "reason": "需先保存"},
+        {"code": "f", "path": "/f", "status": "PREVIEW_ONLY", "reason": "待確認"},
+    ]
+
+    digest = build_digest([], None, resources, now=now, previous={}, pr_stale=True)
+    summary = digest["handoff_7d"]
+
+    assert summary["hold_reason_counts"] == {"原因未知": 1, "狀態未分類": 1, "重複路徑": 2}
+    assert sum(summary["hold_reason_counts"].values()) == summary["resource_counts"]["HOLD"] == 4
+    assert [resource["status"] for resource in digest["resources"]] == [
+        "HOLD",
+        "HOLD",
+        "HOLD",
+        "HOLD",
+        "SAVE_FIRST",
+        "PREVIEW_ONLY",
+    ]
+    assert summary["resource_counts"] == {
+        "CODE_REVIEW": 0,
+        "HOLD": 4,
+        "PREVIEW_ONLY": 1,
+        "SAVE_FIRST": 1,
+    }
+
+
 def test_digest_preserves_prior_pr_alert_keys_while_pr_snapshot_is_stale() -> None:
     now = datetime(2026, 12, 23, 12, tzinfo=UTC)
     previous = {

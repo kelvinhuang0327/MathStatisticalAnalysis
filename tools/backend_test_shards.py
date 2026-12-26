@@ -25,6 +25,14 @@ import pytest
 
 try:
     from tools.backend_shard_config import SHARD_COUNT, SHARD_IDS
+    from tools.msa_write_guard import require_safe_write_root
+except ModuleNotFoundError as exc:
+    if exc.name != "tools":
+        raise
+    from backend_shard_config import SHARD_COUNT, SHARD_IDS
+    from msa_write_guard import require_safe_write_root
+
+try:
     from tools.msa_shard_evidence import build_wrapper_record
 except ModuleNotFoundError as exc:
     if exc.name != "tools":
@@ -863,8 +871,13 @@ def main() -> int:
         metavar="CI_JSONL",
         help=(
             "recommend a timing refresh only after the latest three complete runs "
-            "exceed estimates by 30%"
+            "exceed estimates by 30%%"
         ),
+    )
+    parser.add_argument(
+        "--allow-main-checkout",
+        action="store_true",
+        help="explicitly allow the timing inventory to be written in the primary checkout",
     )
     args = parser.parse_args()
 
@@ -872,6 +885,11 @@ def main() -> int:
         return check_integrity()
 
     if args.refresh_timings is not None:
+        try:
+            require_safe_write_root(ROOT, allow_main_checkout=args.allow_main_checkout)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.refresh_timings:
             return _refresh_timings_from_ci(args.refresh_timings)
         return _refresh_timings()

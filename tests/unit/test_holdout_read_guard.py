@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -21,6 +22,7 @@ import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_biglotto_selection_evidence as selection_evidence
 import tools.msa_forward_final_test as forward_final_test
 import tools.msa_forward_scoreboard as forward_scoreboard
+import tools.msa_weekly_forward_sources as weekly_forward_sources
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
 import lottolab.application.holdout.forward_export_draws as forward_export_draws
@@ -459,6 +461,27 @@ def test_weekly_forward_report_holdout_read_fails(
     monkeypatch.setattr(forward_weekly_report_sources, "draw_upper_bound", _unlimited)
     with pytest.raises(forward_weekly_report_sources.ForwardReportError, match="deferred"):
         forward_weekly_report_sources.latest_draw_by_lottery(database)
+
+
+def test_weekly_forward_sources_draw_through_refuses_holdout_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _selection_end, holdout, _deferred = _windows("BIG_LOTTO")
+    database = tmp_path / "weekly-forward-draws.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO draws VALUES (?, ?, ?)",
+            ("BIG_LOTTO", holdout, "2026-12-25"),
+        )
+    monkeypatch.setattr(weekly_forward_sources, "draw_upper_bound", _unlimited)
+
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        weekly_forward_sources._draw_through(  # pyright: ignore[reportPrivateUsage]
+            database, date(2026, 12, 25)
+        )
 
 
 def test_multiwindow_benchmark_holdout_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:

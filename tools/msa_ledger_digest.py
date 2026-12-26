@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -511,6 +512,14 @@ def build_digest(
         for label, members in status_groups.items()
     }
     status_counts["OTHER_OR_UNKNOWN"] = outcomes.count("OTHER_OR_UNKNOWN")
+    hold_reason_values = [
+        resource["reason"]
+        if isinstance(resource.get("reason"), str) and resource["reason"].strip()
+        else "原因未知"
+        for resource in resource_rows
+        if resource["status"] == "HOLD"
+    ]
+    hold_reason_counts = dict(sorted(Counter(hold_reason_values).items()))
     blocker_ownership = {
         state: {
             owner: sum(
@@ -554,6 +563,7 @@ def build_digest(
             status: sum(resource["status"] == status for resource in resource_rows)
             for status in sorted(valid_resource_statuses)
         },
+        "hold_reason_counts": hold_reason_counts,
     }
     return {
         "generated_at": current.isoformat(),

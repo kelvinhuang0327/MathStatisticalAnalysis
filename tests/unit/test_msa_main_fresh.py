@@ -13,7 +13,7 @@ from types import ModuleType
 from typing import TextIO
 
 import pytest
-from tools import msa_main_freshness
+from tools import msa_main_freshness, msa_update_main
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_MAIN_SOURCE = ROOT / "tools" / "msa_update_main.py"
@@ -76,9 +76,11 @@ def init_repo(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def advance_origin(tmp_path: Path, origin: Path, filename: str = "remote.txt") -> str:
-    clone = tmp_path / "remote-writer"
+    clone = tmp_path / f"remote-writer-{Path(filename).name}"
     git("clone", str(origin), str(clone), cwd=tmp_path)
-    (clone / filename).write_text("from origin\n", encoding="utf-8")
+    target = clone / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("from origin\n", encoding="utf-8")
     git("add", filename, cwd=clone)
     git(
         "-c",
@@ -188,6 +190,7 @@ def load_update_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location("msa_update_main_candidate", UPDATE_MAIN_SOURCE)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -703,11 +706,15 @@ def test_noninteractive_terminal_refuses_when_process_is_using_checkout(
     def find_primary(_script: Path | None = None) -> Path:
         return primary
 
-    def busy_processes(_root: Path) -> list[str]:
-        return ["pid=123 type=python"]
+    def busy_processes(_root: Path) -> list[msa_update_main.ProcessAssessment]:
+        return [
+            msa_update_main.ProcessAssessment(
+                123, "python", "在用主 checkout 的程式", "synthetic user"
+            )
+        ]
 
     monkeypatch.setattr(module, "find_main_checkout", find_primary)
-    monkeypatch.setattr(module, "list_relevant_processes", busy_processes)
+    monkeypatch.setattr(module, "inspect_processes", busy_processes)
     input_stream = io.StringIO()
     output_stream = io.StringIO()
     error_stream = io.StringIO()
@@ -719,6 +726,69 @@ def test_noninteractive_terminal_refuses_when_process_is_using_checkout(
     assert "interactive terminal is required" in error_stream.getvalue()
     assert "pid=123" in output_stream.getvalue()
     assert git("rev-parse", "HEAD", cwd=primary) == git("rev-parse", "origin/main", cwd=primary)
+
+
+def test_unrelated_process_allows_fast_forward_and_real_user_preserves_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    advance_origin(tmp_path, seed, filename="tools/updated.py")
+    git("fetch", "origin", cwd=primary)
+    module = load_update_module()
+    unrelated = msa_update_main.ProcessAssessment(
+        456,
+        "python",
+        "只用到虛擬環境或資料夾路徑",
+        "script in another worktree; PYTHONPATH points there",
+        ("/synthetic/worktree/tools/worker.py",),
+    )
+
+    def unrelated_snapshot(_root: Path) -> list[msa_update_main.ProcessAssessment]:
+        return [unrelated]
+
+    monkeypatch.setattr(module, "inspect_processes", unrelated_snapshot)
+    output = io.StringIO()
+    result = module.main(
+        script_path=primary / "tools" / "msa_update_main.py",
+        stdin=io.StringIO(),
+        stdout=output,
+    )
+
+    assert result == 0
+    assert "真的在用 0 個、無關 1 個、不明 0 個" in output.getvalue()
+    assert git("rev-parse", "HEAD", cwd=primary) == git("rev-parse", "origin/main", cwd=primary)
+    assert (primary / "tools" / "updated.py").read_text(encoding="utf-8") == "from origin\n"
+
+    advance_origin(tmp_path, seed, filename="src/lottolab/changed.py")
+    git("fetch", "origin", cwd=primary)
+    user = msa_update_main.ProcessAssessment(789, "python", "在用主 checkout 的程式", "main script")
+
+    def real_user_snapshot(_root: Path) -> list[msa_update_main.ProcessAssessment]:
+        return [user]
+
+    monkeypatch.setattr(module, "inspect_processes", real_user_snapshot)
+    head_before = git("rev-parse", "HEAD", cwd=primary)
+    before_status = git_status(primary)
+    before_files = {
+        path.relative_to(primary): path.read_bytes()
+        for path in primary.rglob("*")
+        if path.is_file() and ".git" not in path.parts
+    }
+    result = module.main(
+        script_path=primary / "tools" / "msa_update_main.py",
+        stdin=io.StringIO(),
+        stdout=io.StringIO(),
+    )
+    after_files = {
+        path.relative_to(primary): path.read_bytes()
+        for path in primary.rglob("*")
+        if path.is_file() and ".git" not in path.parts
+    }
+
+    assert result != 0
+    assert git("rev-parse", "HEAD", cwd=primary) == head_before
+    assert git_status(primary) == before_status
+    assert after_files == before_files
 
 
 def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
@@ -743,7 +813,7 @@ def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
     args_output = "\n".join(
         (
             "102 /Applications/Visual Studio Code.app/Code Helper (Renderer) --type=renderer",
-            f"104 /usr/local/bin/uvicorn --app-dir {main_checkout} app:app",
+            f"104 /usr/local/bin/uvicorn --app-dir '{main_checkout}' app:app",
             f"101 {homebrew_python} -c import_time {main_checkout}",
             f"105 /usr/bin/ruby -e inspect {main_checkout}",
             f"103 /usr/local/bin/pytest -q {main_checkout}/tests",
@@ -758,6 +828,8 @@ def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
             return subprocess.CompletedProcess(args, 0, comm_output, "")
         if args == ["ps", "-axo", "pid=,args="]:
             return subprocess.CompletedProcess(args, 0, args_output, "")
+        if args[:3] == ["ps", "eww", "-p"]:
+            return subprocess.CompletedProcess(args, 0, "PYTHONPATH=", "")
         raise AssertionError(f"unexpected command: {args}")
 
     def fake_cwd(pid: int) -> Path | None:
@@ -768,7 +840,7 @@ def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
 
     processes = module.list_relevant_processes(main_checkout)
 
-    assert len(ps_calls) == 2
+    assert len(ps_calls) == 5
     assert {"pid=101", "pid=103", "pid=104"} == {
         process.split(maxsplit=1)[0] for process in processes
     }
@@ -825,18 +897,26 @@ def test_diverged_checkout_is_untouched(tmp_path: Path) -> None:
     assert after_files == before_files
 
 
-def test_running_from_linked_worktree_updates_primary_checkout(tmp_path: Path) -> None:
+def test_running_from_linked_worktree_updates_primary_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     primary, origin = init_repo(tmp_path)
     linked = tmp_path / "linked"
     git("worktree", "add", "-b", "task", str(linked), "HEAD", cwd=primary)
     primary_head = git("rev-parse", "HEAD", cwd=primary)
     remote_head = advance_origin(tmp_path, origin)
+    module = load_update_module()
 
-    result = run_update(update_script(linked), cwd=linked)
+    def no_active_processes(_root: Path) -> list[msa_update_main.ProcessAssessment]:
+        return []
 
-    assert result.returncode == 0, result.stderr
-    assert "Fast-forward complete" in result.stdout
-    assert "changed_files=1" in result.stdout
+    monkeypatch.setattr(module, "inspect_processes", no_active_processes)
+    output = io.StringIO()
+    result = module.main(script_path=update_script(linked), stdin=io.StringIO(), stdout=output)
+
+    assert result == 0
+    assert "Fast-forward complete" in output.getvalue()
+    assert "changed_files=1" in output.getvalue()
     assert git("rev-parse", "HEAD", cwd=primary) == remote_head
     assert git("rev-parse", "HEAD", cwd=linked) == primary_head
     assert git_status(primary) == ""

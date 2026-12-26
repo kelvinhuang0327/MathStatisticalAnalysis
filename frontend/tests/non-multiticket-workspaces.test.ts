@@ -221,6 +221,8 @@ describe('History workspace', () => {
       ?.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('Historical Results storage is not configured')
+    expect(wrapper.find('.state-panel--warning').exists()).toBe(true)
+    expect(wrapper.find('.state-panel--error').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Run replay')
     expect(wrapper.text()).not.toContain('Delete')
     wrapper.unmount()

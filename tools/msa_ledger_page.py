@@ -2567,7 +2567,7 @@ def update_page(
             chains,
             items,
             scratch_root=scratch_root,
-            trusted=not plan_issue,
+            trusted=not plan_issue and not refresh_failed,
             worktrees=_worktree_branches(repo_root) if items else {},
         )
         cleanup_preview_issue = plan_issue

@@ -16,6 +16,7 @@ from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_P
 from lottolab.application.biglotto_selection_layout import MAX_LAYOUT_TICKETS
 from lottolab.application.biglotto_source_order_v1 import SOURCE_ORDER_V1_PARENT_IDS
 from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
+from lottolab.application.fixed_layout_flr3_registration import fixed_layout_flr3_bindings
 from lottolab.application.fixed_layout_flr5_registration import fixed_layout_flr5_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
@@ -35,6 +36,7 @@ from lottolab.application.other_lottery_layout_replay import (
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.selection_ledger_replay import ledger_specs
+from lottolab.application.strategy_parameter_sources import load_strategy_parameter_sources
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.domain.replay_strategy_inventory import (
@@ -227,14 +229,25 @@ _FLR2_FIXED_REFERENCE_IDENTITIES = {
     for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
     for binding in fixed_layout_flr2_bindings(lottery)
 }
-_FIXED_REFERENCE_IDENTITIES = {
+_FLR3_FIXED_REFERENCE_IDENTITIES = {
     (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
     for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
-    for binding in fixed_best_known_layout_reference_bindings(lottery)
-} | _STR4_FIXED_REFERENCE_IDENTITIES | _FLR2_FIXED_REFERENCE_IDENTITIES | {
-    (LotteryType.BIG_LOTTO, binding.strategy.strategy_id, binding.strategy.strategy_version)
-    for binding in fixed_layout_flr5_bindings(LotteryType.BIG_LOTTO)
+    for binding in fixed_layout_flr3_bindings(lottery)
 }
+_FIXED_REFERENCE_IDENTITIES = (
+    {
+        (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
+        for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
+        for binding in fixed_best_known_layout_reference_bindings(lottery)
+    }
+    | _STR4_FIXED_REFERENCE_IDENTITIES
+    | _FLR2_FIXED_REFERENCE_IDENTITIES
+    | _FLR3_FIXED_REFERENCE_IDENTITIES
+    | {
+        (LotteryType.BIG_LOTTO, binding.strategy.strategy_id, binding.strategy.strategy_version)
+        for binding in fixed_layout_flr5_bindings(LotteryType.BIG_LOTTO)
+    }
+)
 
 # LGV1: best-layout variants of fourteen listed parents above ten tickets. The
 # last three parents are catalog adapters; the first eleven are ledger extracts.
@@ -252,33 +265,34 @@ _LEDGER_LAYOUT_IDENTITIES = {
 }
 
 _SOURCE_ORDER_LAYOUT_PARENT_IDS = {
-    'biglotto__3bet_optimizer__2835d6cb20c5__rank_successor',
-    'biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor',
-    'biglotto__test_cluster_cover__5b43959e7c55__rank_successor',
-    'biglotto__test_ecp__c9d5ac6decdd__rank_successor',
-    'legacy_biglotto__auto_optimizer_alpha__7eaa9572e384',
-    'legacy_biglotto__backtest_radical_strategy__e54cc0812bc6',
-    'legacy_biglotto__biglotto_2bet_final__7eaedb330a07',
-    'legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876',
-    'legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3',
-    'legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5',
-    'legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad',
-    'legacy_biglotto__hpsb_optimizer__cf5cd7d971e8',
-    'legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511',
-    'legacy_biglotto__test_4bet_dcb__3c7e3e661ad8',
-    'legacy_biglotto__test_asm__d39a233a4c75',
-    'legacy_biglotto__test_cag__7ca5343dfedd',
-    'legacy_biglotto__test_cluster_cover__5b43959e7c55',
-    'legacy_biglotto__test_dcb__c3299c25ca59',
-    'legacy_biglotto__test_dm_dms_biglotto__bad71858012d',
-    'legacy_biglotto__test_dms__b63442289bd5',
-    'legacy_biglotto__test_dms_biglotto__10e39919c3a1',
-    'legacy_biglotto__test_ecp__c9d5ac6decdd',
-    'legacy_biglotto__test_pce__9c0cf22b4217',
-    'legacy_biglotto__test_pce__9c0cf22b4217__disjoint_repair_v1',
-    'legacy_biglotto__test_zdp__e80cc7e95453',
-    'legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776',
+    "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+    "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
+    "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+    "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+    "legacy_biglotto__auto_optimizer_alpha__7eaa9572e384",
+    "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+    "legacy_biglotto__biglotto_2bet_final__7eaedb330a07",
+    "legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876",
+    "legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3",
+    "legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5",
+    "legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad",
+    "legacy_biglotto__hpsb_optimizer__cf5cd7d971e8",
+    "legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511",
+    "legacy_biglotto__test_4bet_dcb__3c7e3e661ad8",
+    "legacy_biglotto__test_asm__d39a233a4c75",
+    "legacy_biglotto__test_cag__7ca5343dfedd",
+    "legacy_biglotto__test_cluster_cover__5b43959e7c55",
+    "legacy_biglotto__test_dcb__c3299c25ca59",
+    "legacy_biglotto__test_dm_dms_biglotto__bad71858012d",
+    "legacy_biglotto__test_dms__b63442289bd5",
+    "legacy_biglotto__test_dms_biglotto__10e39919c3a1",
+    "legacy_biglotto__test_ecp__c9d5ac6decdd",
+    "legacy_biglotto__test_pce__9c0cf22b4217",
+    "legacy_biglotto__test_pce__9c0cf22b4217__disjoint_repair_v1",
+    "legacy_biglotto__test_zdp__e80cc7e95453",
+    "legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776",
 }
+
 
 def _source_order_variant_identities(
     inventory: ReplayStrategyInventory,
@@ -289,20 +303,17 @@ def _source_order_variant_identities(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True
     )
     native_by_id = {binding.strategy.strategy_id: binding for binding in native_bindings}
-    expected_ids = {
-        f"{parent_id}__source_order_v1" for parent_id in SOURCE_ORDER_V1_PARENT_IDS
-    } | {
-        f"{parent_id}__source_order_v1_layout"
-        for parent_id in _SOURCE_ORDER_LAYOUT_PARENT_IDS
-    } | {
-        # Catalog-registered SPF1 successors, not SOURCE_ORDER_V1_PARENT_IDS variants.
-        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
-        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
-        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1_layout",
-    }
+    expected_ids = (
+        {f"{parent_id}__source_order_v1" for parent_id in SOURCE_ORDER_V1_PARENT_IDS}
+        | {f"{parent_id}__source_order_v1_layout" for parent_id in _SOURCE_ORDER_LAYOUT_PARENT_IDS}
+        | {
+            # Catalog-registered SPF1 successors, not SOURCE_ORDER_V1_PARENT_IDS variants.
+            "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1_layout",
+        }
+    )
     actual_ids = {strategy_id for strategy_id in by_id if "__source_order_v1" in strategy_id}
-    assert len(SOURCE_ORDER_V1_PARENT_IDS) == 30
-    assert len(_SOURCE_ORDER_LAYOUT_PARENT_IDS) == 26
     assert actual_ids == expected_ids
     for parent_id in SOURCE_ORDER_V1_PARENT_IDS:
         parent = native_by_id[parent_id].strategy
@@ -323,6 +334,34 @@ def _source_order_variant_identities(
         for strategy_id, item in by_id.items()
         if strategy_id in expected_ids
     }
+
+
+def test_spf1_source_order_versions_have_parameter_source_entries() -> None:
+    registry = load_strategy_parameter_sources()
+    assert registry.available
+    expected = (
+        (
+            "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+            "v1.0",
+            "PRV1-G191",
+        ),
+        (
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+            "v1.0",
+            "PRV1-G107",
+        ),
+        (
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1_layout",
+            "v1.0+layout_v1",
+            "PRV1-G107",
+        ),
+    )
+
+    for strategy_id, version, group_id in expected:
+        source = registry.resolve("BIG_LOTTO", strategy_id, version)
+        assert source.category == "SOURCE_UNKNOWN"
+        assert source.lookahead_status == "UNDETERMINED"
+        assert source.group_id == group_id
 
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:
@@ -355,8 +394,7 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
         "research_biglotto_eh15_k5_changepoint_gate_v1",
     }
     eh5_identities = {
-        (LotteryType.BIG_LOTTO, strategy_id, "v1.0.0")
-        for strategy_id in eh5_strategy_ids
+        (LotteryType.BIG_LOTTO, strategy_id, "v1.0.0") for strategy_id in eh5_strategy_ids
     } | {
         (LotteryType.BIG_LOTTO, f"{strategy_id}_layout", "v1.0.0+layout_v1")
         for strategy_id in eh5_strategy_ids

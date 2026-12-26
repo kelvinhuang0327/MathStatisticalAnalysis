@@ -156,12 +156,27 @@ def _fake_linux_temp_commands(tmp_path: Path) -> tuple[Path, Path]:
 
 def test_linux_system_tmp_root_reaches_mktemp_without_writing_root(tmp_path: Path) -> None:
     fake_bin, fake_mktemp_log = _fake_linux_temp_commands(tmp_path)
+    isolated_cleanup_root = tmp_path / "isolated-cleanup-root"
+    isolated_cleanup_root.mkdir()
+    fake_python = tmp_path / "python-wrapper"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$2" = "tools/msa_pytest_temp_cleanup.py" ]; then\n'
+        f'  export TMPDIR="{isolated_cleanup_root}"\n'
+        f'  exec "{REQUIRED_PYTHON}" -B tools/msa_pytest_temp_cleanup.py --cleanup '
+        f'--tmp-root "{isolated_cleanup_root}" --budget-seconds 4.5 --quiet\n'
+        "fi\n"
+        f'exec "{REQUIRED_PYTHON}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
 
     result = _run_helper(
         "tests/unit/test_run_focused_pytest.py",
         tmpdir=Path("/tmp"),
         extra_environment={
             "FAKE_MKTEMP_LOG": str(fake_mktemp_log),
+            "MSA_PYTHON_EXECUTABLE": str(fake_python),
             "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
         },
     )

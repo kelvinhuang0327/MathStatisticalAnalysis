@@ -1,5 +1,8 @@
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -7,7 +10,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from tools.msa_execution_identity_impact import analyze_commits
+from tools.msa_execution_identity_impact import _identity_specs, analyze_commits
 
 IDENTITY_PATH = "src/lottolab/interfaces/cli/replay_backfill.py"
 
@@ -90,6 +93,63 @@ def execution_source_identity() -> str:
     return digest.hexdigest()
 '''
     return source.encode("utf-8")
+
+
+def _native_identity_source() -> bytes:
+    return b'''import hashlib
+from pathlib import Path
+from lottolab.application.native_source_replay import native_source_specs
+
+def execution_source_files() -> tuple[Path, ...]:
+    package = Path(__file__).resolve().parents[2]
+    files = [
+        *(package / "application").glob("native_*.py"),
+        *(package / "application" / f"{spec.module}.py" for spec in native_source_specs()),
+        package / "application/native_source_replay.py",
+        package / "strategies/data/l8a1_native_source_manifest_v1.json",
+        Path(__file__),
+    ]
+    return tuple(sorted(set(files)))
+
+def execution_source_identity() -> str:
+    package = Path(__file__).resolve().parents[2]
+    digest = hashlib.sha256()
+    for file in execution_source_files():
+        digest.update(str(file.relative_to(package)).encode() + b"\\x00" + file.read_bytes())
+    return digest.hexdigest()
+'''
+
+
+def _write_native_source_support(repo: Path) -> None:
+    manifest = b'[{"module":"native_demo"}]\n'
+    digest = hashlib.sha256(manifest).hexdigest()
+    native_source_module = f'''from functools import lru_cache
+import hashlib
+import json
+from importlib.resources import files
+from typing import Any, cast
+
+class NativeSourceSpec:
+    module: str
+
+_MANIFEST = "l8a1_native_source_manifest_v1.json"
+_MANIFEST_SHA256 = "{digest}"
+
+@lru_cache(maxsize=1)
+def native_source_specs() -> tuple[NativeSourceSpec, ...]:
+    raw = files("lottolab.strategies.data").joinpath(_MANIFEST).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _MANIFEST_SHA256:
+        raise ValueError("native source manifest checksum mismatch")
+    return tuple(NativeSourceSpec(**row) for row in cast(list[dict[str, Any]], json.loads(raw)))
+'''
+    _write(repo, IDENTITY_PATH, _native_identity_source())
+    _write(repo, "src/lottolab/application/native_source_replay.py", native_source_module.encode())
+    _write(repo, "src/lottolab/application/native_demo.py", b"NATIVE = 1\n")
+    _write(
+        repo,
+        "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json",
+        manifest,
+    )
 
 
 def _new_repo(tmp_path: Path, *, helper: bool = False) -> tuple[Path, str]:
@@ -215,9 +275,115 @@ def test_execution_source_files_helper_is_recognized(tmp_path: Path) -> None:
     assert "src/lottolab/domain/core.py" in _identity_paths(report)
 
 
-def test_unsupported_dynamic_source_rule_is_unknown(tmp_path: Path) -> None:
+def test_native_source_manifest_and_direct_glob_sources_are_recognized(
+    tmp_path: Path,
+) -> None:
+    repo, base = _new_repo(tmp_path)
+    _write_native_source_support(repo)
+    _commit(repo, "add a native source manifest")
+
+    _write(repo, "src/lottolab/application/native_demo.py", b"NATIVE = 2\n")
+    head = _commit(repo, "change a native source module")
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == "CHANGED"
+    paths = _identity_paths(report)
+    assert "src/lottolab/application/native_demo.py" in paths
+    assert "src/lottolab/application/native_source_replay.py" in paths
+    assert "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json" in paths
+    relative_sources = (
+        "application/native_demo.py",
+        "application/native_replay_inventory.py",
+        "application/native_source_replay.py",
+        "interfaces/cli/replay_backfill.py",
+        "strategies/data/l8a1_native_source_manifest_v1.json",
+    )
+    expected_digest = hashlib.sha256()
+    package = repo / "src/lottolab"
+    for relative_path in sorted(relative_sources):
+        expected_digest.update(
+            relative_path.encode("utf-8")
+            + b"\x00"
+            + (package / relative_path).read_bytes()
+        )
+    assert report["pr_head_digest"] == expected_digest.hexdigest()
+
+
+def test_native_source_manifest_checksum_mismatch_is_unknown(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path)
+    _write_native_source_support(repo)
+    _commit(repo, "add a native source manifest")
+    _write(
+        repo,
+        "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json",
+        b'[{"module":"unverified_source"}]\n',
+    )
+    head = _commit(repo, "change a native source manifest without its pin")
+
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == "UNKNOWN"
+    assert report["reason"] == "unsupported_native_source_manifest_binding"
+
+
+def test_direct_file_glob_source_rule_is_recognized(tmp_path: Path) -> None:
     repo, base = _new_repo(tmp_path)
     _write(repo, IDENTITY_PATH, _identity_source(glob_rule='glob("*.py")'))
+    _write(repo, "src/lottolab/domain/native_demo.py", b"NATIVE = 1\n")
+    head = _commit(repo, "direct file glob source added")
+
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == "CHANGED"
+    assert "src/lottolab/domain/native_demo.py" in _identity_paths(report)
+
+
+def test_selection_data_file_globs_are_expanded(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path)
+    source = _identity_source().decode("utf-8").replace(
+        '*(package / "domain").rglob("*.py"),',
+        '*(package / "strategies/data").glob("selection_*.json"),',
+    )
+    _write(repo, IDENTITY_PATH, source.encode("utf-8"))
+    _write(repo, "src/lottolab/strategies/data/selection_a.json", b'{"a":1}\n')
+    _write(repo, "src/lottolab/strategies/data/selection_b.json", b'{"b":2}\n')
+    head = _commit(repo, "selection data glob added")
+
+    report = analyze_commits(repo, base, head)
+
+    assert report["status"] == "CHANGED"
+    assert "src/lottolab/strategies/data/selection_a.json" in _identity_paths(report)
+    assert "src/lottolab/strategies/data/selection_b.json" in _identity_paths(report)
+
+
+def test_native_source_manifest_generator_is_recognized() -> None:
+    source = _identity_source(helper=True).decode("utf-8")
+    source = source.replace(
+        "from pathlib import Path\n",
+        "from pathlib import Path\n"
+        "from lottolab.application.native_source_replay import native_source_specs\n",
+    )
+    source = source.replace(
+        '        package / "application/native_replay_inventory.py",\n',
+        '        package / "application/native_replay_inventory.py",\n'
+        '        package / "application/native_source_replay.py",\n'
+        '        package / "strategies/data/l8a1_native_source_manifest_v1.json",\n',
+    )
+    source = source.replace(
+        '        *(package / "strategies").rglob("*.py"),\n',
+        '        *(package / "strategies").rglob("*.py"),\n'
+        '        *(package / "application" / f"{spec.module}.py" for spec in '\
+        'native_source_specs()),\n',
+    )
+
+    specs = _identity_specs(source.encode("utf-8"))
+
+    assert any(spec.kind == "native_source_manifest" for spec in specs)
+
+
+def test_unsupported_dynamic_source_rule_is_unknown(tmp_path: Path) -> None:
+    repo, base = _new_repo(tmp_path)
+    _write(repo, IDENTITY_PATH, _identity_source(glob_rule='glob("**/*.py")'))
     head = _commit(repo, "unsupported dynamic source rule")
 
     report = analyze_commits(repo, base, head)

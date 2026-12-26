@@ -23,10 +23,30 @@ from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.power_lotto_best_layout import has_known_best_layout
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.t539_best_layout import exact_t539_success_probability
+from lottolab.application.t539_source_parity_registration import t539_source_parity_bindings
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
+from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
+
+POWER_SPECS = (
+    *WAVE1_STRATEGIES,
+    *WAVE2_STRATEGIES,
+    *WAVE3_STRATEGIES,
+    *WAVE4_STRATEGIES,
+    *WAVE5_STRATEGIES,
+    *WAVE6_STRATEGIES,
+    *SOURCE_FFT_STRATEGIES,
+    *SOURCE_V1_STRATEGIES,
+    *GSV2_POWER_STRATEGIES,
+)
 
 
 def _history(lottery: LotteryType, count: int, seed: int) -> tuple[ReplayDraw, ...]:
@@ -63,6 +83,14 @@ def test_539_inventory_adds_one_variant_per_eligible_parent() -> None:
         and strategy.native_ticket_count >= 2
         and best_known_t539(strategy.native_ticket_count) is not None
     }
+    repairs = {
+        binding.strategy.strategy_id: binding.strategy
+        for binding in t539_source_parity_bindings()
+    }
+    assert len(repairs) == 19
+    assert not (parents.keys() & repairs.keys())
+    parents.update(repairs)
+    expected.update(strategy_id + "_layout" for strategy_id in repairs)
     bindings, accounts = native_strategy_inventory(LotteryType.DAILY_539)
     layouts = {
         b.strategy.strategy_id: b.strategy
@@ -83,7 +111,10 @@ def test_539_inventory_adds_one_variant_per_eligible_parent() -> None:
 
 
 def test_power_inventory_adds_one_variant_per_eligible_spec() -> None:
-    specs = {spec.strategy_id: spec for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES)}
+    specs = {
+        spec.strategy_id: spec
+        for spec in POWER_SPECS
+    }
     expected = {
         strategy_id + "_layout"
         for strategy_id, spec in specs.items()
@@ -102,6 +133,19 @@ def test_power_inventory_adds_one_variant_per_eligible_spec() -> None:
         assert binding.strategy.strategy_version == parent.strategy_version + LAYOUT_VERSION_SUFFIX
         assert accounts[strategy_id]["status"] == "EXECUTABLE"
     assert len({b.strategy.fingerprint for b in layouts.values()}) == len(layouts)
+
+
+def test_power_wave3_through_wave6_specs_are_executable_replay_bindings() -> None:
+    specs = (*WAVE3_STRATEGIES, *WAVE4_STRATEGIES, *WAVE5_STRATEGIES, *WAVE6_STRATEGIES)
+    assert len(specs) == 47
+    bindings, accounts = native_strategy_inventory(LotteryType.POWER_LOTTO)
+    bindings_by_id = {binding.strategy.strategy_id: binding for binding in bindings}
+
+    for spec in specs:
+        binding = bindings_by_id[spec.strategy_id]
+        assert binding.implementation is spec
+        assert binding.strategy.strategy_version == spec.strategy_version
+        assert accounts[spec.strategy_id]["status"] == "EXECUTABLE"
 
 
 def test_fingerprints_are_stable_between_calls() -> None:
@@ -142,7 +186,7 @@ def test_539_variant_replays_the_parent_onto_the_best_layout(parent_id: str) -> 
 def test_power_variant_moves_both_zones_onto_the_best_layout(parent_id: str) -> None:
     from lottolab.application.historical_replay_adapters import binding_from_p638_spec
 
-    spec = next(s for s in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES) if s.strategy_id == parent_id)
+    spec = next(s for s in POWER_SPECS if s.strategy_id == parent_id)
     parent_binding = binding_from_p638_spec(spec)
     layout_binding = next(
         b for b in power_layout_bindings() if b.strategy.strategy_id == parent_id + "_layout"

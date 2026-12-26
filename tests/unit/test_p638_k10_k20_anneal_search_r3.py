@@ -15,6 +15,8 @@ from lottolab.application.layout_win_probability import layout_ceiling
 from lottolab.application.power_lotto_exact import exact_power_success
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.application.power_lotto_searched_layouts_r3 import POWER_LAYOUTS_R3
+from lottolab.application.power_lotto_searched_layouts_r4 import POWER_LAYOUTS_R4
+from lottolab.application.power_lotto_searched_layouts_r5 import POWER_LAYOUTS_R5
 from lottolab.research import p638_k10_k20_anneal_search_r3 as r3
 
 
@@ -60,7 +62,11 @@ def test_certificate_metadata_and_no_local_paths() -> None:
         else:
             assert k not in POWER_LAYOUTS_R3
         best = current_best_power(k)
-        assert best is not None and best.probability == prob
+        assert best is not None
+        if k in POWER_LAYOUTS_R5:  # superseded by the PWS2 search
+            assert best.probability == POWER_LAYOUTS_R5[k][1] > prob
+        else:
+            assert best.probability == prob
 
         search = cast(dict[str, Any], row["search"])
         assert search["draw_data_used_for_selection"] is False
@@ -102,3 +108,21 @@ def test_certificate_check_command_and_c_helper_smoke(tmp_path: Path) -> None:
         tuple((tuple(int(n) for n in t[0]), int(t[1])) for t in summary["tickets"])
     )
     assert r3.exact_losing_outcomes(tickets) == summary["best_loss"]
+
+
+def test_r4_has_exact_legal_layouts_for_21_through_24_tickets() -> None:
+    assert set(POWER_LAYOUTS_R4) == set(range(21, 25))
+    for ticket_count, (tickets, recorded_probability) in POWER_LAYOUTS_R4.items():
+        assert len(tickets) == ticket_count
+        assert len(set(tickets)) == ticket_count
+        assert all(len(main) == 6 and len(set(main)) == 6 for main, _zone in tickets)
+        assert all(1 <= number <= 38 for main, _zone in tickets for number in main)
+        assert all(1 <= zone <= 8 for _main, zone in tickets)
+        assert exact_power_success(tickets) == recorded_probability
+
+
+def test_power_best_known_probability_does_not_drop_from_20_through_25() -> None:
+    values = [current_best_power(ticket_count) for ticket_count in range(20, 26)]
+    assert all(value is not None for value in values)
+    probabilities = [value.probability for value in values if value is not None]
+    assert probabilities == sorted(probabilities)

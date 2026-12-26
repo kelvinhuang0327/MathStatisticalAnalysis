@@ -51,6 +51,8 @@ function summary() {
     metrics_unavailable_strategy_count: 0,
     primary_ranking_criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -165,6 +167,8 @@ function installPageMock(ticketCount: PaginatedTicketCount, respond: PageRespond
             window: 'RECENT_300',
             criterion: 'M3_PLUS',
             research_disclaimer: DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
             items: page.items,
           }
         : {
@@ -175,6 +179,8 @@ function installPageMock(ticketCount: PaginatedTicketCount, respond: PageRespond
             window: 'RECENT_300',
             criterion: 'OFFICIAL_ANY_PRIZE',
             research_disclaimer: DISCLAIMER,
+            selection_end_draw_id: '115000084',
+            hidden_record_count: 0,
             items: page.items,
           }
       return jsonResponse(envelope)

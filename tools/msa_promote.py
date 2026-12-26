@@ -22,10 +22,10 @@ from pathlib import Path
 from typing import Any, cast
 
 if __package__:
-    from .msa_main_freshness import check_main_freshness
+    from .msa_main_freshness import check_main_freshness, check_official_tool_version
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.msa_main_freshness import check_main_freshness
+    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -134,6 +134,9 @@ def verify_source_commit(commit: str, *, repo: Path = REPO, ref: str = "origin/m
 
 
 def main() -> int:
+    version_status = check_official_tool_version("msa_promote", tool_path=Path(__file__))
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lottery", choices=(LOTTERY, "DAILY_539", "POWER_LOTTO"), default=LOTTERY)
     parser.add_argument("--print-outcome-hash", action="store_true")

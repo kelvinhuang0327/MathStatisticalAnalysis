@@ -20,7 +20,50 @@ if (( total_diff_status > 1 )); then
     printf 'ERROR: could not compare the branch with origin/main.\n' >&2
     exit 2
 fi
-if (( total_diff_status == 0 )); then
+
+uncommitted_python_changes=false
+for diff_scope in staged working-tree; do
+    if [[ "$diff_scope" == staged ]]; then
+        if git -C "$repo_root" diff --cached --quiet --no-renames HEAD -- '*.py'; then
+            :
+        else
+            uncommitted_diff_status=$?
+            if (( uncommitted_diff_status == 1 )); then
+                uncommitted_python_changes=true
+            else
+                printf 'ERROR: could not inspect staged Python changes.\n' >&2
+                exit 2
+            fi
+        fi
+    else
+        if git -C "$repo_root" diff --quiet --no-renames -- '*.py'; then
+            :
+        else
+            uncommitted_diff_status=$?
+            if (( uncommitted_diff_status == 1 )); then
+                uncommitted_python_changes=true
+            else
+                printf 'ERROR: could not inspect unstaged Python changes.\n' >&2
+                exit 2
+            fi
+        fi
+    fi
+done
+if untracked_python_paths=$(git -C "$repo_root" ls-files --others --exclude-standard -- '*.py'); then
+    if [[ -n "$untracked_python_paths" ]]; then
+        uncommitted_python_changes=true
+    fi
+else
+    untracked_python_status=$?
+    printf 'ERROR: could not inspect untracked Python files (exit code %d).\n' \
+        "$untracked_python_status" >&2
+    exit 2
+fi
+if [[ "$uncommitted_python_changes" == true ]]; then
+    printf 'Reminder: uncommitted .py changes are not part of the push; running full-project Pyright against the worktree.\n' >&2
+fi
+
+if (( total_diff_status == 0 )) && [[ "$uncommitted_python_changes" != true ]]; then
     printf 'No committed file changes relative to origin/main.\n'
     printf 'If this is a pure-data task, do not open a PR or push an empty commit.\n'
     printf 'Deliver the task-local _scratch database and verification results to the Owner.\n'
@@ -110,12 +153,13 @@ fi
 
 changed_files=()
 changed_test_files=()
-full_project_pyright=false
+pyright_force_full=false
+has_python_changes=false
 changed_paths_file=$(mktemp "${TMPDIR:-/tmp}/msa-pre-push-paths.XXXXXX") || {
     printf 'ERROR: could not create a temporary file for the changed-file list.\n' >&2
     exit 2
 }
-if git -C "$repo_root" diff --no-renames --name-only --diff-filter=ACM -z \
+if git -C "$repo_root" diff --no-renames --name-status -z \
     'origin/main...HEAD' -- >"$changed_paths_file"; then
     :
 else
@@ -125,22 +169,35 @@ else
     rm -f -- "$changed_paths_file"
     exit 2
 fi
-while IFS= read -r -d '' path; do
+while IFS= read -r -d '' change_status && IFS= read -r -d '' path; do
+    if [[ "$change_status" == D ]]; then
+        case "$path" in
+            *.py|*.pyi) pyright_force_full=true ;;
+            pyproject.toml|*/pyproject.toml|pyrightconfig.json|*/pyrightconfig.json)
+                pyright_force_full=true
+                ;;
+        esac
+        continue
+    fi
     case "$path" in
         *.py)
+            has_python_changes=true
             changed_files+=("$path")
-            case "$path" in
-                tests/*.py) changed_test_files+=("$path") ;;
-            esac
-            case "$path" in
-                src/*|tests/*) full_project_pyright=true ;;
-            esac
+            if [[ "$path" == tests/*.py && -f "$repo_root/$path" ]]; then
+                changed_test_files+=("$path")
+            fi
+            ;;
+        *.pyi)
+            pyright_force_full=true
             ;;
         pyproject.toml|*/pyproject.toml|pyrightconfig.json|*/pyrightconfig.json)
-            full_project_pyright=true
+            pyright_force_full=true
             ;;
     esac
 done < "$changed_paths_file"
+if [[ "$uncommitted_python_changes" == true ]]; then
+    pyright_force_full=true
+fi
 if ! rm -f -- "$changed_paths_file"; then
     printf 'ERROR: could not remove the temporary changed-file list %s.\n' \
         "$changed_paths_file" >&2
@@ -242,7 +299,7 @@ PY
     fi
 fi
 
-if (( ${#changed_files[@]} == 0 )) && [[ "$full_project_pyright" != true ]]; then
+if (( ${#changed_files[@]} == 0 )) && [[ "$pyright_force_full" != true ]]; then
     printf 'No changed .py files relative to origin/main; skipping Ruff and Pyright.\n'
     exit 0
 fi
@@ -260,17 +317,108 @@ else
     printf 'No changed .py files relative to origin/main; skipping Ruff.\n'
 fi
 
-if [[ "$full_project_pyright" == true ]]; then
-    printf 'Pyright mode: full project.\n'
-    pyright_args=(--pythonpath "$python")
-else
-    printf 'Pyright mode: changed files only.\n'
-    pyright_args=(--pythonpath "$python" "${changed_files[@]}")
+pyright_files=()
+pyright_mode='affected files'
+if [[ "$pyright_force_full" != true && "$has_python_changes" == true ]]; then
+    analysis_file=$(mktemp "${TMPDIR:-/tmp}/msa-pre-push-analysis.XXXXXX") || {
+        printf 'ERROR: could not create a temporary file for the import analysis.\n' >&2
+        exit 2
+    }
+    analysis_paths_file=$(mktemp "${TMPDIR:-/tmp}/msa-pre-push-python-paths.XXXXXX") || {
+        printf 'ERROR: could not create a temporary file for Python paths.\n' >&2
+        rm -f -- "$analysis_file"
+        exit 2
+    }
+    for path in "${changed_files[@]}"; do
+        printf '%s\0' "$path" >> "$analysis_paths_file"
+    done
+    if "$python" "$repo_root/tools/msa_import_dependents.py" \
+        --repo-root "$repo_root" --changed-paths-file "$analysis_paths_file" \
+        --cache-dir "$project_root/.task-data/_scratch/import-dependents-cache" >"$analysis_file"; then
+        while IFS= read -r path; do pyright_files+=("$path"); done < "$analysis_file"
+        if (( ${#pyright_files[@]} > 400 )); then
+            if "$python" "$repo_root/tools/msa_import_dependents.py" \
+                --repo-root "$repo_root" --changed-paths-file "$analysis_paths_file" \
+                --cache-dir "$project_root/.task-data/_scratch/import-dependents-cache" \
+                --direct-only >"$analysis_file"; then
+                pyright_files=()
+                while IFS= read -r path; do pyright_files+=("$path"); done < "$analysis_file"
+                printf 'Affected range exceeds 400 files; checking changed files and direct importers only.\n'
+                printf '其餘由 CI 的全專案檢查負責。\n'
+            else
+                pyright_force_full=true
+            fi
+        fi
+    else
+        analysis_status=$?
+        printf 'WARNING: import-dependency analysis failed (exit code %d); falling back to full-project Pyright.\n' \
+            "$analysis_status" >&2
+        pyright_force_full=true
+    fi
+    if ! rm -f -- "$analysis_file"; then
+        printf 'ERROR: could not remove the temporary analysis file %s.\n' "$analysis_file" >&2
+        exit 2
+    fi
+    if ! rm -f -- "$analysis_paths_file"; then
+        printf 'ERROR: could not remove the temporary Python path list %s.\n' "$analysis_paths_file" >&2
+        exit 2
+    fi
 fi
-pyright_start=$SECONDS
-"$pyright" "${pyright_args[@]}" || pyright_status=$?
-pyright_elapsed=$((SECONDS - pyright_start))
-printf 'Pyright completed in %d seconds.\n' "$pyright_elapsed"
+
+if [[ "$pyright_force_full" == true ]]; then
+    pyright_mode='full project'
+    pyright_args=(--pythonpath "$python")
+    pyright_file_count=$(git -C "$repo_root" ls-files -z -- '*.py' '*.pyi' | "$python" -c 'import sys; print(len([p for p in sys.stdin.buffer.read().split(b"\0") if p]))')
+else
+    pyright_mode='affected files'
+    pyright_args=(--pythonpath "$python" "${pyright_files[@]}")
+    pyright_file_count=${#pyright_files[@]}
+fi
+printf 'Pyright mode: %s.\n' "$pyright_mode"
+printf 'Pyright files: %s.\n' "$pyright_file_count"
+pyright_lock_dir="$git_common_dir/msa-pyright-slots"
+if "$python" - "$pyright_lock_dir" "$pyright" "${pyright_args[@]}" <<'PY'
+from __future__ import annotations
+
+import fcntl
+import os
+import resource
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+lock_directory = Path(sys.argv[1])
+command = sys.argv[2:]
+lock_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+slots = [open(lock_directory / f"slot-{index}.lock", "a+b") for index in (1, 2)]
+waiting = False
+while True:
+    for slot in slots:
+        try:
+            fcntl.flock(slot.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started_wall = time.perf_counter()
+            started_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
+            result = subprocess.run(command, check=False)
+            ended_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
+            cpu_seconds = (ended_cpu.ru_utime + ended_cpu.ru_stime) - (
+                started_cpu.ru_utime + started_cpu.ru_stime
+            )
+            elapsed = time.perf_counter() - started_wall
+            print(f"Pyright completed in {elapsed:.2f} seconds (CPU {cpu_seconds:.2f} seconds).")
+            raise SystemExit(result.returncode)
+        except BlockingIOError:
+            continue
+    if not waiting:
+        print("Waiting for an available Pyright slot (maximum 2 concurrent checks).", flush=True)
+        waiting = True
+    time.sleep(1)
+PY
+then
+    pyright_status=0
+else
+    pyright_status=$?
+fi
 
 if (( ruff_status == 0 && pyright_status == 0 )); then
     printf 'Pre-push checks passed: Ruff and Pyright reported 0 errors.\n'

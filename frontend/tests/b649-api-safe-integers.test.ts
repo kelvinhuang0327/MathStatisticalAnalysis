@@ -68,6 +68,8 @@ function summaryPayload(progress: JsonRecord = {}, extra: JsonRecord = {}): Json
     projection_sha256: null,
     source_report_count: null,
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     ...extra,
   }
 }
@@ -121,6 +123,8 @@ function multiTicketPage(options: JsonRecord = {}): JsonRecord {
     window: 'FULL',
     criterion: 'M3_PLUS',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     ...pageOverrides,
   }
 }
@@ -174,6 +178,8 @@ function exactNativePage(ticketCount: number, item = exactNativeRecord(ticketCou
     window: 'FULL',
     criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     ...extra,
   }
 }
@@ -238,6 +244,8 @@ function k5Page(item = k5Record(), extra: JsonRecord = {}): JsonRecord {
     window_boundary: { last_target: '115000084' },
     ties: [{ rank: 1, strategy_id: 'strategy_k5' }],
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     ...extra,
   }
 }
@@ -284,6 +292,8 @@ function k10Page(item = k10Record(), extra: JsonRecord = {}): JsonRecord {
     window: 'FULL',
     criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     ...extra,
   }
 }

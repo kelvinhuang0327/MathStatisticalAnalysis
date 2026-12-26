@@ -69,6 +69,7 @@ def test_digest_reports_only_changed_action_and_ci_failures() -> None:
         {
             "number": 12,
             "state": "OPEN",
+            "headRefOid": "head-12",
             "reviewDecision": "APPROVED",
             "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}],
         }
@@ -126,6 +127,7 @@ def test_ambiguous_branch_and_skipped_checks_are_not_success() -> None:
             {
                 "number": 2,
                 "headRefName": "topic",
+                "headRefOid": "head-2",
                 "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SKIPPED"}],
             },
         ],
@@ -135,5 +137,363 @@ def test_ambiguous_branch_and_skipped_checks_are_not_success() -> None:
         pr_stale=False,
     )
     assert digest["tasks"][0]["pr"] is None
-    assert digest["tasks"][1]["pr_ci"] == "UNKNOWN"
+    assert digest["tasks"][1]["pr_ci"] == "SKIPPED"
     assert digest["alerts"] == []
+
+
+def test_handoff_summary_has_exclusive_statuses_and_explicit_completion_rate() -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    states = [
+        ("COMPLETED", "agent", "done"),
+        ("PARTIAL", "agent", "finish evidence"),
+        ("BLOCKED", "owner", "provide authorization"),
+        ("BLOCKED", "", ""),
+        ("FAILED", "agent", "fix test"),
+        ("進行中", "agent", "continue"),
+        ("歷史未確認", "", "review history"),
+        ("已結案", "", "closed"),
+        ("已釋放", "", "released"),
+        ("查不到", "", "locate receipt"),
+        ("NEW_STATE", "", "classify"),
+    ]
+    chains = [
+        {
+            "code": f"task-{index}",
+            "status": status,
+            "next_by": owner,
+            "next_step": next_step,
+            "last_activity": now.isoformat(),
+        }
+        for index, (status, owner, next_step) in enumerate(states)
+    ]
+
+    summary = build_digest(chains, None, [], now=now, previous={}, pr_stale=True)["handoff_7d"]
+
+    assert summary["chains"] == 11
+    assert sum(summary["status_counts"].values()) == 11
+    assert summary["status_counts"] == {
+        "COMPLETED": 1,
+        "PARTIAL": 1,
+        "BLOCKED": 2,
+        "FAILED": 1,
+        "IN_PROGRESS": 1,
+        "HISTORICAL_UNCONFIRMED": 1,
+        "CLOSED": 1,
+        "RELEASED": 1,
+        "UNAVAILABLE": 1,
+        "OTHER_OR_UNKNOWN": 1,
+    }
+    assert summary["completion_rate"] == {
+        "numerator": 1,
+        "denominator": 11,
+        "rate": 1 / 11,
+    }
+    assert summary["blocker_ownership"] == {
+        "BLOCKED": {"owner": 1, "agent": 0, "unassigned": 1},
+        "FAILED": {"owner": 0, "agent": 1, "unassigned": 0},
+    }
+    assert summary["blockers_missing_next_step"] == 1
+
+
+def test_empty_handoff_window_has_no_invented_completion_percentage() -> None:
+    summary = build_digest(
+        [], None, [], now=datetime(2026, 12, 24, 12, tzinfo=UTC), previous={}, pr_stale=True
+    )["handoff_7d"]
+
+    assert summary["completion_rate"] == {"numerator": 0, "denominator": 0, "rate": None}
+    assert summary["status_counts"]["OTHER_OR_UNKNOWN"] == 0
+
+
+def test_delivery_and_guard_closure_states_remain_separate() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    chains = [
+        {"code": "merged-not-closed", "status": "進行中", "pr": 1080},
+        {"code": "historical-blocked", "status": "BLOCKED", "pr": 943},
+        {"code": "superseded-candidate", "status": "COMPLETED", "pr": 1047},
+        {"code": "unlinked", "status": "進行中"},
+    ]
+    prs = [
+        {
+            "number": 1080,
+            "state": "MERGED",
+            "headRefOid": "head-a",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+        {
+            "number": 943,
+            "state": "MERGED",
+            "headRefOid": "head-b",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+        {"number": 1047, "state": "CLOSED", "headRefOid": "head-c"},
+    ]
+    digest = build_digest(chains, prs, [], now=now, previous={}, pr_stale=False)
+    by_code = {row["code"]: row for row in digest["tasks"]}
+
+    assert by_code["merged-not-closed"]["task_status"] == "進行中"
+    assert by_code["merged-not-closed"]["closure_status"] == "OPEN"
+    assert by_code["merged-not-closed"]["delivery_status"] == "MERGED"
+    assert by_code["merged-not-closed"]["original_pr"] == 1080
+    assert by_code["merged-not-closed"]["effective_pr"] == 1080
+    assert by_code["historical-blocked"]["task_status"] == "BLOCKED"
+    assert by_code["historical-blocked"]["closure_status"] == "BLOCKED"
+    assert by_code["historical-blocked"]["delivery_status"] == "MERGED"
+    assert by_code["superseded-candidate"]["delivery_status"] == "CLOSED_UNMERGED"
+    assert by_code["superseded-candidate"]["replacement_pr"] is None
+    assert by_code["superseded-candidate"]["replacement_status"] == "UNKNOWN"
+    assert by_code["unlinked"]["delivery_status"] == "NOT_LINKED"
+    assert by_code["historical-blocked"]["pr_ci"] == "PASS"
+    assert by_code["historical-blocked"]["pr_ci_head_oid"] == "head-b"
+
+
+def test_stale_pr_snapshot_does_not_claim_delivery_or_replacement() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    row = build_digest(
+        [{"code": "task-a", "status": "進行中", "pr": 1047}],
+        [{"number": 1047, "state": "CLOSED"}],
+        [],
+        now=now,
+        previous={},
+        pr_stale=True,
+    )["tasks"][0]
+    assert row["delivery_status"] == "UNKNOWN"
+    assert row["effective_pr"] is None
+    assert row["replacement_status"] == "UNKNOWN"
+
+
+def test_verified_replacement_updates_delivery_but_preserves_original_task_state() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    prs = [
+        {
+            "number": 1047,
+            "state": "CLOSED",
+            "url": "https://github.com/kelvinhuang0327/MathStatisticalAnalysis/pull/1047",
+            "body": "Superseded by #1053",
+            "headRefOid": "old-head",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+        {
+            "number": 1053,
+            "state": "MERGED",
+            "url": "https://github.com/kelvinhuang0327/MathStatisticalAnalysis/pull/1053",
+            "body": "Supersedes #1047",
+            "headRefOid": "final-head",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+    ]
+    row = build_digest(
+        [
+            {
+                "code": "ldx2",
+                "status": "BLOCKED",
+                "next_by": "owner",
+                "next_step": "等待 CI 通過後核對剩餘驗收",
+                "pr": 1047,
+            }
+        ],
+        prs,
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+
+    assert row["task_status"] == "BLOCKED"
+    assert row["closure_status"] == "BLOCKED"
+    assert row["original_pr"] == 1047
+    assert row["effective_pr"] == 1053
+    assert row["replacement_pr"] == 1053
+    assert row["replacement_status"] == "VERIFIED"
+    assert row["pr_state"] == "CLOSED"
+    assert row["effective_pr_state"] == "MERGED"
+    assert row["delivery_status"] == "MERGED"
+    assert row["pr_ci"] == "PASS"
+    assert row["pr_ci_head_oid"] == "final-head"
+    assert row["delivery_hint"] == "交付證據已更新，待原線核對剩餘驗收"  # noqa: RUF001
+
+
+def test_merged_pr_number_is_used_only_when_unique_and_consistent() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    prs = [
+        {
+            "number": 983,
+            "state": "MERGED",
+            "headRefOid": "head-983",
+            "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+        },
+        {"number": 943, "state": "MERGED", "headRefOid": "head-943"},
+    ]
+    digest = build_digest(
+        [
+            {"code": "clr2", "status": "進行中", "merged_pr_number": 983},
+            {
+                "code": "conflict",
+                "status": "BLOCKED",
+                "pr": 943,
+                "merged_pr_number": 983,
+            },
+        ],
+        prs,
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )
+    by_code = {row["code"]: row for row in digest["tasks"]}
+
+    assert by_code["clr2"]["original_pr"] is None
+    assert by_code["clr2"]["effective_pr"] == 983
+    assert by_code["clr2"]["delivery_status"] == "MERGED"
+    assert by_code["clr2"]["pr_ci"] == "PASS"
+    assert by_code["conflict"]["original_pr"] == 943
+    assert by_code["conflict"]["effective_pr"] is None
+    assert by_code["conflict"]["replacement_status"] == "UNKNOWN"
+    assert by_code["conflict"]["delivery_status"] == "UNKNOWN"
+
+
+def test_replacement_requires_reciprocal_unique_same_repo_non_stale_evidence() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    repository = "https://github.com/kelvinhuang0327/MathStatisticalAnalysis/pull/"
+
+    def replacement_status(
+        prs: list[dict[str, object]], *, stale: bool = False
+    ) -> dict[str, object]:
+        return build_digest(
+            [{"code": "old", "status": "COMPLETED", "pr": 1047}],
+            prs,
+            [],
+            now=now,
+            previous={},
+            pr_stale=stale,
+        )["tasks"][0]
+
+    old: dict[str, object] = {
+        "number": 1047,
+        "state": "CLOSED",
+        "url": repository + "1047",
+        "body": "Superseded by #1053",
+    }
+    successor: dict[str, object] = {
+        "number": 1053,
+        "state": "MERGED",
+        "url": repository + "1053",
+        "body": "Supersedes #1047",
+    }
+
+    one_way = replacement_status([old, dict(successor, body="No reciprocal link")])
+    assert one_way["replacement_status"] == "UNKNOWN"
+    assert one_way["effective_pr"] == 1047
+
+    duplicate = replacement_status([old, successor, dict(successor)])
+    assert duplicate["replacement_status"] == "UNKNOWN"
+    assert duplicate["effective_pr"] == 1047
+
+    cross_repo = replacement_status([dict(old, body="Superseded by other/repo#1053"), successor])
+    assert cross_repo["replacement_status"] == "UNKNOWN"
+
+    cycle = replacement_status([old, dict(successor, body="Supersedes #1047; Superseded by #1047")])
+    assert cycle["replacement_status"] == "UNKNOWN"
+
+    multiple_backlinks = replacement_status(
+        [old, dict(successor, body="Supersedes #1047; Supersedes #9999")]
+    )
+    assert multiple_backlinks["replacement_status"] == "UNKNOWN"
+
+    stale = replacement_status([old, successor], stale=True)
+    assert stale["replacement_status"] == "UNKNOWN"
+    assert stale["effective_pr"] is None
+
+
+def test_ci_states_are_distinct_and_bound_to_the_current_head() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    cases: list[tuple[str, list[dict[str, object]], str, str | None]] = [
+        ("missing", [], "MISSING", "current-head"),
+        (
+            "cancelled",
+            [{"status": "COMPLETED", "conclusion": "CANCELLED"}],
+            "CANCELLED",
+            "current-head",
+        ),
+        (
+            "skipped",
+            [{"status": "COMPLETED", "conclusion": "SKIPPED"}],
+            "SKIPPED",
+            "current-head",
+        ),
+        (
+            "failed",
+            [{"status": "COMPLETED", "conclusion": "FAILURE"}],
+            "FAIL",
+            "current-head",
+        ),
+        (
+            "pending",
+            [{"status": "IN_PROGRESS", "conclusion": None}],
+            "PENDING",
+            "current-head",
+        ),
+        (
+            "passed",
+            [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "PASS",
+            "current-head",
+        ),
+        (
+            "summary-only",
+            [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "UNKNOWN",
+            "current-head",
+        ),
+        (
+            "old-head",
+            [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "UNKNOWN",
+            None,
+        ),
+    ]
+    for code, checks, expected, expected_head in cases:
+        pr: dict[str, object] = {
+            "number": 17,
+            "state": "OPEN",
+            "headRefOid": "current-head",
+            "statusCheckRollup": checks,
+        }
+        if code == "summary-only":
+            pr["prDetailsStatus"] = "SUMMARY"
+        if code == "old-head":
+            pr["checksHeadOid"] = "old-head"
+        row = build_digest(
+            [{"code": code, "status": "進行中", "pr": 17}],
+            [pr],
+            [],
+            now=now,
+            previous={},
+            pr_stale=False,
+        )["tasks"][0]
+        assert row["pr_ci"] == expected
+        assert row["pr_ci_head_oid"] == expected_head
+
+
+def test_duplicate_pr_numbers_and_three_way_branch_collisions_stay_unknown() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    prs = [
+        {"number": 77, "state": "MERGED", "headRefName": "shared", "headRefOid": "a"},
+        {"number": 77, "state": "MERGED", "headRefName": "shared", "headRefOid": "b"},
+        {"number": 78, "state": "MERGED", "headRefName": "shared", "headRefOid": "c"},
+    ]
+    digest = build_digest(
+        [
+            {"code": "number", "status": "COMPLETED", "pr": 77},
+            {"code": "branch", "status": "COMPLETED", "branch": "shared"},
+        ],
+        prs,
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )
+    by_code = {row["code"]: row for row in digest["tasks"]}
+    assert by_code["number"]["delivery_status"] == "UNKNOWN"
+    assert by_code["number"]["pr_ci"] == "UNKNOWN"
+    assert by_code["branch"]["delivery_status"] == "UNKNOWN"
+    assert by_code["branch"]["pr"] is None

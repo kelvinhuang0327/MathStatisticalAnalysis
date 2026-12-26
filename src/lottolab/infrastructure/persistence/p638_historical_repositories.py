@@ -32,13 +32,23 @@ from lottolab.infrastructure.persistence.historical_schema import (
     open_database,
     verify_schema_read_only,
 )
+from lottolab.infrastructure.persistence.selection_bound import read_selection_end
 
 
 class SQLiteP638HistoricalQueryRepository:
     """Explicit-path, read-only implementation of the P638 query port."""
 
-    def __init__(self, database: Path) -> None:
+    def __init__(self, database: Path, *, selection_ends_path: Path | None = None) -> None:
         self._database = database
+        self._selection_ends_path = selection_ends_path
+
+    def _selection_end(self) -> int:
+        try:
+            return read_selection_end("POWER_LOTTO", self._selection_ends_path)
+        except (OSError, ValueError, KeyError) as exc:
+            raise P638HistoricalResultsUnavailableError(
+                "selection-end boundary is unavailable"
+            ) from exc
 
     def list_runs(self, *, limit: int, offset: int) -> P638RunPage:
         if not _verify_available(self._database):
@@ -100,6 +110,7 @@ class SQLiteP638HistoricalQueryRepository:
         )
 
     def list_strategies(self, run_id: str, *, limit: int, offset: int) -> P638StrategyPage | None:
+        selection_end = self._selection_end()
         if not _verify_available(self._database):
             return None
         with _read_only_connection(self._database) as connection:
@@ -162,7 +173,7 @@ class SQLiteP638HistoricalQueryRepository:
                         )
                             THEN target_draw_date END) AS last_draw_date
                     FROM historical_p638_target
-                    WHERE run_id = ?
+                    WHERE run_id = ? AND CAST(target_draw_number AS INTEGER) <= ?
                     GROUP BY strategy_snapshot_id
                 ) AS targets ON targets.strategy_snapshot_id = l.strategy_snapshot_id
                 WHERE l.run_id = ? AND l.lottery_type = ? AND r.lottery_type = ?
@@ -171,6 +182,7 @@ class SQLiteP638HistoricalQueryRepository:
                 """,
                 (
                     run_id,
+                    selection_end,
                     run_id,
                     P638_LOTTERY_TYPE,
                     P638_LOTTERY_TYPE,
@@ -185,11 +197,13 @@ class SQLiteP638HistoricalQueryRepository:
                     connection,
                     run_id=run_id,
                     strategy_snapshot_id=str(row[0]),
+                    selection_end=selection_end,
                 )
                 first_number, first_date, last_number, last_date = _strategy_target_range(
                     connection,
                     run_id=run_id,
                     strategy_snapshot_id=str(row[0]),
+                    selection_end=selection_end,
                 )
                 enriched_rows.append(
                     (
@@ -203,15 +217,19 @@ class SQLiteP638HistoricalQueryRepository:
                         last_date,
                     )
                 )
+            hidden = _hidden_draw_count(connection, run_id, selection_end)
         return P638StrategyPage(
             run_id=run_id,
             items=tuple(_row_to_strategy(row) for row in enriched_rows),
             total_count=total_count,
             limit=limit,
             offset=offset,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     def list_draws(self, run_id: str, *, limit: int, offset: int) -> P638DrawPage | None:
+        selection_end = self._selection_end()
         if not _verify_available(self._database):
             return None
         with _read_only_connection(self._database) as connection:
@@ -220,15 +238,17 @@ class SQLiteP638HistoricalQueryRepository:
             total_count = _scalar(
                 connection,
                 "SELECT COUNT(*) FROM historical_draw_snapshot "
-                "WHERE run_id = ? AND lottery_type = ?",
-                (run_id, P638_LOTTERY_TYPE),
+                "WHERE run_id = ? AND lottery_type = ? AND CAST(draw_number AS INTEGER) <= ?",
+                (run_id, P638_LOTTERY_TYPE, selection_end),
             )
+            hidden = _hidden_draw_count(connection, run_id, selection_end)
             rows = connection.execute(
                 "SELECT draw_number, draw_date, main_numbers_json, special_numbers_json "
                 "FROM historical_draw_snapshot WHERE run_id = ? AND lottery_type = ? "
+                "AND CAST(draw_number AS INTEGER) <= ? "
                 "ORDER BY draw_date ASC, CAST(draw_number AS INTEGER) ASC "
                 "LIMIT ? OFFSET ?",
-                (run_id, P638_LOTTERY_TYPE, limit, offset),
+                (run_id, P638_LOTTERY_TYPE, selection_end, limit, offset),
             ).fetchall()
         return P638DrawPage(
             run_id=run_id,
@@ -244,9 +264,12 @@ class SQLiteP638HistoricalQueryRepository:
             total_count=total_count,
             limit=limit,
             offset=offset,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     def get_draw(self, run_id: str, draw_number: str) -> P638DrawRecord | None:
+        selection_end = self._selection_end()
         if not _verify_available(self._database):
             return None
         with _read_only_connection(self._database) as connection:
@@ -255,8 +278,8 @@ class SQLiteP638HistoricalQueryRepository:
             row = connection.execute(
                 "SELECT draw_number, draw_date, main_numbers_json, special_numbers_json "
                 "FROM historical_draw_snapshot WHERE run_id = ? AND lottery_type = ? "
-                "AND draw_number = ?",
-                (run_id, P638_LOTTERY_TYPE, draw_number),
+                "AND draw_number = ? AND CAST(draw_number AS INTEGER) <= ?",
+                (run_id, P638_LOTTERY_TYPE, draw_number, selection_end),
             ).fetchone()
         if row is None:
             return None
@@ -268,12 +291,15 @@ class SQLiteP638HistoricalQueryRepository:
         )
 
     def list_replay(self, run_id: str, query: P638ReplayQuery) -> P638ReplayPage | None:
+        selection_end = self._selection_end()
         if not _verify_available(self._database):
             return None
         with _read_only_connection(self._database) as connection:
             if not _run_is_completed(connection, run_id):
                 return None
             predicate, parameters = _target_predicate(run_id, query)
+            predicate += " AND CAST(t.target_draw_number AS INTEGER) <= ?"
+            parameters = (*parameters, selection_end)
             total_count = _scalar(
                 connection,
                 f"SELECT COUNT(*) FROM historical_p638_target AS t "
@@ -308,15 +334,19 @@ class SQLiteP638HistoricalQueryRepository:
                 (*parameters, query.limit, query.offset),
             ).fetchall()
             records = tuple(_row_to_replay_record(connection, row) for row in rows)
+            hidden = _hidden_draw_count(connection, run_id, selection_end)
         return P638ReplayPage(
             run_id=run_id,
             items=records,
             total_count=total_count,
             limit=query.limit,
             offset=query.offset,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     def get_target(self, run_id: str, target_id: str) -> P638TargetDetail | None:
+        selection_end = self._selection_end()
         if not _verify_available(self._database):
             return None
         with _read_only_connection(self._database) as connection:
@@ -340,8 +370,9 @@ class SQLiteP638HistoricalQueryRepository:
                     ON d.id = t.target_draw_snapshot_id
                 WHERE t.id = ? AND t.run_id = ?
                   AND r.lottery_type = ? AND d.lottery_type = ?
+                  AND CAST(t.target_draw_number AS INTEGER) <= ?
                 """,
-                (target_id, run_id, P638_LOTTERY_TYPE, P638_LOTTERY_TYPE),
+                (target_id, run_id, P638_LOTTERY_TYPE, P638_LOTTERY_TYPE, selection_end),
             ).fetchone()
             if row is None:
                 return None
@@ -365,6 +396,7 @@ class SQLiteP638HistoricalQueryRepository:
     def get_metrics(
         self, run_id: str, *, strategy_id: str | None = None
     ) -> P638StrategyMetrics | None:
+        selection_end = self._selection_end()
         if not _verify_available(self._database):
             return None
         with _read_only_connection(self._database) as connection:
@@ -375,6 +407,8 @@ class SQLiteP638HistoricalQueryRepository:
             if strategy_id is not None:
                 target_predicate += " AND t.strategy_id = ?"
                 target_parameters.append(strategy_id)
+            target_predicate += " AND CAST(t.target_draw_number AS INTEGER) <= ?"
+            target_parameters.append(selection_end)
             target_counts = connection.execute(
                 f"""
                 SELECT
@@ -404,6 +438,8 @@ class SQLiteP638HistoricalQueryRepository:
             if strategy_id is not None:
                 ticket_predicate += " AND t.strategy_id = ?"
                 ticket_parameters.append(strategy_id)
+            ticket_predicate += " AND CAST(t.target_draw_number AS INTEGER) <= ?"
+            ticket_parameters.append(selection_end)
             ticket_count = _scalar(
                 connection,
                 f"SELECT COUNT(*) FROM historical_p638_ticket AS t WHERE {ticket_predicate}",
@@ -440,6 +476,7 @@ class SQLiteP638HistoricalQueryRepository:
                 predicate=target_predicate,
                 parameters=tuple(target_parameters),
             )
+            hidden = _hidden_draw_count(connection, run_id, selection_end)
         counts = target_counts or (0,) * 8
         return P638StrategyMetrics(
             run_id=run_id,
@@ -456,7 +493,18 @@ class SQLiteP638HistoricalQueryRepository:
             first_draw_date=first_date,
             last_draw_number=last_number,
             last_draw_date=last_date,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
+
+
+def _hidden_draw_count(connection: sqlite3.Connection, run_id: str, selection_end: int) -> int:
+    return _scalar(
+        connection,
+        "SELECT COUNT(*) FROM historical_draw_snapshot "
+        "WHERE run_id = ? AND lottery_type = ? AND CAST(draw_number AS INTEGER) > ?",
+        (run_id, P638_LOTTERY_TYPE, selection_end),
+    )
 
 
 def _target_predicate(run_id: str, query: P638ReplayQuery) -> tuple[str, tuple[object, ...]]:
@@ -540,23 +588,24 @@ def _row_to_run_summary(row: sqlite3.Row | tuple[object, ...]) -> P638RunSummary
 
 
 def _strategy_target_range(
-    connection: sqlite3.Connection, *, run_id: str, strategy_snapshot_id: str
+    connection: sqlite3.Connection, *, run_id: str, strategy_snapshot_id: str, selection_end: int
 ) -> tuple[str | None, str | None, str | None, str | None]:
     base = """
         FROM historical_p638_target
         WHERE run_id = ? AND strategy_snapshot_id = ?
+          AND CAST(target_draw_number AS INTEGER) <= ?
     """
     first = connection.execute(
         "SELECT target_draw_number, target_draw_date "
         + base
         + " ORDER BY target_draw_date ASC, CAST(target_draw_number AS INTEGER) ASC LIMIT 1",
-        (run_id, strategy_snapshot_id),
+        (run_id, strategy_snapshot_id, selection_end),
     ).fetchone()
     last = connection.execute(
         "SELECT target_draw_number, target_draw_date "
         + base
         + " ORDER BY target_draw_date DESC, CAST(target_draw_number AS INTEGER) DESC LIMIT 1",
-        (run_id, strategy_snapshot_id),
+        (run_id, strategy_snapshot_id, selection_end),
     ).fetchone()
     return (
         None if first is None else str(first[0]),
@@ -603,30 +652,31 @@ def _metrics_target_range(
 
 
 def _strategy_ticket_summary(
-    connection: sqlite3.Connection, *, run_id: str, strategy_snapshot_id: str
+    connection: sqlite3.Connection, *, run_id: str, strategy_snapshot_id: str, selection_end: int
 ) -> tuple[int, tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
     base = """
         FROM historical_p638_ticket AS ticket
         JOIN historical_p638_target AS target ON target.id = ticket.target_id
         WHERE ticket.run_id = ? AND target.run_id = ?
           AND target.strategy_snapshot_id = ? AND ticket.status = 'COMPLETE'
+          AND CAST(target.target_draw_number AS INTEGER) <= ?
     """
     ticket_count = _scalar(
         connection,
         "SELECT COUNT(*) " + base,
-        (run_id, run_id, strategy_snapshot_id),
+        (run_id, run_id, strategy_snapshot_id, selection_end),
     )
     zone1_rows = connection.execute(
         "SELECT ticket.zone1_hit_count, COUNT(*) "
         + base
         + " GROUP BY ticket.zone1_hit_count ORDER BY ticket.zone1_hit_count ASC",
-        (run_id, run_id, strategy_snapshot_id),
+        (run_id, run_id, strategy_snapshot_id, selection_end),
     ).fetchall()
     zone2_rows = connection.execute(
         "SELECT ticket.zone2_hit, COUNT(*) "
         + base
         + " GROUP BY ticket.zone2_hit ORDER BY ticket.zone2_hit ASC",
-        (run_id, run_id, strategy_snapshot_id),
+        (run_id, run_id, strategy_snapshot_id, selection_end),
     ).fetchall()
     return (
         ticket_count,

@@ -10,12 +10,18 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge_marker_retire as retire
 
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_CHECKSUM,
     SCHEMA_SQL,
 )
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, retire)
 
 
 def build(file: Path) -> None:

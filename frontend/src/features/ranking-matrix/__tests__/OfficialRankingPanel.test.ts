@@ -3,6 +3,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { queryLayoutDecisionTable, type LayoutDecisionTableResponse, type LayoutLottery } from '../../../api/layoutWinProbability'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
+import rankingFixtures from '../../../api/__fixtures__/official-ranking-pydantic-responses.json'
+import layoutFixtures from '../../../api/__fixtures__/layout-decision-table-responses.json'
 import familyVerdictCases from './fixtures/family-verdict-cases.json'
 import type { FamilyVerdict } from '../familyVerdictText'
 
@@ -71,8 +73,11 @@ function verdictSeedRow(seed: VerdictSeedCase, row: VerdictSeedRow, ticketCount 
 vi.mock('../../../api/layoutWinProbability', () => ({ queryLayoutDecisionTable: vi.fn() }))
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   vi.mocked(queryLayoutDecisionTable).mockReset()
+  window.history.replaceState(null, '', '/')
 })
 
 it('resets the ticket filter when lottery or window changes', async () => {
@@ -234,6 +239,88 @@ it('imports excluded ranking records into the separate experiment results store'
   })
 })
 
+it('keeps the ranking visible and reports an exclusion POST failure', async () => {
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response)
+    .mockResolvedValueOnce({ ok: false, status: 500 } as Response)
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="ranking-exclusion-warning"]').text()).toContain('HTTP 500')
+  expect(wrapper.find('table').exists()).toBe(true)
+})
+
+it('does not wait for exclusion POST and keeps its warning with the selection', async () => {
+  let rejectPost: ((cause: Error) => void) | undefined
+  const fetchMock = vi.fn<typeof fetch>((input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url === '/api/experiment-results/ranking-exclusions') {
+      return new Promise<Response>((_resolve, reject) => { rejectPost = reject })
+    }
+    const params = new URL(url, 'http://localhost').searchParams
+    const result = rankingFixtures as Record<string, Record<string, unknown>>
+    return Promise.resolve({ ok: true, json: async () => result[`${params.get('lottery_type')}|${params.get('window')}`] } as Response)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('table').exists()).toBe(true)
+  expect(wrapper.find('[data-testid="ranking-exclusion-warning"]').exists()).toBe(false)
+  rejectPost?.(new Error('network down'))
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('network down')
+  await wrapper.get('[data-testid="official-window"]').setValue('FULL')
+  await flushPromises()
+  await wrapper.get('[data-testid="official-window"]').setValue('RECENT_300')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('network down')
+})
+
+it.each([1, 4, 25])('preserves URL ticket filter %i when that count is in the loaded ranking', async (ticketCount) => {
+  window.history.replaceState(null, '', `/ranking?lottery=BIG_LOTTO&window=RECENT_300&tickets=${ticketCount}#ranking`)
+  const payload = (rankingFixtures as Record<string, { items: Array<Record<string, unknown>> }>)['BIG_LOTTO|RECENT_300']
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === '/api/experiment-results/ranking-exclusions') return { ok: true } as Response
+    return { ok: true, json: async () => ({ ...payload, items: payload.items.map((row) => ({ ...row, ticket_count: ticketCount })) }) } as Response
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect((wrapper.get('select:not([data-testid])').element as HTMLSelectElement).value).toBe(String(ticketCount))
+  expect(new URL(window.location.href).searchParams.get('tickets')).toBe(String(ticketCount))
+})
+
+it('falls back to ALL for a numeric URL ticket filter missing from canonical and loaded counts', async () => {
+  window.history.replaceState(null, '', '/ranking?lottery=BIG_LOTTO&window=RECENT_300&tickets=26#ranking')
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === '/api/experiment-results/ranking-exclusions') return { ok: true } as Response
+    return { ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect((wrapper.get('select:not([data-testid])').element as HTMLSelectElement).value).toBe('ALL')
+  expect(new URL(window.location.href).searchParams.has('tickets')).toBe(false)
+})
+
+it('reports the exclusion timeout while keeping the GET result visible', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === '/api/experiment-results/ranking-exclusions') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Request timed out', 'AbortError')), { once: true })
+      })
+    }
+    return Promise.resolve({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response)
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+  expect(wrapper.find('table').exists()).toBe(true)
+  await vi.advanceTimersByTimeAsync(10_000)
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('Request timed out')
+  expect(wrapper.find('table').exists()).toBe(true)
+})
+
 it('switches lottery and window and displays Power Lotto success-rate results', async () => {
   const fetchMock = vi.fn(async (url: string) => {
     const power = url.includes('POWER_LOTTO')
@@ -349,6 +436,22 @@ it('shows exact expectation and both gains, using UNKNOWN for null values', asyn
   expect(wrapper.get('[data-testid="gain-fallback"]').text()).toBe('1 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。')
 })
 
+it('uses the real 54 row Big Lotto response in the best layout comparison', async () => {
+  vi.mocked(queryLayoutDecisionTable).mockResolvedValue(
+    layoutFixtures.BIG_LOTTO as LayoutDecisionTableResponse,
+  )
+  vi.stubGlobal('fetch', vi.fn(async () => ({
+    ok: true,
+    json: async () => rankingFixtures['BIG_LOTTO|FULL'],
+  } as Response)))
+
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  expect(queryLayoutDecisionTable).toHaveBeenCalledWith('BIG_LOTTO')
+  expect(wrapper.text()).not.toContain('無法比較：最佳排法資料載入失敗')
+})
+
 it('shows both gain columns for every Big Lotto row with #689 hand-checked values and no fallback note', async () => {
   // PR #689: 5-ticket zone balance layout, 345/2092 hits, exact 547495/3579191, random 14.5471%.
   const exact = 547495 / 3579191
@@ -454,9 +557,9 @@ it('shows the family verdict line above the table', async () => {
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   const line = wrapper.get('[data-testid="family-verdict"]').text()
-  expect(line).toContain('全頁排名 12 組；可檢定 10 組。')
-  expect(line).toContain('結構期望：3 組票組的精確期望高於隨機選票基準。')
-  expect(line).toContain('Holm 範圍：全頁排名中的 10 組可檢定列')
+  expect(line).toContain('全頁排名 12 列；可檢定 10 組。')
+  expect(line).toContain('結構期望：3 列的精確期望高於隨機選票基準。')
+  expect(line).toContain('Holm 範圍：全頁排名中的 10 組可檢定票組')
   expect(line).toContain('0/10 組通過')
   expect(line).toContain('未顯著不證明效果為零。')
   expect(line).toContain('本頁原始 p 值最低的策略：結構版五注（5 注）')
@@ -477,8 +580,8 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
     await flushPromises()
     const line = wrapper.get('[data-testid="family-verdict"]').text()
 
-    expect(line).toContain(`全頁排名 ${seed.actual.ranked} 組；可檢定 ${seed.actual.tested} 組。`)
-    expect(line).toContain(`結構期望：${seed.actual.layout_above_random} 組票組`)
+    expect(line).toContain(`全頁排名 ${seed.actual.ranked} 列；可檢定 ${seed.actual.tested} 組。`)
+    expect(line).toContain(`結構期望：${seed.actual.layout_above_random} 列`)
     if (seed.actual.best === null) {
       expect(line).not.toContain('本頁原始 p 值最低的策略')
     } else {
@@ -495,9 +598,9 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
       expect(line).toContain('沒有預測增益通過全頁 Holm')
     } else if (seed.id === 'no-testable-rows-with-layout-advantage') {
       expect(line).toContain('無 Holm 檢定分母')
-      expect(line).toContain('沒有可檢定列，不能評估預測增益。')
+      expect(line).toContain('沒有可檢定票組，不能評估預測增益。')
     } else if (seed.id === 'all-identities-or-values-missing') {
-      expect(line).toContain('全頁排名 0 組；可檢定 0 組。')
+      expect(line).toContain('全頁排名 0 列；可檢定 0 組。')
       expect(line).toContain('可用資料不足，不能判定預測效果。')
     } else if (seed.id === 'significant-residual-but-random-baseline-higher') {
       expect(line).toContain('觀測成功率高於各自的精確結構期望')
@@ -507,7 +610,7 @@ it('mounts all six pinned seed verdicts without recalculating page statistics', 
         '14.00%', '20.00%', '-6.00 pp', '10.00%', '-10.00 pp', '4.00 pp',
       ])
     } else if (seed.id === 'partial-testability-whole-page-holm') {
-      expect(line).toContain('全頁排名 5 組；可檢定 4 組。')
+      expect(line).toContain('全頁排名 5 列；可檢定 4 組。')
       expect(line).toContain('0/4 組通過')
       expect(line).toContain('較寬鬆的 BH 校正顯著 4 組')
       expect(line).toContain('不是全頁排名第一或效果最佳的結論。')
@@ -531,7 +634,7 @@ it('keeps the family verdict denominator at whole-page scope after ticket filter
   const line = wrapper.get('[data-testid="family-verdict"]').text()
   const ticketFilter = wrapper.get('select:not([data-testid])')
   expect(rankingRows(wrapper)).toHaveLength(5)
-  expect(line).toContain('全頁排名 5 組；可檢定 4 組。')
+  expect(line).toContain('全頁排名 5 列；可檢定 4 組。')
 
   await ticketFilter.setValue('3')
   expect(rankingRows(wrapper)).toHaveLength(3)
@@ -630,7 +733,7 @@ it('omits the family verdict when the server sends null', async () => {
   expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
 })
 
-it('shows structural versions by default and the replaced originals on request', async () => {
+it('shows structural versions and originals by default with an optional filter', async () => {
   const base = { registered: true, strategy_version: 'v', execution_version: 'e', dataset_identity: 'd', run_id: 'r', scope_status: 'MANIFEST', missing_target_evidence: 0, conflicting_target_evidence: 0, ticket_count: 3, target_ids: ['1'], start_date: '2026-01-01', end_date: '2026-01-01', successes: 1, evaluated: 2, missing: 0, unknown: 0, baseline: .1, delta: .4, unknown_reason: null }
   const items = [
     { ...base, strategy_id: 'p_layout', strategy_name: 'P 結構版', rate: .5, rank: 1,
@@ -644,15 +747,15 @@ it('shows structural versions by default and the replaced originals on request',
   await flushPromises()
 
   let rows = rankingRows(wrapper)
-  expect(rows.map(row => row.find('td:nth-child(2)').text().split(' ')[0])).toEqual(['P', 'Q'])
+  expect(rows.map(row => row.find('td:nth-child(2)').text().split(' ')[0])).toEqual(['P', 'P', 'Q'])
   expect(rows[0]?.get('[data-testid="structural-original"]').text()).toBe('結構版；原版 p 同窗口成功率 25.00%（2 期）')
+  expect(rows[1]?.get('[data-testid="has-structural"]').text()).toBe('原版；結構版為 p_layout')
   const toggle = wrapper.get('[data-testid="show-replaced-originals"]')
   expect(toggle.element.parentElement?.textContent).toContain('也顯示有結構版的原版（1 列）')
 
-  await toggle.setValue(true)
+  await toggle.setValue(false)
   rows = rankingRows(wrapper)
-  expect(rows).toHaveLength(3)
-  expect(rows[1]?.get('[data-testid="has-structural"]').text()).toBe('原版；結構版為 p_layout')
+  expect(rows).toHaveLength(2)
 })
 
 it('hides the original toggle when no row has a structural version', async () => {
@@ -695,6 +798,21 @@ function layoutTable(lottery: LayoutLottery, bestByTicket: Record<number, number
     })),
   } as unknown as LayoutDecisionTableResponse
 }
+
+it('marks only histories below ninety percent and reports all versus filtered counts', async () => {
+  window.history.replaceState(null, '', '/ranking?lottery=BIG_LOTTO&window=FULL&tickets=ALL')
+  const wrapper = await mountRows([
+    comparisonRow('long-history', { evaluated: 1000, successes: 100 }),
+    comparisonRow('at-threshold', { evaluated: 900, successes: 90 }),
+    comparisonRow('short-history', { evaluated: 899, successes: 89 }),
+  ])
+  expect(wrapper.get('[data-testid="short-history-summary"]').text()).toContain('全部 1 列；目前顯示 1 列')
+  expect(wrapper.findAll('[data-testid="short-history-mark"]')).toHaveLength(1)
+  expect(wrapper.get('[data-testid="short-history-mark"]').text()).toContain('899／1000 期')
+  await wrapper.get('[data-testid="ranking-search"]').setValue('long-history')
+  expect(wrapper.get('[data-testid="short-history-summary"]').text()).toContain('全部 1 列；目前顯示 0 列')
+  expect(wrapper.findAll('[data-testid="short-history-mark"]')).toHaveLength(0)
+})
 
 const rankingRows = (wrapper: ReturnType<typeof mount>) =>
   wrapper.findAll('tbody tr').filter(row => row.find('[data-testid="ranking-cell"]').exists())
@@ -749,6 +867,8 @@ it('shows the group luck line and the group-only correction note without changin
   expect(luckLine).toContain('組內策略相似時運氣線會偏高')
   expect(rankingRows(wrapper).map(row => row.findAll('td')[21]?.text()))
     .toEqual(['0.0400 / 0.0400', '0.0400 / 0.0400'])
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('rate')
+  expect(wrapper.findAll('[data-testid="luck-line-row"]')).toHaveLength(0)
 })
 
 it('shows a multi-row group in comparison order with both gains and the group Holm value', async () => {
@@ -885,7 +1005,7 @@ it('keeps a significant full-family verdict distinct from a single-row group', a
   )
 
   expect(rankTexts(wrapper)).toEqual(['無法比較'])
-  expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('全頁排名 20 組；可檢定 18 組')
+  expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('全頁排名 20 列；可檢定 18 組')
   expect(wrapper.get('[data-testid="family-verdict"]').text()).toContain('1 組觀測成功率高於各自的精確結構期望，並通過全頁 Holm')
 })
 
@@ -894,4 +1014,77 @@ it('omits the family verdict when an older server sends none', async () => {
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
   expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+})
+
+it('keeps identical ticket rows visible and labels the representative', async () => {
+  const group = { comparison_group_id: 'g', comparison_group_size: 2, target_ids: ['114000081'] }
+  const wrapper = await mountRows([
+    comparisonRow('original', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'layout' }),
+    comparisonRow('layout', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'original' }),
+    comparisonRow('other', { ...group, comparison_rank: 2, ticket_sequence_fingerprint: 'other' }),
+  ])
+  expect(rankingRows(wrapper)).toHaveLength(3)
+  expect(wrapper.findAll('[data-testid="same-tickets"]').map(node => node.text()))
+    .toEqual(['與 original 同票', '與 layout 同票'])
+  expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 1 名／共 2 個', '第 2 名／共 2 個'])
+  expect(wrapper.get('[data-testid="luck-line"]').text()).toContain('（2 個獨立')
+})
+
+it('shows all five parameter-source labels and filters to confirmed no-future rows', async () => {
+  const cases = [
+    ['rules', 'RULES_OR_MATH', 'CONFIRMED_NO_FUTURE', '參數：依遊戲規則或精確數學搜尋決定'],
+    ['backtest', 'BACKTEST_SELECTED', 'CONFIRMED_FUTURE', '參數：按回測勝率挑選；確認用到未來資料，期別未記錄'],
+    ['dynamic-window', 'BACKTEST_SELECTED', 'UNDETERMINED', '參數：用近 50 期命中挑視窗，成績偏樂觀'],
+    ['ported', 'PORTED_ONLY', 'UNDETERMINED', '參數：只找到照原程式移植的說明'],
+    ['unknown', 'SOURCE_UNKNOWN', 'UNDETERMINED', '參數：來源不明'],
+    ['pending', 'PENDING_AUDIT', 'NOT_AUDITED', '參數：尚未稽核'],
+  ] as const
+  const items = cases.map(([strategy_id, category, lookahead, text]) => comparisonRow(strategy_id, {
+    parameter_source_category: category,
+    parameter_lookahead_status: lookahead,
+    parameter_source_text: text,
+    parameter_source_reason: null,
+    parameter_source_group_id: null,
+  }))
+  const countsByCategory = {
+    RULES_OR_MATH: 1, BACKTEST_SELECTED: 2, PORTED_ONLY: 1, SOURCE_UNKNOWN: 1, PENDING_AUDIT: 1,
+  }
+  const countsByLookahead = {
+    CONFIRMED_NO_FUTURE: 1, CONFIRMED_FUTURE: 1, UNDETERMINED: 3, NOT_AUDITED: 1,
+  }
+  const wrapper = await mountRows(items, {
+    parameter_source_summary: {
+      items_total: items.length,
+      counts_by_category: countsByCategory,
+      counts_by_lookahead_status: countsByLookahead,
+      registry_status: 'READY',
+      failure_reason: null,
+    },
+  })
+
+  const labels = wrapper.findAll('[data-testid="parameter-source-text"]').map(node => node.text())
+  expect(labels).toHaveLength(cases.length)
+  expect(labels).toEqual(expect.arrayContaining(cases.map(([, , , text]) => text)))
+  expect(wrapper.get('[data-testid="parameter-source-summary"]').text()).toContain('回測挑選 2')
+  expect(rankingRows(wrapper)).toHaveLength(6)
+
+  await wrapper.get('[data-testid="parameter-source-filter"]').setValue('CONFIRMED_NO_FUTURE')
+  expect(rankingRows(wrapper)).toHaveLength(1)
+  expect(rankingRows(wrapper)[0]?.text()).toContain('rules')
+})
+
+it('hides represented runs by default and reveals their representative', async () => {
+  const items = [
+    comparisonRow('same', { run_id: 'long' }),
+    comparisonRow('same', { run_id: 'short', represented_by_run_id: 'long' }),
+    comparisonRow('conflict', { run_outcome_conflict: true }),
+  ]
+  const wrapper = await mountRows(items)
+  expect(rankingRows(wrapper)).toHaveLength(2)
+  const toggle = wrapper.get('[data-testid="show-represented-runs"]')
+  expect(toggle.element.parentElement?.textContent).toContain('1 列')
+  expect(wrapper.get('[data-testid="run-outcome-conflict"]').text()).toContain('不一致')
+  await toggle.setValue(true)
+  expect(rankingRows(wrapper)).toHaveLength(3)
+  expect(wrapper.get('[data-testid="represented-by-run"]').text()).toContain('Run long')
 })

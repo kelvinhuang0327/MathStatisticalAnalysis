@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Independently recount staged replay rankings from raw tickets and draws.
 
-This module uses only the Python standard library. It reads its input database
-through SQLite's immutable read-only URI and never imports project scoring or
-ranking code. When requested, official reference rows are produced by a
-separate ``msa_independent_recount_reference.py`` process.
+The recount uses the Python standard library and reads its input database
+through SQLite's immutable read-only URI. It imports only the shared official
+tool version guard from project code, never project scoring or ranking code.
+When requested, official reference rows are produced by a separate
+``msa_independent_recount_reference.py`` process.
 """
 
 from __future__ import annotations
@@ -22,6 +23,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
+
+if __package__:
+    from . import msa_main_freshness
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools import msa_main_freshness
 
 LOTTERIES = {"BIG_LOTTO", "DAILY_539", "POWER_LOTTO"}
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -1002,6 +1009,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    version_status = msa_main_freshness.check_official_tool_version(
+        "msa_independent_recount", argv, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     parser = build_parser()
     try:
         return run(parser.parse_args(argv))

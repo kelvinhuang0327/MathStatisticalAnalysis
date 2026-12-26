@@ -16,6 +16,7 @@ from typing import cast
 from zoneinfo import ZoneInfo
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_delete
 
 from lottolab.interfaces.api import research_backtests
@@ -41,6 +42,7 @@ def _new_call_log() -> list[list[str]]:
 def isolate_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    stub_official_tool_version(monkeypatch, msa_delete)
 
 
 @dataclass

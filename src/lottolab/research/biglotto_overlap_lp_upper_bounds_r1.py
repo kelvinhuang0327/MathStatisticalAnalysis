@@ -432,8 +432,17 @@ class Leaf:
     value: Fraction
 
 
-def _solve_box(instance: Instance, ticket_count: int, box: Box, overlap_cap: int) -> Leaf:
-    model = build_model(instance, ticket_count, box, overlap_cap)
+type ModelBuilder = Callable[[Instance, int, Box, int], Model]
+
+
+def _solve_box(
+    instance: Instance,
+    ticket_count: int,
+    box: Box,
+    overlap_cap: int,
+    builder: ModelBuilder = build_model,
+) -> Leaf:
+    model = builder(instance, ticket_count, box, overlap_cap)
     duals = solve_duals(model)
     return Leaf(box, duals, certified_value(model, duals))
 
@@ -462,6 +471,7 @@ def search_leaves(
     *,
     depth: int = DEGREE_DEPTH,
     max_nodes: int = 100_000,
+    builder: ModelBuilder = build_model,
 ) -> tuple[Leaf, ...]:
     """Branch and bound over the largest degrees until the worst box is a point.
 
@@ -470,7 +480,7 @@ def search_leaves(
     """
     overlap_cap = max_overlap(instance, previous_bound)
     root: Box = ((1, ticket_count),) * min(depth, instance.pool)
-    first = _solve_box(instance, ticket_count, root, overlap_cap)
+    first = _solve_box(instance, ticket_count, root, overlap_cap, builder)
     heap = [(-first.value, 0, first)]
     done: list[Leaf] = []
     pushed = 1
@@ -481,7 +491,7 @@ def search_leaves(
             break
         for child in _split(leaf.box):
             if not empty_box(instance, ticket_count, child):
-                solved = _solve_box(instance, ticket_count, child, overlap_cap)
+                solved = _solve_box(instance, ticket_count, child, overlap_cap, builder)
                 heapq.heappush(heap, (-solved.value, pushed, solved))
                 pushed += 1
     return tuple(done + [leaf for _, _, leaf in heap])

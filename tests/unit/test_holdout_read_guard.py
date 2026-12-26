@@ -19,9 +19,11 @@ from typing import Any, cast
 import pytest
 import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_biglotto_selection_evidence as selection_evidence
+import tools.msa_forward_final_test as forward_final_test
 import tools.msa_forward_scoreboard as forward_scoreboard
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
+import lottolab.application.holdout.forward_export_draws as forward_export_draws
 import lottolab.application.use_cases.replay_exact_native_targets as exact_native
 import lottolab.infrastructure.persistence.ordered_candidate_materialization_reader as ordered
 import lottolab.infrastructure.persistence.replay_backfill_store as backfill_store
@@ -75,6 +77,17 @@ _MAIN = {
     "DAILY_539": ("1|2|3|4|5", ""),
     "POWER_LOTTO": ("1|2|3|4|5|6", "7"),
 }
+
+
+def test_forward_export_draw_loader_refuses_reserved_ids_before_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_connect(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        raise AssertionError("reserved IDs must be refused before opening the database")
+
+    monkeypatch.setattr(forward_export_draws.sqlite3, "connect", fail_connect)
+    with pytest.raises(HoldoutReadError, match="deferred"):
+        forward_export_draws.load_forward_export_draws(Path("unused.db"), ["115000112"])
 
 
 class _UnlimitedBound(int):
@@ -414,6 +427,28 @@ def test_forward_scoreboard_holdout_read_fails(
     read_keys = forward_scoreboard._read_database_keys  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(forward_scoreboard.ScoreboardInputError, match="holdout draw"):
         read_keys(database)
+
+
+def test_forward_final_test_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _selection_end, holdout, deferred = _windows("DAILY_539")
+    database = tmp_path / "final-test.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT, "
+            "main_numbers_json TEXT, special_numbers_json TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO draws VALUES ('DAILY_539', ?, '2026-06-01', '[1,2,3,4,5]', '[]')",
+            (holdout,),
+        )
+    connection.close()
+    with pytest.raises(HoldoutReadError, match="deferred"):
+        forward_final_test.read_forward_draws(database, "DAILY_539", deferred)
+    monkeypatch.setattr(forward_final_test, "draw_upper_bound", _unlimited)
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        forward_final_test.read_selection_history(database, "DAILY_539")
 
 
 def test_weekly_forward_report_holdout_read_fails(

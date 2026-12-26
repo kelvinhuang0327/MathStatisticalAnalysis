@@ -9,23 +9,25 @@ whose strategy count grows across waves rather than being fixed.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import cast
 
 from lottolab.application.p638_historical import (
     P638CurrentRankingPage,
     P638HistoricalResultsUnavailableError,
-    P638RankingRecord,
+)
+from lottolab.infrastructure.persistence.p638_bounded_ranking import (
+    hidden_draw_count,
+    recompute_rankings,
 )
 from lottolab.infrastructure.persistence.p638_current_ranking_schema import (
     P638CurrentRankingSchemaError,
     open_database,
     verify_schema_read_only,
 )
+from lottolab.infrastructure.persistence.selection_bound import read_selection_end
 
 LATEST_RUN_TOKEN = "latest"
 
@@ -40,10 +42,17 @@ class SQLiteP638CurrentRankingQueryRepository:
     endpoint.
     """
 
-    def __init__(self, database: Path) -> None:
+    def __init__(self, database: Path, *, selection_ends_path: Path | None = None) -> None:
         self._database = database
+        self._selection_ends_path = selection_ends_path
 
     def list_rankings(self, run_id: str) -> P638CurrentRankingPage | None:
+        try:
+            selection_end = read_selection_end("POWER_LOTTO", self._selection_ends_path)
+        except (OSError, ValueError, KeyError) as exc:
+            raise P638HistoricalResultsUnavailableError(
+                "selection-end boundary is unavailable"
+            ) from exc
         if not _verify_available(self._database):
             return None
         with _read_only_connection(self._database) as connection:
@@ -57,24 +66,14 @@ class SQLiteP638CurrentRankingQueryRepository:
             ).fetchone()
             if fingerprint_row is None:
                 return None
-            rows = connection.execute(
-                """
-                SELECT
-                    run_id, rank, strategy_id, strategy_version, native_ticket_count,
-                    eligible_target_count, winning_target_count, winning_target_rate,
-                    total_complete_ticket_count, winning_ticket_count, ticket_winning_rate,
-                    prize_tier_counts_json, highest_prize_tier_achieved, first_eligible_draw,
-                    last_eligible_draw, prize_rule_version, prize_rule_provenance, provenance
-                FROM p638_current_ranking
-                WHERE run_id = ?
-                ORDER BY rank ASC
-                """,
-                (run_id,),
-            ).fetchall()
+            items = recompute_rankings(connection, "p638_current", run_id, selection_end)
+            hidden = hidden_draw_count(connection, "p638_current", run_id, selection_end)
         return P638CurrentRankingPage(
             run_id=run_id,
             strategy_set_fingerprint=str(fingerprint_row[0]),
-            items=tuple(_row_to_ranking(row) for row in rows),
+            items=items,
+            selection_end_draw_id=str(selection_end),
+            hidden_draw_count=hidden,
         )
 
     @staticmethod
@@ -89,67 +88,6 @@ class SQLiteP638CurrentRankingQueryRepository:
             "SELECT 1 FROM p638_current_run WHERE run_id = ?", (run_id,)
         ).fetchone()
         return run_id if row is not None else None
-
-
-def _row_to_ranking(row: tuple[object, ...]) -> P638RankingRecord:
-    (
-        run_id,
-        rank,
-        strategy_id,
-        strategy_version,
-        native_ticket_count,
-        eligible_target_count,
-        winning_target_count,
-        winning_target_rate,
-        total_complete_ticket_count,
-        winning_ticket_count,
-        ticket_winning_rate,
-        prize_tier_counts_json,
-        highest_prize_tier_achieved,
-        first_eligible_draw,
-        last_eligible_draw,
-        prize_rule_version,
-        prize_rule_provenance,
-        provenance,
-    ) = row
-    return P638RankingRecord(
-        run_id=str(run_id),
-        rank=_db_int(rank),
-        strategy_id=str(strategy_id),
-        strategy_version=str(strategy_version),
-        native_ticket_count=_db_int(native_ticket_count),
-        eligible_target_count=_db_int(eligible_target_count),
-        winning_target_count=_db_int(winning_target_count),
-        winning_target_rate=_db_float(winning_target_rate),
-        total_complete_ticket_count=_db_int(total_complete_ticket_count),
-        winning_ticket_count=_db_int(winning_ticket_count),
-        ticket_winning_rate=_db_float(ticket_winning_rate),
-        prize_tier_counts=_decode_prize_tier_counts(prize_tier_counts_json),
-        highest_prize_tier_achieved=(
-            None if highest_prize_tier_achieved is None else str(highest_prize_tier_achieved)
-        ),
-        first_eligible_draw=None if first_eligible_draw is None else str(first_eligible_draw),
-        last_eligible_draw=None if last_eligible_draw is None else str(last_eligible_draw),
-        prize_rule_version=str(prize_rule_version),
-        prize_rule_provenance=str(prize_rule_provenance),
-        provenance=str(provenance),
-    )
-
-
-def _decode_prize_tier_counts(raw: object) -> tuple[tuple[str, int], ...]:
-    try:
-        value = json.loads(str(raw))
-    except (TypeError, ValueError) as exc:
-        raise P638HistoricalResultsUnavailableError(
-            "stored P638 prize tier counts are malformed"
-        ) from exc
-    if not isinstance(value, dict):
-        raise P638HistoricalResultsUnavailableError("stored P638 prize tier counts are malformed")
-    raw_items = cast(dict[object, object], value).items()
-    if not all(type(key) is str and type(count) is int for key, count in raw_items):
-        raise P638HistoricalResultsUnavailableError("stored P638 prize tier counts are malformed")
-    typed_value = cast(dict[str, int], value)
-    return tuple((key, _db_int(count)) for key, count in typed_value.items())
 
 
 def _verify_available(database: Path) -> bool:
@@ -170,18 +108,6 @@ def _read_only_connection(database: Path) -> Generator[sqlite3.Connection]:
         raise P638HistoricalResultsUnavailableError(
             "P638 current-universe ranking storage is unavailable"
         ) from exc
-
-
-def _db_int(value: object) -> int:
-    if type(value) is not int:
-        raise P638HistoricalResultsUnavailableError("stored P638 integer is malformed")
-    return value
-
-
-def _db_float(value: object) -> float:
-    if type(value) is not float and type(value) is not int:
-        raise P638HistoricalResultsUnavailableError("stored P638 float is malformed")
-    return float(value)
 
 
 __all__ = ["LATEST_RUN_TOKEN", "SQLiteP638CurrentRankingQueryRepository"]

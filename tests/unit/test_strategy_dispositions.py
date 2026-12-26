@@ -15,6 +15,10 @@ from lottolab.application.strategy_dispositions import (
     is_zero_predictive_gain,
     resolve_alias_targets,
 )
+from lottolab.application.strategy_parameter_sources import (
+    load_strategy_parameter_sources,
+    source_fields_for_row,
+)
 from lottolab.interfaces.api.replay_backfill import OfficialRankingRow
 
 
@@ -103,9 +107,21 @@ def test_ranking_lists_a_duplicate_alias_once_and_without_rank(
     assert by_id["target"]["merged_into"] is None
     ranked = [row["strategy_id"] for row in rows if row["rank"] is not None]
     assert len(ranked) == len(set(ranked)) == 2
+    source_registry = load_strategy_parameter_sources()
     for row in rows:
         assert isinstance(row["zero_predictive_gain"], bool)
-        OfficialRankingRow.model_validate({**row, "strategy_name": row["strategy_id"]})
+        OfficialRankingRow.model_validate(
+            {
+                **row,
+                **source_fields_for_row(
+                    source_registry,
+                    lottery_type="BIG_LOTTO",
+                    strategy_id=str(row["strategy_id"]),
+                    strategy_version=str(row["strategy_version"]),
+                ),
+                "strategy_name": row["strategy_id"],
+            }
+        )
 
 
 def test_api_fields_default_to_no_alias_and_no_zero_gain() -> None:

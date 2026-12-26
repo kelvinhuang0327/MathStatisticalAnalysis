@@ -128,9 +128,7 @@ def validate_exact_expectation_cache(
 ) -> None:
     if query_only:
         connection.execute("PRAGMA query_only=ON")
-    columns = connection.execute(
-        f"PRAGMA table_info({EXACT_EXPECTATION_CACHE_TABLE})"
-    ).fetchall()
+    columns = connection.execute(f"PRAGMA table_info({EXACT_EXPECTATION_CACHE_TABLE})").fetchall()
     expected = (
         ("ticket_count", "INTEGER", 1, 1),
         ("geometry_key", "TEXT", 1, 2),
@@ -157,9 +155,7 @@ def validate_exact_expectation_cache(
 def open_exact_expectation_cache_read_only(path: str | Path) -> sqlite3.Connection:
     """Open and validate the persistent cache without permitting database writes."""
     database = Path(path).expanduser().resolve(strict=True)
-    connection = sqlite3.connect(
-        f"{database.as_uri()}?mode=ro", uri=True, check_same_thread=False
-    )
+    connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, check_same_thread=False)
     try:
         validate_exact_expectation_cache(connection)
     except (sqlite3.Error, TypeError, ValueError, ZeroDivisionError):
@@ -325,9 +321,7 @@ def exact_portfolio_probability(
 
 
 @cache
-def _ranked_geometry_probability(
-    key: tuple[tuple[int, int], ...], ticket_count: int
-) -> Fraction:
+def _ranked_geometry_probability(key: tuple[tuple[int, int], ...], ticket_count: int) -> Fraction:
     tickets = representative_tickets_from_geometry_key(key, ticket_count)
     return evaluate_ranked_portfolio(tickets, draws=ranking_draws()).official_ranked_prize
 
@@ -444,8 +438,7 @@ def single_ticket_probability(lottery_type: str, *, rule_o: bool = False) -> Fra
         size = rule.main_number_count
         if rule_o:
             wins = sum(
-                comb(size, hits) * comb(total - size, size - hits)
-                for hits in range(3, size + 1)
+                comb(size, hits) * comb(total - size, size - hits) for hits in range(3, size + 1)
             )
             return Fraction(wins, comb(total, size))
         prize_rule = rule.prize_rule
@@ -481,11 +474,9 @@ def single_ticket_probability(lottery_type: str, *, rule_o: bool = False) -> Fra
             zone1_draws = comb(zone1_ticket_size, zone1_hits) * comb(
                 zone1_pool - zone1_ticket_size, zone1_ticket_size - zone1_hits
             )
-            zone2_draws = (
-                (zone2_pool - 1)
-                * (prize_rule.resolve(zone1_hits=zone1_hits, zone2_hit=False) is not None)
-                + (prize_rule.resolve(zone1_hits=zone1_hits, zone2_hit=True) is not None)
-            )
+            zone2_draws = (zone2_pool - 1) * (
+                prize_rule.resolve(zone1_hits=zone1_hits, zone2_hit=False) is not None
+            ) + (prize_rule.resolve(zone1_hits=zone1_hits, zone2_hit=True) is not None)
             winning += zone1_draws * zone2_draws
         return Fraction(winning, total)
     raise ValueError("unsupported lottery type")
@@ -568,8 +559,7 @@ def score_period(
                 type(numbers) is tuple
                 and len(numbers) == rule.main_number_count
                 and all(
-                    type(number) is int
-                    and rule.main_number_min <= number <= rule.main_number_max
+                    type(number) is int and rule.main_number_min <= number <= rule.main_number_max
                     for number in numbers
                 )
                 and len(set(numbers)) == len(numbers)
@@ -808,6 +798,7 @@ def _aggregate_ranking_materialized(
     names: dict[tuple[str, str], str],
     run_diagnostics: list[JsonObject] | None = None,
     draw_evidence_by_row: dict[int, str | None] | None = None,
+    outcomes_by_row: dict[int, dict[str, bool]] | None = None,
 ) -> list[JsonObject]:
     """Build run-isolated cohorts from persisted evidence, without modifying it."""
     from lottolab.application.strategy_dispositions import (
@@ -820,6 +811,7 @@ def _aggregate_ranking_materialized(
     for target in targets:
         target_by_run.setdefault(target["run_id"], {})[_ranking_draw_id(target)] = target
     groups: dict[tuple[Any, ...], dict[str, RankingPeriod]] = {}
+    ticket_evidence: dict[tuple[Any, ...], dict[str, bytes]] = {}
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
     scoped_cell_ids: set[str] = set()
@@ -891,11 +883,9 @@ def _aggregate_ranking_materialized(
                 cell.get("execution_version"),
                 cell.get("dataset_identity"),
             )
-            if (
-                not all(isinstance(value, str) for value in identity_values)
-                or cast(tuple[str, str, str, str], identity_values)
-                not in expected_identities_by_run.get(run, set())
-            ):
+            if not all(isinstance(value, str) for value in identity_values) or cast(
+                tuple[str, str, str, str], identity_values
+            ) not in expected_identities_by_run.get(run, set()):
                 continue
         if window != "FULL" and scope == "OUTSIDE_MANIFEST" and draw_id not in selected_target_ids:
             continue
@@ -977,6 +967,7 @@ def _aggregate_ranking_materialized(
             )
         outcome = None
         exact_expectation = None
+        saved_tickets: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = []
         try:
             if (
                 lineage_reason is None
@@ -998,8 +989,7 @@ def _aggregate_ranking_materialized(
                 winning_special = tuple(json.loads(target["special"]))
                 ticket_specials = (
                     tuple(t[2][0] for t in saved_tickets)
-                    if lottery_type == "POWER_LOTTO"
-                    and all(len(t[2]) == 1 for t in saved_tickets)
+                    if lottery_type == "POWER_LOTTO" and all(len(t[2]) == 1 for t in saved_tickets)
                     else None
                 )
                 special_evidence_valid = (
@@ -1078,6 +1068,18 @@ def _aggregate_ranking_materialized(
             period_reason = f"{period_reason}; SOURCE_HISTORY_PROVENANCE_{provenance_status}"
         key = (*base_key, count)
         group = groups.setdefault(key, {})
+        if period_status == "EVALUATED":
+            # Positions and number ordering do not change a ticket portfolio;
+            # repeated tickets and the second area do change it.
+            canonical = tuple(
+                sorted(
+                    (tuple(sorted(main)), tuple(sorted(special)))
+                    for _, main, special in saved_tickets
+                )
+            )
+            ticket_evidence.setdefault(key, {})[draw_id] = hashlib.sha256(
+                repr(canonical).encode("ascii")
+            ).digest()
         if draw_id in group:
             conflicting_draws.add((run, draw_id))
             group[draw_id] = RankingPeriod(
@@ -1110,16 +1112,12 @@ def _aggregate_ranking_materialized(
                         ticket_count=period.ticket_count,
                     )
     grouped_base_keys = {key[:-1] for key in groups}
-    for base_key in sorted(
-        discovered - grouped_base_keys, key=_stable_group_sort_key
-    ):
+    for base_key in sorted(discovered - grouped_base_keys, key=_stable_group_sort_key):
         groups[(*base_key, None)] = {}
     for base_key in sorted(discovered, key=_stable_group_sort_key):
         no_count_key = (*base_key, None)
         no_count_periods = groups.get(no_count_key)
-        counted_keys = [
-            key for key in groups if key[:-1] == base_key and key[-1] is not None
-        ]
+        counted_keys = [key for key in groups if key[:-1] == base_key and key[-1] is not None]
         if no_count_periods is None or len(counted_keys) != 1:
             continue
         counted_key = counted_keys[0]
@@ -1245,9 +1243,7 @@ def _aggregate_ranking_materialized(
                 else (
                     "不在 run 評估清單或未連結 run"
                     if scope != "MANIFEST"
-                    else (
-                        "票券、開獎或注數證據不完整"
-                    )
+                    else ("票券、開獎或注數證據不完整")
                 )
             )
         reasons.extend(status_reasons)
@@ -1280,14 +1276,32 @@ def _aggregate_ranking_materialized(
                 **dict.fromkeys(STRUCTURAL_PAIRING_FIELDS),
                 "unknown_reason": "; ".join(reasons) if reasons else None,
                 "rank": None,
+                "ticket_sequence_fingerprint": None,
+                "represented_by_run_id": None,
+                "run_outcome_conflict": False,
             }
         )
         if reliability is not None:
             reliability_by_row[id(rows[-1])] = reliability
-        if draw_evidence_by_row is not None and rate is not None:
-            draw_evidence_by_row[id(rows[-1])] = _draw_evidence_digest(
-                summary["target_ids"][warmup_excluded_count:], target_by_run.get(run, {})
-            )
+        if rate is not None:
+            if draw_evidence_by_row is not None:
+                draw_evidence_by_row[id(rows[-1])] = _draw_evidence_digest(
+                    summary["target_ids"][warmup_excluded_count:], target_by_run.get(run, {})
+                )
+            evaluated_ids = summary["target_ids"][warmup_excluded_count:]
+            if outcomes_by_row is not None and all(
+                draw_id in periods and type(periods[draw_id].success) is bool
+                for draw_id in evaluated_ids
+            ):
+                outcomes_by_row[id(rows[-1])] = {
+                    draw_id: cast(bool, periods[draw_id].success) for draw_id in evaluated_ids
+                }
+            evidence = ticket_evidence.get((*base_key, count), {})
+            if evaluated_ids and all(draw_id in evidence for draw_id in evaluated_ids):
+                digest = hashlib.sha256()
+                for draw_id in sorted(evaluated_ids):
+                    digest.update(draw_id.encode("utf-8") + b"\0" + evidence[draw_id])
+                rows[-1]["ticket_sequence_fingerprint"] = digest.hexdigest()
     cohorts: dict[tuple[Any, ...], list[JsonObject]] = {}
     for row in rows:
         if (
@@ -1305,9 +1319,7 @@ def _aggregate_ranking_materialized(
                     row["dataset_identity"],
                     row["execution_version"],
                     row["run_id"],
-                    frozenset(
-                        row["target_ids"][row["warmup_excluded_count"] :]
-                    ),
+                    frozenset(row["target_ids"][row["warmup_excluded_count"] :]),
                 ),
                 [],
             ).append(row)
@@ -1322,9 +1334,7 @@ def _aggregate_ranking_materialized(
             row["rank"] = rank
         annotate_cohort_reliability(cohort, reliability_by_row)
         for row in cohort:
-            row["zero_predictive_gain"] = is_zero_predictive_gain(
-                row.get("predictive_gain_shrunk")
-            )
+            row["zero_predictive_gain"] = is_zero_predictive_gain(row.get("predictive_gain_shrunk"))
     for row in rows:
         row["ranking_exclusion_reason"] = ranking_exclusion_reason(row)
     return rows
@@ -1365,6 +1375,7 @@ COMPARISON_FIELDS = (
     "comparison_group_size",
     "comparison_p_holm",
     "comparison_note",
+    "same_tickets_as",
 )
 
 
@@ -1388,6 +1399,65 @@ def _comparison_duplicate_signature(row: JsonObject) -> JsonObject:
     ignored = {"run_id", "dataset_identity", "rank", "predictive_gain_p_holm", *COMPARISON_FIELDS}
     payload = {key: value for key, value in row.items() if key not in ignored}
     return json.loads(json.dumps(payload, sort_keys=True, allow_nan=False))
+
+
+def _annotate_ticket_comparison(
+    group: list[JsonObject],
+    *,
+    lottery_type: str,
+    window: str,
+    ticket_count: int,
+    evidence: str,
+    note: str | None,
+) -> None:
+    """Count each verified ticket sequence once while retaining every row."""
+    from lottolab.application.win_rate_multiple_comparison import holm_adjust
+
+    sequences: dict[str, list[JsonObject]] = {}
+    for row in group:
+        fingerprint = row.get("ticket_sequence_fingerprint")
+        if not isinstance(fingerprint, str):
+            row["comparison_note"] = "TICKET_EVIDENCE_UNVERIFIED"
+            continue
+        sequences.setdefault(fingerprint, []).append(row)
+    portfolios = [sorted(members, key=_comparison_order) for members in sequences.values()]
+    portfolios.sort(key=lambda members: _comparison_order(members[0]))
+    if not portfolios:
+        return
+    if len(portfolios) == 1 and len(portfolios[0]) == 1:
+        portfolios[0][0]["comparison_group_size"] = 1
+        portfolios[0][0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+        return
+    identity = json.dumps([lottery_type, window, ticket_count, evidence])
+    group_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    representatives = [members[0] for members in portfolios]
+    # Missing p-values remain unreported, but still occupy their portfolio's
+    # comparison slot so the adjustment never silently shrinks the family.
+    adjusted = holm_adjust(
+        [
+            1.0 if row["predictive_gain_p_value"] is None else row["predictive_gain_p_value"]
+            for row in representatives
+        ]
+    )
+    p_by_id = {
+        id(row): p
+        for row, p in zip(representatives, adjusted, strict=True)
+        if row["predictive_gain_p_value"] is not None
+    }
+    for position, members in enumerate(portfolios, 1):
+        representative = members[0]
+        for row in members:
+            row["comparison_rank"] = position
+            row["comparison_group_id"] = group_id
+            row["comparison_group_size"] = len(portfolios)
+            row["comparison_p_holm"] = p_by_id.get(id(representative))
+            row["comparison_note"] = note
+            if len(members) > 1:
+                row["same_tickets_as"] = (
+                    members[1]["strategy_id"]
+                    if row is representative
+                    else representative["strategy_id"]
+                )
 
 
 def annotate_comparison_groups(
@@ -1421,6 +1491,16 @@ def annotate_comparison_groups(
     for (ticket_count, _), pool in pools.items():
         for evidence, group in pool.items():
             note = "DRAW_EVIDENCE_MISMATCH" if len(pool) > 1 else None
+            if any("ticket_sequence_fingerprint" in row for row in group):
+                _annotate_ticket_comparison(
+                    group,
+                    lottery_type=lottery_type,
+                    window=window,
+                    ticket_count=ticket_count,
+                    evidence=evidence,
+                    note=note,
+                )
+                continue
             rows_by_strategy: dict[str, list[JsonObject]] = {}
             for row in group:
                 rows_by_strategy.setdefault(row["strategy_id"], []).append(row)
@@ -1460,6 +1540,56 @@ def annotate_comparison_groups(
             adjusted = holm_adjust([row["predictive_gain_p_value"] for row in scored])
             for row, p_holm in zip(scored, adjusted, strict=True):
                 row["comparison_p_holm"] = p_holm
+
+
+def annotate_strategy_representatives(
+    rows: list[JsonObject], outcomes_by_row: dict[int, dict[str, bool]]
+) -> None:
+    """Mark contained runs only when every overlapping outcome agrees."""
+    groups: dict[tuple[Any, ...], list[JsonObject]] = {}
+    for row in rows:
+        row["represented_by_run_id"] = None
+        row["run_outcome_conflict"] = False
+        if row.get("rank") is None or not outcomes_by_row.get(id(row)):
+            continue
+        key = tuple(
+            row.get(field)
+            for field in ("strategy_id", "strategy_version", "execution_version", "ticket_count")
+        )
+        groups.setdefault(key, []).append(row)
+    for group in groups.values():
+        for index, row in enumerate(group):
+            left = outcomes_by_row[id(row)]
+            for other in group[index + 1 :]:
+                right = outcomes_by_row[id(other)]
+                if any(left[draw] != right[draw] for draw in left.keys() & right.keys()):
+                    row["run_outcome_conflict"] = True
+                    other["run_outcome_conflict"] = True
+        ordered = sorted(
+            group,
+            key=lambda row: (
+                -len(outcomes_by_row[id(row)]),
+                str(row.get("run_id", "")),
+                str(row.get("dataset_identity", "")),
+            ),
+        )
+        representatives: list[JsonObject] = []
+        for row in ordered:
+            if row["run_outcome_conflict"]:
+                continue
+            draws = outcomes_by_row[id(row)].keys()
+            representative = next(
+                (
+                    candidate
+                    for candidate in representatives
+                    if draws <= outcomes_by_row[id(candidate)].keys()
+                ),
+                None,
+            )
+            if representative is None:
+                representatives.append(row)
+            else:
+                row["represented_by_run_id"] = representative["run_id"]
 
 
 RELIABILITY_FIELDS = (
@@ -1533,9 +1663,7 @@ def ranking_eligibility_summary(rows: list[JsonObject]) -> JsonObject:
         "strategy_versions": len(versions),
         "included": counts["INCLUDED"],
         "excluded": len(versions) - counts["INCLUDED"],
-        "excluded_by_reason": {
-            reason: counts[reason] for reason in RANKING_EXCLUSION_REASONS
-        },
+        "excluded_by_reason": {reason: counts[reason] for reason in RANKING_EXCLUSION_REASONS},
     }
 
 
@@ -1636,6 +1764,7 @@ def aggregate_ranking(
         target_groups.setdefault(target["run_id"], []).append(target)
     rows: list[JsonObject] = []
     draw_evidence_by_row: dict[int, str | None] = {}
+    outcomes_by_row: dict[int, dict[str, bool]] = {}
     completed: set[str] = set()
     aggregation_cells = cells if lineage_resolutions is None else lineage_filtered_cells()
     for run_id, group in groupby(aggregation_cells, key=lambda cell: cell["run_id"]):
@@ -1651,11 +1780,11 @@ def aggregate_ranking(
                 names,
                 run_diagnostics,
                 draw_evidence_by_row,
+                outcomes_by_row,
             )
         )
-    annotate_comparison_groups(
-        rows, draw_evidence_by_row, lottery_type=lottery_type, window=window
-    )
+    annotate_comparison_groups(rows, draw_evidence_by_row, lottery_type=lottery_type, window=window)
+    annotate_strategy_representatives(rows, outcomes_by_row)
     link_structural_variants(rows, lottery_type=lottery_type, window=window)
     return rows
 
@@ -1788,7 +1917,10 @@ def link_structural_variants(
         game = row.get("lottery_type", lottery_type)
         scope = row.get("window", window)
         if not isinstance(game, str) or scope not in (
-            "FULL", "RECENT_750", "RECENT_300", "RECENT_50"
+            "FULL",
+            "RECENT_750",
+            "RECENT_300",
+            "RECENT_50",
         ):
             continue
         targets = _comparable_targets(row)

@@ -191,9 +191,11 @@ def replay_history_coverage(
                 try:
                     statuses = dict(
                         connection.execute(
-                            "SELECT c.execution_status,COUNT(*) FROM replay_backfill_cells c "
-                            "JOIN replay_backfill_run_cells r USING(cell_identity) "
-                            f"WHERE {where} GROUP BY c.execution_status",
+                            "SELECT c.execution_status,COUNT(*) "
+                            "FROM replay_backfill_run_cells r "
+                            "CROSS JOIN replay_backfill_cells c "
+                            f"WHERE r.cell_identity=c.cell_identity AND {where} "
+                            "GROUP BY c.execution_status",
                             params,
                         )
                     )
@@ -202,9 +204,11 @@ def replay_history_coverage(
                         raise CoverageQueryInterrupted(reason)
                     strategy_counts = dict(
                         connection.execute(
-                            "SELECT c.strategy_id,COUNT(*) FROM replay_backfill_cells c "
-                            "JOIN replay_backfill_run_cells r USING(cell_identity) "
-                            f"WHERE {where} AND c.execution_status='COMPLETE' "
+                            "SELECT c.strategy_id,COUNT(*) "
+                            "FROM replay_backfill_run_cells r "
+                            "CROSS JOIN replay_backfill_cells c "
+                            f"WHERE r.cell_identity=c.cell_identity AND {where} "
+                            "AND c.execution_status='COMPLETE' "
                             "GROUP BY c.strategy_id",
                             params,
                         )

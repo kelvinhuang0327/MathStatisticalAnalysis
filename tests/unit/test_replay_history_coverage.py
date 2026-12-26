@@ -24,14 +24,22 @@ from lottolab.interfaces.api import replay_backfill as replay_backfill_api
 
 
 class SlowConnection:
-    def __init__(self, connection: sqlite3.Connection, *, slow: bool) -> None:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        slow: bool,
+        query_log: list[str],
+    ) -> None:
         self.connection = connection
         self.slow = slow
+        self.query_log = query_log
 
     def set_progress_handler(self, handler: Any, instructions: int) -> None:
         self.connection.set_progress_handler(handler, instructions)
 
     def execute(self, sql: str, parameters: list[object]) -> sqlite3.Cursor:
+        self.query_log.append(sql)
         if self.slow:
             return self.connection.execute(
                 "WITH RECURSIVE counter(value) AS (VALUES(1) "
@@ -44,6 +52,7 @@ class SlowConnection:
 class FakeCoverageStore:
     def __init__(self, *, slow: bool = False) -> None:
         self.slow = slow
+        self.query_log: list[str] = []
 
     def latest_run_id(self, lottery_type: str) -> str:
         assert lottery_type == "BIG_LOTTO"
@@ -80,7 +89,7 @@ class FakeCoverageStore:
                 "strategy_id TEXT, execution_status TEXT);"
                 "CREATE TABLE replay_backfill_run_cells (cell_identity TEXT, run_id TEXT);"
             )
-            yield SlowConnection(connection, slow=self.slow)
+            yield SlowConnection(connection, slow=self.slow, query_log=self.query_log)
         finally:
             connection.close()
 
@@ -97,6 +106,20 @@ def test_manifest_summary_does_not_read_cell_statuses() -> None:
     assert summary["expected_strategy_count"] == 1
     assert summary["expected_target_count"] == 3
     assert summary["expected_cell_count"] == 3
+
+
+def test_coverage_drives_from_run_cells_to_avoid_scanning_the_lottery() -> None:
+    store = FakeCoverageStore()
+    result = replay_history_coverage(cast(SQLiteBackfillStore, store), "BIG_LOTTO")
+
+    assert result["expected_cell_count"] == 6
+    assert len(store.query_log) == 2
+    for sql in store.query_log:
+        normalized_sql = " ".join(sql.split())
+        assert (
+            "FROM replay_backfill_run_cells r CROSS JOIN replay_backfill_cells c"
+            in normalized_sql
+        )
 
 
 def test_coverage_timeout_interrupts_sqlite_and_a_following_query_succeeds() -> None:

@@ -695,6 +695,89 @@ def test_atomic_activation_execute_only_records_stage_run_and_reports_outside_ca
     assert recorded == [("DAILY_539", "atomic-strategy", "v1", "exec-1")]
 
 
+def test_promoted_preview_imports_once_and_keeps_verified_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import msa_merge_safety
+
+    target, source = _world(tmp_path, monkeypatch)
+    before = _sha256(target)
+    copies: list[Path] = []
+    original_copy = merge_module._copy_stage_rows
+
+    def count_copy(*args: Any, **kwargs: Any) -> tuple[int, int]:
+        copies.append(target)
+        return original_copy(*args, **kwargs)
+
+    def skip_sync(_path: Path) -> None:
+        pass
+
+    monkeypatch.setattr(merge_module, "_copy_stage_rows", count_copy)
+    monkeypatch.setattr(msa_merge_safety, "sync_file_for_replacement", skip_sync)
+    monkeypatch.setattr(msa_merge_safety, "sync_directory", skip_sync)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 0
+    assert len(copies) == len(merge_module._MERGE_TABLES)
+    record = json.loads((target.parent / "clone-merge-changelog.jsonl").read_text())
+    assert record["before_sha256"] == before
+    assert record["after_sha256"] == _sha256(target)
+    assert _sha256(Path(record["backup"])) == before
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert connection.execute(
+            "SELECT decision_type FROM replay_backfill_execution_lineage"
+        ).fetchall() == [("ACTIVATE",)]
+
+
+@pytest.mark.parametrize("changed", ["target", "source", "manifest", "registry"])
+def test_promoted_preview_rejects_inputs_changed_at_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    registry_changed = False
+    old_registry = merge_module.verify_registry
+
+    def registry(root: Path) -> Any:
+        if registry_changed:
+            return SimpleNamespace(status="OK", registry_sha256="changed")
+        return old_registry(root)
+
+    def confirm(_prompt: str, **_kwargs: object) -> str:
+        nonlocal registry_changed
+        if changed in ("target", "source"):
+            with sqlite3.connect(target if changed == "target" else source) as connection:
+                connection.execute("PRAGMA user_version=7")
+        elif changed == "manifest":
+            with (source.parent / "MERGE_PENDING.json").open("a", encoding="utf-8") as stream:
+                stream.write(" ")
+        else:
+            registry_changed = True
+        return "y"
+
+    monkeypatch.setattr(merge_module, "verify_registry", registry)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    before = _sha256(target)
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 1
+    if changed != "target":
+        assert _sha256(target) == before
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (0,)
+
+
 def test_activated_cohort_would_hold_gate_is_preserved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

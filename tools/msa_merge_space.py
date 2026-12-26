@@ -50,10 +50,11 @@ class SpaceEstimate:
     floor_bytes: int
     growth_bytes: int
     rewrite_bytes: int
+    promote_preview: bool = False
 
     @property
     def journal_bytes(self) -> int:
-        return self.rewrite_bytes
+        return 0 if self.promote_preview else self.rewrite_bytes
 
     @property
     def preview_peak_bytes(self) -> int:
@@ -76,6 +77,7 @@ def estimate_space(
     *,
     floor_bytes: int,
     target_bytes: int | None = None,
+    promote_preview: bool = False,
 ) -> SpaceEstimate:
     """``floor_bytes`` is the previous formula; the result is never below it."""
     if min(stage_bytes, cells, tickets, floor_bytes) < 0:
@@ -90,7 +92,9 @@ def estimate_space(
     )
     if target_bytes is not None:
         rewrite = min(rewrite, target_bytes)  # no more old pages than the target has
-    return SpaceEstimate(stage_bytes, cells, tickets, floor_bytes, stage_bytes, rewrite)
+    return SpaceEstimate(
+        stage_bytes, cells, tickets, floor_bytes, stage_bytes, rewrite, promote_preview
+    )
 
 
 def read_stage_counts(source: Path) -> tuple[int, int]:
@@ -106,7 +110,9 @@ def read_stage_counts(source: Path) -> tuple[int, int]:
         ) from exc
 
 
-def estimate_stage(source: Path, target: Path, *, floor_bytes: int) -> SpaceEstimate:
+def estimate_stage(
+    source: Path, target: Path, *, floor_bytes: int, promote_preview: bool = False
+) -> SpaceEstimate:
     cells, tickets = read_stage_counts(source)
     return estimate_space(
         source.stat().st_size,
@@ -114,6 +120,7 @@ def estimate_stage(source: Path, target: Path, *, floor_bytes: int) -> SpaceEsti
         tickets,
         floor_bytes=floor_bytes,
         target_bytes=target.stat().st_size,
+        promote_preview=promote_preview,
     )
 
 

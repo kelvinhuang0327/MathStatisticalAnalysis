@@ -24,7 +24,14 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
-from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    closing,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -46,6 +53,7 @@ from lottolab.infrastructure.persistence.database_registry import verify_registr
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
     is_project_scratch_database_boundary,
+    project_database_environment,
     require_project_database_write_ready,
 )
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
@@ -167,6 +175,7 @@ if __package__:
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
+        promote_preview_with_backup,
         restore_backup,
         verify_database_integrity,
     )
@@ -197,6 +206,7 @@ else:
         clone_space_requirement,
         create_backup,
         full_copy_space_requirement,
+        promote_preview_with_backup,
         restore_backup,
         verify_database_integrity,
     )
@@ -301,6 +311,9 @@ def _interrupt_to_exception() -> Generator[None]:
 
 
 def _check_recovery_needed(target: Path, lease: Path | None = None) -> None:
+    marker = target.parent / f".{target.name}.promote-recovery.json"
+    if marker.exists() or marker.is_symlink():
+        raise ValueError("preview promotion recovery marker exists; run --recover-check")
     journal = Path(f"{target}-journal")
     if journal.exists() or journal.is_symlink():
         raise ValueError("target has SQLite sidecars; run --recover-check before retrying")
@@ -312,6 +325,35 @@ def _recover_check(target: Path, lease: Path, lock: Path, log: Path, backups: Pa
     """Inspect recovery evidence without opening SQLite or creating any files."""
     journal = Path(f"{target}-journal")
     print(f"Target: {target}")
+    marker = target.parent / f".{target.name}.promote-recovery.json"
+    if marker.is_symlink():
+        print("Preview promotion: unknown (recovery marker is a symlink); stop and inspect")
+    elif marker.exists():
+        try:
+            data: object = json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("marker is not an object")
+            payload = cast(dict[str, object], data)
+            before, after = payload.get("before_sha256"), payload.get("after_sha256")
+            if payload.get("target") != str(target) or not all(
+                isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+                for item in (before, after)
+            ):
+                raise ValueError("marker fields are invalid")
+            current = _sha256(target)
+            print(f"Preview promotion target SHA-256: {current}")
+            if current == before:
+                print("Preview promotion: target is the old database; "
+                      "inspect marker and backup before retrying.")
+            elif current == after:
+                print("Preview promotion: target is the new database; "
+                      "compare the changelog and backup before retrying.")
+            else:
+                print("Preview promotion: target matches neither database; "
+                      "stop and inspect backup.")
+            print(f"Preview promotion marker: {marker}; backup: {payload.get('backup')}")
+        except (OSError, ValueError, UnicodeError) as exc:
+            print(f"Preview promotion: unknown ({exc}); stop and inspect")
     print(f"Journal exists: {journal.exists() or journal.is_symlink()}")
     if journal.is_symlink():
         print("Journal header: unknown (symlink)")
@@ -1768,6 +1810,40 @@ def _validated_clone_target(clone_target: Path, root: Path) -> Path:
         raise FileNotFoundError(f"clone target is missing: {target}")
     if target == _registered_backfill_database():
         raise ValueError("--clone-target must not name the registered formal database")
+    return target
+
+
+def _recovery_target(clone_target: Path | None, root: Path) -> Path:
+    """Resolve a recovery target even when the interrupted hardlink still exists."""
+    try:
+        return (
+            _registered_backfill_database()
+            if clone_target is None
+            else _validated_clone_target(clone_target, root)
+        )
+    except ValueError:
+        pass
+    if clone_target is None:
+        raw = project_database_environment({}).get("LOTTOLAB_REPLAY_BACKFILL_DB")
+        if not raw:
+            raise ValueError("database registry has no replay backfill read location")
+        target = Path(raw)
+    else:
+        target = clone_target
+    if not target.is_absolute() or ".." in target.parts:
+        raise ValueError("recovery target must be an absolute path without traversal")
+    if any(item.is_symlink() for item in (target, *target.parents)):
+        raise ValueError("recovery target path contains a symlink")
+    if clone_target is not None and not is_project_scratch_database_boundary(target, root):
+        raise ValueError("--clone-target must be inside the ignored project scratch directory")
+    info = target.stat()
+    marker = target.parent / f".{target.name}.promote-recovery.json"
+    if not S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("recovery target is not an owner-owned regular file")
+    if info.st_nlink != 1 and not (
+        info.st_nlink == 2 and marker.is_file() and not marker.is_symlink()
+    ):
+        raise ValueError("recovery target has unexpected hardlinks")
     return target
 
 
@@ -3426,6 +3502,77 @@ def _preview_atomic_import(
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
+@contextmanager
+def _committed_atomic_import_preview(
+    source: Path,
+    target: Path,
+    evidence_directory: Path,
+    manifest: dict[str, Any],
+    stage_hash: str,
+    *,
+    selection_bounds: dict[str, int],
+    stage_run_ids: set[str],
+    target_before_rows: dict[str, int],
+    allow_identical_overlap: bool,
+    clone_only: bool,
+) -> Generator[
+    tuple[Path, dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]
+]:
+    """Keep one fully imported preview alive until its caller finishes with it."""
+    preview_path = target.parent / _atomic_preview_name(target.name)
+    try:
+        _clonefile(target, preview_path)
+        os.chmod(preview_path, 0o600)
+        with closing(sqlite3.connect(preview_path)) as preview:
+            configure_cache(preview)
+            preview.execute("PRAGMA journal_mode=OFF")
+            preview.execute("PRAGMA foreign_keys=ON")
+            preview.execute("BEGIN IMMEDIATE")
+            try:
+                result = _import_stage_from_snapshot(
+                    source,
+                    preview_path,
+                    manifest,
+                    stage_hash,
+                    target_before_rows,
+                    transaction=lambda: nullcontext(preview),
+                    allow_identical_overlap=allow_identical_overlap,
+                )
+                all_candidates = plan_single_version_activations(
+                    preview, evidence_directory, selection_bounds=selection_bounds
+                )
+                plan = plan_single_version_activations(
+                    preview,
+                    evidence_directory,
+                    selection_bounds=selection_bounds,
+                    eligible_run_ids=stage_run_ids,
+                )
+                planned_cohorts = {candidate.cohort_key for candidate in plan.candidates}
+                pending = tuple(
+                    (*candidate.cohort_key, candidate.run_id)
+                    for candidate in all_candidates.candidates
+                    if candidate.run_id not in stage_run_ids
+                    and candidate.cohort_key not in planned_cohorts
+                )
+                preview.commit()
+            except BaseException:
+                preview.rollback()
+                raise
+        _readback(source, preview_path, manifest, result, clone_only, allow_identical_overlap)
+        yield preview_path, result, plan, pending
+    finally:
+        mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM, signal.SIGINT}
+        )
+        try:
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                artifact = Path(f"{preview_path}{suffix}")
+                if artifact.is_file() or artifact.is_symlink():
+                    artifact.unlink()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def _merge_and_activate_single_version_cohorts(
     source_arg: Path,
     *,
@@ -3433,6 +3580,29 @@ def _merge_and_activate_single_version_cohorts(
     clone_target: Path | None,
     allow_identical_overlap: bool,
     accept_activated_holds: bool,
+    promote_preview: bool = False,
+) -> int:
+    with ExitStack() as cleanup:
+        return _merge_and_activate_single_version_cohorts_impl(
+            source_arg,
+            execute=execute,
+            clone_target=clone_target,
+            allow_identical_overlap=allow_identical_overlap,
+            accept_activated_holds=accept_activated_holds,
+            promote_preview=promote_preview,
+            cleanup=cleanup,
+        )
+
+
+def _merge_and_activate_single_version_cohorts_impl(
+    source_arg: Path,
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    allow_identical_overlap: bool,
+    accept_activated_holds: bool,
+    promote_preview: bool,
+    cleanup: ExitStack,
 ) -> int:
     """Merge one stage and activate its eligible single-version cohorts atomically."""
     root = canonical_project_root()
@@ -3468,9 +3638,12 @@ def _merge_and_activate_single_version_cohorts(
     manifest, stage_hash, manifest_hash = _stage_info(source, manifest_path)
     _verify_store_commit(manifest["store_commit"])
     stage_size = source.stat().st_size
-    estimate = estimate_stage(source, target, floor_bytes=clone_space_requirement(stage_size))
+    estimate = estimate_stage(
+        source, target, floor_bytes=clone_space_requirement(stage_size),
+        promote_preview=promote_preview,
+    )
     space_root = lease_root(root)
-    require_space(
+    initial_space_report = require_space(
         estimate,
         shutil.disk_usage(target.parent).free,
         space_root,
@@ -3500,15 +3673,38 @@ def _merge_and_activate_single_version_cohorts(
             }
     else:
         target_before_rows = prepared_target_snapshot.rows
-    with _interrupt_to_exception():
-        predicted_result, predicted_plan, predicted_pending = _preview_atomic_import(
-            source,
-            target,
-            evidence_directory,
-            selection_bounds=bounds,
-            stage_run_ids=stage_run_ids,
-            target_before_rows=target_before_rows,
+    preview_path: Path | None = None
+    preview_space_code: str | None = None
+    preview_before_confirmation_sha256: str | None = None
+    if promote_preview:
+        preview_space_code = cleanup.enter_context(import_space_lease(estimate, space_root))
+        preview_path, predicted_result, predicted_plan, predicted_pending = cleanup.enter_context(
+            _committed_atomic_import_preview(
+                source, target, evidence_directory, manifest, stage_hash,
+                selection_bounds=bounds, stage_run_ids=stage_run_ids,
+                target_before_rows=target_before_rows,
+                allow_identical_overlap=allow_identical_overlap,
+                clone_only=clone_target is not None,
+            )
         )
+        preview_before_confirmation_sha256 = _sha256(preview_path)
+        if (
+            prepared_target_snapshot is not None
+            and _sha256(target) != prepared_target_snapshot.sha256
+        ):
+            raise ValueError("target changed during preview")
+        if source_database_hash(source) != stage_hash or _sha256(manifest_path) != manifest_hash:
+            raise ValueError("stage or manifest changed during preview")
+    else:
+        with _interrupt_to_exception():
+            predicted_result, predicted_plan, predicted_pending = _preview_atomic_import(
+                source,
+                target,
+                evidence_directory,
+                selection_bounds=bounds,
+                stage_run_ids=stage_run_ids,
+                target_before_rows=target_before_rows,
+            )
 
     print(f"Target: {target}")
     print(f"Stage: {source}")
@@ -3535,16 +3731,18 @@ def _merge_and_activate_single_version_cohorts(
     else:
         print("WOULD_HOLD total: 0 cohorts, 0 execution versions")
     print(
-        require_space(
+        (initial_space_report if promote_preview else require_space(
             estimate,
             shutil.disk_usage(target.parent).free,
             space_root,
             label="APFS clone-backed import",
-        )
+        ))
         + "; APFS clonefile is required"
     )
     print(
-        "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+        ("預覽完成，等你輸入 y；按 y 後會驗證並將預覽換上，保留舊庫作備份。"  # noqa: RUF001
+         if promote_preview else
+         "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。"),  # noqa: RUF001
         file=sys.stderr,
         flush=True,
     )
@@ -3574,7 +3772,8 @@ def _merge_and_activate_single_version_cohorts(
 
     with (
         _interrupt_to_exception(),
-        import_space_lease(estimate, space_root) as space_code,
+        (nullcontext(preview_space_code) if promote_preview else
+         import_space_lease(estimate, space_root)) as space_code,
         _lease(lease, str(manifest["task_id"])),
         _acquire_writer_lock(target),
     ):
@@ -3582,13 +3781,14 @@ def _merge_and_activate_single_version_cohorts(
         # creation already rejected a pre-existing lease; passing it here
         # would reject our own lease before any import work can begin.
         _check_recovery_needed(target)
-        require_space(
-            estimate,
-            shutil.disk_usage(target.parent).free,
-            space_root,
-            label="APFS clone-backed import after acquiring the writer lock",
-            own_code=space_code,
-        )
+        if not promote_preview:
+            require_space(
+                estimate,
+                shutil.disk_usage(target.parent).free,
+                space_root,
+                label="APFS clone-backed import after acquiring the writer lock",
+                own_code=space_code,
+            )
         verified = verify_registry(root)
         if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
             raise ValueError("registry changed after confirmation")
@@ -3602,6 +3802,133 @@ def _merge_and_activate_single_version_cohorts(
             raise ValueError("stage overlap changed after confirmation")
         if _activated_holds(target, source) != activated_holds:
             raise ValueError("activated cohort holds changed after confirmation")
+        if promote_preview:
+            assert preview_path is not None and prepared_target_snapshot is not None
+            if _sha256(target) != prepared_target_snapshot.sha256:
+                raise ValueError("target changed after confirmation")
+            if _sha256(preview_path) != preview_before_confirmation_sha256:
+                raise ValueError("preview changed after confirmation")
+            evidence_directory_existed = evidence_directory.exists()
+            preexisting_evidence = {
+                candidate.source_path
+                for candidate in predicted_plan.candidates
+                if candidate.source_path.exists()
+            }
+            try:
+                store = SQLiteBackfillStore(preview_path)
+                with store._open_connection(preview_path, write=True) as connection:
+                    configure_cache(connection)
+                    recorded = record_single_version_activations(
+                        connection,
+                        evidence_directory,
+                        decision_actor="msa_merge",
+                        selection_bounds=bounds,
+                        eligible_run_ids=stage_run_ids,
+                    )
+                    if _activation_plan_identity(recorded) != _activation_plan_identity(
+                        predicted_plan
+                    ):
+                        raise ValueError("ACTIVATE readback differs from the approved plan")
+                _readback(
+                    source, preview_path, manifest, predicted_result,
+                    clone_target is not None, allow_identical_overlap,
+                )
+                _verify_target_integrity(preview_path)
+                integrity = verify_database_integrity(preview_path)
+                if (
+                    source_database_hash(source) != stage_hash
+                    or _sha256(manifest_path) != manifest_hash
+                    or _sha256(target) != prepared_target_snapshot.sha256
+                ):
+                    raise ValueError("target, stage or manifest changed before replacement")
+                verified = verify_registry(root)
+                if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
+                    raise ValueError("registry changed before replacement")
+                record: dict[str, Any] = {
+                    "time_utc": datetime.now(UTC).isoformat(),
+                    "task_id": manifest["task_id"],
+                    "operation": "merge_and_activate_single_version_cohorts",
+                    "target": str(target),
+                    "before_sha256": prepared_target_snapshot.sha256,
+                    "after_sha256": integrity.database_sha256,
+                    "backup": str(backup),
+                    "backup_kind": "hardlink",
+                    "stage": str(source),
+                    "stage_sha256": stage_hash,
+                    "stage_size": source.stat().st_size,
+                    "manifest": str(manifest_path),
+                    "manifest_sha256": manifest_hash,
+                    "manifest_size": manifest_path.stat().st_size,
+                    "run_ids": manifest["run_ids"],
+                    "counts": predicted_result,
+                    "added_rows": predicted_result["added_rows"],
+                    "skipped_rows": predicted_result["skipped_rows"],
+                    "overlap_summary": overlap_summary,
+                    "activated_cohorts": len(recorded.candidates),
+                    "multi_version_cohorts_not_activated": len(recorded.multi_version_cohorts),
+                    "activation_skipped_cohorts": len(recorded.skipped),
+                    "authorization": "interactive terminal confirmation",
+                }
+                if activated_holds:
+                    record["accepted_activated_holds"] = [
+                        "|".join(hold) for hold in activated_holds
+                    ]
+                log_path = (
+                    root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                    if clone_target is None else target.parent / "clone-merge-changelog.jsonl"
+                )
+
+                def append_verified_record() -> None:
+                    if (
+                        source_database_hash(source) != stage_hash
+                        or _sha256(manifest_path) != manifest_hash
+                    ):
+                        raise ValueError("stage or manifest changed before changelog")
+                    final_registry = verify_registry(root)
+                    if (
+                        final_registry.status != "OK"
+                        or final_registry.registry_sha256 != registry.registry_sha256
+                    ):
+                        raise ValueError("registry changed before changelog")
+                    _append_log(log_path, record)
+
+                promote_preview_with_backup(
+                    target, preview_path, backup,
+                    target.parent / f".{target.name}.promote-recovery.json",
+                    original_sha256=prepared_target_snapshot.sha256,
+                    preview_sha256=integrity.database_sha256,
+                    record=append_verified_record,
+                )
+            except BaseException:
+                if _sha256(target) == prepared_target_snapshot.sha256:
+                    for candidate in predicted_plan.candidates:
+                        evidence_path = candidate.source_path
+                        if evidence_path in preexisting_evidence:
+                            continue
+                        if (
+                            evidence_path.is_file()
+                            and not evidence_path.is_symlink()
+                            and evidence_path.read_bytes() == candidate.manifest_bytes
+                        ):
+                            evidence_path.unlink()
+                    if not evidence_directory_existed:
+                        with suppress(OSError):
+                            evidence_directory.rmdir()
+                raise
+            if clone_target is None:
+                source.unlink()
+                manifest_path.unlink()
+            print(
+                "Merged and activated single-version cohorts using verified preview; "
+                f"added: {json.dumps(predicted_result['added_rows'])}; "
+                f"activated: {len(recorded.candidates)}; backup: {backup} (hardlink)"
+            )
+            print(completion_note(estimate, backup))
+            print(
+                "既有 SQLite 讀取交易會繼續看到舊庫；請結束長期持有的連線並重新開啟。"  # noqa: RUF001
+            )
+            _post_merge_reclaim_hint(root)
+            return 0
         locked_result, locked_plan, locked_pending = _preview_atomic_import(
             source,
             target,
@@ -3879,6 +4206,10 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             "ACTIVATE decisions for eligible single-version cohorts"
         ),
     )
+    parser.add_argument(
+        "--promote-preview", action="store_true",
+        help="Promote the verified preview after confirmation; retain the old database as backup",
+    )
     strategy_choice = parser.add_mutually_exclusive_group()
     for option, meaning in (("--only-strategy", "only these"), ("--exclude-strategy", "all but")):
         strategy_choice.add_argument(
@@ -3936,6 +4267,8 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             )
     if args.and_activate_single_version_cohorts and args.source is None:
         parser.error("--and-activate-single-version-cohorts requires --source")
+    if args.promote_preview and not args.and_activate_single_version_cohorts:
+        parser.error("--promote-preview requires --and-activate-single-version-cohorts")
     if args.terminal_evidence_only and not args.chain_multi_version_cohorts:
         parser.error("--terminal-evidence-only requires --chain-multi-version-cohorts")
     if args.allow_leading_warmup and not args.terminal_evidence_only:
@@ -4002,11 +4335,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             parser.error("--recover-check cannot be combined with --check or --execute")
         try:
             root = canonical_project_root()
-            target = (
-                _registered_backfill_database()
-                if args.clone_target is None
-                else _validated_clone_target(args.clone_target, root)
-            )
+            target = _recovery_target(args.clone_target, root)
             directory = root / "data" / "databases" if args.clone_target is None else target.parent
             locks = directory / "locks" if args.clone_target is None else directory
             backups = directory / "backups" if args.clone_target is None else directory
@@ -4085,6 +4414,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 clone_target=args.clone_target,
                 allow_identical_overlap=args.allow_identical_overlap,
                 accept_activated_holds=args.accept_activated_holds,
+                promote_preview=args.promote_preview,
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)

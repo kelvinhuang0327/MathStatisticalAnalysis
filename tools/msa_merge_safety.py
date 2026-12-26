@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import hashlib
+import json
 import os
 import shutil
+import signal
 import sqlite3
+import stat
 import sys
+import uuid
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
@@ -138,6 +143,116 @@ def _quick_check(path: Path) -> None:
             reporter.close()
     if result != ("ok",):
         raise ValueError("backup quick_check failed")
+
+
+def sync_file_for_replacement(path: Path) -> None:
+    """Flush a regular file to stable storage before exposing it under another name."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"not a regular replacement file: {path}")
+        if sys.platform != "darwin" or not hasattr(fcntl, "F_FULLFSYNC"):
+            raise OSError(errno.ENOTSUP, "F_FULLFSYNC is required for promotion")
+        fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+    finally:
+        os.close(descriptor)
+
+
+def sync_directory(path: Path) -> None:
+    """Persist directory-entry changes for a replacement or its backup."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if sys.platform != "darwin" or not hasattr(fcntl, "F_FULLFSYNC"):
+            raise OSError(errno.ENOTSUP, "F_FULLFSYNC is required for promotion")
+        fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def promote_preview_with_backup(
+    target: Path,
+    preview: Path,
+    backup: Path,
+    marker: Path,
+    *,
+    original_sha256: str,
+    preview_sha256: str,
+    record: Callable[[], None],
+) -> None:
+    """Replace a verified preview, retaining durable evidence if interrupted.
+
+    The caller must hold the writer lock, validate both databases, and handle
+    evidence files. A marker left by SIGKILL must be inspected before retrying.
+    """
+    for candidate in (target, preview):
+        if candidate.is_symlink() or not candidate.is_file():
+            raise ValueError(f"replacement input is not a regular file: {candidate}")
+    for candidate in (backup, marker):
+        if candidate.exists() or candidate.is_symlink():
+            raise FileExistsError(candidate)
+        if candidate.parent.is_symlink() or not candidate.parent.is_dir():
+            raise ValueError(f"replacement directory is invalid: {candidate.parent}")
+    if target.parent.stat().st_dev != backup.parent.stat().st_dev:
+        raise ValueError("backup must be on the target filesystem")
+    if target.parent.stat().st_dev != preview.parent.stat().st_dev:
+        raise ValueError("preview must be on the target filesystem")
+    if _sha256(target) != original_sha256 or _sha256(preview) != preview_sha256:
+        raise ValueError("replacement input changed")
+    sync_file_for_replacement(preview)
+    sync_file_for_replacement(target)
+    sync_directory(preview.parent)
+    sync_directory(target.parent)
+    payload = json.dumps(
+        {"target": str(target), "backup": str(backup), "preview": str(preview),
+         "before_sha256": original_sha256, "after_sha256": preview_sha256},
+        sort_keys=True,
+    ).encode("utf-8")
+    temporary = marker.with_name(f".{marker.name}.{uuid.uuid4().hex}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        sync_file_for_replacement(temporary)
+        os.link(temporary, marker, follow_symlinks=False)
+        sync_directory(marker.parent)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+    try:
+        replacement_started = False
+        try:
+            os.link(target, backup, follow_symlinks=False)
+            sync_directory(backup.parent)
+            if _sha256(target) != original_sha256 or _sha256(backup) != original_sha256:
+                raise ValueError("target or backup changed before replacement")
+            if _sha256(preview) != preview_sha256:
+                raise ValueError("preview changed before replacement")
+            replacement_started = True
+            os.replace(preview, target)
+            sync_directory(target.parent)
+            if _sha256(target) != preview_sha256:
+                raise ValueError("replacement hash mismatch")
+            record()
+        except BaseException as exc:
+            if replacement_started:
+                current = _sha256(target)
+                if current == preview_sha256:
+                    os.replace(backup, target)
+                    sync_directory(target.parent)
+                    if _sha256(target) != original_sha256:
+                        raise RuntimeError("automatic replacement rollback hash mismatch") from exc
+                elif current != original_sha256:
+                    raise RuntimeError("replacement target has an unknown hash") from exc
+            raise
+        marker.unlink()
+        sync_directory(marker.parent)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def _full_copy(source: Path, destination: Path) -> None:

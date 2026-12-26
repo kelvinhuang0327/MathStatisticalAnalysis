@@ -448,6 +448,44 @@ def inspect_temp_folders(
             )
             continue
         try:
+            current_info = candidate.path.lstat()
+        except OSError as exc:
+            candidates[index] = Candidate(
+                candidate.path,
+                candidate.size_bytes,
+                candidate.last_modified,
+                False,
+                f"刪除前無法重新確認資料夾：{exc}",
+            )
+            continue
+        if stat.S_ISLNK(current_info.st_mode):
+            candidates[index] = Candidate(
+                candidate.path,
+                candidate.size_bytes,
+                candidate.last_modified,
+                False,
+                "刪除前目標已變成符號連結。",
+            )
+            continue
+        if not stat.S_ISDIR(current_info.st_mode):
+            candidates[index] = Candidate(
+                candidate.path,
+                candidate.size_bytes,
+                candidate.last_modified,
+                False,
+                "刪除前目標已不再是一般資料夾。",
+            )
+            continue
+        if current_info.st_uid != os.getuid():
+            candidates[index] = Candidate(
+                candidate.path,
+                candidate.size_bytes,
+                candidate.last_modified,
+                False,
+                "刪除前擁有者已不是目前使用者。",
+            )
+            continue
+        try:
             candidate.path.rmdir()
         except OSError as exc:
             if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:

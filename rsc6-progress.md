@@ -8,3 +8,4 @@ Initial POWER_LOTTO/FULL attempt failed before calculation because copied harnes
 Isolated the copied harness cache directory under the RSC6 output root to keep all acceptance artifacts scoped to O.
 Restored pre-existing branch progress.md after detecting unrelated content; RSC6 tracked progress now lives in worktree rsc6-progress.md and is pushed in 8c105c9e.
 Pre-push hooks passed on progress documentation commit: Ruff and Pyright 0 errors; branch pushed.
+Second POWER_LOTTO/FULL attempt failed at process start before calculation with a cache-module import error; direct preflight confirms the worktree package imports correctly. Requeue via the prepared run_one_acceptance.zsh wrapper to set PYTHONPATH inside the actual task process.

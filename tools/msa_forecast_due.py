@@ -385,7 +385,7 @@ def _settlement_results(root: Path) -> tuple[dict[tuple[str, str, str, int], str
 
 
 def _readiness_fingerprint(root: Path) -> str:
-    """Hash the schedule inputs and a metadata manifest of prediction evidence."""
+    """Hash every schedule input and prediction file relevant to readiness."""
     digest = hashlib.sha256()
     health_path = root / "scheduler" / "health.json"
     candidates: set[Path] = {health_path}
@@ -418,9 +418,11 @@ def _readiness_fingerprint(root: Path) -> str:
             if draw_number:
                 target_root = prediction_root / draw_number
                 if target_root.is_dir():
-                    candidates.update(
+                    prediction_files = {
                         path for path in target_root.rglob("*.json") if path.is_file()
-                    )
+                    }
+                    candidates.update(prediction_files)
+                    content_paths.update(prediction_files)
                 consensus_path = (
                     root
                     / "forecasts"

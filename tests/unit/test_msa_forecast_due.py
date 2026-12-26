@@ -158,6 +158,34 @@ def test_weekly_cycle_helper_skips_registered_weeks_across_new_year() -> None:
     )
 
 
+def test_readiness_fingerprint_hashes_prediction_file_contents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "readiness"
+    health_path = root / "scheduler" / "health.json"
+    health_path.parent.mkdir(parents=True)
+    health_path.write_text(
+        json.dumps({"current_target": {"draw_number": "115000118"}}), encoding="utf-8"
+    )
+    prediction_path = root / "predictions" / "115000118" / "stream-a" / "prediction.json"
+    prediction_path.parent.mkdir(parents=True)
+    prediction_path.write_text('{"tickets": []}', encoding="utf-8")
+    original_hash = due._file_sha256  # pyright: ignore[reportPrivateUsage]
+    prediction_hash = "0" * 64
+
+    def fake_hash(path: Path) -> str:
+        if path == prediction_path:
+            return prediction_hash
+        return original_hash(path)
+
+    monkeypatch.setattr(due, "_file_sha256", fake_hash)
+    before = due._readiness_fingerprint(root)  # pyright: ignore[reportPrivateUsage]
+    prediction_hash = "f" * 64
+    after = due._readiness_fingerprint(root)  # pyright: ignore[reportPrivateUsage]
+
+    assert before != after
+
+
 def test_local_inventory_accepts_eight_digit_historical_periods(tmp_path: Path) -> None:
     inventory = due.load_draw_inventory(
         _database(

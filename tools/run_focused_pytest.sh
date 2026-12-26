@@ -251,13 +251,15 @@ if [ "$tmp_parent_is_system_temp" -ne 1 ]; then
     exit 73
 fi
 
+if ! "$PYTHON" -B -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 13) else 70)'; then
+    printf 'error: required Python 3.13 interpreter is unavailable: %s\n' "$PYTHON" >&2
+    exit 70
+fi
+
 cleanup_rc=0
 "$PYTHON" -B - "$tmp_parent_real" "$script_dir" <<'PY' || cleanup_rc=$?
 import sys
 from pathlib import Path
-
-if sys.version_info[:2] != (3, 13):
-    raise SystemExit(70)
 
 sys.path.insert(0, sys.argv[2])
 try:
@@ -270,10 +272,7 @@ except Exception as exc:
         file=sys.stderr,
     )
 PY
-if [ "$cleanup_rc" -eq 70 ]; then
-    printf 'error: required Python 3.13 interpreter is unavailable: %s\n' "$PYTHON" >&2
-    exit 70
-elif [ "$cleanup_rc" -ne 0 ]; then
+if [ "$cleanup_rc" -ne 0 ]; then
     printf 'warning: pytest temp cleanup failed; continuing with the test run\n' >&2
 fi
 

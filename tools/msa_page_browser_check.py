@@ -397,9 +397,15 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
           element.getClientRects().length > 0;
       };
       const text = document.body?.innerText ?? '';
-      const rowElements = [...document.querySelectorAll('tbody tr, [role="row"]')]
-        .filter((element) => visible(element) && element.querySelector('td, [role="cell"]') &&
-          !/no (data|results|records)|尚無.*(資料|紀錄)|沒有資料/i.test(element.innerText));
+      const content = document.querySelector('main') || document.body;
+      const rowElements = [...content.querySelectorAll(
+        'tbody tr, [role="row"], .data-row, .strategy-card, .b649-current-forecast__ticket')]
+        .filter((element) => {
+          const semanticRow = element.matches('tr, [role="row"]');
+          const hasCells = element.querySelector('td, [role="cell"]');
+          return visible(element) && (!semanticRow || hasCells) &&
+            !/no (data|results|records)|尚無.*(資料|紀錄)|沒有資料/i.test(element.innerText);
+        });
       const periods = [...text.matchAll(/(?<!\d)(\d{9})(?!\d)/g)]
         .map((match) => Number(match[1])).filter((value) => Number.isSafeInteger(value));
       const alerts = [...document.querySelectorAll(

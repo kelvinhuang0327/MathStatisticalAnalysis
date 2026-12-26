@@ -500,9 +500,9 @@ async def _screenshot(
         await _evaluate(
             cdp,
             session_id,
-            "(() => { const main = document.querySelector('main') || document.body; "
-            f"main.innerHTML = '<p>已檢查 {row_count} 筆資料列, 頁面期號 {max_period}. "
-            "超過挑選期終點的開獎號碼與命中資料已遮蔽。</p>'; })()",
+            "(() => { document.body.innerHTML = "
+            f"'<main><p>已檢查 {row_count} 筆資料列, 頁面期號 {max_period}. "
+            "超過挑選期終點的開獎號碼與命中資料已遮蔽。</p></main>'; })()",
         )
     response = await cdp.command(
         "Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True}, session_id

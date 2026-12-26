@@ -7,7 +7,7 @@ One row per ticket count puts the numbers needed for a decision side by side:
 * whether that layout is proven optimal, or how far the certified ceiling is.
 
 Big Lotto has rows for 1-54 tickets. Daily 539 and Power Lotto have rows for
-1-20 tickets.
+1-25 tickets.
 
 "Win" is any official prize, Big Lotto 普獎 included. Under a fair draw only the
 overlap between tickets changes these chances, so any relabelling of the
@@ -198,7 +198,7 @@ def layout_decision_table(lottery: LayoutLottery) -> tuple[LayoutDecisionRow, ..
     )
     for ticket_count in ticket_counts:
         probability, source, tickets = _best(lottery, ticket_count)
-        ceiling, kind = layout_ceiling(lottery, ticket_count)
+        ceiling, kind = layout_ceiling(lottery, ticket_count, best_known=probability)
         rows.append(
             LayoutDecisionRow(
                 lottery=lottery,

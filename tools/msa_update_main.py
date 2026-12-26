@@ -10,9 +10,10 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 
 def _run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -93,8 +94,255 @@ def _parse_ps_column(output: str) -> dict[int, str]:
     return values
 
 
-def list_relevant_processes(main_checkout: Path) -> list[str]:
-    """List Python, pytest, and uvicorn processes touching the primary checkout."""
+@dataclass(frozen=True)
+class ProcessAssessment:
+    pid: int
+    kind: str
+    category: str
+    reason: str
+    files: tuple[str, ...] = ()
+    legacy_blocked: bool = False
+
+
+def _process_environment(pid: int, *, cwd: Path) -> str | None:
+    """Return only PYTHONPATH from ps output; never expose other environment values."""
+    result = _run(["ps", "eww", "-p", str(pid)], cwd=cwd)
+    if result.returncode != 0:
+        return None
+    matches = re.findall(r"(?:^|\s)PYTHONPATH=([^\s]+)", result.stdout)
+    if not matches:
+        return ""
+    match = re.search(r"(?:^|\s)PYTHONPATH=([^\s]+)", result.stdout)
+    assert match is not None
+    remainder = result.stdout[match.end() :].lstrip()
+    next_token = remainder.split(maxsplit=1)[0] if remainder else ""
+    if "\\" in match.group(1) or (next_token and "=" not in next_token):
+        return None
+    return matches[-1]
+
+
+def _module_file(module: str, roots: Sequence[Path]) -> Path | None:
+    if not module or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module):
+        return None
+    relative = Path(*module.split("."))
+    for root in roots:
+        for candidate in (root / relative.with_suffix(".py"), root / relative / "__init__.py"):
+            if candidate.is_file():
+                return candidate.resolve()
+    return None
+
+
+def _pth_project_path(main_checkout: Path, executable: str) -> Path | None:
+    executable_path = Path(executable).resolve()
+    venv = main_checkout / ".venv"
+    if not _is_inside(executable_path, venv):
+        return None
+    site_packages = venv / "lib"
+    try:
+        pth_files = sorted(site_packages.glob("python*/site-packages/lottolab.pth"))
+    except OSError:
+        return None
+    for pth_file in pth_files:
+        try:
+            lines = pth_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        for raw in lines:
+            value = raw.strip()
+            if not value or value.startswith("#") or value.startswith("import "):
+                continue
+            path = Path(value)
+            if not path.is_absolute():
+                path = pth_file.parent / path
+            return path.resolve()
+    return None
+
+
+def _script_and_module(command_line: str, cwd: Path) -> tuple[Path | None, str | None, str]:
+    try:
+        tokens = shlex.split(command_line)
+    except ValueError:
+        return None, None, "cannot parse process command"
+    if not tokens:
+        return None, None, "process command is empty"
+    script: Path | None = None
+    module: str | None = None
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--app-dir" and index + 1 < len(tokens):
+            index += 2
+            continue
+        if token == "-m" and index + 1 < len(tokens):
+            module = tokens[index + 1]
+            break
+        if token == "-c":
+            source = tokens[index + 1] if index + 1 < len(tokens) else ""
+            imports = re.findall(r"(?:^|[;\n])\s*(?:from|import)\s+([A-Za-z_]\w*)", source)
+            dynamic = re.search(r"import_module|__import__|exec\s*\(|eval\s*\(", source)
+            if imports and not dynamic and all(name in sys.stdlib_module_names for name in imports):
+                return None, None, "inline code imports standard-library modules only"
+            return None, None, "inline Python source; imported files cannot be enumerated"
+        if token.startswith("-"):
+            index += 1
+            continue
+        candidate = Path(token)
+        if candidate.suffix == ".py" or "/" in token or candidate.exists():
+            script = candidate if candidate.is_absolute() else cwd / candidate
+            return script.resolve(), None, "script path resolved from process cwd"
+        break
+    return None, module, "module invocation" if module else "entry point is not identifiable"
+
+
+def classify_process(
+    pid: int,
+    kind: str,
+    command_line: str,
+    main_checkout: Path,
+    cwd: Path | None,
+    pythonpath: str | None,
+) -> ProcessAssessment:
+    root = main_checkout.resolve()
+    if cwd is None:
+        return ProcessAssessment(pid, kind, "不明", "無法讀取工作目錄")
+    script, module, detail = _script_and_module(command_line, cwd)
+    if pythonpath is None:
+        return ProcessAssessment(pid, kind, "不明", "無法讀取 PYTHONPATH; " + detail)
+    roots = [Path(item).resolve() for item in pythonpath.split(os.pathsep) if item]
+    roots.append(cwd.resolve())
+    executable = command_line.split(maxsplit=1)[0] if command_line else ""
+    pth_path = _pth_project_path(root, executable) if not pythonpath else None
+    if pth_path is not None:
+        roots.append(pth_path)
+
+    if script is not None:
+        if _is_inside(script, root):
+            return ProcessAssessment(
+                pid,
+                kind,
+                "在用主 checkout 的程式",
+                f"腳本實際路徑在主 checkout: {script}",
+                (str(script),),
+            )
+        if _is_inside(script, root.parent):
+            if any(_is_inside(path, root) for path in roots):
+                return ProcessAssessment(
+                    pid,
+                    kind,
+                    "在用主 checkout 的程式",
+                    f"腳本在其他工作樹,Python 搜尋路徑包含主 checkout: {script}",
+                    (str(script),),
+                )
+            if pth_path is not None and _is_inside(pth_path, root):
+                return ProcessAssessment(
+                    pid,
+                    kind,
+                    "在用主 checkout 的程式",
+                    f"主 checkout 的 lottolab.pth 指向 {pth_path}",
+                    (str(script), str(pth_path)),
+                )
+            return ProcessAssessment(
+                pid,
+                kind,
+                "只用到虛擬環境或資料夾路徑",
+                f"腳本在其他工作樹,PYTHONPATH 未指向主 checkout: {script}",
+                (str(script),),
+            )
+        if any(_is_inside(path, root) for path in roots):
+            return ProcessAssessment(
+                pid, kind, "在用主 checkout 的程式", f"Python 搜尋路徑包含主 checkout; {detail}"
+            )
+        if pth_path is not None and _is_inside(pth_path, root):
+            return ProcessAssessment(
+                pid,
+                kind,
+                "在用主 checkout 的程式",
+                f"未設 PYTHONPATH,lottolab.pth 後備路徑為 {pth_path}",
+                (str(pth_path),),
+            )
+        return ProcessAssessment(
+            pid,
+            kind,
+            "只用到虛擬環境或資料夾路徑",
+            f"可辨識的腳本不在主 checkout,Python 搜尋路徑也不在主 checkout: {script}",
+            (str(script),),
+        )
+
+    if kind == "uvicorn":
+        try:
+            tokens = shlex.split(command_line)
+        except ValueError:
+            tokens = []
+        for index, token in enumerate(tokens[:-1]):
+            if token == "--app-dir":
+                app_dir = Path(tokens[index + 1])
+                if not app_dir.is_absolute():
+                    app_dir = cwd / app_dir
+                app_dir = app_dir.resolve()
+                if _is_inside(app_dir, root):
+                    return ProcessAssessment(
+                        pid,
+                        kind,
+                        "不明",
+                        f"uvicorn --app-dir 指向主 checkout: {app_dir}; app module 檔案無法列出",
+                    )
+                return ProcessAssessment(
+                    pid,
+                    kind,
+                    "只用到虛擬環境或資料夾路徑",
+                    f"uvicorn --app-dir 不在主 checkout: {app_dir}",
+                    (str(app_dir),),
+                )
+
+    if module is not None:
+        module_path = _module_file(module, roots)
+        if module_path is not None and _is_inside(module_path, root):
+            via_pth = pth_path is not None and _is_inside(module_path, pth_path)
+            origin = f" via lottolab.pth ({pth_path})" if via_pth else ""
+            return ProcessAssessment(
+                pid,
+                kind,
+                "在用主 checkout 的程式",
+                f"-m {module} 解析為主 checkout 檔案 {module_path}{origin}",
+                (str(module_path),),
+            )
+        if module_path is not None:
+            return ProcessAssessment(
+                pid,
+                kind,
+                "只用到虛擬環境或資料夾路徑",
+                f"-m {module} 解析為 {module_path};未載入主 checkout 檔案",
+                (str(module_path),),
+            )
+        if any(_is_inside(path, root) for path in roots) or (
+            pth_path is not None and _is_inside(pth_path, root)
+        ):
+            return ProcessAssessment(
+                pid, kind, "不明", f"-m {module} 搜尋路徑涵蓋主 checkout,但無法確認實際模組檔"
+            )
+        return ProcessAssessment(
+            pid, kind, "只用到虛擬環境或資料夾路徑", f"-m {module} 搜尋路徑沒有主 checkout"
+        )
+
+    if detail == "inline code imports standard-library modules only":
+        return ProcessAssessment(pid, kind, "只用到虛擬環境或資料夾路徑", detail)
+    if pth_path is not None and _is_inside(pth_path, root):
+        return ProcessAssessment(
+            pid,
+            kind,
+            "在用主 checkout 的程式",
+            f"未設 PYTHONPATH,lottolab.pth 後備路徑為 {pth_path}",
+            (str(pth_path),),
+        )
+    if "uvicorn" in kind and cwd.resolve() == root:
+        return ProcessAssessment(
+            pid, kind, "不明", "uvicorn 在主 checkout 工作目錄,無法確認 app module 實際來源"
+        )
+    return ProcessAssessment(pid, kind, "不明", f"無法列出實際載入檔案; {detail}")
+
+
+def inspect_processes(main_checkout: Path) -> list[ProcessAssessment]:
+    """Classify Python, pytest, and uvicorn processes using checkout code."""
     process_names = _run(["ps", "-axo", "pid=,comm="], cwd=main_checkout)
     if process_names.returncode != 0:
         raise OSError(process_names.stderr.strip() or "cannot inspect running processes")
@@ -103,7 +351,7 @@ def list_relevant_processes(main_checkout: Path) -> list[str]:
         raise OSError(command_lines.stderr.strip() or "cannot inspect running processes")
     names_by_pid = _parse_ps_column(process_names.stdout)
     commands_by_pid = _parse_ps_column(command_lines.stdout)
-    found: list[str] = []
+    found: list[ProcessAssessment] = []
     for pid, command_line in commands_by_pid.items():
         if pid == os.getpid():
             continue
@@ -112,11 +360,68 @@ def list_relevant_processes(main_checkout: Path) -> list[str]:
         if kind is None:
             continue
         cwd = _cwd_for_pid(pid)
-        if cwd is not None and _is_inside(cwd, main_checkout):
-            found.append(f"pid={pid} type={kind} cwd={cwd} command={command_line}")
-        elif str(main_checkout) in command_line:
-            found.append(f"pid={pid} type={kind} cwd={cwd or 'unknown'} command={command_line}")
+        pythonpath = _process_environment(pid, cwd=main_checkout)
+        assessment = classify_process(pid, kind, command_line, main_checkout, cwd, pythonpath)
+        legacy_blocked = (cwd is not None and _is_inside(cwd, main_checkout)) or (
+            str(main_checkout) in command_line
+        )
+        found.append(replace(assessment, legacy_blocked=legacy_blocked))
     return found
+
+
+def list_relevant_processes(main_checkout: Path) -> list[str]:
+    """Return only processes that use or may use files from the primary checkout."""
+    return [
+        f"pid={item.pid} type={item.kind} 類別={item.category} 理由={item.reason}"
+        for item in inspect_processes(main_checkout)
+        if item.category != "只用到虛擬環境或資料夾路徑"
+    ]
+
+
+def compare_process_files(
+    assessments: list[ProcessAssessment], main_checkout: Path, changed_files: Sequence[str]
+) -> list[ProcessAssessment]:
+    changed = set(changed_files)
+    root = main_checkout.resolve()
+    compared: list[ProcessAssessment] = []
+    for item in assessments:
+        if item.category != "在用主 checkout 的程式":
+            compared.append(item)
+            continue
+        if not item.files:
+            compared.append(
+                replace(item, category="不明", reason=item.reason + "; 無法列出實際載入檔案")
+            )
+            continue
+        relative_files: list[str] = []
+        for raw_path in item.files:
+            path = Path(raw_path)
+            if not path.is_file() or not _is_inside(path, root):
+                relative_files = []
+                break
+            relative_files.append(path.resolve().relative_to(root).as_posix())
+        if not relative_files:
+            compared.append(
+                replace(item, category="不明", reason=item.reason + "; 實際載入檔案無法完整列出")
+            )
+            continue
+        matches = sorted(set(relative_files) & changed)
+        if matches:
+            compared.append(
+                replace(item, reason=item.reason + "; 本次更新有改動: " + ", ".join(matches))
+            )
+        else:
+            compared.append(
+                replace(
+                    item,
+                    category="只用到虛擬環境或資料夾路徑",
+                    reason=item.reason
+                    + "; 比對更新檔案: "
+                    + ", ".join(sorted(set(relative_files)))
+                    + "; 本次更新未改動",
+                )
+            )
+    return compared
 
 
 def _git_output(args: Sequence[str], main_checkout: Path) -> str:
@@ -312,7 +617,7 @@ def _clean_worktree_status(path: Path, main_checkout: Path) -> bool:
     return not result.stdout
 
 
-def _load_msa_delete_module():
+def _load_msa_delete_module() -> Any:
     if __package__:
         from . import msa_delete
     else:
@@ -448,12 +753,7 @@ def _hint_only(main_checkout: Path | None, stdout: TextIO) -> int:
 
 
 def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) -> bool:
-    processes = list_relevant_processes(main_checkout)
-    if not processes:
-        return True
-    print("Processes using the main checkout:", file=stdout)
-    for process in processes:
-        print(f"  {process}", file=stdout)
+    assessments = inspect_processes(main_checkout)
     try:
         pending_update = _pending_update(main_checkout)
     except ValueError as exc:
@@ -463,6 +763,32 @@ def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) 
             file=sys.stderr,
         )
         return False
+    changed_files = pending_update[1] if pending_update is not None else ()
+    assessments = compare_process_files(assessments, main_checkout, changed_files)
+    blockers = [item for item in assessments if item.category != "只用到虛擬環境或資料夾路徑"]
+    counts = {
+        "在用主 checkout 的程式": sum(
+            item.category == "在用主 checkout 的程式" for item in assessments
+        ),
+        "只用到虛擬環境或資料夾路徑": sum(
+            item.category == "只用到虛擬環境或資料夾路徑" for item in assessments
+        ),
+        "不明": sum(item.category == "不明" for item in assessments),
+    }
+    print(
+        f"真的在用 {counts['在用主 checkout 的程式']} 個、"
+        f"無關 {counts['只用到虛擬環境或資料夾路徑']} 個、"
+        f"不明 {counts['不明']} 個",
+        file=stdout,
+    )
+    for item in assessments:
+        print(
+            f"  pid={item.pid} type={item.kind} 類別={item.category} 理由={item.reason}",
+            file=stdout,
+        )
+    if not blockers:
+        return True
+    print("Processes using the main checkout:", file=stdout)
     if pending_update is not None:
         _print_pending_update(pending_update, stdout)
     if not stdin.isatty() or not stdout.isatty():

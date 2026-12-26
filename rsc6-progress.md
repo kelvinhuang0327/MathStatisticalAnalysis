@@ -6,3 +6,5 @@ K3 key invalidation probe passed: program digest, database identity, exact-expec
 Prepared K4 local-service harness: uvicorn binds only 127.0.0.1, records two POWER_LOTTO/FULL response timings and SHA-256, and shuts down only its own server thread.
 Initial POWER_LOTTO/FULL attempt failed before calculation because copied harness pointed clone input at RSC6 output; fixed CLONE to the existing RSC5 read-only clone; no ranking result was produced.
 Isolated the copied harness cache directory under the RSC6 output root to keep all acceptance artifacts scoped to O.
+Restored pre-existing branch progress.md after detecting unrelated content; RSC6 tracked progress now lives in worktree rsc6-progress.md and is pushed in 8c105c9e.
+Pre-push hooks passed on progress documentation commit: Ruff and Pyright 0 errors; branch pushed.

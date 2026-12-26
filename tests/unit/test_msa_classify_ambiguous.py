@@ -1,7 +1,7 @@
 """Synthetic-only tests for ``tools/msa_classify_ambiguous.py`` (BLC1).
 
-All inputs are text files built in ``tmp_path``. No database, home directory,
-``/Users/kelvin`` path or git config is read; ``Path.home`` is made to fail.
+All inputs are text files built in ``tmp_path``. No database, laptop path,
+home directory or git config is read; the home-directory API is made to fail.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ OUTSIDE = "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN"
 @pytest.fixture(autouse=True)
 def no_home(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse() -> Path:
-        raise AssertionError("Path.home() must not be read")
+        raise AssertionError("the home directory must not be read")
 
     monkeypatch.setattr(Path, "home", staticmethod(refuse))
 

@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from datetime import date
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast

@@ -12,6 +12,81 @@ _CLEAR_CATEGORIES = frozenset(
 )
 _SAVE_CATEGORIES = frozenset({"SALVAGE_NOW", "UNPUSHED", "DIRTY_NOT_SALVAGEABLE"})
 
+_REASON_DETAILS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "盤點路徑重複，先釐清兩筆資料": (
+        "DUPLICATE_INVENTORY_PATH",
+        ("兩筆來源盤點列及各自的精確路徑", "去重後的單一資源對帳證據"),
+    ),
+    "交接帳本與防重資料受保護": (
+        "POLICY_PROTECTED_PATH",
+        ("無可解除證據；此類路徑受現行政策保護",),
+    ),
+    "多個任務宣告同一路徑": (
+        "MULTIPLE_TASK_PATH_OWNERS",
+        ("所有宣告該路徑的 TASK_ID 與原始宣告來源", "唯一責任線對精確路徑的對帳結果"),
+    ),
+    "子路徑或父路徑也有宣告，需一併核對": (
+        "NESTED_DECLARED_PATHS",
+        ("父子路徑的完整宣告清單", "證明資源邊界不重疊的精確路徑對帳"),
+    ),
+    "路徑與宣告項目重疊，需精確相符": (
+        "DECLARED_PATH_OVERLAP",
+        ("所有相關 TASK_ID 的原始路徑宣告", "精確路徑與資源邊界的對帳證據"),
+    ),
+    "工作樹須另外核對本機變更與遠端狀態": (
+        "WORKTREE_REVIEW_REQUIRED",
+        ("worktree 的 HEAD、Git 狀態及遠端分支讀回", "原責任線對未提交或未推送變更的保存處置"),
+    ),
+    "找不到唯一精確的任務暫存路徑": (
+        "TASK_PATH_UNRESOLVED",
+        ("原始 Packet 或收據中的精確路徑", "可唯一連結該路徑與 TASK_ID 的來源證據"),
+    ),
+    "回收盤點來源未確認": (
+        "INVENTORY_SOURCE_UNVERIFIED",
+        ("盤點來源的固定身份與 SHA-256", "可追溯的來源取得時間及完整性證據"),
+    ),
+    "無法判斷盤點類別": (
+        "INVENTORY_CATEGORY_UNKNOWN",
+        ("原始盤點列的類別欄位", "該類別在現行清理規則中的明確映射"),
+    ),
+    "移除前須先保存任務變更": (
+        "SAVE_BEFORE_CLEANUP",
+        ("保存產物的路徑與 SHA-256", "讀回或等價完整性核對結果"),
+    ),
+    "回收盤點未列為可清理": (
+        "CATEGORY_NOT_CLEARABLE",
+        ("現行規則明列的可清理類別證據；未列明前不得清理",),
+    ),
+    "任務紀錄有身份衝突": (
+        "TASK_RECORD_IDENTITY_CONFLICT",
+        ("互相衝突的原始任務紀錄與 locator", "由原責任線確認的唯一身份對帳"),
+    ),
+    "任務鏈未完成或仍有待辦": (
+        "TASK_CHAIN_INCOMPLETE",
+        ("任務鏈每個成員的終局收據", "確認沒有未完成 next_step 或在途工作"),
+    ),
+    "路徑精確且任務完成；仍須 Owner 確認": (
+        "OWNER_CONFIRMATION_REQUIRED",
+        ("Owner 對精確路徑與指定動作的直接確認",),
+    ),
+    "已宣告暫存路徑不在回收盤點中": (
+        "DECLARED_PATH_NOT_IN_INVENTORY",
+        ("含精確路徑及類別的原始盤點列", "該盤點列與任務宣告路徑的對帳"),
+    ),
+    "原始碼需透過 PR 審查": (
+        "CODE_REVIEW_REQUIRED",
+        ("涵蓋該原始碼路徑的 PR 與對應審查結果",),
+    ),
+}
+
+
+def _reason_details(reason: str, status: str) -> tuple[str, list[str]]:
+    details = _REASON_DETAILS.get(reason)
+    if details is None:
+        code = "UNCLASSIFIED_HOLD_REASON" if status == "HOLD" else "UNCLASSIFIED_RESOURCE_REASON"
+        return code, ["原始盤點列、精確路徑、任務身份與可追溯的解鎖證據"]
+    return details[0], list(details[1])
+
 
 def _object(value: object) -> dict[str, object] | None:
     if not isinstance(value, dict):
@@ -127,6 +202,8 @@ def build_resources(
                     "path": path,
                     "status": "CODE_REVIEW",
                     "reason": "原始碼需透過 PR 審查",
+                    "reason_code": "CODE_REVIEW_REQUIRED",
+                    "required_release_evidence": list(_REASON_DETAILS["原始碼需透過 PR 審查"][1]),
                     "logical_bytes": None,
                     "private_bytes": None,
                 }
@@ -216,6 +293,7 @@ def build_resources(
             else:
                 status, reason = "PREVIEW_ONLY", "路徑精確且任務完成；仍須 Owner 確認"
 
+        reason_code, required_release_evidence = _reason_details(reason, status)
         rows.append(
             {
                 "code": code,
@@ -223,6 +301,8 @@ def build_resources(
                 "status": status,
                 "category": category,
                 "reason": reason,
+                "reason_code": reason_code,
+                "required_release_evidence": required_release_evidence,
                 "logical_bytes": _size(item.get("logical_bytes")),
                 "private_bytes": _size(item.get("private_bytes")),
             }
@@ -240,6 +320,10 @@ def build_resources(
                     "path": path,
                     "status": "HOLD",
                     "reason": "已宣告暫存路徑不在回收盤點中",
+                    "reason_code": "DECLARED_PATH_NOT_IN_INVENTORY",
+                    "required_release_evidence": list(
+                        _REASON_DETAILS["已宣告暫存路徑不在回收盤點中"][1]
+                    ),
                     "logical_bytes": None,
                     "private_bytes": None,
                 }

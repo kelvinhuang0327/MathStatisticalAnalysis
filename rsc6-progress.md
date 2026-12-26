@@ -13,3 +13,7 @@ A1 POWER_LOTTO FULL: no-cache status=200 bytes=1567318 sha256=3ae09962dbf0254f34
 A1 POWER_LOTTO FULL: first status=200 miss_before=True bytes=1567318 sha256=3ae09962dbf0254f34d821b8e76291cfb4690410ccf62bab1abf273a46a4cb65 seconds=18.951
 A1 POWER_LOTTO FULL: second status=200 seconds=0.088 byte_identical=True difference_bytes=0
 K1 POWER_LOTTO FULL PASS: no-cache=665.880s, cache miss=18.951s, second hit=0.088s; 1,567,318 bytes all match, SHA-256 3ae09962dbf0254f34d821b8e76291cfb4690410ccf62bab1abf273a46a4cb65.
+A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.106
+A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.103
+A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.105
+K2 POWER_LOTTO FULL PASS: three fresh-process cache hits 0.106s, 0.103s, and 0.105s; all under 2s and SHA-256 matches K1.

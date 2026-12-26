@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TextIO
@@ -410,6 +410,14 @@ def test_execute_import_notifies_repeats_and_stops_after_owner_input(
     mode_args = ["--and-activate-single-version-cohorts"] if mode == "activate" else []
     terminal_master, terminal_slave = pty.openpty()
     terminal_input = os.fdopen(terminal_slave, "r", encoding="utf-8")
+    input_ready = threading.Event()
+    real_input = input
+
+    def tracked_input(prompt: str = "") -> str:
+        input_ready.set()
+        return real_input(prompt)
+
+    monkeypatch.setattr("builtins.input", tracked_input)
     monkeypatch.setattr("sys.stdin", terminal_input)
     result: list[int] = []
     worker = threading.Thread(
@@ -434,6 +442,8 @@ def test_execute_import_notifies_repeats_and_stops_after_owner_input(
         while notification_count() < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert notification_count() == 2
+        assert input_ready.wait(timeout=5)
+        time.sleep(0.02)
         os.write(terminal_master, b"y\n")
         worker.join(timeout=10)
         assert not worker.is_alive()
@@ -445,6 +455,10 @@ def test_execute_import_notifies_repeats_and_stops_after_owner_input(
         time.sleep(0.08)
         assert notification_count() == 3
     finally:
+        if worker.is_alive():
+            with suppress(OSError):
+                os.write(terminal_master, b"n\n")
+            worker.join(timeout=2)
         terminal_input.close()
         os.close(terminal_master)
 

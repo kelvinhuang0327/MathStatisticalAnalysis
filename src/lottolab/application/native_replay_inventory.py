@@ -124,8 +124,9 @@ from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
 from lottolab.strategies.adapters.powerlotto_mwsc_source_parity import MWSC_SOURCE_PARITY_V1
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_v6_source_parity import V6_SOURCE_PARITY_V1
 from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
-from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES, P638StrategySpec
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
@@ -197,6 +198,14 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/strategies/adapters/powerlotto_mwsc_source_parity.py",
         "src/lottolab/strategies/adapters/powerlotto_biglotto_core.py",
         "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
+        "src/lottolab/strategies/adapters/powerlotto_wave1.py",
+        "src/lottolab/strategies/adapters/base.py",
+        "src/lottolab/strategies/powerlotto_second_zone.py",
+    ),
+    "power_v6_source_parity": (
+        "src/lottolab/strategies/adapters/powerlotto_v6_source_parity.py",
+        "src/lottolab/strategies/adapters/powerlotto_wave5.py",
+        "src/lottolab/strategies/adapters/powerlotto_biglotto_core.py",
         "src/lottolab/strategies/adapters/powerlotto_wave1.py",
         "src/lottolab/strategies/adapters/base.py",
         "src/lottolab/strategies/powerlotto_second_zone.py",
@@ -417,6 +426,7 @@ def _native_implementation_fingerprint(
         "bhy1",
         "ehg4",
         "mwsc_source_parity",
+        "power_v6_source_parity",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -704,23 +714,27 @@ def native_strategy_inventory(
         ):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
-        mwsc_implementation = cast(
-            NativeReplayStrategyImplementation,
-            replace(
-                MWSC_SOURCE_PARITY_V1,
-                min_history=max(MWSC_SOURCE_PARITY_V1.min_history, P638_ZONE_MIN_HISTORY),
-            ),
+        source_parity_specs: tuple[
+            tuple[P638StrategySpec, Literal["mwsc_source_parity", "power_v6_source_parity"]], ...
+        ] = (
+            (MWSC_SOURCE_PARITY_V1, "mwsc_source_parity"),
+            (V6_SOURCE_PARITY_V1, "power_v6_source_parity"),
         )
-        mwsc_fingerprint, mwsc_sources, mwsc_dependencies = _native_implementation_fingerprint(
-            mwsc_implementation, algorithm="mwsc_source_parity"
-        )
-        mwsc_binding = binding_from_p638_spec(MWSC_SOURCE_PARITY_V1, fingerprint=mwsc_fingerprint)
-        mwsc_id = mwsc_binding.strategy.strategy_id
-        if mwsc_id in bindings:
-            raise ValueError(f"duplicate native POWER_LOTTO strategy id: {mwsc_id}")
-        bindings[mwsc_id] = mwsc_binding
-        fingerprint_sources_by_strategy[mwsc_id] = mwsc_sources
-        fingerprint_dependencies_by_strategy[mwsc_id] = mwsc_dependencies
+        for spec, algorithm in source_parity_specs:
+            implementation = cast(
+                NativeReplayStrategyImplementation,
+                replace(spec, min_history=max(spec.min_history, P638_ZONE_MIN_HISTORY)),
+            )
+            fingerprint, p638_sources, p638_dependencies = _native_implementation_fingerprint(
+                implementation, algorithm=algorithm
+            )
+            binding = binding_from_p638_spec(spec, fingerprint=fingerprint)
+            strategy_id = binding.strategy.strategy_id
+            if strategy_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {strategy_id}")
+            bindings[strategy_id] = binding
+            fingerprint_sources_by_strategy[strategy_id] = p638_sources
+            fingerprint_dependencies_by_strategy[strategy_id] = p638_dependencies
         for binding in power_layout_bindings():
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:

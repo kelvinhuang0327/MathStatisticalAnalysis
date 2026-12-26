@@ -98,6 +98,7 @@ msa_start() (
 - 在 worktree 裡要設 `PYTHONPATH=<worktree>/src`，並確認 `lottolab.__file__` 指向這個 worktree。
 - 測試用 `tools/run_focused_pytest.sh <路徑或 node id>`，整套就傳 `tests`。
   - 只能加 `-x`、`-q`、`-qq`、`-v`、`-vv`、`-k`、`-m` 這幾個選項。
+  - 聚焦測試啟動會在 5 秒內清理 `$TMPDIR` 第一層符合格式、超過 24 小時未修改且無使用中的舊暫存；可用 `tools/msa_pytest_temp_cleanup.py --preview` 唯讀預覽。
   - 它印出的 `MSA_PYTEST_BASETEMP` 要寫進 PR 說明。
   - 本機空間不足或忙碌時，可在主 checkout 用 `.venv/bin/python -B tools/msa_remote_pytest.py --records-dir <絕對路徑> [允許選項] tests/...` 在 GitHub 跑聚焦測試；必須是乾淨且已推送的目前 HEAD，並用 `--resume <執行編號>` 接續，遠端結果不取代真實資料驗收。
   - 暫時例外：有 3 個測試修好之前，pytest 的暫存目錄留在系統暫存區。

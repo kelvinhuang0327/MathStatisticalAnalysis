@@ -746,6 +746,12 @@ def run_cycle(
             "arguments",
             "read-only local preview cannot be combined with the unreachable-site fallback",
         )
+    if read_only_local_preview:
+        official_database = main_root / "data" / "databases" / "lottolab.db"
+        if database_path.resolve() != official_database.resolve():
+            raise CycleError(
+                "paths", "read-only local preview must use the official project draw database"
+            )
     output_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     started = datetime.now(TAIPEI)
     observed = started if now is None else now.astimezone(TAIPEI)

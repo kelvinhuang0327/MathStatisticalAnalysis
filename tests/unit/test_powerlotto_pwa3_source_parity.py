@@ -45,6 +45,7 @@ class Comparison(TypedDict):
     source: list[Record]
     product: list[Record]
     source_reference: str
+    alternative_source: NotRequired[list[Record]]
 
 
 class Control(TypedDict):
@@ -132,9 +133,23 @@ def test_recorded_source_comparison(method: str) -> None:
     elif comparison["verdict"] in ("設定差異", "移植錯誤"):
         assert source_errors == 0
         assert differing > 0
+    elif comparison["verdict"] == "呼叫矛盾":
+        assert method == "must_hit_top6_1bet"
+        assert source_errors == differing == 0
+        assert "alternative_source" in comparison
+        alternative = comparison["alternative_source"]
+        assert [record["target"] for record in alternative] == targets
+        for record, six_record in zip(alternative, source, strict=True):
+            assert "tickets" in record
+            tickets = record["tickets"]
+            assert len(tickets) == 1
+            assert len(tickets[0]) == 10
+            assert "tickets" in six_record
+            assert len(six_record["tickets"]) == 1
+            assert set(six_record["tickets"][0]).issubset(tickets[0])
     else:
-        assert comparison["verdict"] in ("呼叫矛盾", "無法執行")
-        assert source_errors > 0 or comparison["verdict"] == "呼叫矛盾"
+        assert comparison["verdict"] == "無法執行"
+        assert source_errors > 0
 
 
 @pytest.mark.parametrize("method", ("asm_3bet", "backtest_10bet"))
@@ -153,6 +168,8 @@ def test_source_comparison_controls(method: str) -> None:
     spec = strategies[f"power_biglotto_{method}"]
     different = 0
     for source, product in zip(comparison["source"], comparison["product"], strict=True):
+        assert "error" not in source
+        assert "tickets" in source
         index = indices[source["target"]]
         actual = [list(ticket) for ticket in spec._predictor(history[:index])]
         assert actual == product.get("tickets")

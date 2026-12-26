@@ -19,7 +19,7 @@
 | `high_prize_trend_7bet` | `ai_lab/scripts/high_prize_trend_optimizer.py:17,23,26,54,70,72`；舊到新、全歷史；建構子預設 λ=0.05、一注；七個 λ 是獨立測試設定 | 無 | 設定差異：原始預設一注，產品將七個 λ 合為七注 |
 | `hot_cooccurrence_1bet` | `tools/hot_cooccurrence_analyzer.py:42,51,56,85,194,252`；舊到新；熱號 50、共現 100、共現權重 0.3 | 無 | 100 期差異 0 |
 | `moderate_rank_1bet` | `lottery_api/models/cold_hunter_predictor.py:30,549`；新到舊、全歷史；排除上期，熱排名 `(5,15)`、冷遺漏 `(8,14)` | 無 | 100 期差異 0 |
-| `must_hit_top6_1bet` | `tools/backtest_must_hit.py:28,32,39,88`；舊到新、近 50 期；主程式測試含 top 6，函式預設 top 10 | 無 | 呼叫矛盾待重跑：預設取 10，主程式另測 6；不可將前 10 截成 6 視為預設同票 |
+| `must_hit_top6_1bet` | `tools/backtest_must_hit.py:28,32,39,88`；舊到新、近 50 期；主程式測試含 top 6，函式預設 top 10 | 無 | 呼叫矛盾：原始預設取 10 與主程式取 6 各跑 100 期；取六差異 0，取十皆為十號，不等於六號票 |
 | `optimized_ensemble_1bet` | `lottery_api/models/optimized_ensemble.py:16,39,60,75,100`；舊到新；動量 5、熵 150、遺漏迴圈全歷史，預設一注 | 無 | 100 期差異 0 |
 | `p0_echo_2bet` | `tools/quick_predict.py:287,423`；舊到新、50 期；echo boost 1.5 | 無 | 100 期差異 0 |
 | `pure_cold_1bet` | `lottery_api/models/cold_hunter_predictor.py:30,456`；新到舊、全歷史；預設 top 6 | 無 | 100 期差異 0 |

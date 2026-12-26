@@ -778,6 +778,22 @@ def test_promoted_preview_rejects_inputs_changed_at_confirmation(
         assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (0,)
 
 
+def test_recovery_check_reports_old_target_with_interrupted_backup_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, _source = _world(tmp_path, monkeypatch)
+    backup = target.parent / "backup.sqlite3"
+    os.link(target, backup)
+    before = _sha256(target)
+    marker = target.parent / f".{target.name}.promote-recovery.json"
+    marker.write_text(json.dumps({
+        "target": str(target), "backup": str(backup),
+        "before_sha256": before, "after_sha256": "b" * 64,
+    }), encoding="utf-8")
+    assert merge_module.main(["--recover-check", "--clone-target", str(target)]) == 0
+    assert "target is the old database" in capsys.readouterr().out
+
+
 def test_activated_cohort_would_hold_gate_is_preserved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

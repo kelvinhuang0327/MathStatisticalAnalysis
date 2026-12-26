@@ -3781,6 +3781,17 @@ def _merge_and_activate_single_version_cohorts_impl(
         # creation already rejected a pre-existing lease; passing it here
         # would reject our own lease before any import work can begin.
         _check_recovery_needed(target)
+        if promote_preview:
+            if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+                raise ValueError("target has SQLite sidecars after confirmation")
+            target_guard = cleanup.enter_context(
+                closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True, timeout=5))
+            )
+            if target_guard.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("preview promotion requires DELETE journal mode")
+            target_guard.execute("BEGIN IMMEDIATE")
+            if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+                raise ValueError("target acquired SQLite sidecars after confirmation")
         if not promote_preview:
             require_space(
                 estimate,
@@ -3892,6 +3903,9 @@ def _merge_and_activate_single_version_cohorts_impl(
                         raise ValueError("registry changed before changelog")
                     _append_log(log_path, record)
 
+                if backup.parent.is_symlink():
+                    raise ValueError("backup directory is a symlink")
+                backup.parent.mkdir(parents=True, exist_ok=True)
                 promote_preview_with_backup(
                     target, preview_path, backup,
                     target.parent / f".{target.name}.promote-recovery.json",

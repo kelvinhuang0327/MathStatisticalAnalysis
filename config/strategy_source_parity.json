@@ -1091,6 +1091,16 @@
       "strategy_version": "v0.1-p638-wave5+layout_v1"
     },
     {
+      "compared_periods": 100,
+      "conclusion": "UNRESOLVED",
+      "different_periods": null,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "固定樣本 100 期均嘗試來源呼叫，但缺少 torch、模型及資料檔，成功的有效票面對照為 0 期；暫不啟用。",
+      "strategy_id": "power_biglotto_attention_replay_1bet",
+      "strategy_version": "v0.1-p638-wave3"
+    },
+    {
       "compared_periods": 20,
       "conclusion": "DIFFERENT",
       "different_periods": 20,
@@ -1137,12 +1147,32 @@
       "strategy_version": "v0.1-p638-wave5+layout_v1"
     },
     {
-      "compared_periods": 20,
+      "compared_periods": 100,
       "conclusion": "SAME",
       "different_periods": 0,
-      "evidence_path": ".task-data/_scratch/pbs3-power-ported-47-source-parity-20261224/parity.csv",
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
       "lottery_type": "POWER_LOTTO",
-      "reason": "PBS3 來源對票摘要中 20 期樣本同票；來源設定及呼叫鏈仍待最終審核。",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_cold_hunter_1bet",
+      "strategy_version": "v0.1-p638-wave6"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "DIFFERENT",
+      "different_periods": 100,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "設定差異：原始預設 3 注，產品合組 12 注；100 期票面均不同，不定性為移植錯誤。",
+      "strategy_id": "power_biglotto_core_satellite_12bet",
+      "strategy_version": "v0.1-p638-wave4"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
       "repaired_strategy_id": null,
       "strategy_id": "power_biglotto_deviation_2bet",
       "strategy_version": "v0.1-p638-wave3"
@@ -1205,6 +1235,36 @@
       "strategy_version": "v0.1-p638-wave5+layout_v1"
     },
     {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_dynamic_frequency_1bet",
+      "strategy_version": "v0.1-p638-wave3"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_echo_2bet",
+      "strategy_version": "v0.1-p638-wave4"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_elite_7bet",
+      "strategy_version": "v0.1-p638-wave4"
+    },
+    {
       "compared_periods": 20,
       "conclusion": "DIFFERENT",
       "different_periods": 4,
@@ -1226,6 +1286,26 @@
       "repaired_strategy_id": "power_biglotto_enhanced_dual_2bet__source_v1_layout",
       "strategy_id": "power_biglotto_enhanced_dual_2bet_layout",
       "strategy_version": "v0.1-p638-wave5+layout_v1"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_gap_pressure_1bet",
+      "strategy_version": "v0.1-p638-wave6"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_gemini_phase2_7bet",
+      "strategy_version": "v0.1-p638-wave3"
     },
     {
       "compared_periods": 20,
@@ -1251,6 +1331,36 @@
       "strategy_version": "v0.1-p638-wave4+layout_v1"
     },
     {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_graph_predictor_1bet",
+      "strategy_version": "v0.1-p638-wave3"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "DIFFERENT",
+      "different_periods": 100,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "設定差異：原始預設一注，產品合組七種 λ；100 期票面均不同，不定性為移植錯誤。",
+      "strategy_id": "power_biglotto_high_prize_trend_7bet",
+      "strategy_version": "v0.1-p638-wave4"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_hot_cooccurrence_1bet",
+      "strategy_version": "v0.1-p638-wave3"
+    },
+    {
       "compared_periods": 20,
       "conclusion": "DIFFERENT",
       "different_periods": 11,
@@ -1262,15 +1372,85 @@
       "strategy_version": "v0.1-p638-wave5"
     },
     {
-      "compared_periods": 20,
+      "compared_periods": 100,
       "conclusion": "SAME",
       "different_periods": 0,
-      "evidence_path": ".task-data/_scratch/pbs3-power-ported-47-source-parity-20261224/parity.csv",
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
       "lottery_type": "POWER_LOTTO",
-      "reason": "PBS3 來源對票摘要中 20 期樣本同票；來源設定及呼叫鏈仍待最終審核。",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_moderate_rank_1bet",
+      "strategy_version": "v0.1-p638-wave6"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "UNRESOLVED",
+      "different_periods": null,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始主程式取 6 的 100 期均同票，但預設呼叫取 10 個號碼；兩種呼叫互相矛盾，暫不啟用。",
+      "strategy_id": "power_biglotto_must_hit_top6_1bet",
+      "strategy_version": "v0.1-p638-wave3"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_optimized_ensemble_1bet",
+      "strategy_version": "v0.1-p638-wave4"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
       "repaired_strategy_id": null,
       "strategy_id": "power_biglotto_p0_echo_2bet",
       "strategy_version": "v0.1-p638-wave3"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_pure_cold_1bet",
+      "strategy_version": "v0.1-p638-wave6"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_rebound_aware_1bet",
+      "strategy_version": "v0.1-p638-wave6"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_short_window_deviation_1bet",
+      "strategy_version": "v0.1-p638-wave6"
+    },
+    {
+      "compared_periods": 100,
+      "conclusion": "SAME",
+      "different_periods": 0,
+      "evidence_path": "tests/fixtures/powerlotto_pwa3_source_review.json",
+      "lottery_type": "POWER_LOTTO",
+      "reason": "原始預設與呼叫在固定 100 期注數、順序和每注號碼均相同；僅調整為威力彩第一區範圍。",
+      "strategy_id": "power_biglotto_smart_2bet",
+      "strategy_version": "v0.1-p638-wave4"
     },
     {
       "compared_periods": 20,

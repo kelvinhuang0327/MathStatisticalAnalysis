@@ -11,6 +11,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 
 import pytest
 
+from lottolab.application.strategy_source_parity import load_strategy_source_parity
 from lottolab.strategies.adapters.powerlotto_wave1 import coerce_p638_history
 from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGY_BY_ID
 from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGY_BY_ID
@@ -95,6 +96,39 @@ def test_fixed_sample_is_bounded_and_reproducible() -> None:
     pending_controls = set(fixture.get("pending_controls", []))
     assert controls.isdisjoint(pending_controls)
     assert controls | pending_controls == {"asm_3bet", "backtest_10bet"}
+
+
+def test_source_parity_registry_records_all_review_conclusions() -> None:
+    fixture = _fixture()
+    registry = load_strategy_source_parity()
+    strategies = WAVE3_STRATEGY_BY_ID | WAVE4_STRATEGY_BY_ID | WAVE6_STRATEGY_BY_ID
+    expected = {
+        "同票": "SAME",
+        "設定差異": "DIFFERENT",
+        "移植錯誤": "DIFFERENT",
+        "呼叫矛盾": "UNRESOLVED",
+        "無法執行": "UNRESOLVED",
+    }
+    assert not fixture.get("pending_methods")
+    for method, comparison in fixture["methods"].items():
+        strategy_id = f"power_biglotto_{method}"
+        spec = strategies[strategy_id]
+        entry = registry.resolve("POWER_LOTTO", strategy_id, spec.strategy_version)
+        assert entry is not None
+        assert entry.conclusion == expected[comparison["verdict"]]
+        assert entry.compared_periods == 100
+        assert entry.blocks_activation is (comparison["verdict"] != "同票")
+        assert entry.evidence_path == "tests/fixtures/powerlotto_pwa3_source_review.json"
+        if comparison["verdict"] == "同票":
+            assert entry.different_periods == 0
+        elif comparison["verdict"] == "設定差異":
+            assert entry.different_periods == 100
+        elif comparison["verdict"] == "移植錯誤":
+            assert entry.different_periods is not None and entry.different_periods > 0
+        else:
+            assert entry.different_periods is None
+        if comparison["verdict"] == "無法執行":
+            assert "有效票面對照為 0 期" in entry.reason
 
 
 @pytest.mark.parametrize("method", _IDS)

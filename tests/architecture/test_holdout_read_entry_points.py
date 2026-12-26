@@ -154,6 +154,7 @@ _GUARDED_ENTRIES: dict[str, str] = {
     "tools/msa_biglotto_selection_evidence.py": "test_selection_evidence_holdout_read_fails",
     "tools/msa_forward_scoreboard.py": "test_forward_scoreboard_holdout_read_fails",
     "tools/msa_forward_final_test.py": "test_forward_final_test_holdout_read_fails",
+    "tools/msa_forecast_due.py": "test_forecast_due_holdout_read_fails",
     "tools/msa_weekly_forward_sources.py": (
         "test_weekly_forward_sources_draw_through_refuses_holdout_ids"
     ),

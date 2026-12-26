@@ -73,7 +73,7 @@ def _database(path: Path, rows: tuple[tuple[str, str, str], ...] | None = None) 
             or (
                 ("DAILY_539", "115000001", "2026-12-21"),
                 ("BIG_LOTTO", "115000002", "2026-12-23"),
-                ("POWER_LOTTO", "115000003", "2026-12-24"),
+                ("POWER_LOTTO", "115000099", "2026-12-24"),
             ),
         )
     return path
@@ -305,7 +305,7 @@ def test_draw_database_behind_a_registered_past_target_is_data_error(
             rows=(
                 ("DAILY_539", "115000000", "2026-12-20"),
                 ("BIG_LOTTO", "115000002", "2026-12-23"),
-                ("POWER_LOTTO", "115000003", "2026-12-24"),
+                ("POWER_LOTTO", "115000099", "2026-12-24"),
             ),
         )
 
@@ -322,7 +322,7 @@ def test_draw_database_lag_returns_exit_two_with_reason(
         (
             ("DAILY_539", "115000000", "2026-12-20"),
             ("BIG_LOTTO", "115000002", "2026-12-23"),
-            ("POWER_LOTTO", "115000003", "2026-12-24"),
+            ("POWER_LOTTO", "115000099", "2026-12-24"),
         ),
     )
 

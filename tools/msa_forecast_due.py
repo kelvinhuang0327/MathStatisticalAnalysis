@@ -23,6 +23,12 @@ if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
     sys.path[:] = [str(_ROOT), str(_ROOT / "src"), *(entry for entry in sys.path if entry)]
 
+from lottolab.application.holdout.promotion import DrawReadMode, reserved_draw_ids
+from lottolab.application.holdout.read_guard import (
+    HoldoutReadError,
+    assert_no_reserved_draws,
+    guard_draw_read,
+)
 from lottolab.application.weekly_plan_record_integrity import weekly_record_sha256
 from lottolab.domain.draws import LotteryType
 from tools import msa_forecast_readiness
@@ -225,11 +231,33 @@ def load_draw_inventory(path: Path) -> DrawInventory:
     try:
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             connection.execute("PRAGMA query_only = ON")
-            rows = connection.execute(
-                "SELECT lottery_type, draw_number, draw_date FROM draws "
-                "WHERE lottery_type IN (?, ?, ?)",
-                LOTTERIES,
-            ).fetchall()
+            rows: list[tuple[object, object, object]] = []
+            for lottery in LOTTERIES:
+                holdout, deferred = reserved_draw_ids(lottery)
+                excluded = sorted(holdout | deferred)
+                sql = (
+                    "SELECT lottery_type, draw_number, draw_date FROM draws "
+                    "WHERE lottery_type = ?"
+                )
+                parameters: tuple[object, ...] = (lottery,)
+                if excluded:
+                    placeholders = ",".join("?" for _ in excluded)
+                    sql += f" AND CAST(draw_number AS INTEGER) NOT IN ({placeholders})"
+                    parameters += tuple(excluded)
+                lottery_rows = connection.execute(sql, parameters).fetchall()
+                draw_ids = [row[1] for row in lottery_rows]
+                guard_draw_read(
+                    lottery,
+                    draw_ids,
+                    entry_point="tools/msa_forecast_due.py",
+                    mode=DrawReadMode.STANDARD,
+                )
+                assert_no_reserved_draws(
+                    lottery, draw_ids, entry_point="tools/msa_forecast_due.py"
+                )
+                rows.extend(lottery_rows)
+    except HoldoutReadError as error:
+        raise DueCheckError(str(error)) from error
     except (OSError, sqlite3.Error) as error:
         raise DueCheckError(f"draw database cannot be read: {type(error).__name__}") from error
 

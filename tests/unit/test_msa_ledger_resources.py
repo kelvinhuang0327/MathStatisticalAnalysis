@@ -141,7 +141,7 @@ def test_absolute_review_path_is_retained_without_plan_item(tmp_path: Path) -> N
     rows = build_resources([chain], [], scratch_root=tmp_path, trusted=True)
     assert rows[0]["path"] == str(review)
     assert rows[0]["status"] == "HOLD"
-    assert rows[0]["reason_code"] == "WORKTREE_REVIEW_REQUIRED"
+    assert rows[0]["reason_code"] == "DECLARED_PATH_NOT_IN_INVENTORY"
 
 
 def test_absolute_path_outside_scratch_is_not_a_source_declaration(tmp_path: Path) -> None:

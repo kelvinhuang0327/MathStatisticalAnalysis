@@ -8,6 +8,7 @@ import argparse
 import errno
 import os
 import pwd
+import random
 import re
 import shutil
 import stat
@@ -318,6 +319,21 @@ def _remove_tree_until(path: Path, deadline: float) -> tuple[bool, str | None]:
     return True, None
 
 
+def _mark_pending_for_next_run(
+    candidates: list[Candidate], indices: Sequence[int]
+) -> None:
+    for index in indices:
+        candidate = candidates[index]
+        if candidate.will_remove:
+            candidates[index] = Candidate(
+                candidate.path,
+                candidate.size_bytes,
+                candidate.last_modified,
+                False,
+                "已達清理時間上限，留待下次檢查。",
+            )
+
+
 def inspect_temp_folders(
     root: Path,
     *,
@@ -435,7 +451,15 @@ def inspect_temp_folders(
 
     usage = _probe_process_usage(root, deadline) if eligible_indices else ProcessUsage((), ())
     removed: list[Path] = []
-    for index in eligible_indices:
+    nonempty_indices: list[int] = []
+    for eligible_position, index in enumerate(eligible_indices):
+        if deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
+            _mark_pending_for_next_run(
+                candidates,
+                [*nonempty_indices, *eligible_indices[eligible_position:]],
+            )
+            break
         candidate = candidates[index]
         reason = _process_block_reason(candidate.path, usage)
         if reason is not None:
@@ -488,7 +512,9 @@ def inspect_temp_folders(
         try:
             candidate.path.rmdir()
         except OSError as exc:
-            if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+            if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                nonempty_indices.append(index)
+            else:
                 candidates[index] = Candidate(
                     candidate.path,
                     candidate.size_bytes,
@@ -496,42 +522,33 @@ def inspect_temp_folders(
                     False,
                     f"移除空資料夾失敗：{exc}",
                 )
-                continue
-            inspected = _assess_candidate(
-                candidate.path, usage, now=current_time, deadline=deadline
-            )
-            candidates[index] = inspected
-            if not inspected.will_remove:
-                if "時間上限" in inspected.reason:
-                    timed_out = True
-                continue
-            candidate = inspected
         else:
             removed.append(candidate.path)
             candidates[index] = Candidate(
                 candidate.path, 0, None, True, "空資料夾，未留下測試檔案。"
             )
-            continue
 
-        if not candidate.will_remove:
-            continue
+    random.shuffle(nonempty_indices)
+    for position, index in enumerate(nonempty_indices):
         if deadline is not None and time.monotonic() >= deadline:
             timed_out = True
-            for remaining_index in range(index, len(candidates)):
-                remaining = candidates[remaining_index]
-                if remaining.will_remove:
-                    candidates[remaining_index] = Candidate(
-                        remaining.path,
-                        remaining.size_bytes,
-                        remaining.last_modified,
-                        False,
-                        "已達清理時間上限，留待下次檢查。",
-                    )
+            _mark_pending_for_next_run(candidates, nonempty_indices[position:])
             break
-        if deadline is None:
-            removal_deadline = time.monotonic() + _DEFAULT_BUDGET_SECONDS
-        else:
-            removal_deadline = deadline
+        candidate = _assess_candidate(
+            candidates[index].path, usage, now=current_time, deadline=deadline
+        )
+        candidates[index] = candidate
+        if not candidate.will_remove:
+            if "時間上限" in candidate.reason:
+                timed_out = True
+                _mark_pending_for_next_run(candidates, nonempty_indices[position + 1 :])
+                break
+            continue
+        removal_deadline = (
+            time.monotonic() + _DEFAULT_BUDGET_SECONDS
+            if deadline is None
+            else deadline
+        )
         succeeded, error = _remove_tree_until(candidate.path, removal_deadline)
         if succeeded:
             removed.append(candidate.path)
@@ -545,16 +562,7 @@ def inspect_temp_folders(
                 error or "移除失敗。",
             )
             if timed_out:
-                for remaining_index in range(index + 1, len(candidates)):
-                    remaining = candidates[remaining_index]
-                    if remaining.will_remove:
-                        candidates[remaining_index] = Candidate(
-                            remaining.path,
-                            remaining.size_bytes,
-                            remaining.last_modified,
-                            False,
-                            "已達清理時間上限，留待下次檢查。",
-                        )
+                _mark_pending_for_next_run(candidates, nonempty_indices[position + 1 :])
                 break
 
     return CleanupResult(

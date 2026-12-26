@@ -217,6 +217,32 @@ def test_old_failed_folder_and_empty_folder_are_removed(
     assert recent_file.is_file()
 
 
+def test_empty_folder_is_removed_before_slow_nonempty_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_cleanup_module(monkeypatch)
+    _set_usage(monkeypatch, module)
+    root = tmp_path / "temp-root"
+    root.mkdir()
+    nonempty = root / "msa-pytest.A00000"
+    _stale_file(nonempty, now=time.time())
+    empty = root / "msa-pytest.Z99999"
+    empty.mkdir()
+    original_assess = module._assess_candidate
+
+    def slow_assess(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.6)
+        return original_assess(*args, **kwargs)
+
+    monkeypatch.setattr(module, "_assess_candidate", slow_assess)
+    result = module.inspect_temp_folders(root, preview=False, budget_seconds=0.5)
+
+    assert empty in result.removed
+    assert not empty.exists()
+    assert nonempty.is_dir()
+    assert result.timed_out is True
+
+
 def test_permission_failure_keeps_folder_and_cleanup_returns_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

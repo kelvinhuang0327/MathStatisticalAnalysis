@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Prove that every cell and ordered ticket in a stage survives elsewhere.
+"""Prove every in-range stage cell, payload, and ordered ticket survives elsewhere.
 
-Only prediction tickets and execution status are inspected; draw outcomes and
-hit counts are deliberately not read. A proof is never a deletion command.
+Payloads are compared without printing their contents. Cells past the configured
+draw endpoints are refused before their payloads are read. A proof is never a
+deletion command.
 """
 
 from __future__ import annotations
@@ -24,7 +25,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-VERSION = 1
+VERSION = 2
+IDENTITY_PAYLOAD_KEYS = frozenset(
+    {"cell_identity", "result_identity", "execution_version", "engine_version"}
+)
+MAX_AUTHORIZED_DRAW_ID = {
+    "BIG_LOTTO": 115000011,
+    "DAILY_539": 115000102,
+    "POWER_LOTTO": 114000065,
+}
 MAIN = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 SCRATCH = MAIN / ".task-data/_scratch"
 FORMAL = MAIN / "data/databases/replay-backfill.sqlite3"
@@ -99,6 +108,21 @@ class Comparison:
     execution_version_different: int
     missing: dict[str, int]
     used: tuple[str, ...]
+    same_identity_payload_bytes: int
+    changed_identity_payload_equivalent: int
+
+
+def _payload_without_identity(value: str) -> str:
+    parsed = json.loads(
+        value, parse_constant=lambda item: (_ for _ in ()).throw(ValueError(item))
+    )
+    parsed = json.loads(json.dumps(parsed))
+    if not isinstance(parsed, dict):
+        raise ValueError("payload_json must be an object")
+    result = cast(dict[str, Any], parsed).copy()
+    for key in IDENTITY_PAYLOAD_KEYS:
+        result.pop(key, None)
+    return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def compare(old: Path, replacements: list[Path]) -> Comparison:
@@ -112,35 +136,130 @@ def compare(old: Path, replacements: list[Path]) -> Comparison:
     if any(any(s is not None and s[2] > 0 for s in side) for _, side in before.values()):
         raise ValueError("SQLite sidecar exists; database must first be checkpointed")
     missing: Counter[str] = Counter()
-    total = covered = different = 0
+    total = covered = different = same_identity = equivalent_identity = 0
     used: set[str] = set()
     with ExitStack() as stack:
         source = stack.enter_context(closing(_connect(old)))
         destinations = [(p, stack.enter_context(closing(_connect(p)))) for p in replacements]
+        for lottery, draw in source.execute(
+            "SELECT lottery_type,target_draw_id FROM replay_backfill_cells"
+        ):
+            if (
+                lottery not in MAX_AUTHORIZED_DRAW_ID
+                or int(str(draw)) > MAX_AUTHORIZED_DRAW_ID[lottery]
+            ):
+                raise ValueError("cell exceeds the authorized draw endpoint")
         cells = source.execute(
             "SELECT cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
-            "target_draw_id,target_draw_date,execution_status FROM replay_backfill_cells"
+            "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+            "attempts,payload_json "
+            "FROM replay_backfill_cells"
         )
-        for identity, lottery, strategy, version, execution, draw, date, state in cells:
+        for (
+            identity,
+            lottery,
+            strategy,
+            version,
+            execution,
+            dataset,
+            draw,
+            date,
+            state,
+            result_identity,
+            attempts,
+            payload,
+        ) in cells:
             total += 1
             expected = _tickets(source, identity)
             found = False
+            same_identity_seen = False
             for dest_path, con in destinations:
-                # Date is an index accelerator, not part of the proof. If it
-                # differs, the second query checks all other dates as well.
+                same_id = con.execute(
+                    "SELECT lottery_type,strategy_id,strategy_version,execution_version,"
+                    "dataset_identity,target_draw_id,target_draw_date,execution_status,"
+                    "result_identity,attempts "
+                    "FROM replay_backfill_cells WHERE cell_identity=?",
+                    (identity,),
+                ).fetchone()
+                if same_id is None:
+                    continue
+                same_identity_seen = True
+                (
+                    candidate_lottery, candidate_strategy, candidate_version,
+                    candidate_execution, candidate_dataset, candidate_draw, candidate_date,
+                    candidate_state, candidate_result, candidate_attempts,
+                ) = same_id
+                if (
+                    candidate_lottery not in MAX_AUTHORIZED_DRAW_ID
+                    or int(str(candidate_draw)) > MAX_AUTHORIZED_DRAW_ID[candidate_lottery]
+                ):
+                    continue
+                candidate_payload_row = con.execute(
+                    "SELECT payload_json FROM replay_backfill_cells WHERE cell_identity=?",
+                    (identity,),
+                ).fetchone()
+                if candidate_payload_row is None:
+                    continue
+                if (
+                    candidate_lottery == lottery
+                    and candidate_strategy == strategy
+                    and candidate_version == version
+                    and candidate_dataset == dataset
+                    and candidate_draw == draw
+                    and candidate_date == date
+                    and candidate_state == state
+                    and candidate_result == result_identity
+                    and candidate_attempts == attempts
+                    and candidate_payload_row[0] == payload
+                    and _tickets(con, identity) == expected
+                ):
+                    covered += 1
+                    different += int(candidate_execution != execution)
+                    same_identity += 1
+                    used.add(str(dest_path))
+                    found = True
+                    break
+            if same_identity_seen:
+                if not found:
+                    missing[f"{lottery}/{strategy}/{version}"] += 1
+                continue
+            for dest_path, con in destinations:
+                # Scan both date partitions, then compare the date as data.
                 for same_date in (True, False):
                     op = "=" if same_date else "<>"
                     rows = con.execute(
-                        "SELECT cell_identity,execution_version,execution_status "
+                        "SELECT cell_identity,execution_version,execution_status,dataset_identity,"
+                        "target_draw_date,attempts,payload_json "
                         "FROM replay_backfill_cells WHERE lottery_type=? AND strategy_id=? "
                         "AND target_draw_date " + op + " ? AND target_draw_id=? "
                         "AND strategy_version=?",
                         (lottery, strategy, date, draw, version),
                     )
-                    for candidate_id, candidate_execution, candidate_state in rows:
-                        if candidate_state == state and _tickets(con, candidate_id) == expected:
+                    for (
+                        candidate_id,
+                        candidate_execution,
+                        candidate_state,
+                        candidate_dataset,
+                        candidate_date,
+                        candidate_attempts,
+                        candidate_payload,
+                    ) in rows:
+                        equivalent_payload = (
+                            candidate_id != identity
+                            and _payload_without_identity(candidate_payload)
+                            == _payload_without_identity(payload)
+                        )
+                        if (
+                            candidate_state == state
+                            and candidate_dataset == dataset
+                            and candidate_date == date
+                            and candidate_attempts == attempts
+                            and equivalent_payload
+                            and _tickets(con, candidate_id) == expected
+                        ):
                             covered += 1
                             different += int(candidate_execution != execution)
+                            equivalent_identity += int(equivalent_payload)
                             used.add(str(dest_path))
                             found = True
                             break
@@ -153,7 +272,10 @@ def compare(old: Path, replacements: list[Path]) -> Comparison:
     for p in paths:
         if before[p] != (_snapshot(p), _sidecars(p)):
             raise ValueError(f"file changed during comparison: {p}")
-    return Comparison(total, covered, different, dict(sorted(missing.items())), tuple(sorted(used)))
+    return Comparison(
+        total, covered, different, dict(sorted(missing.items())), tuple(sorted(used)),
+        same_identity, equivalent_identity
+    )
 
 
 def _read_audit(path: Path) -> dict[str, Any]:
@@ -169,6 +291,12 @@ def _read_audit(path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("invalid superseded audit")
     payload = cast(dict[str, Any], raw)
+    if (
+        type(payload.get("format_version")) is int
+        and payload.get("format_version") == 1
+        and isinstance(payload.get("entries"), list)
+    ):
+        return {"format_version": VERSION, "entries": []}
     if (
         type(payload.get("format_version")) is not int
         or payload.get("format_version") != VERSION
@@ -300,6 +428,14 @@ def approved(
             or not 0 <= entry["execution_version_different"] <= entry["total_cells"]
             or type(entry.get("tool_version")) is not int
             or entry.get("tool_version") != VERSION
+            or type(entry.get("proof_version")) is not int
+            or entry.get("proof_version") != VERSION
+            or type(entry.get("same_identity_payload_bytes")) is not int
+            or not 0 <= entry["same_identity_payload_bytes"] <= entry["total_cells"]
+            or type(entry.get("changed_identity_payload_equivalent")) is not int
+            or not 0 <= entry["changed_identity_payload_equivalent"] <= entry["total_cells"]
+            or entry["same_identity_payload_bytes"] + entry["changed_identity_payload_equivalent"]
+            != entry["total_cells"]
             or not isinstance(entry.get("verified_at"), str)
         ):
             return False
@@ -428,6 +564,9 @@ def verify(
             "total_cells": result.total,
             "covered_cells": result.covered,
             "execution_version_different": result.execution_version_different,
+            "proof_version": VERSION,
+            "same_identity_payload_bytes": result.same_identity_payload_bytes,
+            "changed_identity_payload_equivalent": result.changed_identity_payload_equivalent,
             "tool_version": VERSION,
             "verified_at": datetime.now(UTC).isoformat(),
             "replacements": [

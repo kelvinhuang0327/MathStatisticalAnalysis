@@ -15,8 +15,9 @@ def make_db(
         con.executescript("""
             CREATE TABLE replay_backfill_cells (
                 cell_identity TEXT PRIMARY KEY, lottery_type TEXT, strategy_id TEXT,
-                strategy_version TEXT, execution_version TEXT, target_draw_id TEXT,
-                target_draw_date TEXT, execution_status TEXT
+                strategy_version TEXT, execution_version TEXT, dataset_identity TEXT,
+                target_draw_id TEXT, target_draw_date TEXT, execution_status TEXT,
+                result_identity TEXT, attempts INTEGER, payload_json TEXT
             );
             CREATE INDEX cells_lookup ON replay_backfill_cells
                 (lottery_type, strategy_id, target_draw_date, target_draw_id);
@@ -27,8 +28,12 @@ def make_db(
         """)
         for n in range(count):
             con.execute(
-                "INSERT INTO replay_backfill_cells VALUES (?,?,?,?,?,?,?,?)",
-                (str(n), "BIG_LOTTO", "s", "v1", execution, str(n), str(n), state),
+                "INSERT INTO replay_backfill_cells VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    str(n), "BIG_LOTTO", "s", "v1", execution, "dataset", str(n), str(n), state,
+                    "r", 1,
+                    json.dumps({"cell_identity": str(n), "result_identity": "r", "value": 1}),
+                ),
             )
             con.execute(
                 "INSERT INTO replay_backfill_tickets VALUES (?,?,?,?)",
@@ -85,7 +90,21 @@ def test_mismatched_cell_is_never_recorded(tmp_path: Path, change: str) -> None:
     assert not audit.exists()
 
 
-@pytest.mark.parametrize("change", ["old", "new", "missing", "malformed"])
+@pytest.mark.parametrize(
+    ("column", "value"), [("dataset_identity", "other"), ("attempts", 2)]
+)
+def test_changed_stored_cell_metadata_blocks(
+    tmp_path: Path, column: str, value: object
+) -> None:
+    old, new = tmp_path / "old.db", tmp_path / "new.db"
+    make_db(old, count=1)
+    make_db(new, count=1)
+    with sqlite3.connect(new) as con:
+        con.execute(f"UPDATE replay_backfill_cells SET {column}=?", (value,))
+    assert superseded.compare(old, [new]).covered == 0
+
+
+@pytest.mark.parametrize("change", ["old", "new", "missing", "malformed", "old-version"])
 def test_stale_or_corrupt_proof_blocks(tmp_path: Path, change: str) -> None:
     old, new = tmp_path / "old.db", tmp_path / "new.db"
     make_db(old)
@@ -98,12 +117,28 @@ def test_stale_or_corrupt_proof_blocks(tmp_path: Path, change: str) -> None:
         new.rename(new.with_suffix(".moved"))
     elif change == "malformed":
         audit.write_text("{broken")
+    elif change == "old-version":
+        audit.write_text(json.dumps({"format_version": 1, "entries": []}))
     else:
         with sqlite3.connect(old if change == "old" else new) as con:
             con.execute(
                 "UPDATE replay_backfill_tickets SET main_numbers_json='[7]' WHERE cell_identity='0'"
             )
     assert not allowed(old, marker, audit)
+
+
+def test_old_proof_version_is_rejected_then_reverified(tmp_path: Path) -> None:
+    old, new = tmp_path / "old.db", tmp_path / "new.db"
+    make_db(old)
+    make_db(new)
+    marker = make_marker(old)
+    audit = tmp_path / "audit" / "verified.json"
+    superseded.verify(old, [new], scratch=tmp_path, audit=audit)
+    entries = json.loads(audit.read_text())["entries"]
+    audit.write_text(json.dumps({"format_version": 1, "entries": entries}))
+    assert not allowed(old, marker, audit)
+    superseded.verify(old, [new], scratch=tmp_path, audit=audit)
+    assert allowed(old, marker, audit)
 
 
 def test_direct_cycle_is_rejected(tmp_path: Path) -> None:
@@ -166,7 +201,7 @@ def test_formal_source_is_rechecked_instead_of_whole_file_hash(tmp_path: Path) -
     assert not check()
 
 
-def test_union_and_ticket_order_and_date_independence(tmp_path: Path) -> None:
+def test_union_and_ticket_order_and_draw_date_comparison(tmp_path: Path) -> None:
     old, first, second = (tmp_path / name for name in ("old.db", "first.db", "second.db"))
     make_db(old)
     make_db(first, count=1)
@@ -176,10 +211,99 @@ def test_union_and_ticket_order_and_date_independence(tmp_path: Path) -> None:
         con.execute("DELETE FROM replay_backfill_cells WHERE cell_identity='0'")
         con.execute("UPDATE replay_backfill_cells SET target_draw_date='different'")
     result = superseded.compare(old, [first, second])
-    assert (result.total, result.covered) == (2, 2)
+    assert (result.total, result.covered) == (2, 1)
     with sqlite3.connect(second) as con:
         con.execute("UPDATE replay_backfill_tickets SET main_numbers_json='[3,2,1]'")
     assert superseded.compare(old, [first, second]).covered == 1
+
+
+def test_payload_bytes_required_for_same_identity(tmp_path: Path) -> None:
+    old, new = tmp_path / "old.db", tmp_path / "new.db"
+    make_db(old)
+    make_db(new)
+    with sqlite3.connect(new) as con:
+        con.execute("UPDATE replay_backfill_cells SET payload_json=payload_json || ' '")
+    result = superseded.compare(old, [new])
+    assert result.covered == 0
+
+
+def test_compare_refuses_cell_after_authorized_draw_endpoint(tmp_path: Path) -> None:
+    old, new = tmp_path / "old.db", tmp_path / "new.db"
+    make_db(old, count=1)
+    make_db(new, count=1)
+    with sqlite3.connect(old) as con:
+        con.execute("UPDATE replay_backfill_cells SET target_draw_id='115000012'")
+    with pytest.raises(ValueError, match="authorized draw endpoint"):
+        superseded.compare(old, [new])
+
+
+def test_changed_identity_payload_ignores_only_identity_keys(tmp_path: Path) -> None:
+    old, new = tmp_path / "old.db", tmp_path / "new.db"
+    make_db(old)
+    make_db(new)
+    with sqlite3.connect(old) as con:
+        con.execute(
+            "UPDATE replay_backfill_cells SET cell_identity='old-id' WHERE cell_identity='0'"
+        )
+        con.execute(
+            "UPDATE replay_backfill_tickets SET cell_identity='old-id' WHERE cell_identity='0'"
+        )
+        con.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity='old-id'",
+            (json.dumps({"cell_identity": "old-id", "result_identity": "old-result", "value": 1}),),
+        )
+    with sqlite3.connect(new) as con:
+        con.execute(
+            "UPDATE replay_backfill_cells SET cell_identity='new-id' WHERE cell_identity='0'"
+        )
+        con.execute(
+            "UPDATE replay_backfill_tickets SET cell_identity='new-id' WHERE cell_identity='0'"
+        )
+        con.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity='new-id'",
+            (json.dumps({"cell_identity": "new-id", "result_identity": "new-result", "value": 1}),),
+        )
+    result = superseded.compare(old, [new])
+    assert result.covered == result.total
+    assert result.same_identity_payload_bytes == 1
+    assert result.changed_identity_payload_equivalent == 1
+    with sqlite3.connect(new) as con:
+        con.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity='new-id'",
+            (json.dumps({"cell_identity": "new-id", "result_identity": "new-result", "value": 2}),),
+        )
+    assert superseded.compare(old, [new]).covered == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "old_value", "new_value"),
+    [("hit_count", 4, 5), ("draw_numbers", [1, 2, 3], [1, 2, 4])],
+)
+def test_changed_identity_hit_or_draw_payload_blocks(
+    tmp_path: Path, field: str, old_value: object, new_value: object
+) -> None:
+    old, new = tmp_path / "old.db", tmp_path / "new.db"
+    make_db(old, count=1)
+    make_db(new, count=1)
+    old_payload = {"cell_identity": "old", "result_identity": "old-result", field: old_value}
+    new_payload = {"cell_identity": "new", "result_identity": "new-result", field: new_value}
+    with sqlite3.connect(old) as con:
+        con.execute(
+            "UPDATE replay_backfill_cells SET cell_identity='old' WHERE cell_identity='0'"
+        )
+        con.execute(
+            "UPDATE replay_backfill_tickets SET cell_identity='old' WHERE cell_identity='0'"
+        )
+        con.execute("UPDATE replay_backfill_cells SET payload_json=?", (json.dumps(old_payload),))
+    with sqlite3.connect(new) as con:
+        con.execute(
+            "UPDATE replay_backfill_cells SET cell_identity='new' WHERE cell_identity='0'"
+        )
+        con.execute(
+            "UPDATE replay_backfill_tickets SET cell_identity='new' WHERE cell_identity='0'"
+        )
+        con.execute("UPDATE replay_backfill_cells SET payload_json=?", (json.dumps(new_payload),))
+    assert superseded.compare(old, [new]).covered == 0
 
 
 def test_distinct_marker_database_does_not_hide_changed_old_file(tmp_path: Path) -> None:

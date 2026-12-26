@@ -121,6 +121,7 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
 )
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
@@ -183,6 +184,11 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
     "bhy1": (
         "src/lottolab/strategies/adapters/biglotto_bocpd_conditional_portfolio.py",
         "src/lottolab/strategies/adapters/biglotto_causal_hypergeometric_transition.py",
+    ),
+    "ehg4": (
+        "src/lottolab/application/biglotto_eh_k5_gates.py",
+        "src/lottolab/strategies/adapters/biglotto_wave7.py",
+        "src/lottolab/strategies/adapters/biglotto_wave1.py",
     ),
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
@@ -398,6 +404,7 @@ def _native_implementation_fingerprint(
         "rank30_interleaved_tail",
         "layout",
         "bhy1",
+        "ehg4",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -425,7 +432,13 @@ def _native_implementation_fingerprint(
     runtime_dependencies = (
         {"numpy": distribution_version("numpy")}
         if algorithm
-        in {"conditional_te", "marginal_coverage", "marginal_coverage_wide", "single_exchange"}
+        in {
+            "conditional_te",
+            "marginal_coverage",
+            "marginal_coverage_wide",
+            "single_exchange",
+            "ehg4",
+        }
         else {}
     )
     strategy = {
@@ -672,6 +685,7 @@ def native_strategy_inventory(
             *WAVE5_STRATEGIES,
             *WAVE6_STRATEGIES,
             *SOURCE_FFT_STRATEGIES,
+            *SOURCE_V1_STRATEGIES,
             *GSV2_POWER_STRATEGIES,
         ):
             binding = binding_from_p638_spec(spec)
@@ -682,6 +696,14 @@ def native_strategy_inventory(
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
             bindings[layout_id] = binding
         for binding in powerlotto_source_fft_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for spec in SOURCE_V1_STRATEGIES:
+            if spec.native_ticket_count < 2:
+                continue
+            binding = binding_from_p638_spec(power_layout_spec(spec))
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")

@@ -208,11 +208,18 @@ _ALLOWED_ENTRIES: dict[str, str] = {
         "imports the API app only to regenerate the OpenAPI and inventory snapshots; it "
         "queries no draw table"
     ),
+    "tools/msa_generate_page_api_fixtures.py": (
+        "generates deterministic API fixtures with synthetic repository dependencies and "
+        "an isolated temporary data directory; its only draw-history response follows "
+        "a synthetic draw committed to that temporary database"
+    ),
     "tools/msa_chain_summary.py": (
         "read-only cohort chaining summary: queries only cohort identity, "
         "execution_status and lineage decision types from the replay DB "
         "(mode=ro); it queries no draw table and reads no target draw id, "
-        "payload, ticket or winning number"
+        "payload, ticket or winning number. --list-ambiguous also runs the "
+        "official single-version activation planner, whose SQL filter returns "
+        "only run manifests whose targets all lie within the pinned selection_end"
     ),
     "tools/msa_prediction_placebo.py": (
         "read-only research CLI over caller-supplied SQLite clones; every draw and "

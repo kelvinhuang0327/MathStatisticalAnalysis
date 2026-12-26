@@ -27,6 +27,7 @@ from lottolab.application.t539_source_parity_registration import t539_source_par
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
@@ -43,6 +44,7 @@ POWER_SPECS = (
     *WAVE5_STRATEGIES,
     *WAVE6_STRATEGIES,
     *SOURCE_FFT_STRATEGIES,
+    *SOURCE_V1_STRATEGIES,
     *GSV2_POWER_STRATEGIES,
 )
 

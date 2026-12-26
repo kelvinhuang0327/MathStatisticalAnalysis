@@ -83,7 +83,11 @@ function response(payload: unknown, status = 200): Response {
   } as unknown as Response
 }
 
-function installApi(matchRunId?: string, includeRepresented = false) {
+function installApi(
+  matchRunId?: string,
+  includeRepresented = false,
+  predictionRunId?: string | null,
+) {
   const fetchMock = vi.fn<typeof fetch>((input) => {
     const url = new URL(String(input), 'http://localhost')
     if (url.pathname === '/api/v1/replay-backfill/official-ranking') {
@@ -132,7 +136,7 @@ function installApi(matchRunId?: string, includeRepresented = false) {
     }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
       return Promise.resolve(response({
-        run_id: url.searchParams.get('run_id'),
+        run_id: predictionRunId === undefined ? url.searchParams.get('run_id') : predictionRunId,
         total_count: 0,
         items: [],
         next_cursor: null,
@@ -223,6 +227,26 @@ describe('ranking row direct history links', () => {
 
     expect(wrapper.get('[data-testid="replay-history-link-message"]').text()).toContain('找不到這個版本')
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(0)
+    expect(wrapper.find('[data-testid="backfill-run-scope"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('K2 rejects a predictions response that does not confirm the exact Run', async () => {
+    const fetchMock = installApi(undefined, false, null)
+    window.history.replaceState(
+      null,
+      '',
+      '/?replay_lottery_type=BIG_LOTTO&replay_strategy_id=strategy-a&replay_strategy_version=v3&replay_run_id=run-7#/replay-history',
+    )
+    const wrapper = mount(ReplayHistoryPage)
+    await vi.waitFor(() => {
+      expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(1)
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="replay-history-link-message"]').text()).toContain('找不到這個版本')
+    expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')[0]?.searchParams.get('run_id'))
+      .toBe('run-7')
     expect(wrapper.find('[data-testid="backfill-run-scope"]').exists()).toBe(false)
     wrapper.unmount()
   })

@@ -1181,8 +1181,7 @@ async function resolveExactReplayHistoryLink(link: ExactReplayHistoryIdentity): 
       return
     }
     applyStrategyRun(matchedItem)
-    exactReplayLinkRequested.value = null
-    replayLinkMessage.value = ''
+    replayLinkMessage.value = `正在確認 predictions 回應：Run ${link.runId} / ${link.strategyId} / ${link.strategyVersion}。`
     queryBackfillPredictions()
   } catch (error) {
     if (controller.signal.aborted) return
@@ -1367,6 +1366,28 @@ async function loadBackfillPredictionPage(loadMore: boolean): Promise<void> {
   try {
     const page = await listReplayBackfillPredictions(query, controller.signal)
     if (controller.signal.aborted || generation !== backfillPredictionsGeneration) return
+    const replayLink = exactReplayLinkRequested.value
+    if (replayLink) {
+      const responseMatchesLink =
+        page.run_id === replayLink.runId &&
+        backfillLotteryType.value === replayLink.lotteryType &&
+        backfillRunId.value.trim() === replayLink.runId &&
+        backfillStrategyId.value.trim() === replayLink.strategyId &&
+        backfillStrategyVersion.value === replayLink.strategyVersion &&
+        page.items.every((item) =>
+          item.lottery_type === replayLink.lotteryType &&
+          item.strategy_id === replayLink.strategyId &&
+          item.strategy_version === replayLink.strategyVersion)
+      if (!responseMatchesLink) {
+        resetBackfillToDefault()
+        activeTab.value = 'overview'
+        replayLinkMessage.value =
+          `找不到這個版本：predictions 回應沒有確認 Run ${replayLink.runId}、策略 ${replayLink.strategyId}、版本 ${replayLink.strategyVersion}。已回到預設條件。`
+        return
+      }
+      exactReplayLinkRequested.value = null
+      replayLinkMessage.value = ''
+    }
     if (loadMore && (page.run_id ?? '') !== backfillPredictionRunId.value) {
       throw new Error('Replay run changed during pagination; query again to avoid mixing runs.')
     }
@@ -1413,6 +1434,13 @@ async function loadBackfillPredictionPage(loadMore: boolean): Promise<void> {
     }
   } catch (error) {
     if (controller.signal.aborted || generation !== backfillPredictionsGeneration) return
+    const replayLink = exactReplayLinkRequested.value
+    if (replayLink) {
+      resetBackfillToDefault()
+      activeTab.value = 'overview'
+      replayLinkMessage.value =
+        `找不到這個版本：無法確認 Run ${replayLink.runId}、策略 ${replayLink.strategyId}、版本 ${replayLink.strategyVersion}（${requestErrorMessage(error, '查詢失敗')}）。`
+    }
     if (loadMore) {
       mainThreeController?.abort()
       mainThreeGeneration += 1

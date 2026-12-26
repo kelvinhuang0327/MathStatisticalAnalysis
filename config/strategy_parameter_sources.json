@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 771,
+    "current_executable_versions": 773,
     "cau1_active_versions": 462,
-    "added_after_cau1": 310,
+    "added_after_cau1": 312,
     "removed_since_cau1": 1,
     "matched_versions": 461,
     "research_group_count": 211,
@@ -24,7 +24,7 @@
     "d_keyword_document_blobs_checked": 75
   },
   "category_counts": {
-    "SOURCE_UNKNOWN": 590,
+    "SOURCE_UNKNOWN": 592,
     "PENDING_AUDIT": 14,
     "PORTED_ONLY": 15,
     "BACKTEST_SELECTED": 70,
@@ -32,7 +32,7 @@
   },
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
-      "SOURCE_UNKNOWN": 322,
+      "SOURCE_UNKNOWN": 324,
       "PORTED_ONLY": 8,
       "BACKTEST_SELECTED": 54,
       "RULES_OR_MATH": 41,
@@ -125357,6 +125357,136 @@
       "strategy_id": "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
       "strategy_name": "大樂透 覆蓋策略科學研究組合 (原始亂數序)",
       "strategy_version": "v1.0"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "group_id": "PRV1-G152",
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 433,
+          "quote": "ac_value < stats[\"ac_avg\"] - 1.5 * stats[\"ac_std\"]"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 444,
+          "quote": "if odd_ratio >= 0.8 or odd_ratio <= 0.2:"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 555,
+          "quote": "return history[-1000:] if len(history) > 1000 else history"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 562,
+          "quote": "rng = random.Random(42)"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 582,
+          "quote": "number: degree_centrality.get(number, 0.0) * 0.7"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 601,
+          "quote": "target_odd_count = 5 if regime == \"SKEWED\" else 3"
+        }
+      ],
+      "strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1",
+      "strategy_version": "v1",
+      "strategy_name": "大樂透多樣化集成 V6（原始同票版）",
+      "reason": "沿用原策略參數；原策略參數來源仍未確定。",
+      "audit": {
+        "psr1": {
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d",
+            "v0.1"
+          ],
+          "change": "尾數同分依原始新到舊順序處理；沿用原參數。"
+        }
+      }
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "category": "SOURCE_UNKNOWN",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：來源不明",
+      "group_id": "PRV1-G152",
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 433,
+          "quote": "ac_value < stats[\"ac_avg\"] - 1.5 * stats[\"ac_std\"]"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 444,
+          "quote": "if odd_ratio >= 0.8 or odd_ratio <= 0.2:"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 555,
+          "quote": "return history[-1000:] if len(history) > 1000 else history"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 562,
+          "quote": "rng = random.Random(42)"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 582,
+          "quote": "number: degree_centrality.get(number, 0.0) * 0.7"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "7f8a81f3321a32f0a088b9d74637d1e7802dacb9",
+          "path": "src/lottolab/strategies/adapters/biglotto_wave10.py",
+          "line": 601,
+          "quote": "target_odd_count = 5 if regime == \"SKEWED\" else 3"
+        }
+      ],
+      "strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1_layout",
+      "strategy_version": "v1+layout_v1",
+      "strategy_name": "大樂透多樣化集成 V6（原始同票版） 排列版",
+      "reason": "沿用原策略參數；原策略參數來源仍未確定。",
+      "audit": {
+        "psr1": {
+          "parent_key": [
+            "BIG_LOTTO",
+            "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1",
+            "v1"
+          ],
+          "change": "沿用原始同票版的參數來源。"
+        }
+      }
     }
   ]
 }

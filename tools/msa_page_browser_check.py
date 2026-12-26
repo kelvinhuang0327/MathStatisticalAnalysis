@@ -4,6 +4,14 @@
 The checker uses Chrome's local DevTools Protocol and the already installed
 ``websockets`` package. It only visits loopback URLs and writes screenshots and
 CSV output beneath the caller-provided scratch directory.
+
+Run it while the local API and Vite are bound to loopback, for example::
+
+    python tools/msa_page_browser_check.py --base-url http://127.0.0.1:5173 \
+        --output-dir /path/to/task-scratch
+
+Use ``--route data-operations --fault malformed`` or ``--fault hang`` to
+exercise the browser-side failure and timeout classifications on one route.
 """
 
 from __future__ import annotations

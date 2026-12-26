@@ -25,7 +25,6 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1975,8 +1974,7 @@ class _StrategySelection(NamedTuple):
     exclude: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class _SourceParityGuardResult:
+class _SourceParityGuardResult(NamedTuple):
     skipped: tuple[StrategySourceParity, ...] = ()
     allowed: tuple[StrategySourceParity, ...] = ()
 
@@ -4629,12 +4627,14 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                     source,
                     takeover.runs[0].source_path.parent,
                 )
+                if locked_takeover != takeover:
+                    raise ValueError("lineage takeover changed after confirmation")
                 locked_guard = _guard_takeover_source_parity_plan(
                     locked_takeover,
                     takeover_parity_registry,
                     allow_names=tuple(args.allow_source_mismatch),
                 )
-                if locked_takeover != takeover or locked_guard != takeover_parity_guard:
+                if locked_guard != takeover_parity_guard:
                     raise ValueError("lineage takeover changed after confirmation")
             require_space(
                 estimate,

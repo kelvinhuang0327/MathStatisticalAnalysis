@@ -77,6 +77,8 @@ export interface K3Comparison {
   fair_delta: number | null
   observed_minus_fair: number | null
   rows: K3ComparisonRow[]
+  selection_end_draw_id: number | null
+  hidden_after_selection_count: number
 }
 
 export interface ReplayBackfillStrategyQuery {
@@ -408,6 +410,8 @@ function isK3Comparison(value: unknown): value is K3Comparison {
       !isNonNegativeSafeInteger(value.old_only) || !isNonNegativeSafeInteger(value.new_only) ||
       !(value.fair_delta === null || (typeof value.fair_delta === 'number' && Number.isFinite(value.fair_delta))) ||
       !(value.observed_minus_fair === null || (typeof value.observed_minus_fair === 'number' && Number.isFinite(value.observed_minus_fair))) ||
+      !(value.selection_end_draw_id === null || isNonNegativeSafeInteger(value.selection_end_draw_id)) ||
+      !isNonNegativeSafeInteger(value.hidden_after_selection_count) ||
       !Array.isArray(value.rows) || value.rows.length !== value.target_count ||
       value.paired_count + value.unmatched_count !== value.target_count ||
       value.old_wins > value.paired_count || value.new_wins > value.paired_count) return false
@@ -916,7 +920,13 @@ export async function getHedgeK3StoredResults(
   const rows = new Map<string, HedgeK3StoredResult>()
   let total: number | undefined
   for (let offset = 0; total === undefined || offset < total; offset += limit) {
-    const params = new URLSearchParams({ run_id: runId, limit: String(limit), offset: String(offset) })
+    const params = new URLSearchParams({
+      run_id: runId,
+      lottery_type: 'BIG_LOTTO',
+      strategy_id: HEDGE_K3_STRATEGY_ID,
+      limit: String(limit),
+      offset: String(offset),
+    })
     const page = await getJson(
       `/api/v1/replay-backfill/results?${params.toString()}`,
       signal,

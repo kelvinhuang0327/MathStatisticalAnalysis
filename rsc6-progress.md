@@ -1,0 +1,8 @@
+RSC6 formally registered; worktree v2/rsc1-ranking-result-cache clean at de3fc312, with latest origin/main already merged.
+Copied RSC5 read-only acceptance harness into RSC6 output root and changed only its output directory; source clone remains the RSC5 APFS clone.
+Focused tests: 42 passed, 1 warning, 16.86s; MSA_PYTEST_BASETEMP=/private/var/folders/tm/ft7d03r14b35h16hbjkjppbs_jv8xm/T/msa-pytest.h1kPPc.
+After latest origin/main merge: focused cache/API tests 47 passed, 1 warning, 20.84s; MSA_PYTEST_BASETEMP=/private/var/folders/tm/ft7d03r14b35h16hbjkjppbs_jv8xm/T/msa-pytest.jaaoOV.
+K3 key invalidation probe passed: program digest, database identity, exact-expectation cache identity, window, and include_excluded each changed the cache key (real replay clone path; no ranking recomputation in this probe).
+Prepared K4 local-service harness: uvicorn binds only 127.0.0.1, records two POWER_LOTTO/FULL response timings and SHA-256, and shuts down only its own server thread.
+Initial POWER_LOTTO/FULL attempt failed before calculation because copied harness pointed clone input at RSC6 output; fixed CLONE to the existing RSC5 read-only clone; no ranking result was produced.
+Isolated the copied harness cache directory under the RSC6 output root to keep all acceptance artifacts scoped to O.

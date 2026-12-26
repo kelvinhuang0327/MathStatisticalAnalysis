@@ -162,6 +162,11 @@ describe('ReplayHistoryPage overview replay', () => {
     expect(wrapper.get('nav[aria-label="Replay history sections"] button:last-child').attributes('aria-pressed')).toBe('true')
     expect(wrapper.find('section[aria-labelledby="strategy-backfill-title"]').exists()).toBe(true)
     expect(fetchMock.mock.calls.map(([input]) => String(input)).some((url) => url.includes('/historical-results/runs'))).toBe(false)
+
+    await wrapper.findAll('nav[aria-label="Replay history sections"] button')[0]?.trigger('click')
+    await flushPromises()
+    expect(fetchMock.mock.calls.map(([input]) => String(input)).some((url) => url.includes('/historical-results/runs'))).toBe(true)
+    expect(wrapper.text()).toContain('not configured')
     wrapper.unmount()
   })
 
@@ -195,6 +200,8 @@ describe('ReplayHistoryPage overview replay', () => {
 
     const wrapper = mount(ReplayHistoryPage)
     await flushPromises()
+    await wrapper.findAll('nav[aria-label="Replay history sections"] button')[0]?.trigger('click')
+    await flushPromises()
 
     expect(wrapper.text()).toContain('B649')
     expect(wrapper.text()).not.toContain('BIG_LOTTO')
@@ -221,6 +228,8 @@ describe('ReplayHistoryPage overview replay', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const wrapper = mount(ReplayHistoryPage)
+    await flushPromises()
+    await wrapper.findAll('nav[aria-label="Replay history sections"] button')[0]?.trigger('click')
     await flushPromises()
 
     expect(wrapper.text()).toContain('unavailable')

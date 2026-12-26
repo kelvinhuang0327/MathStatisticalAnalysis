@@ -115,9 +115,15 @@ from tools.msa_merge_lineage_terminal import (
     record_terminal_evidence_chains,
 )
 from tools.msa_merge_runtime import (
+    MergeExecutionStatus,
     ProgressReporter,
     configure_cache,
+    confirm_owner_write,
+    format_merge_status,
     interrupt_cleanup_notice,
+    notification_text,
+    prevent_idle_sleep,
+    send_macos_notification,
     sha256_file,
     writer_lock,
 )
@@ -508,7 +514,10 @@ def _clear_stale_lease(
         if not execute:
             print("Preview only; the lease was not changed. Add --execute to clear it.")
             return 0
-        if input("Clear this stale lease? [y/N] ") != "y":
+        if confirm_owner_write(
+            "Clear this stale lease? [y/N] ",
+            notification_message=notification_text(0, 0),
+        ) != "y":
             print("Cancelled")
             return 1
         if _stale_lease_evidence(target, lease, log) != evidence:
@@ -1031,7 +1040,10 @@ def _merge_repair_delta(source: Path) -> int:
         f"Full-copy fallback: {fallback_required} bytes"
     )
     print(require_space(estimate, available_space, space_root, label="the repair delta"))
-    if input("Continue? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Continue? [y/N] ",
+        notification_message=notification_text(0, counts.get("replay_backfill_cells", 0)),
+    ) != "y":
         print("Cancelled")
         return 1
     lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
@@ -1822,7 +1834,10 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Install lineage schema? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Install lineage schema? [y/N] ",
+        notification_message=notification_text(0, 0),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2083,7 +2098,12 @@ def _activate_single_version_cohorts(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write single-version ACTIVATE decisions? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write single-version ACTIVATE decisions? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2242,7 +2262,12 @@ def _activate_explicit_run(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write ACTIVATE decisions for this run? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write ACTIVATE decisions for this run? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
     backup_directory.mkdir(parents=True, exist_ok=True)
@@ -2477,6 +2502,7 @@ def _commit_lineage_plan[LineagePlan](
     task_id: str,
     operation: str,
     confirmation: str,
+    notification_message: str,
     plan_changed_error: str,
     details: Callable[[LineagePlan], dict[str, Any]],
     summary: Callable[[LineagePlan], str],
@@ -2492,7 +2518,10 @@ def _commit_lineage_plan[LineagePlan](
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input(confirmation) != "y":
+    if confirm_owner_write(
+        confirmation,
+        notification_message=notification_message,
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2661,6 +2690,9 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
         task_id="extend-existing-lineage-chains",
         operation="extend_existing_lineage_chains",
         confirmation="Extend existing lineage chains? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
         plan_changed_error="existing-chain extension plan changed after confirmation",
         details=extension_details,
         summary=lambda recorded: (
@@ -2793,6 +2825,9 @@ def _chain_terminal_evidence_cohorts(
         task_id="chain-multi-version-cohorts-terminal-evidence",
         operation="chain_multi_version_cohorts_terminal_evidence",
         confirmation="Write terminal-evidence lineage decisions? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
         plan_changed_error="terminal-evidence plan changed after confirmation",
         details=terminal_details,
         summary=lambda recorded: (
@@ -2869,7 +2904,12 @@ def _chain_multi_version_cohorts(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write latest-complete lineage chains? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write latest-complete lineage chains? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -3274,7 +3314,10 @@ def _clean_stale_previews(*, execute: bool, clone_target: Path | None) -> int:
         return 0
     if not stale:
         return 0
-    if input(f"Delete these {len(stale)} files? [y/N] ") != "y":
+    if confirm_owner_write(
+        f"Delete these {len(stale)} files? [y/N] ",
+        notification_message=notification_text(0, 0),
+    ) != "y":
         print("Cancelled")
         return 1
     failed = 0
@@ -3519,7 +3562,13 @@ def _merge_and_activate_single_version_cohorts(
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
     print(f"Backup: {backup}")
-    if input("Continue? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Continue? [y/N] ",
+        notification_message=notification_text(
+            len(manifest.get("strategies", [])),
+            manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -3705,7 +3754,7 @@ def _merge_and_activate_single_version_cohorts(
     return 0
 
 
-def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
     version_status = check_official_tool_version("msa_merge", argv, tool_path=Path(__file__))
     if version_status:
         return version_status
@@ -3714,6 +3763,9 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
     mode.add_argument(
         "--recover-check", action="store_true", help="Inspect recovery evidence without writing"
+    )
+    mode.add_argument(
+        "--status", action="store_true", help="Show the latest merge execution status"
     )
     mode.add_argument(
         "--install-lineage-schema",
@@ -3784,10 +3836,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     parser.add_argument(
         "--execute",
         action="store_true",
-        help=(
-            "Request the interactive confirmation before writing cohort decisions "
-            "or deleting stale previews"
-        ),
+        help="Enable the interactive confirmation for a write operation",
     )
     parser.add_argument(
         "--clone-target",
@@ -3843,6 +3892,17 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             ),
         )
     args = parser.parse_args(argv)
+    if args.status:
+        print(
+            format_merge_status(
+                canonical_project_root()
+                / ".task-data"
+                / "_scratch"
+                / "msa_merge_status"
+                / "latest.json"
+            )
+        )
+        return 0
     named_selection_mode = args.activate_single_version_cohorts or (
         args.chain_multi_version_cohorts and args.terminal_evidence_only
     )
@@ -3906,6 +3966,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         or args.and_activate_single_version_cohorts
         or args.clean_stale_previews
         or args.clear_stale_lease
+        or args.source is not None
     ):
         parser.error("--execute requires an activation mode or --clean-stale-previews")
     if bool(args.activate_run) != bool(args.lottery_type):
@@ -4172,7 +4233,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         )
         _announce_pre_confirmation_check()
         target_snapshot = _prepare_import_target(target)
-        if input("Continue? [y/N] ") != "y":
+        if confirm_owner_write(
+            "Continue? [y/N] ",
+            notification_message=notification_text(
+                len(manifest.get("strategies", [])),
+                manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+            ),
+        ) != "y":
             print("Cancelled")
             return 1
         lease_directory = (
@@ -4350,9 +4417,100 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         return 1
 
 
+def _owner_execution_request(arguments: list[str]) -> tuple[bool, str]:
+    """Recognize only interactive --execute paths that can reach a write prompt."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--clone-target", type=Path)
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--install-lineage-schema", action="store_true")
+    parser.add_argument("--activate-single-version-cohorts", action="store_true")
+    parser.add_argument("--chain-multi-version-cohorts", action="store_true")
+    parser.add_argument("--extend-existing-chains", action="store_true")
+    parser.add_argument("--activate-run")
+    parser.add_argument("--and-activate-single-version-cohorts", action="store_true")
+    parser.add_argument("--clean-stale-previews", action="store_true")
+    parser.add_argument("--clear-stale-lease", action="store_true")
+    try:
+        args, _ = parser.parse_known_args(arguments)
+    except SystemExit:
+        return False, "lottolab.db"
+    write_mode = bool(
+        args.source
+        or args.install_lineage_schema
+        or args.activate_single_version_cohorts
+        or args.chain_multi_version_cohorts
+        or args.extend_existing_chains
+        or args.activate_run
+        or args.and_activate_single_version_cohorts
+        or args.clean_stale_previews
+        or args.clear_stale_lease
+    )
+    eligible = bool(
+        args.execute
+        and write_mode
+        and not args.clone_target
+        and not args.check
+        and not args.status
+        and _owner_cli_execution
+        and sys.stdin.isatty()
+    )
+    source_filename = args.source.name if args.source is not None else "lottolab.db"
+    return eligible, source_filename
+
+
+def _execution_result_message(status: MergeExecutionStatus, result: int) -> str:
+    counts = status.last_notification_message.split("; 請回", maxsplit=1)[0]
+    if result == 0:
+        reason = "匯入完成: 檢查與異動紀錄已完成."
+    elif status.confirmation_rejected:
+        reason = "未寫入: Owner 未輸入小寫 y."
+    else:
+        reason = "匯入失敗: 檢查或寫入未完成."
+    return f"{counts}; {reason}"
+
+
+def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+    arguments = list(sys.argv[1:]) if argv is None else argv
+    eligible, source_filename = _owner_execution_request(arguments)
+    if not eligible:
+        return _main_impl(argv, warn_stale_previews=warn_stale_previews)
+
+    status_path = (
+        canonical_project_root()
+        / ".task-data"
+        / "_scratch"
+        / "msa_merge_status"
+        / "latest.json"
+    )
+    execution = MergeExecutionStatus(status_path, source_filename)
+    execution.safe_update("預覽中")
+    try:
+        prevent_idle_sleep(execution.pid)
+    except Exception as exc:
+        print(f"msa_merge: could not start caffeinate: {exc}", file=sys.stderr, flush=True)
+    restore_status = execution.activate()
+    try:
+        try:
+            result = _main_impl(argv, warn_stale_previews=warn_stale_previews)
+        except BaseException:
+            execution.safe_update("失敗")
+            send_macos_notification(_execution_result_message(execution, 1))
+            raise
+        execution.safe_update("完成" if result == 0 else "失敗")
+        send_macos_notification(_execution_result_message(execution, result))
+        return result
+    finally:
+        restore_status()
+
+
 _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001
+_owner_cli_execution = False
 
 
 if __name__ == "__main__":
+    _owner_cli_execution = True
     with owner_confirmation_power_reminder():
         raise SystemExit(main(warn_stale_previews=True))

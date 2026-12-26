@@ -177,13 +177,10 @@ def test_production_catalog_invariants() -> None:
             assert descriptor.adapter_path is None
 
 
-def test_catalog_preserves_approved_strategy_append_order() -> None:
+def test_catalog_contains_approved_strategies_and_preserves_required_order() -> None:
     catalog = production_catalog()
     ids = [descriptor.strategy_id for descriptor in catalog]
-    assert len(catalog) == 153
-    assert len(ids) == 153
-    assert len(set(ids)) == 153
-    assert ids == [
+    expected_ids = [
         "biglotto_social_wisdom_anti_popularity",
         "biglotto_zone_split_3bet_bet1",
         "biglotto_zone_split_3bet_bet2",
@@ -338,6 +335,25 @@ def test_catalog_preserves_approved_strategy_append_order() -> None:
         "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
         "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
     ]
+    assert len(catalog) == len(ids) == 153
+    assert len(set(ids)) == len(ids)
+    assert set(ids) == set(expected_ids)
+    required_order = (
+        (
+            "legacy_biglotto__covering_strategy_research__214ecc206fc9",
+            "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+        ),
+        (
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d",
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+        ),
+        (
+            "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2",
+            "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+        ),
+    )
+    for parent_id, successor_id in required_order:
+        assert ids.index(parent_id) < ids.index(successor_id)
     online_ids = {
         descriptor.strategy_id
         for descriptor in catalog

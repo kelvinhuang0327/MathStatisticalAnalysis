@@ -316,6 +316,7 @@ def official_local_start_environment(
     """Build the environment used by the documented local runtime controller."""
 
     environment = dict(os.environ if inherited_environment is None else inherited_environment)
+    environment["PYTHONPATH"] = str(repository_root / "src")
     environment.setdefault(
         B649_GOALC_HEALTH_PATH_ENV,
         str(default_b649_goalc_health_path(repository_root)),
@@ -346,7 +347,7 @@ def ordered_routes(routes: tuple[str, ...], reverse: bool) -> tuple[str, ...]:
 def _local_runtime_action(action: Literal["start", "stop"]) -> int:
     """Start or stop only the official controller's own fixed-port services."""
 
-    repository_root = Path(sys.prefix).parent
+    repository_root = Path(__file__).resolve().parents[1]
     environment = official_local_start_environment(repository_root)
     status = subprocess.run(
         official_local_runtime_command("status"),

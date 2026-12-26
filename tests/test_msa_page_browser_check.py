@@ -251,6 +251,17 @@ def test_official_local_start_preserves_an_explicit_scheduler_health_path(tmp_pa
     assert environment["LOTTOLAB_B649_GOALC_HEALTH_PATH"] == configured
 
 
+def test_official_local_start_uses_task_checkout_pythonpath(tmp_path: Path) -> None:
+    repository_root = tmp_path / "workspace" / "MathStatisticalAnalysis"
+
+    environment = official_local_start_environment(
+        repository_root,
+        {"PYTHONPATH": "/task/worktree/src"},
+    )
+
+    assert environment["PYTHONPATH"] == str(repository_root / "src")
+
+
 def test_not_configured_api_error_code_is_recognized() -> None:
     assert response_is_not_configured(
         '{"error_code":"HISTORICAL_RESULTS_NOT_CONFIGURED","message":"not configured"}'

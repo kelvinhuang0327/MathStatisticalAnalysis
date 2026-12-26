@@ -362,6 +362,7 @@ def authorized_openapi_paths() -> dict[str, dict[str, object]]:
         "/api/experiment-results/ranking-exclusions": {"post": {}},
         "/api/b649/canonical-forecast/current": {"get": {}},
         "/api/b649/native-forecast/current": {"get": {}},
+        "/api/forward-results/latest": {"get": {}},
         "/api/v1/b649/sealed-084-replays/status": {"get": {}},
         "/api/v1/b649/sealed-084-replays": {"get": {}},
         "/api/v1/strategies": {"get": {}},

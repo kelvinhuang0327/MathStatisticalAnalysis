@@ -179,6 +179,33 @@ export interface paths {
                 }
         }
     }
+  "/api/forward-results/latest": {
+      get: {
+          parameters: Record<string, never>
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": components['schemas']["ForwardResultsResponse"]
+                                  }
+                        }
+                  404: {
+                          content: {
+                                    "application/json": components['schemas']["ForwardResultsErrorResponse"]
+                                  }
+                        }
+                  500: {
+                          content: {
+                                    "application/json": components['schemas']["ForwardResultsErrorResponse"]
+                                  }
+                        }
+                  503: {
+                          content: {
+                                    "application/json": components['schemas']["ForwardResultsErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/v1/replay-strategy-inventory": {
       get: {
           parameters: {
@@ -3672,6 +3699,26 @@ export interface components {
           "numerator": string
           "denominator": string
           "decimal_18": string
+        }
+    "ForwardResultSource": {
+          "source_id": string
+          "title": string
+          "columns": Array<string>
+          "rows": Array<Array<string>>
+          "error"?: string | null
+          "notes"?: Array<string>
+        }
+    "ForwardResultsErrorResponse": {
+          "error_code": string
+          "message": string
+        }
+    "ForwardResultsResponse": {
+          "schema_version": number
+          "generated_at": string
+          "run_mode": "preview" | "registered"
+          "disclaimer": string
+          "draw_through": Record<string, string>
+          "sources": Array<components['schemas']["ForwardResultSource"]>
         }
     "GenerateBetHistoryRow": {
           "draw": string

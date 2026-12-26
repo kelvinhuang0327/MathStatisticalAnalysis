@@ -41,6 +41,7 @@ _ALLOWED_OPENAPI_OPERATIONS = {
     "/api/experiment-results/ranking-exclusions": frozenset({"post"}),
     "/api/b649/canonical-forecast/current": frozenset({"get"}),
     "/api/b649/native-forecast/current": frozenset({"get"}),
+    "/api/forward-results/latest": frozenset({"get"}),
     "/api/v1/b649/sealed-084-replays/status": frozenset({"get"}),
     "/api/v1/b649/sealed-084-replays": frozenset({"get"}),
     "/api/v1/strategies": frozenset({"get"}),

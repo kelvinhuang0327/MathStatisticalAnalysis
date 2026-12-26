@@ -500,6 +500,57 @@
         }
       }
     },
+    "/api/forward-results/latest": {
+      "get": {
+        "tags": [
+          "forward-results"
+        ],
+        "summary": "Latest",
+        "operationId": "getForwardResultsLatest",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardResultsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardResultsErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardResultsErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardResultsErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/replay-strategy-inventory": {
       "get": {
         "tags": [
@@ -13420,6 +13471,136 @@
           "decimal_18"
         ],
         "title": "ExactRationalView"
+      },
+      "ForwardResultSource": {
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "title": "Source Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Columns"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Rows"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Notes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_id",
+          "title",
+          "columns",
+          "rows"
+        ],
+        "title": "ForwardResultSource",
+        "description": "One source table and its own error state."
+      },
+      "ForwardResultsErrorResponse": {
+        "properties": {
+          "error_code": {
+            "type": "string",
+            "title": "Error Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error_code",
+          "message"
+        ],
+        "title": "ForwardResultsErrorResponse",
+        "description": "Sanitized API error without filesystem details."
+      },
+      "ForwardResultsResponse": {
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "title": "Schema Version"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "run_mode": {
+            "type": "string",
+            "enum": [
+              "preview",
+              "registered"
+            ],
+            "title": "Run Mode"
+          },
+          "disclaimer": {
+            "type": "string",
+            "const": "只供追蹤，不能據此宣稱策略有效",
+            "title": "Disclaimer"
+          },
+          "draw_through": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Draw Through"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ForwardResultSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "schema_version",
+          "generated_at",
+          "run_mode",
+          "disclaimer",
+          "draw_through",
+          "sources"
+        ],
+        "title": "ForwardResultsResponse",
+        "description": "Completed, precomputed forward result tables."
       },
       "GenerateBetHistoryRow": {
         "properties": {

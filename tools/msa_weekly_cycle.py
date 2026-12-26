@@ -13,9 +13,10 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
@@ -120,6 +121,29 @@ def _checked_output_root(path: Path, main_root: Path) -> Path:
 
 def _command_text(command: Sequence[str]) -> str:
     return shlex.join([str(part) for part in command])
+
+
+def _write_forward_results(run_root: Path, document: dict[str, object]) -> Path:
+    """Publish the completed source projection atomically inside this run."""
+
+    destination = run_root / "forward-results.json"
+    file_descriptor, temporary_name = tempfile.mkstemp(
+        dir=run_root,
+        prefix=".forward-results-",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return destination
 
 
 def _run_step(
@@ -643,6 +667,55 @@ def _next_registration_deadline(records: bytes, plan_week: date) -> str:
     return f"下一次最晚登記：{next_week.isoformat()}（週一 20:00，台北時間）"
 
 
+def _preview_records_from_read_only_database(
+    database: Path,
+    *,
+    week: date,
+    budgets: Sequence[int],
+    observed: datetime,
+    draw_loader: msa_forward_next.DrawLoader | None,
+    worktree_root: Path,
+) -> list[dict[str, object]]:
+    """Build the usual preview records through the shared planner without a DB copy."""
+
+    weeks = [msa_weekly_purchase_plan.build_week_plan(budget, week) for budget in budgets]
+    projection_starts: dict[str, tuple[str, date]] = {}
+    draw_numbers = msa_weekly_purchase_plan.draw_numbers(
+        database,
+        weeks,
+        loader=draw_loader or msa_forward_structural_log.load_draws,
+        closed_dates=(),
+        now=observed,
+        project_numbering=True,
+        projection_starts=projection_starts,
+    )
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=worktree_root,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        source_commit = None
+    else:
+        source_commit = completed.stdout.strip() if completed.returncode == 0 else None
+    recorded_at = observed.astimezone(UTC).isoformat()
+    return [
+        record
+        for planned_week in weeks
+        for record in msa_weekly_purchase_plan.forward_records(
+            planned_week,
+            draw_numbers,
+            recorded_at=recorded_at,
+            source_commit=source_commit,
+            numbering_projection_starts=projection_starts,
+        )
+    ]
+
+
 def run_cycle(
     *,
     output_root: Path,
@@ -657,6 +730,7 @@ def run_cycle(
     draw_loader: msa_forward_next.DrawLoader | None = None,
     now: datetime | None = None,
     local_through: date | None = None,
+    read_only_local_preview: bool = False,
 ) -> Path:
     worktree_root = Path(__file__).resolve().parents[1]
     main_root = main_checkout_root(worktree_root)
@@ -665,6 +739,19 @@ def run_cycle(
         raise CycleError("paths", "--records must not contain B649")
     if any(part.lower() == "lotterynew" for part in records_path.resolve().parts):
         raise CycleError("paths", "--records must not contain a LotteryNew directory")
+    if read_only_local_preview and write:
+        raise CycleError("arguments", "read-only local preview cannot register records")
+    if read_only_local_preview and local_draws_if_unreachable:
+        raise CycleError(
+            "arguments",
+            "read-only local preview cannot be combined with the unreachable-site fallback",
+        )
+    if read_only_local_preview:
+        official_database = main_root / "data" / "databases" / "lottolab.db"
+        if database_path.resolve() != official_database.resolve():
+            raise CycleError(
+                "paths", "read-only local preview must use the official project draw database"
+            )
     output_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     started = datetime.now(TAIPEI)
     observed = started if now is None else now.astimezone(TAIPEI)
@@ -684,66 +771,77 @@ def run_cycle(
         raise CycleError("paths", f"cannot read official draw database: {error}") from error
     records_before = records_path.read_bytes() if records_path.exists() else b""
 
-    sync_command = [
-        python,
-        str(worktree_root / "tools" / "msa_sync_draws.py"),
-        "--official",
-        "--database",
-        str(database_path),
-        "--as-of",
-        as_of.isoformat(),
-    ]
     unchecked: str | None = None  # set when this run goes on without the official site
-    try:
-        sync_preview = _run_step(
-            "draw-sync-preview",
-            sync_command,
+    if read_only_local_preview:
+        sync_preview = "使用本機開獎庫唯讀預覽；未連線官網或建立複本。"
+        (run_root / "draw-sync-preview.stdout.txt").write_text(
+            sync_preview + "\n", encoding="utf-8"
+        )
+        (run_root / "draw-sync-preview.stderr.txt").write_text("", encoding="utf-8")
+    else:
+        sync_command = [
+            python,
+            str(worktree_root / "tools" / "msa_sync_draws.py"),
+            "--official",
+            "--database",
+            str(database_path),
+            "--as-of",
+            as_of.isoformat(),
+        ]
+        try:
+            sync_preview = _run_step(
+                "draw-sync-preview",
+                sync_command,
+                cwd=worktree_root,
+                env=environment,
+                run_root=run_root,
+                runner=runner,
+            )
+        except CycleError as error:
+            unchecked = _unreachable_reason(error) if local_draws_if_unreachable else None
+            if unchecked is None:
+                _note_offline_history(error, output_root)
+                raise
+            sync_preview = error.stderr
+
+    clone_database = (
+        database_path if read_only_local_preview else run_root / "private" / "lottolab.db"
+    )
+    clone_holder = f"wfc1-weekly-forward-cycle-{run_name.removeprefix('run-')}"
+    clone_tool = worktree_root / "tools" / "msa_scratch_clone_guard.py"
+    if not read_only_local_preview:
+        clone_database.parent.mkdir(mode=0o700)  # the clone guard needs an existing folder
+        clone_command = [
+            python,
+            str(clone_tool),
+            "clone",
+            "--source",
+            str(database_path),
+            "--dest",
+            str(clone_database),
+            "--holder",
+            clone_holder,
+            "--purpose",
+            "weekly forward settlement and next-week numbering",
+        ]
+        _run_step(
+            "private-draw-clone",
+            clone_command,
             cwd=worktree_root,
             env=environment,
             run_root=run_root,
             runner=runner,
         )
-    except CycleError as error:
-        unchecked = _unreachable_reason(error) if local_draws_if_unreachable else None
-        if unchecked is None:
-            _note_offline_history(error, output_root)
-            raise
-        sync_preview = error.stderr
-
-    clone_database = run_root / "private" / "lottolab.db"
-    clone_database.parent.mkdir(mode=0o700)  # the clone guard needs an existing folder
-    clone_holder = f"wfc1-weekly-forward-cycle-{run_name.removeprefix('run-')}"
-    clone_tool = worktree_root / "tools" / "msa_scratch_clone_guard.py"
-    clone_command = [
-        python,
-        str(clone_tool),
-        "clone",
-        "--source",
-        str(database_path),
-        "--dest",
-        str(clone_database),
-        "--holder",
-        clone_holder,
-        "--purpose",
-        "weekly forward settlement and next-week numbering",
-    ]
-    _run_step(
-        "private-draw-clone",
-        clone_command,
-        cwd=worktree_root,
-        env=environment,
-        run_root=run_root,
-        runner=runner,
-    )
 
     try:
-        # The guard leaves the clone 0444; the draw loader and the private sync need 0600.
-        try:
-            os.chmod(clone_database, 0o600)
-        except OSError as error:
-            raise CycleError("private-draw-clone", str(error)) from error
+        if not read_only_local_preview:
+            # The guard leaves the clone 0444; the draw loader and the private sync need 0600.
+            try:
+                os.chmod(clone_database, 0o600)
+            except OSError as error:
+                raise CycleError("private-draw-clone", str(error)) from error
         recheck_lines: list[str] = []
-        if unchecked is None:
+        if unchecked is None and not read_only_local_preview:
             stage_root = run_root / "fetch" / ".task-data" / "_scratch" / "official-draws-stage"
             fetch_command = [
                 python,
@@ -839,14 +937,37 @@ def run_cycle(
             "--log",
             str(records_path),
         ]
-        plan_stdout = _run_step(
-            "next-week-preview",
-            plan_command,
-            cwd=worktree_root,
-            env=environment,
-            run_root=run_root,
-            runner=runner,
-        )
+        if read_only_local_preview:
+            try:
+                planned_for_week = _preview_records_from_read_only_database(
+                    database_path,
+                    week=week,
+                    budgets=budgets,
+                    observed=observed,
+                    draw_loader=draw_loader,
+                    worktree_root=worktree_root,
+                )
+            except (OSError, ValueError, msa_weekly_purchase_plan.InputError) as error:
+                raise CycleError("next-week-preview", str(error), plan_command) from error
+            plan_stdout = "".join(
+                json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+                for record in planned_for_week
+            )
+            (run_root / "next-week-preview.stdout.txt").write_text(
+                plan_stdout, encoding="utf-8"
+            )
+            (run_root / "next-week-preview.stderr.txt").write_text(
+                "read-only local preview; shared purchase planner\n", encoding="utf-8"
+            )
+        else:
+            plan_stdout = _run_step(
+                "next-week-preview",
+                plan_command,
+                cwd=worktree_root,
+                env=environment,
+                run_root=run_root,
+                runner=runner,
+            )
         planned_records = _jsonl(plan_stdout, "next-week-preview")
         write_result = "預覽；records.jsonl 未變"
         if write:
@@ -905,6 +1026,7 @@ def run_cycle(
         records_after_registration = records_path.read_bytes() if records_path.exists() else b""
         source_failures: list[str] = []
         forward_sections = ""
+        source_summary: msa_weekly_forward_sources.ForwardSourceSummary
         try:
             source_summary = msa_weekly_forward_sources.collect_forward_sources(
                 database=clone_database,
@@ -939,6 +1061,23 @@ def run_cycle(
                     "來源未算到；欄位無法提供。",
                 )
             )
+            detail = f"來源彙整失敗（{type(error).__name__}）"
+            source_summary = msa_weekly_forward_sources.ForwardSourceSummary(
+                sections=forward_sections,
+                failures=tuple(source_failures),
+                sources=(
+                    msa_weekly_forward_sources.ForwardSourceBlock(
+                        "weekly_registration", "每週登記", (), (), detail
+                    ),
+                    msa_weekly_forward_sources.ForwardSourceBlock(
+                        "immediate_schedule", "即時預測排程", (), (), detail
+                    ),
+                    msa_weekly_forward_sources.ForwardSourceBlock(
+                        "frozen_candidates", "7 個凍結候選", (), (), detail
+                    ),
+                ),
+                draw_through=(),
+            )
         if not write and records_path.exists() and records_path.read_bytes() != records_before:
             raise CycleError(
                 "read-only-check", "records.jsonl changed while collecting forward sources"
@@ -954,10 +1093,23 @@ def run_cycle(
                 "read-only-check", "official draw database changed while collecting sources"
             )
 
-        owner_command = _command_text(
-            [python, str(worktree_root / "tools" / "msa_sync_draws.py"), "--official", "--execute"]
+        owner_command = (
+            "本次未執行開獎資料寫入指令"
+            if read_only_local_preview
+            else _command_text(
+                [
+                    python,
+                    str(worktree_root / "tools" / "msa_sync_draws.py"),
+                    "--official",
+                    "--execute",
+                ]
+            )
         )
-        draw_source = f"受控私有複本 {clone_database}；官方資料經 msa_fetch_official_draws 驗證"
+        if read_only_local_preview:
+            draw_source = "本機正式開獎庫唯讀；未連線官網核對"
+            cast(dict[str, object], weekly_report)["official_check"] = "NOT_CHECKED"
+        else:
+            draw_source = f"受控私有複本 {clone_database}；官方資料經 msa_fetch_official_draws 驗證"
         if unchecked is not None:
             draw_source = f"受控私有複本 {clone_database}；只用本機開獎庫，{NOT_CHECKED}"
             cast(dict[str, object], weekly_report)["official_check"] = "NOT_CHECKED"
@@ -985,6 +1137,14 @@ def run_cycle(
             json.dumps(weekly_report, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
+        generated_at = datetime.now(TAIPEI).isoformat(timespec="seconds")
+        _write_forward_results(
+            run_root,
+            source_summary.as_document(
+                generated_at=generated_at,
+                run_mode="registered" if write else "preview",
+            ),
+        )
         if source_failures:
             raise CycleError(
                 "forward-sources",
@@ -993,33 +1153,34 @@ def run_cycle(
             )
         return summary_path
     finally:
-        release_command = [
-            python,
-            str(clone_tool),
-            "release",
-            "--clone",
-            str(clone_database),
-            "--holder",
-            clone_holder,
-        ]
-        release = runner(
-            release_command,
-            cwd=worktree_root,
-            env=environment,
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=180,
-        )
-        (run_root / "clone-release.txt").write_text(
-            release.stdout + release.stderr, encoding="utf-8"
-        )
-        if release.returncode != 0:
-            print(
-                f"WARNING: clone holder release failed for {clone_database}: "
-                f"{release.stderr.strip() or release.stdout.strip()}",
-                file=sys.stderr,
+        if not read_only_local_preview:
+            release_command = [
+                python,
+                str(clone_tool),
+                "release",
+                "--clone",
+                str(clone_database),
+                "--holder",
+                clone_holder,
+            ]
+            release = runner(
+                release_command,
+                cwd=worktree_root,
+                env=environment,
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=180,
             )
+            (run_root / "clone-release.txt").write_text(
+                release.stdout + release.stderr, encoding="utf-8"
+            )
+            if release.returncode != 0:
+                print(
+                    f"WARNING: clone holder release failed for {clone_database}: "
+                    f"{release.stderr.strip() or release.stdout.strip()}",
+                    file=sys.stderr,
+                )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1031,6 +1192,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--budget", type=int, nargs="+", default=[100, 300, 500, 1000])
     parser.add_argument("--as-of", type=_date, help="official draw preview end date")
     parser.add_argument("--write", action="store_true", help="append next-week records once")
+    parser.add_argument(
+        "--read-only-local-preview",
+        action="store_true",
+        help=(
+            "use the local official draw database read-only, without network access or a copy; "
+            "cannot be combined with --write"
+        ),
+    )
     parser.add_argument(
         "--local-draws-if-unreachable",
         action="store_true",
@@ -1077,6 +1246,11 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subproces
             raise CycleError("arguments", "--budget values must be positive")
         if args.local_through is not None and not args.local_draws_if_unreachable:
             raise CycleError("arguments", "--local-through needs --local-draws-if-unreachable")
+        if args.read_only_local_preview and args.local_draws_if_unreachable:
+            raise CycleError(
+                "arguments",
+                "--read-only-local-preview cannot be combined with --local-draws-if-unreachable",
+            )
         summary_path = run_cycle(
             output_root=output_root,
             records_path=records_path,
@@ -1088,6 +1262,7 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner = subproces
             runner=runner,
             local_draws_if_unreachable=args.local_draws_if_unreachable,
             local_through=args.local_through,
+            read_only_local_preview=args.read_only_local_preview,
         )
     except CycleError as error:
         if error.summary_path is not None:

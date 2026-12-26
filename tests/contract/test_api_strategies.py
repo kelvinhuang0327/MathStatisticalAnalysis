@@ -298,6 +298,7 @@ def test_openapi_exposes_exact_local_runtime_operation_set() -> None:
         ("post", "/api/experiment-results/ranking-exclusions"),
         ("get", "/api/b649/canonical-forecast/current"),
         ("get", "/api/b649/native-forecast/current"),
+        ("get", "/api/forward-results/latest"),
         ("get", "/api/v1/b649/sealed-084-replays/status"),
         ("get", "/api/v1/b649/sealed-084-replays"),
         ("get", "/api/v1/strategies"),

@@ -27,3 +27,4 @@ A2 restart POWER_LOTTO RECENT_50: cache_file_before=True status=200 seconds=0.07
 A2 restart POWER_LOTTO RECENT_50: cache_file_before=True status=200 seconds=0.079
 K1 POWER_LOTTO RECENT_50 PASS: no-cache=2.715s, cache miss=0.594s, second hit=0.072s; 222,851-byte responses all match, SHA-256 e36ef68c9994bbcaa085e5666fba3813bfa870da617ab58b1f5880af19acf7d2.
 K2 POWER_LOTTO RECENT_50 PASS: fresh-process hits 0.077s, 0.074s, and 0.079s; all under 2s.
+K3 POWER_LOTTO RECENT_50 PASS: truncated cache file recomputed to byte-identical uncached response (222,851 bytes; SHA-256 e36ef68c9994bbcaa085e5666fba3813bfa870da617ab58b1f5880af19acf7d2) and rewrote cache; read-only cache directory returned the same response without writing a cache file.

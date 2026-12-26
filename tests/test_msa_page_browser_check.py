@@ -14,6 +14,7 @@ sys.modules[subject_spec.name] = subject
 subject_spec.loader.exec_module(subject)
 app_routes = cast(Callable[[Path], tuple[str, ...]], subject.__dict__["app_routes"])
 classify_page = cast(Callable[..., tuple[str, str]], subject.__dict__["classify_page"])
+cutoff_for_route = cast(Callable[[str], int], subject.__dict__["_cutoff"])
 
 
 def test_app_routes_extracts_canonical_names_and_aliases(tmp_path: Path) -> None:
@@ -99,3 +100,9 @@ def test_classify_page_accepts_clean_visible_data_rows() -> None:
         timed_out=False,
         pending_request=None,
     ) == ("正常", "")
+
+
+def test_historical_base_data_uses_its_default_t539_cutoff() -> None:
+    assert cutoff_for_route("historical-base-data") == 115000102
+    assert cutoff_for_route("p638-historical-replay") == 114000065
+    assert cutoff_for_route("b649-replay") == 115000011

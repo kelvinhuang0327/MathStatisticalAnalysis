@@ -514,7 +514,7 @@ async def _screenshot(
 
 
 def _cutoff(route: str) -> int:
-    if route.startswith("t539"):
+    if route.startswith("t539") or route == "historical-base-data":
         return CUTOFFS["t539"]
     if route.startswith("p638"):
         return CUTOFFS["p638"]
@@ -615,6 +615,11 @@ async def _inspect_routes(
         await cdp.command("Runtime.enable", session_id=session_id)
         await cdp.command("Network.enable", session_id=session_id)
         await cdp.command("Log.enable", session_id=session_id)
+        await cdp.command(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 1000, "deviceScaleFactor": 1, "mobile": False},
+            session_id,
+        )
         if fault is not None:
             await cdp.command(
                 "Fetch.enable",

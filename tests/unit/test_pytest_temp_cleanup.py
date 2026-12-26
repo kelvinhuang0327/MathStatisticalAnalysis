@@ -246,6 +246,7 @@ def test_three_hundred_fake_folders_are_processed_within_five_seconds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _load_cleanup_module(monkeypatch)
+    _set_usage(monkeypatch, module)
     root = tmp_path / "temp-root"
     root.mkdir()
     alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"

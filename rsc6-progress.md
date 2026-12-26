@@ -17,3 +17,4 @@ A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.106
 A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.103
 A2 restart POWER_LOTTO FULL: cache_file_before=True status=200 seconds=0.105
 K2 POWER_LOTTO FULL PASS: three fresh-process cache hits 0.106s, 0.103s, and 0.105s; all under 2s and SHA-256 matches K1.
+K4 PASS: actual uvicorn service bound to 127.0.0.1; two POWER_LOTTO/FULL requests took 0.094s and 0.085s, returned identical 1,567,318-byte body SHA-256 3ae09962dbf0254f34d821b8e76291cfb4690410ccf62bab1abf273a46a4cb65; the harness shut down its own server.

@@ -13,6 +13,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -120,6 +121,29 @@ def _checked_output_root(path: Path, main_root: Path) -> Path:
 
 def _command_text(command: Sequence[str]) -> str:
     return shlex.join([str(part) for part in command])
+
+
+def _write_forward_results(run_root: Path, document: dict[str, object]) -> Path:
+    """Publish the completed source projection atomically inside this run."""
+
+    destination = run_root / "forward-results.json"
+    file_descriptor, temporary_name = tempfile.mkstemp(
+        dir=run_root,
+        prefix=".forward-results-",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return destination
 
 
 def _run_step(
@@ -905,6 +929,7 @@ def run_cycle(
         records_after_registration = records_path.read_bytes() if records_path.exists() else b""
         source_failures: list[str] = []
         forward_sections = ""
+        source_summary: msa_weekly_forward_sources.ForwardSourceSummary
         try:
             source_summary = msa_weekly_forward_sources.collect_forward_sources(
                 database=clone_database,
@@ -938,6 +963,23 @@ def run_cycle(
                     "",
                     "來源未算到；欄位無法提供。",
                 )
+            )
+            detail = f"來源彙整失敗（{type(error).__name__}）"
+            source_summary = msa_weekly_forward_sources.ForwardSourceSummary(
+                sections=forward_sections,
+                failures=tuple(source_failures),
+                sources=(
+                    msa_weekly_forward_sources.ForwardSourceBlock(
+                        "weekly_registration", "每週登記", (), (), detail
+                    ),
+                    msa_weekly_forward_sources.ForwardSourceBlock(
+                        "immediate_schedule", "即時預測排程", (), (), detail
+                    ),
+                    msa_weekly_forward_sources.ForwardSourceBlock(
+                        "frozen_candidates", "7 個凍結候選", (), (), detail
+                    ),
+                ),
+                draw_through=(),
             )
         if not write and records_path.exists() and records_path.read_bytes() != records_before:
             raise CycleError(
@@ -984,6 +1026,14 @@ def run_cycle(
         (run_root / "weekly-report.json").write_text(
             json.dumps(weekly_report, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
+        )
+        generated_at = datetime.now(TAIPEI).isoformat(timespec="seconds")
+        _write_forward_results(
+            run_root,
+            source_summary.as_document(
+                generated_at=generated_at,
+                run_mode="registered" if write else "preview",
+            ),
         )
         if source_failures:
             raise CycleError(

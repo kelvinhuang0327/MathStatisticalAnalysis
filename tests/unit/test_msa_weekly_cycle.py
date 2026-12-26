@@ -257,6 +257,14 @@ def test_preview_cycle_runs_all_steps_and_keeps_formal_inputs_unchanged(
     assert "115000307" in summary and "115000314" in summary
     assert "0／1" in summary
     assert "20.0000% (1/5)" in summary
+    results_path = summary_path.with_name("forward-results.json")
+    results_document = json.loads(results_path.read_text(encoding="utf-8"))
+    assert results_document["run_mode"] == "preview"
+    assert len(results_document["sources"]) == 3
+    weekly_row = results_document["sources"][0]["rows"][0]
+    weekly_markdown_row = next(line for line in summary.splitlines() if line.startswith("| 無 |"))
+    assert weekly_markdown_row == "| " + " | ".join(weekly_row) + " |"
+    assert list(summary_path.parent.glob(".forward-results-*.tmp")) == []
 
 
 def test_summary_starts_with_full_owner_sync_instruction() -> None:

@@ -362,6 +362,7 @@ def authorized_openapi_paths() -> dict[str, dict[str, object]]:
         "/api/experiment-results/ranking-exclusions": {"post": {}},
         "/api/b649/canonical-forecast/current": {"get": {}},
         "/api/b649/native-forecast/current": {"get": {}},
+        "/api/forward-results/latest": {"get": {}},
         "/api/v1/b649/sealed-084-replays/status": {"get": {}},
         "/api/v1/b649/sealed-084-replays": {"get": {}},
         "/api/v1/strategies": {"get": {}},
@@ -535,7 +536,7 @@ def test_smoke_accepts_exact_replay_backfill_and_inventory_get_operations() -> N
         or path == "/api/v1/replay-strategy-inventory"
     } == expected_replay_paths
     assert all(paths[path] == {"get": {}} for path in expected_replay_paths)
-    assert len(paths) == 102
+    assert len(paths) == 103
     validate_openapi_payload({"paths": paths})
 
 

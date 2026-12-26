@@ -31,7 +31,7 @@
 - App 重啟或回合中斷後自動續接不算停止；先讀 `progress.md` 與 git 狀態、看程序是否還在，再接著做，排隊也不是結案理由。續接後 30 分鐘內的未完成結案只有兩個出口：`--reason` 寫明 Owner 要求停止，或下一步只有 Owner 能做（`--reason` 加 `--next-by owner`，`--next` 寫出 Owner 要做的動作）。
 - 超過 2 分鐘的重工作用 `tools/msa_heavy_submit.py submit --task-id <任務代號> --name <工作名稱> -- <指令>` 送出（launchd 一次性工作，App 被強制結束仍會跑完、排隊號碼不變），之後用 `status`、`wait`、`logs`、`stop` 加同樣兩個參數接續；同名工作只執行一次，重開機後顯示 `disappeared`，要重跑請換工作名稱。只傳 `PATH`、`PYTHONPATH` 和用 `--env <名稱>` 列出的變數。
 - 本機非 CI 的聚焦 pytest、`msa_merge --check`、`msa_stage_rank_preview` 與 replay-backfill 回放會自動共用 heavy-slot 隊列；使用電池且低於 40% 時，新的重工作等接上電源再開始。可用記憶體低於 20% 時，隊伍內沒有其他重工作才放行 1 個，低於 10% 不放行新的（已在跑的不停；沒有 `--wait-forever` 時因記憶體等超過 2 小時回傳 75；紀錄在隊伍資料夾的 `memory-events.jsonl`）。
-- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`；代號用 `msa_start` 登記的完整代號。並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。
+- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`；代號用 `msa_start` 登記的完整代號。並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；只有最晚預約的任務因空間超額退出 5；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。

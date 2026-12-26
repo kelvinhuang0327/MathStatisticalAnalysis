@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +24,7 @@ import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_biglotto_selection_evidence as selection_evidence
 import tools.msa_forward_final_test as forward_final_test
 import tools.msa_forward_scoreboard as forward_scoreboard
+import tools.msa_replay_source as replay_source
 import tools.msa_weekly_forward_sources as weekly_forward_sources
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
@@ -429,6 +432,37 @@ def test_forward_scoreboard_holdout_read_fails(
     read_keys = forward_scoreboard._read_database_keys  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(forward_scoreboard.ScoreboardInputError, match="holdout draw"):
         read_keys(database)
+
+
+def test_replay_source_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _selection_end, holdout, _deferred = _windows("BIG_LOTTO")
+    directory = tmp_path / "private"
+    directory.mkdir(mode=0o700)
+    database = directory / "lottolab.db"
+    with sqlite3.connect(database) as connection:
+        columns = ",".join(("lottery_type", *replay_source.COPY_COLUMNS))
+        connection.execute(f"CREATE TABLE draws ({columns})")
+        connection.execute(
+            "INSERT INTO draws (lottery_type, draw_number) VALUES ('BIG_LOTTO', ?)", (holdout,)
+        )
+    database.chmod(0o600)
+
+    @contextmanager
+    def bare_open(*_args: object, **_kwargs: object) -> Generator[sqlite3.Connection]:
+        connection = sqlite3.connect(database, isolation_level=None)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    monkeypatch.setattr(replay_source, "open_database", bare_open)
+    monkeypatch.setattr(replay_source, "draw_upper_bound", _unlimited)
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        replay_source.select_scoped_rows(database, "BIG_LOTTO")
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        replay_source.verify(database)
 
 
 def test_forward_final_test_holdout_read_fails(

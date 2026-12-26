@@ -47,34 +47,6 @@ function rankingRow(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function runItem(overrides: Record<string, unknown> = {}) {
-  return {
-    run_id: 'run-7',
-    lottery_type: 'BIG_LOTTO',
-    strategy_id: 'strategy-a',
-    strategy_version: 'v3',
-    run_created_at: '2026-11-16T08:00:00Z',
-    inventory_present: true,
-    associated_cell_count: 3,
-    unique_target_draw_count: 2,
-    execution_identity_count: 1,
-    execution_status_counts: { COMPLETED: 1 },
-    earliest_target_draw_date: '2026-11-01',
-    latest_target_draw_date: '2026-11-15',
-    ...overrides,
-  }
-}
-
-function runPage(items: unknown[]) {
-  return {
-    total_run_version_matches: items.length,
-    items,
-    has_more: false,
-    limit: 50,
-    offset: 0,
-  }
-}
-
 function response(payload: unknown, status = 200): Response {
   return {
     ok: status < 400,
@@ -83,17 +55,13 @@ function response(payload: unknown, status = 200): Response {
   } as unknown as Response
 }
 
-function installApi(
-  matchRunId?: string,
-  includeRepresented = false,
-  predictionRunId?: string | null,
-) {
+function installApi(options: { includeRepresented?: boolean; predictionRunId?: string | null } = {}) {
   const fetchMock = vi.fn<typeof fetch>((input) => {
     const url = new URL(String(input), 'http://localhost')
     if (url.pathname === '/api/v1/replay-backfill/official-ranking') {
       const lotteryType = url.searchParams.get('lottery_type') as ReplayBackfillLotteryType
       const ticketCount = Number(url.searchParams.get('tickets')) || 5
-      const rows = lotteryType === 'DAILY_539' && includeRepresented
+      const rows = lotteryType === 'DAILY_539' && options.includeRepresented
         ? [
             rankingRow({ run_id: 'representative-run', ticket_count: ticketCount, strategy_name: 'Strategy A representative' }),
             rankingRow({ run_id: 'run-7', ticket_count: ticketCount, represented_by_run_id: 'representative-run' }),
@@ -124,21 +92,35 @@ function installApi(
         run_id: url.searchParams.get('run_id') || null,
       }))
     }
-    if (url.pathname === '/api/v1/replay-backfill/strategy-runs') {
-      return Promise.resolve(response(runPage([
-        runItem({
-          run_id: matchRunId ?? url.searchParams.get('run_id') ?? 'run-7',
+    if (url.pathname === '/api/v1/replay-backfill/predictions') {
+      const runId = options.predictionRunId === undefined
+        ? url.searchParams.get('run_id')
+        : options.predictionRunId
+      const hasResult = runId !== null
+      return Promise.resolve(response({
+        run_id: runId,
+        total_count: hasResult ? 1 : 0,
+        items: hasResult ? [{
           lottery_type: url.searchParams.get('lottery_type'),
           strategy_id: url.searchParams.get('strategy_id'),
           strategy_version: url.searchParams.get('strategy_version'),
-        }),
-      ])))
-    }
-    if (url.pathname === '/api/v1/replay-backfill/predictions') {
-      return Promise.resolve(response({
-        run_id: predictionRunId === undefined ? url.searchParams.get('run_id') : predictionRunId,
-        total_count: 0,
-        items: [],
+          target_draw_number: '115000011',
+          target_draw_date: '2026-01-01',
+          prediction_status: 'COMPLETE',
+          predicted_tickets: [],
+          actual_main_numbers: [],
+          actual_special_numbers: [],
+          portfolio_any_prize: null,
+          best_main_hits: null,
+          source_kind: 'test',
+          data_status: 'VERIFIED',
+          training: {
+            training_status: 'UNKNOWN',
+            model_version: null,
+            training_cutoff: null,
+            training_artifact_id: null,
+          },
+        }] : [],
         next_cursor: null,
       }))
     }
@@ -168,7 +150,7 @@ describe('ranking row direct history links', () => {
   ] as const)(
     'K1 opens exact %s %s history and sends the row Run×version to predictions',
     async (lotteryType, represented) => {
-      const fetchMock = installApi(undefined, represented)
+      const fetchMock = installApi({ includeRepresented: represented })
       const initialUrl = `/?lottery=${lotteryType}&window=FULL&tickets=5#/ranking-matrix`
       window.history.replaceState(null, '', initialUrl)
       const ranking = mount(OfficialRankingPanel)
@@ -211,12 +193,14 @@ describe('ranking row direct history links', () => {
       })
       expect(history.get('[data-testid="backfill-run-scope"]').text()).toContain('run-7')
       expect(history.get('[data-testid="backfill-version-selection"]').text()).toContain('v3')
+      expect(history.text()).toContain('115000011')
+      expect(requestUrls(fetchMock, '/api/v1/replay-backfill/strategy-runs')).toHaveLength(0)
       history.unmount()
     },
   )
 
   it('K2 reports a missing exact Run×version and never queries another Run', async () => {
-    const fetchMock = installApi('different-run')
+    const fetchMock = installApi({ predictionRunId: 'different-run' })
     window.history.replaceState(
       null,
       '',
@@ -226,13 +210,15 @@ describe('ranking row direct history links', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-testid="replay-history-link-message"]').text()).toContain('找不到這個版本')
-    expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(0)
+    expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(1)
+    expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')[0]?.searchParams.get('run_id'))
+      .toBe('run-7')
     expect(wrapper.find('[data-testid="backfill-run-scope"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
   it('K2 rejects a predictions response that does not confirm the exact Run', async () => {
-    const fetchMock = installApi(undefined, false, null)
+    const fetchMock = installApi({ predictionRunId: null })
     window.history.replaceState(
       null,
       '',

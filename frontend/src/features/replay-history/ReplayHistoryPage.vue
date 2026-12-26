@@ -226,7 +226,6 @@ const hedgeK3Version = computed(() => {
   return backfillStrategyVersion.value ?? (versions.size === 1 ? backfillPredictions.value[0]?.strategy_version : undefined)
 })
 let applyingStrategyRun = false
-let replayLinkResolveController: AbortController | undefined
 
 const backfillStrategyVersion = computed(() => {
   const selected = selectedStrategyRunIdentity.value
@@ -1104,7 +1103,7 @@ function loadMoreStrategyRuns(): void {
   void loadStrategyRunDiscovery(false)
 }
 
-function applyStrategyRun(item: ReplayBackfillStrategyRunItem): void {
+function applyStrategyRun(item: Pick<ReplayBackfillStrategyRunItem, 'lottery_type' | 'run_id' | 'strategy_id' | 'strategy_version'>): void {
   const runIsUnchanged =
     backfillLotteryType.value === item.lottery_type && backfillRunId.value.trim() === item.run_id
   clearPredictionResults()
@@ -1144,47 +1143,18 @@ function resetBackfillToDefault(): void {
   }
 }
 
-async function resolveExactReplayHistoryLink(link: ExactReplayHistoryIdentity): Promise<void> {
-  replayLinkResolveController?.abort()
-  const controller = new AbortController()
-  replayLinkResolveController = controller
-  replayLinkMessage.value = `正在確認 Run ${link.runId} / ${link.strategyId} / ${link.strategyVersion}。`
-  let offset = 0
-  let matchedItem: ReplayBackfillStrategyRunItem | undefined
+function resolveExactReplayHistoryLink(link: ExactReplayHistoryIdentity): void {
   try {
-    while (!controller.signal.aborted) {
-      const page = await listReplayStrategyRuns({
-        lotteryType: link.lotteryType,
-        strategyId: link.strategyId,
-        strategyVersion: link.strategyVersion,
-        limit: STRATEGY_RUN_DISCOVERY_LIMIT,
-        offset,
-      }, controller.signal)
-      matchedItem = page.items.find((item) =>
-        item.lottery_type === link.lotteryType &&
-        item.strategy_id === link.strategyId &&
-        item.strategy_version === link.strategyVersion &&
-        item.run_id === link.runId)
-      if (matchedItem || !page.has_more) break
-      const nextOffset = page.offset + page.items.length
-      if (!page.items.length || nextOffset <= offset) {
-        throw new Error('Run×版本清單分頁沒有前進，無法確認這個版本。')
-      }
-      offset = nextOffset
-    }
-    if (controller.signal.aborted) return
-    if (!matchedItem) {
-      resetBackfillToDefault()
-      activeTab.value = 'overview'
-      replayLinkMessage.value =
-        `找不到這個版本：Run ${link.runId}、策略 ${link.strategyId}、版本 ${link.strategyVersion}。已回到預設條件，沒有改用其他 Run 或版本。`
-      return
-    }
-    applyStrategyRun(matchedItem)
-    replayLinkMessage.value = `正在確認 predictions 回應：Run ${link.runId} / ${link.strategyId} / ${link.strategyVersion}。`
+    exactReplayLinkRequested.value = link
+    applyStrategyRun({
+      lottery_type: link.lotteryType,
+      run_id: link.runId,
+      strategy_id: link.strategyId,
+      strategy_version: link.strategyVersion,
+    })
+    replayLinkMessage.value = `正在以 Run ${link.runId} / ${link.strategyId} / ${link.strategyVersion} 查詢 predictions。`
     queryBackfillPredictions()
   } catch (error) {
-    if (controller.signal.aborted) return
     resetBackfillToDefault()
     activeTab.value = 'overview'
     replayLinkMessage.value =
@@ -1370,6 +1340,8 @@ async function loadBackfillPredictionPage(loadMore: boolean): Promise<void> {
     if (replayLink) {
       const responseMatchesLink =
         page.run_id === replayLink.runId &&
+        page.total_count > 0 &&
+        page.items.length > 0 &&
         backfillLotteryType.value === replayLink.lotteryType &&
         backfillRunId.value.trim() === replayLink.runId &&
         backfillStrategyId.value.trim() === replayLink.strategyId &&
@@ -1931,7 +1903,6 @@ async function loadOptimalRankings(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
-  replayLinkResolveController?.abort()
   runsController?.abort()
   strategiesController?.abort()
   replayController?.abort()

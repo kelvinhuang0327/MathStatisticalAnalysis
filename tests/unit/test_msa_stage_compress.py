@@ -7,13 +7,14 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[2]
+FIXED_NOW_SECONDS = 1_700_000_000.0
+FIXED_NOW_NS = int(FIXED_NOW_SECONDS * 1_000_000_000)
 sys.path.insert(0, str(WORKTREE_ROOT / "src"))
 sys.path.insert(0, str(WORKTREE_ROOT))
 import tools  # noqa: E402
@@ -28,7 +29,7 @@ def _stage_db(path: Path, *, age_hours: int = 48) -> Path:
         connection.execute("CREATE TABLE IF NOT EXISTS records (value TEXT NOT NULL)")
         connection.execute("INSERT INTO records(value) VALUES (?)", ("stage-data" * 100,))
     path.chmod(0o600)
-    old_time = time.time() - age_hours * 3600
+    old_time = FIXED_NOW_SECONDS - age_hours * 3600
     os.utime(path, (old_time, old_time))
     return path
 
@@ -50,7 +51,7 @@ def _metadata_candidate(
     return compress.candidate(
         path,
         scratch,
-        now_ns=time.time_ns(),
+        now_ns=FIXED_NOW_NS,
         lsof=lsof or _clear_lsof(),
         private_size=private_size,
         compressed_probe=lambda _item: False,
@@ -479,7 +480,7 @@ def test_read_only_process_keeps_reading_old_inode_after_compression(tmp_path: P
     finally:
         connection.close()
     database.chmod(0o600)
-    old_time = time.time() - 48 * 3600
+    old_time = FIXED_NOW_SECONDS - 48 * 3600
     os.utime(database, (old_time, old_time))
     try:
         before_private = compress.private_size_for_path(database)

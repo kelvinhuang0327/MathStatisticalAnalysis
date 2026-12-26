@@ -18,6 +18,10 @@ it('shows unavailable versions and no run without rejecting valid empty API resu
         source_kind: 'artifact', executable: false, available_target_count: 0,
         training_status: 'HISTORICAL_ARTIFACT',
       }], total_count: 1, next_cursor: null }
+      : path.endsWith('/coverage/summary')
+        ? { lottery_type: 'BIG_LOTTO', expected_strategy_count: 0, expected_target_count: 0,
+          expected_cell_count: 0, run_id: null, selection_end_draw_id: 115000011,
+          hidden_after_selection_count: 0 }
       : path.endsWith('/coverage')
         ? { expected_strategy_count: 0, expected_target_count: 0, expected_cell_count: 0,
           completed_cell_count: 0, failed_cell_count: 0, closed_cell_count: 0,
@@ -32,10 +36,11 @@ it('shows unavailable versions and no run without rejecting valid empty API resu
   await wrapper.findAll('nav[aria-label="Replay history sections"] button')[2]?.trigger('click')
   await flushPromises()
   expect(wrapper.text()).toContain('版本未提供')
-  expect(wrapper.text()).toContain('尚無回放')
+  expect(wrapper.text()).toContain('尚無可計算的 Run')
   await wrapper.get('form').trigger('submit')
   await flushPromises()
-  expect(wrapper.text()).toContain('尚無可查詢的正式Replay資料')
+  expect(wrapper.text()).toContain('完成、失敗、關閉與缺漏：尚未計算。')
+  expect(wrapper.text()).not.toContain('尚無可查詢的正式Replay資料')
   expect(wrapper.text()).not.toContain('invalid response')
   wrapper.unmount()
 })
@@ -55,6 +60,10 @@ it('uses the display name belonging to the recorded strategy version', async () 
         { ...baseStrategy, strategy_version: 'legacy', display_name: 'Legacy display' },
         { ...baseStrategy, strategy_version: 'v1', display_name: 'Current display' },
       ], total_count: 2, next_cursor: null }
+      : path.endsWith('/coverage/summary')
+        ? { lottery_type: 'BIG_LOTTO', expected_strategy_count: 0, expected_target_count: 0,
+          expected_cell_count: 0, run_id: null, selection_end_draw_id: 115000011,
+          hidden_after_selection_count: 0 }
       : path.endsWith('/coverage')
         ? { expected_strategy_count: 1, expected_target_count: 1, expected_cell_count: 1,
           completed_cell_count: 1, failed_cell_count: 0, closed_cell_count: 0,
@@ -119,6 +128,10 @@ it('distinguishes uncomputed, evaluated, and zero-valued replay results', async 
       ? { strategy_count: 0, strategies: [] }
       : path.endsWith('/strategies')
       ? { items: [strategy], total_count: 1, next_cursor: null }
+      : path.endsWith('/coverage/summary')
+        ? { lottery_type: 'BIG_LOTTO', expected_strategy_count: 0, expected_target_count: 0,
+          expected_cell_count: 0, run_id: null, selection_end_draw_id: 115000011,
+          hidden_after_selection_count: 0 }
       : path.endsWith('/coverage')
         ? { expected_strategy_count: 1, expected_target_count: 3, expected_cell_count: 3,
           completed_cell_count: 3, failed_cell_count: 0, closed_cell_count: 0,
@@ -173,6 +186,10 @@ it('does not treat an aggregate false as evaluated when ticket hit evidence is n
       ? { strategy_count: 0, strategies: [] }
       : path.endsWith('/strategies')
       ? { items: [strategy], total_count: 1, next_cursor: null }
+      : path.endsWith('/coverage/summary')
+        ? { lottery_type: 'BIG_LOTTO', expected_strategy_count: 0, expected_target_count: 0,
+          expected_cell_count: 0, run_id: null, selection_end_draw_id: 115000011,
+          hidden_after_selection_count: 0 }
       : path.endsWith('/coverage')
         ? { expected_strategy_count: 1, expected_target_count: 1, expected_cell_count: 1,
           completed_cell_count: 1, failed_cell_count: 0, closed_cell_count: 0,
@@ -220,6 +237,10 @@ it('does not label a missing portfolio_any_prize field as an evaluated result', 
       ? { strategy_count: 0, strategies: [] }
       : path.endsWith('/strategies')
       ? { items: [strategy], total_count: 1, next_cursor: null }
+      : path.endsWith('/coverage/summary')
+        ? { lottery_type: 'BIG_LOTTO', expected_strategy_count: 0, expected_target_count: 0,
+          expected_cell_count: 0, run_id: null, selection_end_draw_id: 115000011,
+          hidden_after_selection_count: 0 }
       : path.endsWith('/coverage')
         ? { expected_strategy_count: 1, expected_target_count: 1, expected_cell_count: 1,
           completed_cell_count: 1, failed_cell_count: 0, closed_cell_count: 0,
@@ -246,10 +267,10 @@ it('does not label a missing portfolio_any_prize field as an evaluated result', 
   await flushPromises()
 
   expect(wrapper.get('[data-testid="backfill-predictions-error"]').text()).toBeTruthy()
+  expect(wrapper.get('[data-testid="backfill-predictions-error"]').text()).not.toContain('尚未計算')
   expect(wrapper.findAll('[data-testid^="backfill-row-"]')).toHaveLength(0)
   expect(wrapper.text()).not.toContain('未命中')
   expect(wrapper.text()).not.toContain('中獎')
-  expect(wrapper.text()).not.toContain('尚未計算')
   wrapper.unmount()
 })
 
@@ -266,6 +287,10 @@ it('rejects a ticket that omits a required nullable hit field', async () => {
       ? { strategy_count: 0, strategies: [] }
       : path.endsWith('/strategies')
       ? { items: [strategy], total_count: 1, next_cursor: null }
+      : path.endsWith('/coverage/summary')
+        ? { lottery_type: 'BIG_LOTTO', expected_strategy_count: 0, expected_target_count: 0,
+          expected_cell_count: 0, run_id: null, selection_end_draw_id: 115000011,
+          hidden_after_selection_count: 0 }
       : path.endsWith('/coverage')
         ? { expected_strategy_count: 1, expected_target_count: 1, expected_cell_count: 1,
           completed_cell_count: 1, failed_cell_count: 0, closed_cell_count: 0,

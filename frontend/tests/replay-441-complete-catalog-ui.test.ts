@@ -140,6 +140,25 @@ function installRecordedFetch(options: { failNextStrategyPage?: boolean } = {}) 
         json: async () => ({ items: [], total_count: 0, limit: 50, offset: 0 }),
       } as Response
     }
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      const source = JSON.parse(capturedRecord('coverage_BIG_LOTTO').raw_body) as Record<string, unknown>
+      const payload = {
+        lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+        expected_strategy_count: source.expected_strategy_count,
+        expected_target_count: source.expected_target_count,
+        expected_cell_count: source.expected_cell_count,
+        run_id: url.searchParams.get('run_id') ?? source.run_id,
+        selection_end_draw_id: source.selection_end_draw_id ?? 115000011,
+        hidden_after_selection_count: source.hidden_after_selection_count ?? 0,
+      }
+      return responseFromCapture({
+        request: { method: 'GET', path: url.pathname, query: Object.fromEntries(url.searchParams.entries()), url: String(url) },
+        status_code: 200,
+        headers: { 'content-type': 'application/json' },
+        raw_body: JSON.stringify(payload),
+        body: payload,
+      })
+    }
     const record = selectCapturedResponse(url, options.failNextStrategyPage ?? false)
     assertRequestMatchesCapture(url, method, record)
     return responseFromCapture(record)

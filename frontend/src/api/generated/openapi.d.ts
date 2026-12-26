@@ -2399,6 +2399,32 @@ export interface paths {
                 }
         }
     }
+  "/api/v1/replay-backfill/coverage/summary": {
+      get: {
+          parameters: {
+            "query": {
+              "lottery_type": components['schemas']["LotteryType"]
+              "run_id"?: string | null
+              "strategy_id"?: string | null
+              "from_date"?: string | null
+              "to_date"?: string | null
+              "period"?: string
+            }
+          }
+          responses: {
+                  200: {
+                          content: {
+                                    "application/json": components['schemas']["ReplayBackfillCoverageSummaryResponse"]
+                                  }
+                        }
+                  422: {
+                          content: {
+                                    "application/json": components['schemas']["ApiValidationErrorResponse"] | components['schemas']["ReplayBackfillErrorResponse"]
+                                  }
+                        }
+                }
+        }
+    }
   "/api/v1/replay-backfill/coverage": {
       get: {
           parameters: {
@@ -2420,6 +2446,11 @@ export interface paths {
                   422: {
                           content: {
                                     "application/json": components['schemas']["ApiValidationErrorResponse"] | components['schemas']["ReplayBackfillErrorResponse"]
+                                  }
+                        }
+                  504: {
+                          content: {
+                                    "application/json": components['schemas']["ReplayBackfillErrorResponse"]
                                   }
                         }
                 }
@@ -4895,6 +4926,15 @@ export interface components {
           "closed_cell_count": number
           "complete_coverage_percent": number
           "missing_strategy_ids": Array<string>
+          "run_id": string | null
+          "selection_end_draw_id"?: number | null
+          "hidden_after_selection_count"?: number
+        }
+    "ReplayBackfillCoverageSummaryResponse": {
+          "lottery_type": components['schemas']["LotteryType"]
+          "expected_strategy_count": number
+          "expected_target_count": number
+          "expected_cell_count": number
           "run_id": string | null
           "selection_end_draw_id"?: number | null
           "hidden_after_selection_count"?: number

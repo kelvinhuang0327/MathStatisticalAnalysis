@@ -7009,6 +7009,136 @@
         }
       }
     },
+    "/api/v1/replay-backfill/coverage/summary": {
+      "get": {
+        "tags": [
+          "replay-backfill"
+        ],
+        "summary": "Coverage Summary",
+        "operationId": "coverage_summary_api_v1_replay_backfill_coverage_summary_get",
+        "parameters": [
+          {
+            "name": "lottery_type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LotteryType"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Run Id"
+            }
+          },
+          {
+            "name": "strategy_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Strategy Id"
+            }
+          },
+          {
+            "name": "from_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From Date"
+            }
+          },
+          {
+            "name": "to_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To Date"
+            }
+          },
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(50|300|750|ALL)$",
+              "default": "ALL",
+              "title": "Period"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayBackfillCoverageSummaryResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiValidationErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ReplayBackfillErrorResponse"
+                    }
+                  ],
+                  "title": "Response 422 Coverage Summary Api V1 Replay Backfill Coverage Summary Get"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          }
+        }
+      }
+    },
     "/api/v1/replay-backfill/coverage": {
       "get": {
         "tags": [
@@ -7135,6 +7265,16 @@
               }
             },
             "description": "Unprocessable Content"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayBackfillErrorResponse"
+                }
+              }
+            },
+            "description": "Gateway Timeout"
           }
         }
       }
@@ -21024,6 +21164,67 @@
         ],
         "title": "ReplayBackfillCoverageResponse",
         "description": "Execution progress and cell coverage summary for one lottery type backfill."
+      },
+      "ReplayBackfillCoverageSummaryResponse": {
+        "properties": {
+          "lottery_type": {
+            "$ref": "#/components/schemas/LotteryType"
+          },
+          "expected_strategy_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Expected Strategy Count"
+          },
+          "expected_target_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Expected Target Count"
+          },
+          "expected_cell_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Expected Cell Count"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "selection_end_draw_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selection End Draw Id"
+          },
+          "hidden_after_selection_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Hidden After Selection Count",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "lottery_type",
+          "expected_strategy_count",
+          "expected_target_count",
+          "expected_cell_count",
+          "run_id"
+        ],
+        "title": "ReplayBackfillCoverageSummaryResponse",
+        "description": "Expected scope derived from the selected Run manifest only."
       },
       "ReplayBackfillErrorResponse": {
         "properties": {

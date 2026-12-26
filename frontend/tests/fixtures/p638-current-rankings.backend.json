@@ -1,0 +1,4279 @@
+{
+  "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+  "strategy_set_fingerprint": "f8e4bfdbcc97a01e315d254f340fedc0a557f7ba56dd3c4ec3ad9f141c9f4464",
+  "items": [
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 1,
+      "strategy_id": "power_biglotto_auto_optimizer_alpha_25bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 25,
+      "eligible_target_count": 1803,
+      "winning_target_count": 806,
+      "winning_target_rate": 0.447032723239046,
+      "total_complete_ticket_count": 45075,
+      "winning_ticket_count": 5098,
+      "ticket_winning_rate": 0.11310038824181919,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 9
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 83
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 199
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 1031
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 1324
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 2441
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__auto_optimizer_alpha__7eaa9572e384; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 2,
+      "strategy_id": "power_biglotto_core_satellite_12bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 12,
+      "eligible_target_count": 1803,
+      "winning_target_count": 720,
+      "winning_target_rate": 0.39933444259567386,
+      "total_complete_ticket_count": 21636,
+      "winning_ticket_count": 2483,
+      "ticket_winning_rate": 0.11476243298206693,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 52
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 75
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 518
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 662
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 1169
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__core_satellite__2e82891003b3; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 3,
+      "strategy_id": "power_biglotto_variant_history_11bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 11,
+      "eligible_target_count": 1803,
+      "winning_target_count": 688,
+      "winning_target_rate": 0.38158624514697725,
+      "total_complete_ticket_count": 19833,
+      "winning_ticket_count": 2254,
+      "ticket_winning_rate": 0.11364896889023345,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 47
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 71
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 477
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 612
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 1033
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__research_variant_history__149648f9fffc; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 4,
+      "strategy_id": "power_biglotto_elite_7bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 7,
+      "eligible_target_count": 1803,
+      "winning_target_count": 610,
+      "winning_target_rate": 0.33832501386577923,
+      "total_complete_ticket_count": 12621,
+      "winning_ticket_count": 1468,
+      "ticket_winning_rate": 0.11631407970842247,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 36
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 41
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 291
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 436
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 661
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__predict_biglotto_elite7__eb46a9856446; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 5,
+      "strategy_id": "power_biglotto_backtest_10bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 10,
+      "eligible_target_count": 1803,
+      "winning_target_count": 575,
+      "winning_target_rate": 0.3189129229062673,
+      "total_complete_ticket_count": 18030,
+      "winning_ticket_count": 2057,
+      "ticket_winning_rate": 0.11408763172490294,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 37
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 87
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 424
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 539
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 963
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__backtest_10bet_biglotto__054e85b088be; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 6,
+      "strategy_id": "power_biglotto_gemini_phase2_7bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 7,
+      "eligible_target_count": 1733,
+      "winning_target_count": 521,
+      "winning_target_rate": 0.3006347374495095,
+      "total_complete_ticket_count": 12131,
+      "winning_ticket_count": 1318,
+      "ticket_winning_rate": 0.10864726733162972,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 27
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 50
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 283
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 337
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 618
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "98000003",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy legacy_biglotto__verify_gemini_phase2_claim__6407a8f39519 (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); seven frozen, independent method tickets in fixed claim order."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 7,
+      "strategy_id": "power_orthogonal_5bet",
+      "strategy_version": "v0.1-p638-all10",
+      "native_ticket_count": 5,
+      "eligible_target_count": 1803,
+      "winning_target_count": 489,
+      "winning_target_rate": 0.27121464226289516,
+      "total_complete_ticket_count": 9015,
+      "winning_ticket_count": 1087,
+      "ticket_winning_rate": 0.12057681641708264,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 28
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 31
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 217
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 335
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 475
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 Phase 2 ordered MidFreq, Fourier500, Cold, Markov30, and ACB portfolio (get_all_bets_power_orthogonal). The RSR-6 20-orphan bet-index=2 rows were a defect in the prior donor replay ledger, not this algorithm; this adapter always emits all 5 native positions including position 2 (Fourier). Supersedes the prior BLOCKED_DEFERRED_WAVE disposition."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 8,
+      "strategy_id": "pp3_freqort_4bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 4,
+      "eligible_target_count": 1803,
+      "winning_target_count": 482,
+      "winning_target_rate": 0.2673322240709928,
+      "total_complete_ticket_count": 7212,
+      "winning_ticket_count": 857,
+      "ticket_winning_rate": 0.11882972823072657,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 29
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 24
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 177
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 254
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 372
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 Phase 2 ordered MidFreq, Fourier, cold, and Markov30 portfolio."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 9,
+      "strategy_id": "power_biglotto_five_me_5bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 5,
+      "eligible_target_count": 1803,
+      "winning_target_count": 469,
+      "winning_target_rate": 0.2601220188574598,
+      "total_complete_ticket_count": 9015,
+      "winning_ticket_count": 1016,
+      "ticket_winning_rate": 0.11270105379922352,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 15
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 47
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 213
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 264
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 473
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__predict_5me_115000004__8a1c06ce1bdd; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 10,
+      "strategy_id": "power_apriori_ext_4bet",
+      "strategy_version": "v0.2-p638-wave2",
+      "native_ticket_count": 4,
+      "eligible_target_count": 1782,
+      "winning_target_count": 435,
+      "winning_target_rate": 0.2441077441077441,
+      "total_complete_ticket_count": 7128,
+      "winning_ticket_count": 805,
+      "ticket_winning_rate": 0.11293490460157127,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 22
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 27
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 171
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 226
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 356
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000051",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; apriori_nbets_power's iterative pair-extension with an overlap cap, at the donor script's own documented 4-bet default; a donor-native three-ticket closure is explicitly excluded rather than padded or classified as a replay failure."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 11,
+      "strategy_id": "power_biglotto_tme_optimizer_4bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 4,
+      "eligible_target_count": 1803,
+      "winning_target_count": 418,
+      "winning_target_rate": 0.23183582917359954,
+      "total_complete_ticket_count": 7212,
+      "winning_ticket_count": 793,
+      "ticket_winning_rate": 0.10995562950637826,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 35
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 164
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 210
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 370
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__biglotto_tme_optimizer__62c6cb676bad; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 12,
+      "strategy_id": "midfreq_fourier_mk_3bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 413,
+      "winning_target_rate": 0.2290626733222407,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 646,
+      "ticket_winning_rate": 0.11943057866518765,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 25
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 21
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 134
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 188
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 277
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 Phase 2 ordered MidFreq, Fourier, and Markov30 portfolio."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 13,
+      "strategy_id": "power_biglotto_zone_split_3bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 403,
+      "winning_target_rate": 0.223516361619523,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 615,
+      "ticket_winning_rate": 0.1136993899057127,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 13
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 18
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 119
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 188
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 275
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of biglotto_zone_split_3bet_bet1/bet2/bet3; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 14,
+      "strategy_id": "power_precision_3bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 398,
+      "winning_target_rate": 0.22074320576816417,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 616,
+      "ticket_winning_rate": 0.11388426696246996,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 14
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 14
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 133
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 180
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 272
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 Phase 2 MidFreq/Fourier fusion, cold, and Markov30. Donor RSR-6 20-orphan bet-index=2 warning remains visible; this adapter is forward-only until the main Worker resolves that external data issue."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 15,
+      "strategy_id": "power_biglotto_exhaustive_audit_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1783,
+      "winning_target_count": 385,
+      "winning_target_rate": 0.21592821088053843,
+      "total_complete_ticket_count": 5349,
+      "winning_ticket_count": 584,
+      "ticket_winning_rate": 0.10917928584782202,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 13
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 31
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 116
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 174
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 249
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000051",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__big_lotto_exhaustive_audit__694d353b7ca2; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 16,
+      "strategy_id": "power_biglotto_random_zone_split_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 389,
+      "winning_target_rate": 0.21575152523571825,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 617,
+      "ticket_winning_rate": 0.11406914401922721,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 24
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 128
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 168
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 283
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__zone_split__b6144f9d479f; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 17,
+      "strategy_id": "fourier_rhythm_3bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 385,
+      "winning_target_rate": 0.21353300055463117,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 624,
+      "ticket_winning_rate": 0.115363283416528,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 13
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 19
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 145
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 181
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 264
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 Phase 2 long Fourier, short Fourier, and ACB hedge; donor RSR-7 extra-row note is retained as a low-priority data risk."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 18,
+      "strategy_id": "power_biglotto_diversified_ensemble_v6_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 381,
+      "winning_target_rate": 0.2113144758735441,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 637,
+      "ticket_winning_rate": 0.11776668515437234,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 29
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 133
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 167
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 293
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 19,
+      "strategy_id": "power_biglotto_tme_3bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 370,
+      "winning_target_rate": 0.20521353300055464,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 601,
+      "ticket_winning_rate": 0.1111111111111111,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 8
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 29
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 121
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 163
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 278
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__test_tme__f3bb5106dfe3; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 20,
+      "strategy_id": "power_biglotto_random_core_satellite_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 367,
+      "winning_target_rate": 0.20354963948973934,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 622,
+      "ticket_winning_rate": 0.1149935293030135,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 10
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 24
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 137
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 167
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 283
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__core_satellite__611284461323; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 21,
+      "strategy_id": "power_biglotto_mwsc_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 355,
+      "winning_target_rate": 0.19689406544647808,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 590,
+      "ticket_winning_rate": 0.1090774634867813,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 20
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 126
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 144
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 287
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__test_mwsc__ba37643d6a3b; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 22,
+      "strategy_id": "power_biglotto_asm_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 353,
+      "winning_target_rate": 0.19578480310593455,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 596,
+      "ticket_winning_rate": 0.11018672582732483,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 15
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 29
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 118
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 162
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 269
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__test_asm__d39a233a4c75; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 23,
+      "strategy_id": "power_biglotto_high_prize_trend_7bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 7,
+      "eligible_target_count": 1803,
+      "winning_target_count": 352,
+      "winning_target_rate": 0.19523017193566278,
+      "total_complete_ticket_count": 12621,
+      "winning_ticket_count": 1470,
+      "ticket_winning_rate": 0.11647254575707154,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 30
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 51
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 297
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 380
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 707
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__high_prize_trend_optimizer__0fc72409150e; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 24,
+      "strategy_id": "power_biglotto_dms_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 349,
+      "winning_target_rate": 0.19356627842484747,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 600,
+      "ticket_winning_rate": 0.11092623405435385,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 28
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 114
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 156
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 295
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__test_dms__b63442289bd5; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 25,
+      "strategy_id": "power_biglotto_zone_balance_5bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 5,
+      "eligible_target_count": 1803,
+      "winning_target_count": 347,
+      "winning_target_rate": 0.19245701608430393,
+      "total_complete_ticket_count": 9015,
+      "winning_ticket_count": 996,
+      "ticket_winning_rate": 0.11048252911813644,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 21
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 51
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 204
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 257
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 458
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy legacy_biglotto__predict_biglotto_115000002_zone_balance__8febca575f5d (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); main 500-window zone-balance ticket then 100/200/300/500-window comparisons; zones are a frequency-rank partition of the whole pool, pool-size-agnostic as written."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 26,
+      "strategy_id": "power_fourier_gap_rebound_2bet",
+      "strategy_version": "v0.1-p638-wave2",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1733,
+      "winning_target_count": 324,
+      "winning_target_rate": 0.1869590305828044,
+      "total_complete_ticket_count": 3466,
+      "winning_ticket_count": 402,
+      "ticket_winning_rate": 0.11598384304673975,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 8
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 78
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 133
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 169
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "98000003",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; fourier_gap_rebound_predict's exact-length FFT period score plus a not-recently-hit gap-rebound bonus; the donor's own documented enhancement of the Wave 1 Fourier-rhythm family."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 27,
+      "strategy_id": "power_fourier_rhythm_2bet",
+      "strategy_version": "v0.1-p638-all10",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1733,
+      "winning_target_count": 322,
+      "winning_target_rate": 0.18580496249278708,
+      "total_complete_ticket_count": 3466,
+      "winning_ticket_count": 422,
+      "ticket_winning_rate": 0.12175418349682632,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 8
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 16
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 79
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 129
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 190
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "98000003",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P93 Tier B adapter wraps tools/power_fourier_rhythm.py::fourier_rhythm_predict(n_bets=2, window=500); fixed-window zero-padded bitstream FFT reproduced exactly via Bluestein's algorithm (no NumPy/SciPy). Supersedes the prior DEFERRED_WAVE_2 research-ledger disposition."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 28,
+      "strategy_id": "power_biglotto_zdp_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 334,
+      "winning_target_rate": 0.18524681087077094,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 602,
+      "ticket_winning_rate": 0.11129598816786837,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 20
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 23
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 102
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 158
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 295
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__test_zdp__e80cc7e95453; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 29,
+      "strategy_id": "power_biglotto_p0_echo_2bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 332,
+      "winning_target_rate": 0.1841375485302274,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 412,
+      "ticket_winning_rate": 0.11425402107598447,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 14
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 88
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 132
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 171
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy biglotto_p0_2bet_bet1/bet2 (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); hot+echo bet then cold-complement bet collapsed into one native 2-ticket portfolio."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 30,
+      "strategy_id": "zonal_entropy_2bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 328,
+      "winning_target_rate": 0.18191902384914033,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 421,
+      "ticket_winning_rate": 0.11674986134220743,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 6
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 80
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 122
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 201
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 Phase 1 entropy-gated hot/cold portfolio, P56 min-history=30."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 31,
+      "strategy_id": "power_biglotto_cag_3bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 3,
+      "eligible_target_count": 1803,
+      "winning_target_count": 323,
+      "winning_target_rate": 0.17914586799778148,
+      "total_complete_ticket_count": 5409,
+      "winning_ticket_count": 582,
+      "ticket_winning_rate": 0.10759844703272324,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 24
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 126
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 153
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 268
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__test_cag__7ca5343dfedd; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 32,
+      "strategy_id": "cold_complement_2bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 323,
+      "winning_target_rate": 0.17914586799778148,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 418,
+      "ticket_winning_rate": 0.11591791458679977,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 10
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 86
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 119
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 195
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128/P56 cold-then-hot 100-draw complement portfolio."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 33,
+      "strategy_id": "power_lead_lag_2bet",
+      "strategy_version": "v0.1-p638-wave2",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 321,
+      "winning_target_rate": 0.17803660565723795,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 417,
+      "ticket_winning_rate": 0.11564059900166389,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 22
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 87
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 116
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 187
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; lead_lag_predict's adjacent-draw transition matrix."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 34,
+      "strategy_id": "power_apriori_2bet",
+      "strategy_version": "v0.1-p638-wave2",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 320,
+      "winning_target_rate": 0.17748197448696618,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 408,
+      "ticket_winning_rate": 0.11314475873544093,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 18
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 81
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 110
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 192
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; apriori_predict's top-50-pair association scores, chunked into two consecutive 6-number blocks."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 35,
+      "strategy_id": "lag_reversion_2bet",
+      "strategy_version": "v0.1-p638-wave2",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 314,
+      "winning_target_rate": 0.17415418746533556,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 386,
+      "ticket_winning_rate": 0.10704381586245147,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 6
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 13
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 73
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 117
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 177
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; lag_reversion_predict's median-interval overdue score. Named after the donor's own P63/P64b governance test IDs, which recorded this as a real NEW_CANDIDATE their mini-backtest rejected for lack of edge, not for a code-safety reason."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 36,
+      "strategy_id": "power_momentum_2bet",
+      "strategy_version": "v0.1-p638-wave2",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 311,
+      "winning_target_rate": 0.17249029395452026,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 416,
+      "ticket_winning_rate": 0.115363283416528,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 6
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 99
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 105
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 190
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; momentum_predict's short-window frequency burst vs. fixed expected count."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 37,
+      "strategy_id": "power_biglotto_two_bet_optimizer_v2_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 310,
+      "winning_target_rate": 0.1719356627842485,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 406,
+      "ticket_winning_rate": 0.11259012756516916,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 9
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 19
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 84
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 116
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 174
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__biglotto_2bet_optimizer_v2__783226366ac3; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 38,
+      "strategy_id": "midfreq_fourier_2bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 307,
+      "winning_target_rate": 0.17027176927343315,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 411,
+      "ticket_winning_rate": 0.11397670549084858,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 14
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 97
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 114
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 172
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 orthogonal MidFreq/Fourier fusion plus pure long-window Fourier."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 39,
+      "strategy_id": "power_biglotto_echo_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 307,
+      "winning_target_rate": 0.17027176927343315,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 403,
+      "ticket_winning_rate": 0.1117581808097615,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 13
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 94
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 100
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 184
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__predict_biglotto_echo_2bet__59c20b25b1fa; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 40,
+      "strategy_id": "power_biglotto_deviation_2bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1733,
+      "winning_target_count": 290,
+      "winning_target_rate": 0.1673398730525101,
+      "total_complete_ticket_count": 3466,
+      "winning_ticket_count": 365,
+      "ticket_winning_rate": 0.10530871321407963,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 88
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 101
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 158
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "98000003",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy biglotto_deviation_2bet/biglotto_deviation_2bet_bet2 (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); hot bet then cold-complement bet collapsed into one native 2-ticket portfolio."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 41,
+      "strategy_id": "power_biglotto_two_bet_elite_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 299,
+      "winning_target_rate": 0.165834719911259,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 396,
+      "ticket_winning_rate": 0.10981697171381032,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 19
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 84
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 98
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 182
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__predict_biglotto_115000007_2bets__3dc7842c0511; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 42,
+      "strategy_id": "power_biglotto_smart_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 297,
+      "winning_target_rate": 0.16472545757071547,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 389,
+      "ticket_winning_rate": 0.10787576261785913,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 14
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 85
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 103
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 180
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__predict_big_lotto_smart_2bet__7acdaab1bd0a; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 43,
+      "strategy_id": "power_biglotto_gemini_v1_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1783,
+      "winning_target_count": 290,
+      "winning_target_rate": 0.16264722378014582,
+      "total_complete_ticket_count": 3566,
+      "winning_ticket_count": 410,
+      "ticket_winning_rate": 0.11497476163768929,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 82
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 124
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 186
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000051",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 44,
+      "strategy_id": "fourier30_markov30_2bet",
+      "strategy_version": "v0.1-p638-wave1",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 291,
+      "winning_target_rate": 0.16139767054908485,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 418,
+      "ticket_winning_rate": 0.11591791458679977,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 9
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 13
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 79
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 117
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 198
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P128 Fourier30 weighted-recency ticket plus Markov30 transition ticket."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 45,
+      "strategy_id": "power_biglotto_two_bet_optimizer_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 284,
+      "winning_target_rate": 0.15751525235718247,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 395,
+      "ticket_winning_rate": 0.10953965612867443,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 19
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 79
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 115
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 176
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__biglotto_2bet_optimizer__898ac9e38876; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 46,
+      "strategy_id": "power_biglotto_dm_dms_2bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 284,
+      "winning_target_rate": 0.15751525235718247,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 389,
+      "ticket_winning_rate": 0.10787576261785913,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 8
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 20
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 93
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 90
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 178
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__test_dm_dms_biglotto__bad71858012d; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 47,
+      "strategy_id": "power_biglotto_enhanced_dual_2bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1733,
+      "winning_target_count": 272,
+      "winning_target_rate": 0.1569532602423543,
+      "total_complete_ticket_count": 3466,
+      "winning_ticket_count": 377,
+      "ticket_winning_rate": 0.10877091748413156,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 10
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 23
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 70
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 99
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 174
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "98000003",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 48,
+      "strategy_id": "power_biglotto_two_bet_final_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 2,
+      "eligible_target_count": 1803,
+      "winning_target_count": 275,
+      "winning_target_rate": 0.15252357182473655,
+      "total_complete_ticket_count": 3606,
+      "winning_ticket_count": 389,
+      "ticket_winning_rate": 0.10787576261785913,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 17
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 85
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 109
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 173
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__biglotto_2bet_final__7eaedb330a07; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 49,
+      "strategy_id": "power_c07_borda_ensemble_1bet",
+      "strategy_version": "v0.1-p638-p176",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1333,
+      "winning_target_count": 166,
+      "winning_target_rate": 0.1245311327831958,
+      "total_complete_ticket_count": 1333,
+      "winning_ticket_count": 166,
+      "ticket_winning_rate": 0.1245311327831958,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 38
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 45
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 72
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "101000090",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P176 C07 equal-weight Borda aggregation of C01+C02+C04+C03 rankings. Donor's own OOS study: NULL result."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 50,
+      "strategy_id": "power_c04_zone_balanced_1bet",
+      "strategy_version": "v0.1-p638-p173",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1333,
+      "winning_target_count": 160,
+      "winning_target_rate": 0.12003000750187547,
+      "total_complete_ticket_count": 1333,
+      "winning_ticket_count": 160,
+      "ticket_winning_rate": 0.12003000750187547,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 6
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 30
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 47
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 75
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "101000090",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P173 C04 zone-count-target-matched frequency, calibrated once from the dataset's first 500 draws. Donor's own OOS study: NULL result."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 51,
+      "strategy_id": "power_biglotto_attention_replay_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 209,
+      "winning_target_rate": 0.11591791458679977,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 209,
+      "ticket_winning_rate": 0.11591791458679977,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 6
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 46
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 56
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 96
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy legacy_biglotto__attention_replay_predictor__a811e2eb8215 (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); frozen 15-draw recency-weighted-decay frequency ticket."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 52,
+      "strategy_id": "power_c01_recency_decay_1bet",
+      "strategy_version": "v0.1-p638-p173",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 209,
+      "winning_target_rate": 0.11591791458679977,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 209,
+      "ticket_winning_rate": 0.11591791458679977,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 8
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 40
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 50
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 104
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P173 C01 exponential-decay weighted recency frequency. Donor's own OOS study: NULL result (no edge surviving Bonferroni)."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 53,
+      "strategy_id": "power_c03_pair_centrality_1bet",
+      "strategy_version": "v0.1-p638-p176",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 209,
+      "winning_target_rate": 0.11591791458679977,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 209,
+      "ticket_winning_rate": 0.11591791458679977,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 10
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 45
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 50
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 100
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P176 C03 pair-cooccurrence degree centrality over unbounded prior history. Donor's own OOS study: NULL result."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 54,
+      "strategy_id": "power_c06_regime_cusum_1bet",
+      "strategy_version": "v0.1-p638-p176",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 209,
+      "winning_target_rate": 0.11591791458679977,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 209,
+      "ticket_winning_rate": 0.11591791458679977,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 44
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 58
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 96
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P176 C06 one-sided CUSUM regime detector feeding a regime-dependent frequency window. Donor's own OOS study: NULL result."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 55,
+      "strategy_id": "power_biglotto_moderate_rank_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 205,
+      "winning_target_rate": 0.1136993899057127,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 205,
+      "ticket_winning_rate": 0.1136993899057127,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 31
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 62
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 104
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__moderate_rank_predict__9e89f2b41add; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 56,
+      "strategy_id": "power_biglotto_rebound_aware_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 204,
+      "winning_target_rate": 0.11314475873544093,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 204,
+      "ticket_winning_rate": 0.11314475873544093,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 8
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 9
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 37
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 52
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 95
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__rebound_aware_predict__9e89f2b41add; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 57,
+      "strategy_id": "power_biglotto_dms_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 199,
+      "winning_target_rate": 0.11037160288408208,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 199,
+      "ticket_winning_rate": 0.11037160288408208,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 44
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 41
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 98
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__test_dms_biglotto__10e39919c3a1; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 58,
+      "strategy_id": "power_biglotto_optimized_ensemble_1bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 198,
+      "winning_target_rate": 0.10981697171381032,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 198,
+      "ticket_winning_rate": 0.10981697171381032,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 6
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 40
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 52
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 93
+        }
+      ],
+      "highest_prize_tier_achieved": "FOURTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__optimized_ensemble__e05e0fde22d7; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native ticket order and declared seed protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 59,
+      "strategy_id": "power_biglotto_hpsb_1bet",
+      "strategy_version": "v0.1-p638-wave5",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 198,
+      "winning_target_rate": 0.10981697171381032,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 198,
+      "ticket_winning_rate": 0.10981697171381032,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 11
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 44
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 41
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 97
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "Exhaustive POWER_LOTTO GameSpec port of legacy_biglotto__hpsb_optimizer__cf5cd7d971e8; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; native order and frozen random protocol preserved."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 60,
+      "strategy_id": "power_biglotto_dynamic_frequency_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1633,
+      "winning_target_count": 179,
+      "winning_target_rate": 0.10961420698101654,
+      "total_complete_ticket_count": 1633,
+      "winning_ticket_count": 179,
+      "ticket_winning_rate": 0.10961420698101654,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 8
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 36
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 47
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 84
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "98000103",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy legacy_biglotto__dynamic_frequency_predictor__36e5bf9998ac (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); self-tuning frequency window, best of 5 frozen windows via an internal backtest, pool-agnostic as written."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 61,
+      "strategy_id": "power_biglotto_pure_cold_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 197,
+      "winning_target_rate": 0.10926234054353855,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 197,
+      "ticket_winning_rate": 0.10926234054353855,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 45
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 56
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 87
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__pure_cold_predict__9e89f2b41add; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 62,
+      "strategy_id": "power_c02_gap_overdue_1bet",
+      "strategy_version": "v0.1-p638-p173",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 197,
+      "winning_target_rate": 0.10926234054353855,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 197,
+      "ticket_winning_rate": 0.10926234054353855,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 45
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 56
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 87
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P173 C02 gap/mean-gap overdue ratio over unbounded prior history. Donor's own OOS study: NULL result."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 63,
+      "strategy_id": "power_biglotto_hot_cooccurrence_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 196,
+      "winning_target_rate": 0.10870770937326678,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 196,
+      "ticket_winning_rate": 0.10870770937326678,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 45
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 53
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 89
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); hot-number + co-occurrence-weighted predictor."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 64,
+      "strategy_id": "power_biglotto_zone_momentum_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1097,
+      "winning_target_count": 119,
+      "winning_target_rate": 0.10847766636280766,
+      "total_complete_ticket_count": 1097,
+      "winning_ticket_count": 119,
+      "ticket_winning_rate": 0.10847766636280766,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 3
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 24
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 38
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 52
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000032",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__zone_momentum_predict__9e89f2b41add; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 65,
+      "strategy_id": "power_biglotto_must_hit_top6_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1783,
+      "winning_target_count": 192,
+      "winning_target_rate": 0.1076836791923724,
+      "total_complete_ticket_count": 1783,
+      "winning_ticket_count": 192,
+      "ticket_winning_rate": 0.1076836791923724,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 44
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 53
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 86
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000051",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy legacy_biglotto__backtest_must_hit__909c91fd2fd0 (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); top-6-most-frequent-in-last-50-draws, pool-agnostic as written."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 66,
+      "strategy_id": "power_biglotto_cold_hunter_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 194,
+      "winning_target_rate": 0.10759844703272324,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 194,
+      "ticket_winning_rate": 0.10759844703272324,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 9
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 12
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 42
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 50
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 80
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__cold_hunter_predict__9e89f2b41add; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 67,
+      "strategy_id": "power_biglotto_graph_predictor_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 194,
+      "winning_target_rate": 0.10759844703272324,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 194,
+      "ticket_winning_rate": 0.10759844703272324,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 1
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 41
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 49
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 94
+        }
+      ],
+      "highest_prize_tier_achieved": "FIFTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO cross-lottery port of BIG_LOTTO strategy legacy_biglotto__graph_predictor__cd70713a5709 (donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43); PageRank-centrality + greedy-clique co-occurrence graph."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 68,
+      "strategy_id": "power_biglotto_short_window_deviation_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 192,
+      "winning_target_rate": 0.1064891846921797,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 192,
+      "ticket_winning_rate": 0.1064891846921797,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 10
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 39
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 52
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 87
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__short_window_deviation_predict__9e89f2b41add; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 69,
+      "strategy_id": "power_biglotto_gap_pressure_1bet",
+      "strategy_version": "v0.1-p638-wave6",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 192,
+      "winning_target_rate": 0.1064891846921797,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 192,
+      "ticket_winning_rate": 0.1064891846921797,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 2
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 7
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 51
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 55
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 77
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO GameSpec port of legacy_biglotto__gap_pressure_scorer__5e862ef27ee6; donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; Batch-15 closure-preserving target-native implementation with second-zone composition delegated to the P638 strategy spec."
+    },
+    {
+      "run_id": "p638-extend-5cc2581563f8714a25b879cd",
+      "rank": 70,
+      "strategy_id": "power_c05_dispersion_match_1bet",
+      "strategy_version": "v0.1-p638-p176",
+      "native_ticket_count": 1,
+      "eligible_target_count": 1803,
+      "winning_target_count": 191,
+      "winning_target_rate": 0.10593455352190793,
+      "total_complete_ticket_count": 1803,
+      "winning_ticket_count": 191,
+      "ticket_winning_rate": 0.10593455352190793,
+      "prize_tier_counts": [
+        {
+          "prize_tier": "FIRST",
+          "count": 0
+        },
+        {
+          "prize_tier": "SECOND",
+          "count": 0
+        },
+        {
+          "prize_tier": "THIRD",
+          "count": 0
+        },
+        {
+          "prize_tier": "FOURTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "FIFTH",
+          "count": 0
+        },
+        {
+          "prize_tier": "SIXTH",
+          "count": 5
+        },
+        {
+          "prize_tier": "SEVENTH",
+          "count": 4
+        },
+        {
+          "prize_tier": "EIGHTH",
+          "count": 44
+        },
+        {
+          "prize_tier": "NINTH",
+          "count": 49
+        },
+        {
+          "prize_tier": "GENERAL",
+          "count": 89
+        }
+      ],
+      "highest_prize_tier_achieved": "SIXTH",
+      "first_eligible_draw": "97000031",
+      "last_eligible_draw": "114000065",
+      "prize_rule_version": "power-lotto-prize-rule-2026-08-04.1",
+      "prize_rule_provenance": "super_lotto638.tableData, UTF-8 bytes 5277-6339 (sha256=a7e3c41b13c6927f333a309725d870b6509bb13e9f71c5995f5ff3bd931f1836)",
+      "provenance": "POWER_LOTTO first-zone port from donor archive a867d33c130daa8de00363df5ee52ca926385a8ef2c17f03b161a8b6726adf43; P176 C05 greedy sum/span dispersion matching against the prior mean. Donor's own OOS study: NULL result."
+    }
+  ],
+  "disclaimer": "Historical winning rank describes past replay only and does not guarantee future winning.",
+  "selection_end_draw_id": "114000065",
+  "hidden_draw_count": 137
+}

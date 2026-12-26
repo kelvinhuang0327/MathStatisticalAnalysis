@@ -2,14 +2,135 @@
 from __future__ import annotations
 
 import hashlib
+import multiprocessing
 import os
 import shutil
+import signal
 import sqlite3
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from tools import msa_merge_safety
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="F_FULLFSYNC requires macOS")
+def test_sync_file_requires_regular_file_and_rejects_symlink(tmp_path: Path) -> None:
+    database = tmp_path / "database.sqlite3"
+    create_database(database)
+    msa_merge_safety.sync_file_for_replacement(database)
+    link = tmp_path / "link.sqlite3"
+    link.symlink_to(database)
+    with pytest.raises(OSError):
+        msa_merge_safety.sync_file_for_replacement(link)
+    with pytest.raises(ValueError):
+        msa_merge_safety.sync_file_for_replacement(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="F_FULLFSYNC requires macOS")
+@pytest.mark.parametrize("record_fails", [False, True])
+def test_promote_keeps_old_reader_and_rolls_back_record_failure(
+    tmp_path: Path, record_fails: bool
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    preview = tmp_path / "preview.sqlite3"
+    backup = tmp_path / "backup.sqlite3"
+    marker = tmp_path / "recovery.json"
+    create_database(target)
+    create_database(preview)
+    with sqlite3.connect(preview) as connection:
+        connection.execute("INSERT INTO sample VALUES ('after')")
+    before = hashlib.sha256(target.read_bytes()).hexdigest()
+    after = hashlib.sha256(preview.read_bytes()).hexdigest()
+
+    def record() -> None:
+        if record_fails:
+            raise RuntimeError("record failed")
+
+    with sqlite3.connect(target) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT value FROM sample").fetchall() == [("before",)]
+        if record_fails:
+            with pytest.raises(RuntimeError, match="record failed"):
+                msa_merge_safety.promote_preview_with_backup(
+                    target, preview, backup, marker, original_sha256=before,
+                    preview_sha256=after, record=record,
+                )
+        else:
+            msa_merge_safety.promote_preview_with_backup(
+                target, preview, backup, marker, original_sha256=before,
+                preview_sha256=after, record=record,
+            )
+        assert reader.execute("SELECT value FROM sample").fetchall() == [("before",)]
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == (before if record_fails else after)
+    assert marker.exists() is record_fails
+    if not record_fails:
+        assert hashlib.sha256(backup.read_bytes()).hexdigest() == before
+        with sqlite3.connect(target) as fresh:
+            assert fresh.execute("SELECT COUNT(*) FROM sample").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("point", ["before-swap", "after-swap", "before-record", "after-record"])
+def test_promotion_sigkill_leaves_identifiable_old_or_new_database(
+    tmp_path: Path, point: str
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    preview = tmp_path / "preview.sqlite3"
+    backup = tmp_path / "backup.sqlite3"
+    marker = tmp_path / "recovery.json"
+    log = tmp_path / "record.txt"
+    create_database(target)
+    create_database(preview)
+    with sqlite3.connect(preview) as connection:
+        connection.execute("INSERT INTO sample VALUES ('after')")
+    before = hashlib.sha256(target.read_bytes()).hexdigest()
+    after = hashlib.sha256(preview.read_bytes()).hexdigest()
+
+    def worker() -> None:
+        real_exchange = msa_merge_safety._exchange_files
+
+        def exchange(first: Path, second: Path) -> None:
+            if point == "before-swap":
+                os.kill(os.getpid(), signal.SIGKILL)
+            if sys.platform == "darwin":
+                real_exchange(first, second)
+            else:
+                temporary = tmp_path / "exchange-temporary"
+                first.replace(temporary)
+                second.replace(first)
+                temporary.replace(second)
+            if point == "after-swap":
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        def no_sync(_path: Path) -> None:
+            pass
+
+        def record() -> None:
+            if point == "before-record":
+                os.kill(os.getpid(), signal.SIGKILL)
+            log.write_text("recorded", encoding="utf-8")
+            if point == "after-record":
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        msa_merge_safety._exchange_files = exchange
+        msa_merge_safety.sync_file_for_replacement = no_sync
+        msa_merge_safety.sync_directory = no_sync
+        msa_merge_safety.promote_preview_with_backup(
+            target, preview, backup, marker, original_sha256=before,
+            preview_sha256=after, record=record,
+        )
+
+    process = multiprocessing.get_context("fork").Process(target=worker)
+    process.start()
+    process.join(15)
+    assert process.exitcode == -signal.SIGKILL
+    assert marker.is_file()
+    expected = before if point == "before-swap" else after
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == expected
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+    assert log.exists() is (point == "after-record")
 
 
 @dataclass(frozen=True)

@@ -141,6 +141,20 @@ def _preview_files(directory: Path) -> list[str]:
     return sorted(path.name for path in directory.glob(".*.atomic-preview-*"))
 
 
+def test_recovery_marker_protects_interrupted_promotion_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    databases = _Databases(tmp_path, monkeypatch)
+    names = databases.add(_stamped_name(_finished_pid(), 1))
+    marker = merge._promotion_recovery_marker(databases.formal)
+    marker.parent.mkdir(parents=True)
+    marker.write_text("{}", encoding="utf-8")
+    verdicts = _verdicts(databases)
+    for item in names:
+        assert verdicts[item.name][0] is False
+        assert "recovery marker exists" in verdicts[item.name][1]
+
+
 @pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
 def test_termination_signal_during_first_preview_removes_clone_and_journal(
     tmp_path: Path,

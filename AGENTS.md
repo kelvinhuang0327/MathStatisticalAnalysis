@@ -15,6 +15,7 @@
 ## 工作方式
 
 - 規劃出稿前先用 `tools/msa_topic_claim.py` 原子認領題目，不必讀完整份 README。
+- 新策略優先用 `src/lottolab/application/strategy_descriptors/` 登記。
 - 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。未完成結案要用 `--next` 留一句下一步；需要 Owner 接手時加 `--next-by owner`。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。工具自動產生的唯讀彙整頁不算派工帳本，不得手動填寫。
 - 純資料任務（回放、建暫存庫、入庫準備）不開 PR、不推空提交；交付物是 .task-data/_scratch 下的暫存 DB、驗收結果，以及給 Owner 執行的 tools/msa_merge.py 指令。
 - 新 worktree 一律建在主 checkout 外的 `/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees/<名稱>`。主 checkout 內已有 102 個（`.task-worktrees` 47、`.task-data` 35、`.worktrees` 11、`.claude` 5、`.fable` 2、`build` 2），不得增加；既有 worktree 只能用 `tools/msa_delete.py` 處理。

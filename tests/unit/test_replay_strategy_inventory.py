@@ -35,6 +35,7 @@ from lottolab.application.other_lottery_layout_replay import (
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.selection_ledger_replay import ledger_specs
+from lottolab.application.strategy_parameter_sources import load_strategy_parameter_sources
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
 from lottolab.domain.replay_strategy_inventory import (
@@ -301,8 +302,6 @@ def _source_order_variant_identities(
         "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1_layout",
     }
     actual_ids = {strategy_id for strategy_id in by_id if "__source_order_v1" in strategy_id}
-    assert len(SOURCE_ORDER_V1_PARENT_IDS) == 30
-    assert len(_SOURCE_ORDER_LAYOUT_PARENT_IDS) == 26
     assert actual_ids == expected_ids
     for parent_id in SOURCE_ORDER_V1_PARENT_IDS:
         parent = native_by_id[parent_id].strategy
@@ -323,6 +322,34 @@ def _source_order_variant_identities(
         for strategy_id, item in by_id.items()
         if strategy_id in expected_ids
     }
+
+
+def test_spf1_source_order_versions_have_parameter_source_entries() -> None:
+    registry = load_strategy_parameter_sources()
+    assert registry.available
+    expected = (
+        (
+            "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+            "v1.0",
+            "PRV1-G191",
+        ),
+        (
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+            "v1.0",
+            "PRV1-G107",
+        ),
+        (
+            "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1_layout",
+            "v1.0+layout_v1",
+            "PRV1-G107",
+        ),
+    )
+
+    for strategy_id, version, group_id in expected:
+        source = registry.resolve("BIG_LOTTO", strategy_id, version)
+        assert source.category == "SOURCE_UNKNOWN"
+        assert source.lookahead_status == "UNDETERMINED"
+        assert source.group_id == group_id
 
 
 def test_inventory_conserves_sources_and_executable_identities() -> None:

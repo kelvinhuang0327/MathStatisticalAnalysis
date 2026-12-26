@@ -4,12 +4,19 @@ import importlib.util
 import json
 import multiprocessing as mp
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+
+
+class FixedDateTime(datetime):
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> FixedDateTime:
+        value = cls(2026, 1, 1, tzinfo=UTC)
+        return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
 
 
 def load_tool() -> ModuleType:
@@ -21,9 +28,10 @@ def load_tool() -> ModuleType:
     return module
 
 
-def test_cache_rejects_old_and_changed_main() -> None:
+def test_cache_rejects_old_and_changed_main(monkeypatch: pytest.MonkeyPatch) -> None:
     tool = load_tool()
-    now = datetime.now(UTC)
+    monkeypatch.setattr(tool, "datetime", FixedDateTime)
+    now = FixedDateTime(2026, 1, 1, tzinfo=UTC)
     snapshot = {"created_at": now.isoformat(), "main_commit": "one"}
     assert tool.valid(snapshot, "one", 600)
     assert not tool.valid(snapshot, "two", 600)
@@ -201,6 +209,7 @@ def test_worker_exits_after_reader_disappears(monkeypatch: pytest.MonkeyPatch) -
 
 def _exercise_invalidation(tool: ModuleType, root: Path) -> None:
     tool.__dict__["CACHE"] = root / "cache"
+    tool.__dict__["datetime"] = FixedDateTime
     current = ["first"]
     tool.__dict__["main_commit"] = lambda: current[0]
     generations: list[str] = []
@@ -215,7 +224,9 @@ def _exercise_invalidation(tool: ModuleType, root: Path) -> None:
     assert tool.snapshot(600, False)["generation"] == 2
     cache_file = tool.CACHE / "snapshot.json"
     cached = json.loads(cache_file.read_text(encoding="utf-8"))
-    cached["created_at"] = (datetime.now(UTC) - timedelta(seconds=601)).isoformat()
+    cached["created_at"] = (
+        FixedDateTime(2026, 1, 1, tzinfo=UTC) - timedelta(seconds=601)
+    ).isoformat()
     cache_file.write_text(json.dumps(cached), encoding="utf-8")
     assert tool.snapshot(600, False)["generation"] == 3
 

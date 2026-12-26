@@ -4,12 +4,19 @@
 
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
+from threading import Lock
+from time import sleep
+from typing import cast
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Response as HttpResponse
 
 from lottolab.application.historical_success_random_baseline import (
     HistoricalSuccessExactRational,
@@ -18,6 +25,7 @@ from lottolab.application.historical_success_random_baseline import (
 from lottolab.application.multiwindow_success_windows import (
     ExactRational,
     MultiWindowSource,
+    MultiWindowSuccessQueryError,
     MultiWindowSuccessResultsUnavailableError,
     StrategySource,
     TargetOutcome,
@@ -30,7 +38,13 @@ from lottolab.application.multiwindow_success_windows import (
 from lottolab.infrastructure.persistence.multiwindow_success_windows_repositories import (
     SQLiteMultiWindowSuccessSourceReader,
 )
+from lottolab.infrastructure.persistence.multiwindow_success_windows_result_cache import (
+    MultiWindowSuccessWindowsResultCache,
+)
 from lottolab.interfaces.api.app import create_app
+from lottolab.interfaces.api.multiwindow_success_windows import (
+    create_multiwindow_success_windows_router,
+)
 
 
 def _source(
@@ -82,6 +96,20 @@ def _source(
     )
     selection_end = "115000102" if lottery_type == "DAILY_539" else "114000065"
     return replace(source, selection_end_draw_id=selection_end)
+
+
+def _selection_ends(path: Path) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "BIG_LOTTO": {"selection_end": "115000011"},
+                "DAILY_539": {"selection_end": "115000102"},
+                "POWER_LOTTO": {"selection_end": "114000065"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 
 def test_null_oracles_match_exact_game_combinatorics() -> None:
@@ -178,6 +206,108 @@ def test_api_exposes_lazy_200_404_and_503_routes() -> None:
         .status_code
         == 503
     )
+
+
+def test_cached_and_uncached_response_bytes_match_and_concurrent_request_computes_once(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "replay.sqlite"
+    database.write_bytes(b"SQLite format 3\x00" + b"\x00" * 84)
+    source = _source("DAILY_539", 1)
+    count_lock = Lock()
+    load_count = 0
+
+    ends_path = _selection_ends(tmp_path / "holdout-boundaries.json")
+
+    class _CacheableReader(_FakeReader):
+        def __init__(
+            self, selected_source: MultiWindowSource, database_path: Path, ends_file: Path
+        ) -> None:
+            super().__init__(selected_source)
+            self.database = database_path
+            self.lottery_type = "DAILY_539"
+            self.selection_ends_path = ends_file
+
+        def load_source(self, run_id: str) -> MultiWindowSource | None:
+            nonlocal load_count
+            with count_lock:
+                load_count += 1
+            sleep(0.05)
+            return super().load_source(run_id)
+
+    def reader_factory() -> _CacheableReader:
+        return _CacheableReader(source, database, ends_path)
+    cache = MultiWindowSuccessWindowsResultCache(
+        tmp_path / "saved-results",
+        program_digest=lambda: "test-program",
+    )
+    baseline_app = FastAPI()
+    baseline_app.include_router(
+        create_multiwindow_success_windows_router(
+            reader_factory, None, cache_enabled=False
+        )
+    )
+    cached_app = FastAPI()
+    cached_app.include_router(
+        create_multiwindow_success_windows_router(reader_factory, None, result_cache=cache)
+    )
+    path = "/api/v1/t539-historical/runs/TEST_RUN/success-windows"
+    baseline = TestClient(baseline_app).get(path)
+    assert baseline.status_code == 200
+    baseline_body = cast(bytes, baseline.content)
+    load_count = 0
+
+    client = TestClient(cached_app)
+
+    def send_request(url: str) -> HttpResponse:
+        return cast(HttpResponse, client.get(url))
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        futures = [executor.submit(send_request, path) for _index in range(6)]
+        responses = tuple(future.result() for future in futures)
+
+    assert all(response.status_code == 200 for response in responses)
+    assert all(response.content == baseline_body for response in responses)
+    assert load_count == 1
+    assert len(tuple((tmp_path / "saved-results").glob("mwsw1-*.json"))) == 1
+
+
+def test_404_422_and_503_responses_are_not_saved(tmp_path: Path) -> None:
+    database = tmp_path / "replay.sqlite"
+    database.write_bytes(b"SQLite format 3\x00" + b"\x00" * 84)
+    cache_dir = tmp_path / "saved-results"
+    cache = MultiWindowSuccessWindowsResultCache(
+        cache_dir,
+        program_digest=lambda: "test-program",
+    )
+    mode = ["not-found"]
+    ends_path = _selection_ends(tmp_path / "holdout-boundaries.json")
+
+    class _CacheableErrorReader:
+        def __init__(self, database_path: Path, ends_file: Path) -> None:
+            self.database = database_path
+            self.lottery_type = "DAILY_539"
+            self.selection_ends_path = ends_file
+
+        def load_source(self, run_id: str) -> MultiWindowSource | None:
+            if mode[0] == "unavailable":
+                raise MultiWindowSuccessQueryError("reader unavailable")
+            return None
+
+    app = FastAPI()
+    app.include_router(
+        create_multiwindow_success_windows_router(
+            lambda: _CacheableErrorReader(database, ends_path), None, result_cache=cache
+        )
+    )
+    client = TestClient(app)
+    base = "/api/v1/t539-historical/runs"
+
+    assert client.get(f"{base}/MISSING/success-windows").status_code == 404
+    mode[0] = "unavailable"
+    assert client.get(f"{base}/UNAVAILABLE/success-windows").status_code == 503
+    assert client.get(f"{base}/{'x' * 129}/success-windows").status_code == 422
+    assert not cache_dir.exists() or not tuple(cache_dir.glob("mwsw1-*.json"))
 
 
 def test_openapi_declares_both_success_window_paths_without_calling_factories() -> None:

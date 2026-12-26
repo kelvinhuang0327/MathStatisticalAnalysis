@@ -235,20 +235,22 @@ def test_src_update_lists_files_and_warns_about_mixed_code(
     assert SOURCE_CHANGED in output.getvalue()
 
 
-def test_zero_behind_commits_keeps_confirmation_without_summary(
+def test_no_pending_update_does_not_ask_even_with_blocking_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     primary, _seed = init_repo(tmp_path)
     install_process_detector(monkeypatch)
+    head_before = git("rev-parse", "HEAD", cwd=primary)
     output = InteractiveStringIO()
 
-    result = run_update(primary, InteractiveStringIO("y\n"), output)
+    result = run_update(primary, InteractiveStringIO(), output)
 
     assert result == 0
-    assert "Processes using the main checkout:" in output.getvalue()
-    assert "Continue with fast-forward? [y/N]" in output.getvalue()
+    assert "已是最新" in output.getvalue()
+    assert "Continue with fast-forward? [y/N]" not in output.getvalue()
     assert "Pending origin/main updates:" not in output.getvalue()
     assert "src/ 未改動" not in output.getvalue()
+    assert git("rev-parse", "HEAD", cwd=primary) == head_before
 
 
 def test_process_with_non_tty_still_refuses(

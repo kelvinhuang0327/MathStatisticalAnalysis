@@ -12,7 +12,7 @@
 | `deviation_2bet` | `tools/predict_biglotto_deviation_2bet.py:73,94,158`；舊到新、50 期，熱／冷偏差門檻分別為 +1／−1 | 無 | 100 期差異 0 |
 | `dynamic_frequency_1bet` | `tools/dynamic_frequency_predictor.py:21,28,39,67`；舊到新；候選窗口 30/50/100/200/300、回看 50 期 | 無 | 100 期差異 0 |
 | `echo_2bet` | `tools/predict_biglotto_echo_2bet.py:66,87,136,214,266`；舊到新；窗口 50、echo 權重 0.25 | 無 | 100 期差異 0 |
-| `elite_7bet` | `tools/predict_biglotto_elite7.py:25,43,59,78`；原呼叫保留資料庫新到舊順序，再取尾端 50/100/100/200/100/110 期，最後加共識注 | 無 | 待完成 |
+| `elite_7bet` | `tools/predict_biglotto_elite7.py:25,43,59,78`；原呼叫保留資料庫新到舊順序，再取尾端 50/100/100/200/100/110 期，最後加共識注 | 無 | 100 期差異 0 |
 | `gap_pressure_1bet` | `lottery_api/models/gap_pressure.py:25,34,129`；預測入口按日期必要時反轉為舊到新；全歷史、壓力門檻 1.3 | 無 | 100 期差異 0 |
 | `gemini_phase2_7bet` | `tools/verify_gemini_phase2_claim.py:38,76,108,137,154,184,216,250,276`；舊到新；七方法依原順序；頻率 50、趨勢 20/50、統計 100 | 票面方法無；腳本另有隨機基準模擬 | 100 期差異 0 |
 | `graph_predictor_1bet` | `ai_lab/scripts/graph_predictor.py:15,19,36,55,80,107`；舊到新、全歷史；衰減 0.02、阻尼 0.85、20 次迭代、前 15 候選 | 無 | 100 期差異 0 |
@@ -25,6 +25,6 @@
 | `pure_cold_1bet` | `lottery_api/models/cold_hunter_predictor.py:30,456`；新到舊、全歷史；預設 top 6 | 無 | 100 期差異 0 |
 | `rebound_aware_1bet` | `lottery_api/models/cold_hunter_predictor.py:30,187,241`；新到舊；遺漏用全歷史、回擺看近 10 期，連續門檻 3、大號上限 2 | 無 | 100 期差異 0 |
 | `short_window_deviation_1bet` | `lottery_api/models/cold_hunter_predictor.py:30,125`；新到舊；預設 50 期、遺漏權重 0.25 | 無 | 100 期差異 0 |
-| `smart_2bet` | `tools/predict_big_lotto_smart_2bet.py:17,24,39,46,61`；資料庫新到舊；第一注頻率窗口 50，第二注偏差用全歷史 | 無 | 待完成 |
+| `smart_2bet` | `tools/predict_big_lotto_smart_2bet.py:17,24,39,46,61`；資料庫新到舊；第一注頻率窗口 50，第二注偏差用全歷史 | 無 | 100 期差異 0 |
 
 上述僅是來源對票；不代表策略具備預測力。七種原本通過的方法及本次新增方法的啟用，必須以隔離暫存庫、逐列核對及正式匯入檢查為準。

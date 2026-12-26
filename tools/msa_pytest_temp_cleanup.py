@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -77,7 +79,7 @@ def _run_checked(command: Sequence[str], timeout: float) -> subprocess.Completed
     )
 
 
-def _probe_process_usage(deadline: float | None) -> ProcessUsage:
+def _probe_process_usage(root: Path, deadline: float | None) -> ProcessUsage:
     lsof = shutil.which("lsof")
     if lsof is None:
         return ProcessUsage(None, None, "找不到 lsof，無法確認是否有程序開啟檔案。")
@@ -90,10 +92,14 @@ def _probe_process_usage(deadline: float | None) -> ProcessUsage:
         if timeout is not None and timeout <= 0:
             return ProcessUsage(None, None, "已達清理時間上限，無法完成程序檢查。")
         open_result = _run_checked(
-            [lsof, "-nP", "-F0n", "-u", str(os.getuid())],
+            [lsof, "-nP", "-F0n", "-a", "-u", str(os.getuid()), "+D", str(root)],
             _DEFAULT_BUDGET_SECONDS if timeout is None else timeout,
         )
-        if open_result.returncode != 0 or open_result.stderr.strip():
+        if (
+            open_result.returncode not in {0, 1}
+            or open_result.stderr.strip()
+            or (open_result.returncode == 1 and open_result.stdout.strip())
+        ):
             detail = open_result.stderr.strip() or f"lsof 結束碼 {open_result.returncode}。"
             return ProcessUsage(None, None, f"lsof 無法完整檢查：{detail}")
 
@@ -101,7 +107,7 @@ def _probe_process_usage(deadline: float | None) -> ProcessUsage:
         if timeout is not None and timeout <= 0:
             return ProcessUsage(None, None, "已達清理時間上限，無法完成程序檢查。")
         process_result = _run_checked(
-            [ps, "-axo", "pid=,command="],
+            [ps, "-U", pwd.getpwuid(os.getuid()).pw_name, "-o", "command="],
             _DEFAULT_BUDGET_SECONDS if timeout is None else timeout,
         )
         if process_result.returncode != 0 or process_result.stderr.strip():
@@ -331,50 +337,140 @@ def inspect_temp_folders(
     current_time = time.time() if now is None else now
     candidates: list[Candidate] = []
     timed_out = enumeration_timed_out
-    no_process_usage = ProcessUsage((), ())
+
+    if preview:
+        no_process_usage = ProcessUsage((), ())
+        for index, path in enumerate(paths):
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                candidates.extend(
+                    Candidate(
+                        remaining,
+                        None,
+                        None,
+                        False,
+                        "已達清理時間上限，留待下次檢查。",
+                    )
+                    for remaining in paths[index:]
+                )
+                break
+            candidates.append(
+                _assess_candidate(
+                    path, no_process_usage, now=current_time, deadline=deadline
+                )
+            )
+
+        if any(candidate.will_remove for candidate in candidates):
+            usage = _probe_process_usage(root, deadline)
+            for index, candidate in enumerate(candidates):
+                if not candidate.will_remove:
+                    continue
+                reason = _process_block_reason(candidate.path, usage)
+                if reason is not None:
+                    candidates[index] = Candidate(
+                        candidate.path,
+                        candidate.size_bytes,
+                        candidate.last_modified,
+                        False,
+                        reason,
+                    )
+
+        return CleanupResult(
+            tuple(candidates), (), time.monotonic() - started, timed_out
+        )
+
+    # For cleanup, defer walking candidate contents until after process checks.
+    # An empty directory can be safely identified and removed by one atomic rmdir.
+    eligible_indices: list[int] = []
     for index, path in enumerate(paths):
         if deadline is not None and time.monotonic() >= deadline:
             timed_out = True
             candidates.extend(
-                Candidate(remaining, None, None, False, "已達清理時間上限，留待下次檢查。")
+                Candidate(
+                    remaining,
+                    None,
+                    None,
+                    False,
+                    "已達清理時間上限，留待下次檢查。",
+                )
                 for remaining in paths[index:]
             )
             break
-        candidates.append(
-            _assess_candidate(path, no_process_usage, now=current_time, deadline=deadline)
-        )
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            candidates.append(
+                Candidate(path, None, None, False, f"無法讀取資料夾狀態：{exc}")
+            )
+            continue
+        if _NAME_RE.fullmatch(path.name) is None:
+            candidates.append(
+                Candidate(
+                    path,
+                    info.st_size,
+                    info.st_mtime,
+                    False,
+                    "名稱不符合 msa-pytest. 加 6 個英數字。",
+                )
+            )
+        elif stat.S_ISLNK(info.st_mode):
+            candidates.append(
+                Candidate(path, info.st_size, info.st_mtime, False, "目標是符號連結。")
+            )
+        elif not stat.S_ISDIR(info.st_mode):
+            candidates.append(
+                Candidate(path, info.st_size, info.st_mtime, False, "目標不是一般資料夾。")
+            )
+        elif info.st_uid != os.getuid():
+            candidates.append(
+                Candidate(path, info.st_size, info.st_mtime, False, "擁有者不是目前使用者。")
+            )
+        else:
+            eligible_indices.append(len(candidates))
+            candidates.append(Candidate(path, 0, None, True, "待檢查。"))
 
-    if any(candidate.will_remove for candidate in candidates):
-        usage = _probe_process_usage(deadline)
-        for index, candidate in enumerate(candidates):
-            if not candidate.will_remove:
-                continue
-            reason: str | None = None
-            if usage.error is not None or usage.open_paths is None or usage.command_lines is None:
-                reason = usage.error or "程序狀態無法判斷。"
-            elif _path_is_open(candidate.path, usage.open_paths):
-                reason = "lsof 發現資料夾內有開啟中的檔案。"
-            elif any(
-                candidate.path.name.casefold() in line.casefold()
-                for line in usage.command_lines
-            ):
-                reason = "程序指令列使用了這個資料夾。"
-            if reason is not None:
+    usage = _probe_process_usage(root, deadline) if eligible_indices else ProcessUsage((), ())
+    removed: list[Path] = []
+    for index in eligible_indices:
+        candidate = candidates[index]
+        reason = _process_block_reason(candidate.path, usage)
+        if reason is not None:
+            candidates[index] = Candidate(
+                candidate.path,
+                candidate.size_bytes,
+                candidate.last_modified,
+                False,
+                reason,
+            )
+            continue
+        try:
+            candidate.path.rmdir()
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
                 candidates[index] = Candidate(
                     candidate.path,
                     candidate.size_bytes,
                     candidate.last_modified,
                     False,
-                    reason,
+                    f"移除空資料夾失敗：{exc}",
                 )
+                continue
+            inspected = _assess_candidate(
+                candidate.path, usage, now=current_time, deadline=deadline
+            )
+            candidates[index] = inspected
+            if not inspected.will_remove:
+                if "時間上限" in inspected.reason:
+                    timed_out = True
+                continue
+            candidate = inspected
+        else:
+            removed.append(candidate.path)
+            candidates[index] = Candidate(
+                candidate.path, 0, None, True, "空資料夾，未留下測試檔案。"
+            )
+            continue
 
-    removed: list[Path] = []
-    if preview:
-        return CleanupResult(
-            tuple(candidates), (), time.monotonic() - started, timed_out
-        )
-
-    for index, candidate in enumerate(candidates):
         if not candidate.will_remove:
             continue
         if deadline is not None and time.monotonic() >= deadline:
@@ -422,6 +518,16 @@ def inspect_temp_folders(
     return CleanupResult(
         tuple(candidates), tuple(removed), time.monotonic() - started, timed_out
     )
+
+
+def _process_block_reason(path: Path, usage: ProcessUsage) -> str | None:
+    if usage.error is not None or usage.open_paths is None or usage.command_lines is None:
+        return usage.error or "程序狀態無法判斷。"
+    if _path_is_open(path, usage.open_paths):
+        return "lsof 發現資料夾內有開啟中的檔案。"
+    if any(path.name.casefold() in line.casefold() for line in usage.command_lines):
+        return "程序指令列使用了這個資料夾。"
+    return None
 
 
 def _format_size(size_bytes: int | None) -> str:

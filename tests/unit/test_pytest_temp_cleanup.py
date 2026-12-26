@@ -38,7 +38,7 @@ def _set_usage(
 ) -> None:
     usage_type = module.ProcessUsage
 
-    def probe(_deadline: float | None) -> Any:
+    def probe(_root: Path, _deadline: float | None) -> Any:
         return usage_type(open_paths, command_lines, error)
 
     monkeypatch.setattr(

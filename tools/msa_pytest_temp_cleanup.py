@@ -640,7 +640,7 @@ def cleanup_temp_folders(
         if result.error:
             print(f"WARNING: 聚焦測試暫存清理略過：{result.error}", file=sys.stderr)
         return result
-    except Exception as exc:  # cleanup errors must not change the focused-test exit code
+    except (Exception, KeyboardInterrupt) as exc:  # cleanup errors must not change test status
         print(f"WARNING: 聚焦測試暫存清理失敗，測試繼續：{exc}", file=sys.stderr)
         return CleanupResult((), (), 0.0, False, str(exc))
 

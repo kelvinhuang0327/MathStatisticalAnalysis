@@ -8,9 +8,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -267,48 +266,40 @@ def test_three_hundred_fake_folders_are_processed_within_five_seconds(
 
 
 def test_cleanup_failure_does_not_change_test_exit_code(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.syspath_prepend(str(ROOT / "tools"))  # pyright: ignore[reportUnknownMemberType]
-    spec = importlib.util.spec_from_file_location(
-        "msa_pytest_temp_cleanup_dispatch_test", ROOT / "tools/run_focused_pytest_dispatch.py"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    stale_folder = scratch / "msa-pytest.A1b2C3"
+    _stale_file(stale_folder, now=time.time())
+    probe = tmp_path / "test_cleanup_failure_probe.py"
+    probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_lsof = fake_bin / "lsof"
+    fake_lsof.write_text(
+        "#!/bin/sh\nprintf 'synthetic lsof failure\\n' >&2\nexit 76\n",
+        encoding="utf-8",
     )
-    assert spec is not None and spec.loader is not None
-    dispatch = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = dispatch
-    spec.loader.exec_module(dispatch)
+    fake_lsof.chmod(0o755)
 
-    def denied_cleanup(_root: Path, *, budget_seconds: float) -> Any:
-        del budget_seconds
-        raise PermissionError("synthetic cleanup interruption")
-
-    def skip_heavy_slot(_targets: list[str]) -> bool:
-        return False
-
-    def finish_successfully(*_args: object, **_kwargs: object) -> bool:
-        return True
-
-    def run_test_successfully(
-        command: Sequence[str], **_kwargs: Any
-    ) -> subprocess.CompletedProcess[Sequence[str]]:
-        return subprocess.CompletedProcess(command, 0)
-
-    monkeypatch.setattr(dispatch, "cleanup_temp_folders", denied_cleanup)
-    monkeypatch.setattr(dispatch, "_should_use_heavy_slot", skip_heavy_slot)
-    monkeypatch.setattr(dispatch, "_finish_basetemp", finish_successfully)
-    monkeypatch.setattr(
-        dispatch.subprocess,
-        "run",
-        cast(Any, run_test_successfully),
-    )
-    monkeypatch.setattr(
-        dispatch.sys,
-        "argv",
-        ["run_focused_pytest_dispatch.py", "/tmp/msa-pytest.A1b2C3", "/tmp", "fake-test.py"],
+    completed = subprocess.run(
+        [str(ROOT / "tools/run_focused_pytest.sh"), str(probe)],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "TMPDIR": str(scratch),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "PYTEST_ADDOPTS": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
     )
 
-    assert dispatch.main() == 0
-    assert "WARNING: focused-pytest temp cleanup failed" in capsys.readouterr().err
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert stale_folder.is_dir()
+    assert "MSA_PYTEST_BASETEMP=" in completed.stdout
 
 
 def test_unset_tmpdir_does_not_scan_the_real_default_root(
@@ -329,9 +320,15 @@ def test_unset_tmpdir_does_not_scan_the_real_default_root(
         encoding="utf-8",
     )
     fake_mktemp.chmod(0o755)
+    cleanup_script = tmp_path / "focused-cleanup-script.py"
     fake_python = tmp_path / "python-wrapper"
     fake_python.write_text(
         "#!/bin/sh\n"
+        'if [ "$2" = "-" ]; then\n'
+        '  cat > "$FAKE_CLEANUP_SCRIPT"\n'
+        f'  exec "{sys.executable}" -B - "{isolated_root}" "$4" '
+        '< "$FAKE_CLEANUP_SCRIPT"\n'
+        "fi\n"
         'if [ "$2" = "tools/run_focused_pytest_dispatch.py" ]; then\n'
         '  candidate=$3\n'
         '  shift 4\n'
@@ -348,6 +345,7 @@ def test_unset_tmpdir_does_not_scan_the_real_default_root(
         "MSA_PYTHON_EXECUTABLE": str(fake_python),
         "PYTEST_ADDOPTS": "",
         "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "FAKE_CLEANUP_SCRIPT": str(cleanup_script),
     }
     environment.pop("TMPDIR", None)
     completed = subprocess.run(

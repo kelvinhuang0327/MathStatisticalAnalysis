@@ -5,16 +5,18 @@
 from __future__ import annotations
 
 import random
+import sys
 from datetime import date, timedelta
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 import pytest
 
+from lottolab.application import native_replay_inventory as inventory
+from lottolab.application import powerlotto_mwsc_source_parity as mwsc
 from lottolab.application.historical_replay_adapters import PowerLottoReplayAdapter
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
-from lottolab.strategies.adapters import powerlotto_mwsc_source_parity as mwsc
 from lottolab.strategies.adapters.base import SourceNativePortfolioClosure
 from lottolab.strategies.adapters.powerlotto_wave1 import P638HistoryRow
 
@@ -95,3 +97,21 @@ def test_native_binding_pins_numpy_and_ignores_target_outcome() -> None:
     assert original == adapter.generate(binding.strategy, history, second)
     assert len(original) == 3
     assert all(ticket.special_number is not None for ticket in original)
+
+
+def test_missing_numpy_keeps_other_power_bindings_discoverable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing_distribution(name: str) -> str:
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(inventory, "distribution_version", missing_distribution)
+    bindings, accounts = inventory.native_strategy_inventory(LotteryType.POWER_LOTTO)
+    strategy_id = "power_biglotto_mwsc_3bet__source_parity_v1"
+    assert len(bindings) > 1
+    assert accounts[strategy_id]["implementation_fingerprint_runtime_dependencies"] == {
+        "numpy": "unavailable"
+    }
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    with pytest.raises(ModuleNotFoundError):
+        mwsc._predict_mwsc(_history())

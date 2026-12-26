@@ -1990,7 +1990,7 @@
 {"fingerprint":"4296b81ce0b894aa88ecde4820ef652dd310f961314c1d6c1a5d14e0064bfd27","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_moderate_rank_1bet","strategy_version":"v0.1-p638-wave6"}
 {"fingerprint":"31aa3d9ad94bbc9c41490de41adc20eb7eaaccbc6f38cd3f7bf384f18baf6a74","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_must_hit_top6_1bet","strategy_version":"v0.1-p638-wave3"}
 {"fingerprint":"7ef0233821d6ae1f5ddd2a4f7d372954f41d27317e707abe2684f6d418fb1c62","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet","strategy_version":"v0.1-p638-wave5"}
-{"fingerprint":"76532d08390e221fef2f6f1ca4bdc84bcb160d1cb9c8fc426f3e45e208c183c1","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet__source_parity_v1","strategy_version":"v1-source-default-numpy-p638"}
+{"fingerprint":"d59cb3b86e36d96248fc8aefc579379979a5ebcfe9793514c49d28eca79496eb","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet__source_parity_v1","strategy_version":"v1-source-default-numpy-p638"}
 {"fingerprint":"9dbd6af37ce21392b826dcb5f593367c2b43265a067635a3eb0eb8f7c618d6ca","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet_layout","strategy_version":"v0.1-p638-wave5+layout_v1"}
 {"fingerprint":"b37c739651b7910d4761f0aa5bb619deef18386848a2d85dbca4da0c2787d6e2","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_optimized_ensemble_1bet","strategy_version":"v0.1-p638-wave4"}
 {"fingerprint":"0e96eceb1f0963ab0bc91afc40d87d1253429643b5218ad796e1404618282700","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_p0_echo_2bet","strategy_version":"v0.1-p638-wave3"}

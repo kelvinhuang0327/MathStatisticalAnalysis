@@ -5,9 +5,11 @@ from __future__ import annotations
 import random
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-import numpy as np
-from numpy.typing import NDArray
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 from lottolab.strategies.adapters.powerlotto_biglotto_core import kill_numbers, ticket
 from lottolab.strategies.adapters.powerlotto_source_v1 import source_markov_ticket
@@ -26,6 +28,8 @@ type _Ticket = tuple[int, ...]
 
 def _source_frequency(history: _History) -> _Ticket:
     """Frozen frequency fallback, including NumPy's scalar arithmetic."""
+    import numpy as np
+
     if not history:
         raise ValueError("source frequency requires history")
     basic = Counter(number for draw in history for number in draw.numbers)
@@ -67,6 +71,8 @@ def _source_frequency(history: _History) -> _Ticket:
 
 def _source_deviation(history: _History) -> _Ticket:
     """Keep the donor's NumPy operations and evaluation order for tied scores."""
+    import numpy as np
+
     scores: NDArray[np.float64] = np.zeros(_MAXIMUM + 1, dtype=np.float64)
     all_numbers = [number for draw in history for number in draw.numbers]
     frequency = Counter(all_numbers)
@@ -166,6 +172,8 @@ def _source_statistical_conditions(numbers: list[int]) -> bool:
 
 def _source_statistical(history: _History) -> _Ticket:
     """Use the source's default parameters and per-window random seed."""
+    import numpy as np
+
     frequency = Counter(number for draw in history for number in draw.numbers)
     pool: list[int] = []
     for number in range(_MINIMUM, _MAXIMUM + 1):
@@ -189,6 +197,11 @@ def _source_statistical(history: _History) -> _Ticket:
 
 
 def _predict_mwsc(history: _History) -> P638FirstZoneTicketSet:
+    # Fail explicitly if the optional numerical runtime is unavailable; the
+    # donor-method exception handler below must not turn that into short tickets.
+    import numpy as np
+
+    _ = np.__version__
     consensus: Counter[int] = Counter()
     methods: tuple[Callable[[_History], _Ticket], ...] = (
         _source_statistical,
@@ -217,7 +230,7 @@ MWSC_SOURCE_PARITY_V1 = P638StrategySpec(
     native_ticket_count=3,
     min_history=1,
     source_paths=(
-        "src/lottolab/strategies/adapters/powerlotto_mwsc_source_parity.py",
+        "src/lottolab/application/powerlotto_mwsc_source_parity.py",
         "src/lottolab/strategies/adapters/powerlotto_biglotto_core.py",
         "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
         "src/lottolab/strategies/adapters/powerlotto_wave1.py",

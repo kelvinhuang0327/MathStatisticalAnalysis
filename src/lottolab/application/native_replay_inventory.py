@@ -9,6 +9,7 @@ import inspect
 import random
 from collections.abc import Callable
 from dataclasses import asdict, replace
+from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -68,6 +69,7 @@ from lottolab.application.other_lottery_layout_replay import (
     power_layout_spec,
     t539_layout_bindings,
 )
+from lottolab.application.powerlotto_mwsc_source_parity import MWSC_SOURCE_PARITY_V1
 from lottolab.application.powerlotto_source_fft_layout import (
     powerlotto_source_fft_layout_bindings,
 )
@@ -121,7 +123,6 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
     BigLottoQuickMlCorrectedSuccessorV2Adapter,
 )
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
-from lottolab.strategies.adapters.powerlotto_mwsc_source_parity import MWSC_SOURCE_PARITY_V1
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_v6_source_parity import V6_SOURCE_PARITY_V1
@@ -195,7 +196,7 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/strategies/adapters/biglotto_wave1.py",
     ),
     "mwsc_source_parity": (
-        "src/lottolab/strategies/adapters/powerlotto_mwsc_source_parity.py",
+        "src/lottolab/application/powerlotto_mwsc_source_parity.py",
         "src/lottolab/strategies/adapters/powerlotto_biglotto_core.py",
         "src/lottolab/strategies/adapters/powerlotto_source_v1.py",
         "src/lottolab/strategies/adapters/powerlotto_wave1.py",
@@ -451,19 +452,22 @@ def _native_implementation_fingerprint(
             )
         source_hashes[relative_path] = hashlib.sha256(source_path.read_bytes()).hexdigest()
 
-    runtime_dependencies = (
-        {"numpy": distribution_version("numpy")}
-        if algorithm
-        in {
+    if algorithm == "mwsc_source_parity":
+        try:
+            runtime_dependencies = {"numpy": distribution_version("numpy")}
+        except PackageNotFoundError:
+            # Keep other POWER_LOTTO bindings discoverable without research extras.
+            runtime_dependencies = {"numpy": "unavailable"}
+    elif algorithm in {
             "conditional_te",
             "marginal_coverage",
             "marginal_coverage_wide",
             "single_exchange",
             "ehg4",
-            "mwsc_source_parity",
-        }
-        else {}
-    )
+    }:
+        runtime_dependencies = {"numpy": distribution_version("numpy")}
+    else:
+        runtime_dependencies = {}
     strategy = {
         "contract": "NATIVE_STRATEGY_BEHAVIOR_FINGERPRINT_V1",
         "algorithm": algorithm,

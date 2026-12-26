@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import select
 import shlex
 import subprocess
 import sys
@@ -14,6 +15,22 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
+
+DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 10 * 60
+
+
+def send_macos_notification(message: str) -> None:
+    """Load the shared notification helper in package and direct-script modes."""
+    if __package__:
+        from .msa_merge_runtime import send_macos_notification as send_notification
+    else:
+        try:
+            from msa_merge_runtime import send_macos_notification as send_notification
+        except ModuleNotFoundError as exc:
+            if exc.name != "msa_merge_runtime":
+                raise
+            from tools.msa_merge_runtime import send_macos_notification as send_notification
+    send_notification(message)
 
 
 def _run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -829,7 +846,37 @@ def _hint_only(main_checkout: Path | None, stdout: TextIO) -> int:
     return 0
 
 
-def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) -> bool:
+def _format_confirmation_timeout(timeout_seconds: int) -> str:
+    minutes, seconds = divmod(timeout_seconds, 60)
+    if minutes and seconds:
+        return f"{minutes} 分鐘 {seconds} 秒 ({timeout_seconds} 秒)"
+    if minutes:
+        return f"{minutes} 分鐘 ({timeout_seconds} 秒)"
+    return f"{seconds} 秒"
+
+
+def _read_confirmation_line(stdin: TextIO, timeout_seconds: int) -> str | None:
+    """Wait at most the requested time for one line from a real terminal."""
+    try:
+        descriptor = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        # In-memory streams are used by unit tests and callers that inject an
+        # already-buffered answer. The CLI uses sys.stdin, which has a file descriptor.
+        return stdin.readline()
+
+    readable, _, _ = select.select([descriptor], [], [], timeout_seconds)
+    if not readable:
+        return None
+    return stdin.readline()
+
+
+def _confirm_idle_processes(
+    main_checkout: Path,
+    stdin: TextIO,
+    stdout: TextIO,
+    *,
+    confirmation_timeout_seconds: int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
+) -> bool:
     assessments = inspect_processes(main_checkout)
     try:
         pending_update = _pending_update(main_checkout)
@@ -840,7 +887,9 @@ def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) 
             file=sys.stderr,
         )
         return False
-    changed_files = pending_update[1] if pending_update is not None else ()
+    if pending_update is None:
+        return True
+    changed_files = pending_update[1]
     assessments = compare_process_files(assessments, main_checkout, changed_files)
     blockers = [item for item in assessments if item.category != "只用到虛擬環境或資料夾路徑"]
     counts = {
@@ -866,16 +915,51 @@ def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) 
     if not blockers:
         return True
     print("Processes using the main checkout:", file=stdout)
-    if pending_update is not None:
-        _print_pending_update(pending_update, stdout)
+    _print_pending_update(pending_update, stdout)
     if not stdin.isatty() or not stdout.isatty():
         print(
             "refusing fast-forward: an interactive terminal is required to continue",
             file=sys.stderr,
         )
         return False
-    print("Continue with fast-forward? [y/N] ", end="", file=stdout, flush=True)
-    return stdin.readline().strip() == "y"
+    timeout_text = _format_confirmation_timeout(confirmation_timeout_seconds)
+    try:
+        send_macos_notification(
+            "主 checkout 有 origin/main 更新; 請回終端機確認,"
+            f"最多等待 {timeout_text}。"
+        )
+    except Exception as exc:
+        print(f"WARN: confirmation notification failed: {exc}", file=sys.stderr)
+    print(
+        "Continue with fast-forward? [y/N] "
+        f"(最多等待 {timeout_text}; 逾時拒絕) ",
+        end="",
+        file=stdout,
+        flush=True,
+    )
+    try:
+        response = _read_confirmation_line(stdin, confirmation_timeout_seconds)
+    except (KeyboardInterrupt, OSError, ValueError) as exc:
+        detail = "interrupted" if isinstance(exc, KeyboardInterrupt) else "input failed"
+        print(
+            f"refusing fast-forward: confirmation {detail}; no changes were made",
+            file=sys.stderr,
+        )
+        return False
+    if response is None:
+        print(
+            "refusing fast-forward: confirmation timed out after "
+            f"{timeout_text}; no changes were made",
+            file=sys.stderr,
+        )
+        return False
+    if not response:
+        print(
+            "refusing fast-forward: confirmation ended at EOF; no changes were made",
+            file=sys.stderr,
+        )
+        return False
+    return response.strip() == "y"
 
 
 def main(
@@ -884,13 +968,47 @@ def main(
     script_path: Path | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
+    confirmation_timeout_seconds: int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
 ) -> int:
     input_stream = stdin or sys.stdin
     output_stream = stdout or sys.stdout
     arguments = list(argv or ())
-    usage = "usage: msa_update_main.py [-h | --help] [--no-reclaim-hint | --reclaim-hint-only]"
+    usage = (
+        "usage: msa_update_main.py [-h] [--no-reclaim-hint | --reclaim-hint-only] "
+        "[--confirmation-timeout-seconds SECONDS] "
+        "(default: 600 seconds / 10 minutes)"
+    )
+    timeout_positions = [
+        index
+        for index, argument in enumerate(arguments)
+        if argument == "--confirmation-timeout-seconds"
+    ]
+    parse_error: str | None = None
+    if len(timeout_positions) > 1:
+        parse_error = "error: --confirmation-timeout-seconds may be supplied only once"
+    elif timeout_positions:
+        timeout_index = timeout_positions[0]
+        if timeout_index + 1 >= len(arguments):
+            parse_error = "error: --confirmation-timeout-seconds requires a positive integer"
+        else:
+            raw_timeout = arguments[timeout_index + 1]
+            try:
+                confirmation_timeout_seconds = int(raw_timeout)
+            except ValueError:
+                confirmation_timeout_seconds = 0
+            if (
+                confirmation_timeout_seconds <= 0
+                or str(confirmation_timeout_seconds) != raw_timeout
+            ):
+                parse_error = "error: --confirmation-timeout-seconds requires a positive integer"
+            else:
+                del arguments[timeout_index : timeout_index + 2]
     no_reclaim_hint = "--no-reclaim-hint" in arguments
     reclaim_hint_only = "--reclaim-hint-only" in arguments
+    if parse_error is not None:
+        print(parse_error, file=sys.stderr)
+        print(usage, file=sys.stderr)
+        return 2
     if arguments:
         if len(arguments) == 1 and arguments[0] in {"-h", "--help"}:
             print(usage, file=output_stream)
@@ -932,16 +1050,6 @@ def main(
         return 1
     if not _can_fast_forward(main_checkout):
         return 1
-    try:
-        remote_before_fetch = _git_output(
-            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
-        )
-    except ValueError as exc:
-        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
-        return 1
-    if not _confirm_idle_processes(main_checkout, input_stream, output_stream):
-        return 1
-
     before = _git_output(["rev-parse", "HEAD"], main_checkout)
     fetched = _git(["fetch", "origin"], main_checkout)
     if fetched.returncode != 0:
@@ -956,11 +1064,55 @@ def main(
         remote_after_fetch = _git_output(
             ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
         )
+        pending_update = _pending_update(main_checkout)
     except ValueError as exc:
         print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
         return 1
-    if remote_after_fetch != remote_before_fetch:
-        if not _confirm_idle_processes(main_checkout, input_stream, output_stream):
+    if pending_update is None:
+        print(f"已是最新: HEAD={before} origin/main={remote_after_fetch}", file=output_stream)
+        if not no_reclaim_hint:
+            _safe_print_reclaim_hint(main_checkout, output_stream)
+        return 0
+
+    if not _confirm_idle_processes(
+        main_checkout,
+        input_stream,
+        output_stream,
+        confirmation_timeout_seconds=confirmation_timeout_seconds,
+    ):
+        return 1
+    if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
+        return 1
+
+    fetched_again = _git(["fetch", "origin"], main_checkout)
+    if fetched_again.returncode != 0:
+        print(
+            f"refusing fast-forward: git fetch origin failed: {fetched_again.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
+        return 1
+    try:
+        latest_remote = _git_output(
+            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
+        )
+        latest_pending_update = _pending_update(main_checkout)
+    except ValueError as exc:
+        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
+        return 1
+    if latest_pending_update is None:
+        print(f"已是最新: HEAD={before} origin/main={latest_remote}", file=output_stream)
+        if not no_reclaim_hint:
+            _safe_print_reclaim_hint(main_checkout, output_stream)
+        return 0
+    if latest_remote != remote_after_fetch:
+        if not _confirm_idle_processes(
+            main_checkout,
+            input_stream,
+            output_stream,
+            confirmation_timeout_seconds=confirmation_timeout_seconds,
+        ):
             return 1
         if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
             return 1

@@ -68,6 +68,10 @@ import {
   type ReplayScoreTrustAssessment,
 } from './replayScoreTrust'
 import { historyCountsContradiction, historyStatusCountsLabel, unlistedHistoryCount, type HistoryCounts } from './historyCounts'
+import {
+  readReplayHistoryLink,
+  type ExactReplayHistoryIdentity,
+} from './replayHistoryLink'
 
 function lotteryLabel(value: string): string {
   return lotteryTypeDisplayLabel(value as LotteryType)
@@ -88,11 +92,15 @@ const activeTab = ref<Tab>('overview')
 // --- Strategy-by-strategy historical replay (GET-only replay-backfill API) ---
 
 const backfillInitialized = ref(false)
-const backfillLotteryType = ref<ReplayBackfillLotteryType>('BIG_LOTTO')
-const replayLink = new URLSearchParams(window.location.search)
-const backfillRunId = ref(replayLink.get('replay_run_id')?.trim() ?? '')
-const backfillStrategySearch = ref(replayLink.get('replay_strategy_id')?.trim() ?? '')
-const backfillStrategyId = ref(replayLink.get('replay_strategy_id')?.trim() ?? '')
+const initialReplayLink = readReplayHistoryLink(window.location.search)
+const initialExactReplayLink = initialReplayLink.kind === 'exact' ? initialReplayLink : null
+const initialLegacyReplayLink = initialReplayLink.kind === 'legacy' ? initialReplayLink : null
+const exactReplayLinkRequested = ref<ExactReplayHistoryIdentity | null>(initialExactReplayLink)
+const replayLinkMessage = ref(initialReplayLink.kind === 'invalid' ? initialReplayLink.message : '')
+const backfillLotteryType = ref<ReplayBackfillLotteryType>(initialExactReplayLink?.lotteryType ?? 'BIG_LOTTO')
+const backfillRunId = ref(initialExactReplayLink?.runId ?? initialLegacyReplayLink?.runId ?? '')
+const backfillStrategySearch = ref(initialExactReplayLink?.strategyId ?? initialLegacyReplayLink?.strategyId ?? '')
+const backfillStrategyId = ref(initialExactReplayLink?.strategyId ?? initialLegacyReplayLink?.strategyId ?? '')
 const backfillFromDate = ref('')
 const backfillToDate = ref('')
 const backfillPeriod = ref<ReplayBackfillPeriod>(backfillRunId.value ? 'ALL' : 50)
@@ -240,6 +248,11 @@ const backfillStrategyVersion = computed(() => {
 
 const backfillVersionSelectionLabel = computed(() => {
   const selected = selectedStrategyRunIdentity.value
+  const requestedLink = exactReplayLinkRequested.value
+  if (requestedLink && !selected) {
+    return replayLinkMessage.value ||
+      `正在確認 Run ${requestedLink.runId} / ${requestedLink.strategyId} / ${requestedLink.strategyVersion}。`
+  }
   if (!selected && autoRun.value) {
     return `依預設 Run 選定版本 ${autoRun.value.strategyVersion || '版本未提供'}。查詢狀態：${backfillPredictionStateLabel()}。`
   }
@@ -1121,7 +1134,7 @@ function loadMoreStrategyRuns(): void {
   void loadStrategyRunDiscovery(false)
 }
 
-function applyStrategyRun(item: ReplayBackfillStrategyRunItem): void {
+function applyStrategyRun(item: Pick<ReplayBackfillStrategyRunItem, 'lottery_type' | 'run_id' | 'strategy_id' | 'strategy_version'>): void {
   const runIsUnchanged =
     backfillLotteryType.value === item.lottery_type && backfillRunId.value.trim() === item.run_id
   clearPredictionResults()
@@ -1143,6 +1156,41 @@ function applyStrategyRun(item: ReplayBackfillStrategyRunItem): void {
     applyingStrategyRun = false
   }
   if (runIsUnchanged && backfillInitialized.value) void refreshCoverageScope()
+}
+
+function resetBackfillToDefault(): void {
+  applyingStrategyRun = true
+  try {
+    selectedStrategyRunIdentity.value = null
+    backfillLotteryType.value = 'BIG_LOTTO'
+    backfillRunId.value = ''
+    backfillStrategySearch.value = ''
+    backfillStrategyId.value = ''
+    backfillFromDate.value = ''
+    backfillToDate.value = ''
+    backfillPeriod.value = 50
+  } finally {
+    applyingStrategyRun = false
+  }
+}
+
+function resolveExactReplayHistoryLink(link: ExactReplayHistoryIdentity): void {
+  try {
+    exactReplayLinkRequested.value = link
+    applyStrategyRun({
+      lottery_type: link.lotteryType,
+      run_id: link.runId,
+      strategy_id: link.strategyId,
+      strategy_version: link.strategyVersion,
+    })
+    replayLinkMessage.value = `正在以 Run ${link.runId} / ${link.strategyId} / ${link.strategyVersion} 查詢 predictions。`
+    queryBackfillPredictions()
+  } catch (error) {
+    resetBackfillToDefault()
+    activeTab.value = 'overview'
+    replayLinkMessage.value =
+      `找不到這個版本：無法確認 Run ${link.runId}、策略 ${link.strategyId}、版本 ${link.strategyVersion}（${requestErrorMessage(error, '查詢失敗')}）。`
+  }
 }
 
 function discoveryDateLabel(value: string | null): string {
@@ -1355,6 +1403,11 @@ function activateBackfill(): void {
 }
 
 onMounted(() => {
+  if (initialReplayLink.kind === 'exact') {
+    activateBackfill()
+    void resolveExactReplayHistoryLink(initialReplayLink)
+    return
+  }
   if (!backfillRunId.value) return
   activateBackfill()
   if (backfillStrategyId.value) queryBackfillPredictions()
@@ -1407,6 +1460,30 @@ async function loadBackfillPredictionPage(loadMore: boolean): Promise<void> {
   try {
     const page = await listReplayBackfillPredictions(query, controller.signal)
     if (controller.signal.aborted || generation !== backfillPredictionsGeneration) return
+    const replayLink = exactReplayLinkRequested.value
+    if (replayLink) {
+      const responseMatchesLink =
+        page.run_id === replayLink.runId &&
+        page.total_count > 0 &&
+        page.items.length > 0 &&
+        backfillLotteryType.value === replayLink.lotteryType &&
+        backfillRunId.value.trim() === replayLink.runId &&
+        backfillStrategyId.value.trim() === replayLink.strategyId &&
+        backfillStrategyVersion.value === replayLink.strategyVersion &&
+        page.items.every((item) =>
+          item.lottery_type === replayLink.lotteryType &&
+          item.strategy_id === replayLink.strategyId &&
+          item.strategy_version === replayLink.strategyVersion)
+      if (!responseMatchesLink) {
+        resetBackfillToDefault()
+        activeTab.value = 'overview'
+        replayLinkMessage.value =
+          `找不到這個版本：predictions 回應沒有確認 Run ${replayLink.runId}、策略 ${replayLink.strategyId}、版本 ${replayLink.strategyVersion}。已回到預設條件。`
+        return
+      }
+      exactReplayLinkRequested.value = null
+      replayLinkMessage.value = ''
+    }
     if (loadMore && (page.run_id ?? '') !== backfillPredictionRunId.value) {
       throw new Error('Replay run changed during pagination; query again to avoid mixing runs.')
     }
@@ -1453,6 +1530,13 @@ async function loadBackfillPredictionPage(loadMore: boolean): Promise<void> {
     }
   } catch (error) {
     if (controller.signal.aborted || generation !== backfillPredictionsGeneration) return
+    const replayLink = exactReplayLinkRequested.value
+    if (replayLink) {
+      resetBackfillToDefault()
+      activeTab.value = 'overview'
+      replayLinkMessage.value =
+        `找不到這個版本：無法確認 Run ${replayLink.runId}、策略 ${replayLink.strategyId}、版本 ${replayLink.strategyVersion}（${requestErrorMessage(error, '查詢失敗')}）。`
+    }
     if (loadMore) {
       mainThreeController?.abort()
       mainThreeGeneration += 1
@@ -1979,6 +2063,9 @@ function predictedNumbers(value: number[] | null | undefined): string {
           Historical success rates, rankings, and random-baseline differences are descriptive
           research only — not a prediction, recommendation, go-live decision, or winning
           guarantee.
+        </p>
+        <p v-if="replayLinkMessage" data-testid="replay-history-link-message" role="status">
+          {{ replayLinkMessage }}
         </p>
       </div>
     </header>

@@ -48,6 +48,8 @@ def test_exact_completed_scratch_path_is_preview_only(tmp_path: Path) -> None:
         "status": "PREVIEW_ONLY",
         "category": "SCRATCH_DELETE_NOW",
         "reason": "路徑精確且任務完成；仍須 Owner 確認",
+        "reason_code": "OWNER_CONFIRMATION_REQUIRED",
+        "required_release_evidence": ["Owner 對精確路徑與指定動作的直接確認"],
         "logical_bytes": 120,
         "private_bytes": 80,
     }
@@ -76,6 +78,8 @@ def test_active_followup_requires_save_first_or_hold(tmp_path: Path) -> None:
         trusted=True,
     )
     assert rows[0]["status"] == "SAVE_FIRST"
+    assert rows[0]["reason_code"] == "SAVE_BEFORE_CLEANUP"
+    assert rows[0]["required_release_evidence"]
 
 
 def test_completed_default_agent_is_not_a_pending_followup(tmp_path: Path) -> None:
@@ -93,6 +97,8 @@ def test_review_path_under_scratch_is_held_even_without_plan_item(tmp_path: Path
     assert len(rows) == 1
     assert rows[0]["status"] == "HOLD"
     assert rows[0]["reason"] == "已宣告暫存路徑不在回收盤點中"
+    assert rows[0]["reason_code"] == "DECLARED_PATH_NOT_IN_INVENTORY"
+    assert rows[0]["required_release_evidence"]
 
 
 def test_member_identity_issue_blocks_preview(tmp_path: Path) -> None:
@@ -102,6 +108,8 @@ def test_member_identity_issue_blocks_preview(tmp_path: Path) -> None:
         [chain], [_item(str(tmp_path / "out"))], scratch_root=tmp_path, trusted=True
     )
     assert rows[0]["status"] == "HOLD"
+    assert rows[0]["reason_code"] == "TASK_RECORD_IDENTITY_CONFLICT"
+    assert rows[0]["required_release_evidence"]
 
 
 def test_duplicate_plan_rows_and_overlapping_declared_paths_are_held(tmp_path: Path) -> None:
@@ -123,6 +131,8 @@ def test_duplicate_plan_rows_and_overlapping_declared_paths_are_held(tmp_path: P
     )
     assert len(rows) == 3
     assert all(row["status"] == "HOLD" for row in rows)
+    assert rows[0]["reason_code"] == "DUPLICATE_INVENTORY_PATH"
+    assert all(row["required_release_evidence"] for row in rows)
 
 
 def test_absolute_review_path_is_retained_without_plan_item(tmp_path: Path) -> None:
@@ -131,6 +141,7 @@ def test_absolute_review_path_is_retained_without_plan_item(tmp_path: Path) -> N
     rows = build_resources([chain], [], scratch_root=tmp_path, trusted=True)
     assert rows[0]["path"] == str(review)
     assert rows[0]["status"] == "HOLD"
+    assert rows[0]["reason_code"] == "DECLARED_PATH_NOT_IN_INVENTORY"
 
 
 def test_absolute_path_outside_scratch_is_not_a_source_declaration(tmp_path: Path) -> None:
@@ -158,6 +169,7 @@ def test_declared_path_without_matching_plan_item_is_hold(tmp_path: Path) -> Non
     assert len(rows) == 1
     assert rows[0]["path"] == str(path)
     assert rows[0]["status"] == "HOLD"
+    assert rows[0]["reason_code"] == "DECLARED_PATH_NOT_IN_INVENTORY"
 
 
 def test_unsafe_paths_are_not_associated_and_review_paths_are_review_only(tmp_path: Path) -> None:

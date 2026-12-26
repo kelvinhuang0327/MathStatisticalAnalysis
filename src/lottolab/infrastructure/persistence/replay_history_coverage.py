@@ -181,6 +181,18 @@ def replay_history_coverage(
             clauses.append("c.strategy_id=?")
             params.append(strategy_id)
         where = " AND ".join(clauses)
+        if strategy_id is None:
+            source_tables = (
+                "FROM replay_backfill_run_cells r "
+                "CROSS JOIN replay_backfill_cells c "
+            )
+            cell_join = "r.cell_identity=c.cell_identity"
+        else:
+            source_tables = (
+                "FROM replay_backfill_cells c "
+                "CROSS JOIN replay_backfill_run_cells r "
+            )
+            cell_join = "c.cell_identity=r.cell_identity"
         try:
             with store.read_connection() as connection:
                 if cancellation_event is not None or deadline is not None:
@@ -192,9 +204,7 @@ def replay_history_coverage(
                     statuses = dict(
                         connection.execute(
                             "SELECT c.execution_status,COUNT(*) "
-                            "FROM replay_backfill_run_cells r "
-                            "CROSS JOIN replay_backfill_cells c "
-                            f"WHERE r.cell_identity=c.cell_identity AND {where} "
+                            f"{source_tables}WHERE {cell_join} AND {where} "
                             "GROUP BY c.execution_status",
                             params,
                         )
@@ -205,9 +215,7 @@ def replay_history_coverage(
                     strategy_counts = dict(
                         connection.execute(
                             "SELECT c.strategy_id,COUNT(*) "
-                            "FROM replay_backfill_run_cells r "
-                            "CROSS JOIN replay_backfill_cells c "
-                            f"WHERE r.cell_identity=c.cell_identity AND {where} "
+                            f"{source_tables}WHERE {cell_join} AND {where} "
                             "AND c.execution_status='COMPLETE' "
                             "GROUP BY c.strategy_id",
                             params,

@@ -122,6 +122,22 @@ def test_coverage_drives_from_run_cells_to_avoid_scanning_the_lottery() -> None:
         )
 
 
+def test_strategy_coverage_drives_from_the_selective_cell_index() -> None:
+    store = FakeCoverageStore()
+    result = replay_history_coverage(
+        cast(SQLiteBackfillStore, store), "BIG_LOTTO", strategy_id="strategy-1"
+    )
+
+    assert result["expected_cell_count"] == 3
+    assert len(store.query_log) == 2
+    for sql in store.query_log:
+        normalized_sql = " ".join(sql.split())
+        assert (
+            "FROM replay_backfill_cells c CROSS JOIN replay_backfill_run_cells r"
+            in normalized_sql
+        )
+
+
 def test_coverage_timeout_interrupts_sqlite_and_a_following_query_succeeds() -> None:
     with pytest.raises(CoverageQueryInterrupted, match="timeout") as captured:
         replay_history_coverage(

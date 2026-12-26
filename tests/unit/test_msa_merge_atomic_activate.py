@@ -10,6 +10,8 @@ import pty
 import shutil
 import sqlite3
 import sys
+import threading
+import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +20,7 @@ from typing import Any, TextIO
 
 import pytest
 import tools.msa_merge as merge_module
+import tools.msa_merge_runtime as msa_merge_runtime
 from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_space_lease
 
@@ -35,8 +38,17 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_VERSION,
 )
 from lottolab.infrastructure.persistence.replay_stage_manifest import build_stage_merge_manifest
+from lottolab.interfaces.cli.replay_backfill import write_stage_merge_manifest
 
 FLAG = "--and-activate-single-version-cohorts"
+
+
+def _ignore_idle_sleep(_pid: int) -> None:
+    return None
+
+
+def _ignore_notification(_message: str) -> None:
+    return None
 
 
 @pytest.fixture(autouse=True)
@@ -359,6 +371,162 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
         write_ready,
     )
     return target, source
+
+
+@pytest.mark.parametrize("mode", ["general", "activate"])
+def test_execute_import_notifies_repeats_and_stops_after_owner_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_module, "_registered_backfill_database", lambda: target)
+    monkeypatch.setattr(merge_module, "_owner_cli_execution", True)
+    monkeypatch.setattr(merge_module, "prevent_idle_sleep", _ignore_idle_sleep)
+
+    @contextmanager
+    def no_signal_handlers() -> Generator[None]:
+        yield
+
+    monkeypatch.setattr(merge_module, "_interrupt_to_exception", no_signal_handlers)
+    monkeypatch.setattr(msa_merge_runtime, "CONFIRMATION_REMINDER_SECONDS", 0.03)
+    monkeypatch.setattr(msa_merge_runtime, "CONFIRMATION_REMINDER_LIMIT", 1)
+    notification_log = tmp_path / "notifications.log"
+    notification_code = 'printf "%s\\n" "$2" >> "$1"'
+
+    def fake_notification_command(message: str) -> list[str]:
+        return [
+            "/bin/sh",
+            "-c",
+            notification_code,
+            "fake-notifier",
+            str(notification_log),
+            message,
+        ]
+
+    monkeypatch.setattr(
+        msa_merge_runtime,
+        "_notification_command",
+        fake_notification_command,
+    )
+    mode_args = ["--and-activate-single-version-cohorts"] if mode == "activate" else []
+    terminal_master, terminal_slave = pty.openpty()
+    terminal_input = os.fdopen(terminal_slave, "r", encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", terminal_input)
+    result: list[int] = []
+    worker = threading.Thread(
+        target=lambda: result.append(
+            merge_module.main(["--source", str(source), *mode_args, "--execute"])
+        ),
+        daemon=True,
+    )
+
+    def notification_count() -> int:
+        if not notification_log.exists():
+            return 0
+        return len(notification_log.read_text(encoding="utf-8").splitlines())
+
+    try:
+        worker.start()
+        deadline = time.monotonic() + 5
+        while notification_count() < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert notification_count() == 1
+        deadline = time.monotonic() + 5
+        while notification_count() < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert notification_count() == 2
+        os.write(terminal_master, b"y\n")
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert result == [0]
+        deadline = time.monotonic() + 2
+        while notification_count() < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert notification_count() == 3
+        time.sleep(0.08)
+        assert notification_count() == 3
+    finally:
+        terminal_input.close()
+        os.close(terminal_master)
+
+
+def _merge_table_rows(database: Path) -> dict[str, tuple[tuple[object, ...], ...]]:
+    result: dict[str, tuple[tuple[object, ...], ...]] = {}
+    with sqlite3.connect(database) as connection:
+        for table in sorted(merge_module._MERGE_TABLES):
+            columns = tuple(
+                str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')
+            )
+            order_by = ",".join(f'"{column}"' for column in columns)
+            rows = connection.execute(f'SELECT * FROM "{table}" ORDER BY {order_by}').fetchall()
+            result[table] = tuple(tuple(row) for row in rows)
+    return result
+
+
+def _run_interactive_import(
+    monkeypatch: pytest.MonkeyPatch, target: Path, source: Path
+) -> int:
+    terminal_master, terminal_slave = pty.openpty()
+    os.write(terminal_master, b"y\n")
+    with os.fdopen(terminal_slave, "r", encoding="utf-8") as terminal:
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr("sys.stdin", terminal)
+                patch.setattr(merge_module, "_registered_backfill_database", lambda: target)
+                return merge_module.main(["--source", str(source), "--execute"])
+        finally:
+            os.close(terminal_master)
+
+
+@pytest.mark.parametrize("notification_failure", ["missing", "exit-one", "hang"])
+def test_notification_failures_leave_import_rows_unchanged_and_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notification_failure: str
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    baseline_target = tmp_path / "baseline-target.sqlite3"
+    shutil.copyfile(target, baseline_target)
+    baseline_source = tmp_path / "baseline-stage" / "stage.sqlite3"
+    baseline_source.parent.mkdir()
+    shutil.copyfile(source, baseline_source)
+    write_stage_merge_manifest(
+        baseline_source,
+        baseline_source.parent / "MERGE_PENDING.json",
+        task_id="atomic-test",
+        store_commit="a" * 40,
+    )
+    monkeypatch.setattr(merge_module, "_owner_cli_execution", True)
+    monkeypatch.setattr(merge_module, "prevent_idle_sleep", _ignore_idle_sleep)
+
+    @contextmanager
+    def no_signal_handlers() -> Generator[None]:
+        yield
+
+    monkeypatch.setattr(merge_module, "_interrupt_to_exception", no_signal_handlers)
+    real_notifier = msa_merge_runtime.send_macos_notification
+    monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", _ignore_notification)
+    monkeypatch.setattr(merge_module, "send_macos_notification", _ignore_notification)
+    baseline_started = time.monotonic()
+    assert _run_interactive_import(monkeypatch, baseline_target, baseline_source) == 0
+    baseline_elapsed = time.monotonic() - baseline_started
+    baseline_rows = _merge_table_rows(baseline_target)
+
+    monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", real_notifier)
+    monkeypatch.setattr(merge_module, "send_macos_notification", real_notifier)
+    if notification_failure == "missing":
+        command = [str(tmp_path / "missing-notification-command")]
+    elif notification_failure == "exit-one":
+        command = ["/bin/sh", "-c", "exit 1"]
+    else:
+        command = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+    def failing_notification_command(_message: str) -> list[str]:
+        return command
+
+    monkeypatch.setattr(msa_merge_runtime, "_notification_command", failing_notification_command)
+    started = time.monotonic()
+    assert _run_interactive_import(monkeypatch, target, source) == 0
+    elapsed = time.monotonic() - started
+    assert _merge_table_rows(target) == baseline_rows
+    assert elapsed < baseline_elapsed + 5
 
 
 def test_flag_requires_source_and_rejects_other_modes(tmp_path: Path) -> None:

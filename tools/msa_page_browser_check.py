@@ -632,7 +632,7 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
           const classes = [...element.classList].filter(Boolean).slice(0, 3).join('.');
           const hint = `${element.tagName.toLowerCase()}` +
             (element.id ? `#${element.id}` : '') + (classes ? `.${classes}` : '');
-          return candidate.periods.map((period) => ({ period, element: hint }));
+          return [{ text: candidate.text, element: hint }];
         });
       const cutoffNotice = /大樂透成績只顯示到挑選期終點|挑選期終點之後的成績不顯示/i.test(text);
       return {
@@ -658,10 +658,12 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
             item = _as_mapping(observation)
             if item is None:
                 continue
-            period = item.get("period")
+            text = item.get("text")
             element = item.get("element")
-            if isinstance(period, int) and isinstance(element, str):
-                period_observations.append((period, element))
+            if isinstance(text, str) and isinstance(element, str):
+                period_observations.extend(
+                    (period, element) for period in _extract_periods(text)
+                )
     max_period_observation = max(period_observations, default=None, key=lambda item: item[0])
     return PageSnapshot(
         data_rows=int(rows) if isinstance(rows, (int, float)) else 0,

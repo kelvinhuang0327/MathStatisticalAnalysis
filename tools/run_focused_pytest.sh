@@ -256,11 +256,6 @@ if [ "$tmp_parent_is_system_temp" -ne 1 ]; then
     exit 73
 fi
 
-if ! "$PYTHON" -B tools/msa_pytest_temp_cleanup.py \
-    --cleanup --tmp-root "$tmp_parent_real" --budget-seconds 4.5 --quiet; then
-    printf 'warning: pytest temp cleanup failed; continuing with the test run\n' >&2
-fi
-
 pytest_basetemp=$(mktemp -d "$tmp_parent_real/msa-pytest.XXXXXX") || exit 70
 
 printf 'MSA_PYTEST_BASETEMP=%s\n' "$pytest_basetemp"

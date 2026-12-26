@@ -8,8 +8,9 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -245,7 +246,6 @@ def test_three_hundred_fake_folders_are_processed_within_five_seconds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = _load_cleanup_module(monkeypatch)
-    _set_usage(monkeypatch, module)
     root = tmp_path / "temp-root"
     root.mkdir()
     alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -256,9 +256,8 @@ def test_three_hundred_fake_folders_are_processed_within_five_seconds(
         )
         (root / f"msa-pytest.{suffix}").mkdir()
 
-    inspect = module.inspect_temp_folders
     started = time.monotonic()
-    result = inspect(root, preview=False, budget_seconds=5.0)
+    result = module.cleanup_temp_folders(root, budget_seconds=5.0)
     elapsed = time.monotonic() - started
 
     assert len(result.removed) == 300
@@ -266,36 +265,49 @@ def test_three_hundred_fake_folders_are_processed_within_five_seconds(
     assert elapsed < 5.0
 
 
-def test_cleanup_failure_does_not_change_test_exit_code(tmp_path: Path) -> None:
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    probe = tmp_path / "test_cleanup_failure_probe.py"
-    probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
-    fake_python = tmp_path / "python-wrapper"
-    fake_python.write_text(
-        "#!/bin/sh\n"
-        'if [ "$2" = "tools/msa_pytest_temp_cleanup.py" ]; then exit 76; fi\n'
-        f'exec "{sys.executable}" "$@"\n',
-        encoding="utf-8",
+def test_cleanup_failure_does_not_change_test_exit_code(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))  # pyright: ignore[reportUnknownMemberType]
+    spec = importlib.util.spec_from_file_location(
+        "msa_pytest_temp_cleanup_dispatch_test", ROOT / "tools/run_focused_pytest_dispatch.py"
     )
-    fake_python.chmod(0o755)
+    assert spec is not None and spec.loader is not None
+    dispatch = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = dispatch
+    spec.loader.exec_module(dispatch)
 
-    completed = subprocess.run(
-        [str(ROOT / "tools/run_focused_pytest.sh"), str(probe)],
-        cwd=ROOT,
-        env={
-            **os.environ,
-            "MSA_PYTHON_EXECUTABLE": str(fake_python),
-            "TMPDIR": str(scratch),
-            "PYTEST_ADDOPTS": "",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
+    def denied_cleanup(_root: Path, *, budget_seconds: float) -> Any:
+        del budget_seconds
+        raise PermissionError("synthetic cleanup interruption")
+
+    def skip_heavy_slot(_targets: list[str]) -> bool:
+        return False
+
+    def finish_successfully(*_args: object, **_kwargs: object) -> bool:
+        return True
+
+    def run_test_successfully(
+        command: Sequence[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[Sequence[str]]:
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(dispatch, "cleanup_temp_folders", denied_cleanup)
+    monkeypatch.setattr(dispatch, "_should_use_heavy_slot", skip_heavy_slot)
+    monkeypatch.setattr(dispatch, "_finish_basetemp", finish_successfully)
+    monkeypatch.setattr(
+        dispatch.subprocess,
+        "run",
+        cast(Any, run_test_successfully),
+    )
+    monkeypatch.setattr(
+        dispatch.sys,
+        "argv",
+        ["run_focused_pytest_dispatch.py", "/tmp/msa-pytest.A1b2C3", "/tmp", "fake-test.py"],
     )
 
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "cleanup failed; continuing" in completed.stderr
+    assert dispatch.main() == 0
+    assert "WARNING: focused-pytest temp cleanup failed" in capsys.readouterr().err
 
 
 def test_unset_tmpdir_does_not_scan_the_real_default_root(
@@ -305,13 +317,25 @@ def test_unset_tmpdir_does_not_scan_the_real_default_root(
     probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
     isolated_root = tmp_path / "isolated-cleanup-root"
     isolated_root.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_mktemp = fake_bin / "mktemp"
+    fake_mktemp.write_text(
+        "#!/bin/sh\n"
+        f'candidate="{isolated_root}/msa-pytest.A1b2C3"\n'
+        'mkdir "$candidate" || exit 1\n'
+        'printf "%s\\n" "$candidate"\n',
+        encoding="utf-8",
+    )
+    fake_mktemp.chmod(0o755)
     fake_python = tmp_path / "python-wrapper"
     fake_python.write_text(
         "#!/bin/sh\n"
-        'if [ "$2" = "tools/msa_pytest_temp_cleanup.py" ]; then\n'
-        f'  export TMPDIR="{isolated_root}"\n'
-        f'  exec "{sys.executable}" -B tools/msa_pytest_temp_cleanup.py --cleanup '
-        f'--tmp-root "{isolated_root}" --budget-seconds 4.5 --quiet\n'
+        'if [ "$2" = "tools/run_focused_pytest_dispatch.py" ]; then\n'
+        '  candidate=$3\n'
+        '  shift 4\n'
+        f'  exec "{sys.executable}" -B tools/run_focused_pytest_dispatch.py '
+        f'"$candidate" "{isolated_root}" "$@"\n'
         "fi\n"
         f'exec "{sys.executable}" "$@"\n',
         encoding="utf-8",
@@ -322,6 +346,7 @@ def test_unset_tmpdir_does_not_scan_the_real_default_root(
         **os.environ,
         "MSA_PYTHON_EXECUTABLE": str(fake_python),
         "PYTEST_ADDOPTS": "",
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
     }
     environment.pop("TMPDIR", None)
     completed = subprocess.run(
@@ -339,6 +364,6 @@ def test_unset_tmpdir_does_not_scan_the_real_default_root(
         for line in completed.stdout.splitlines()
         if line.startswith("MSA_PYTEST_BASETEMP=")
     )
-    assert basetemp.parent == Path("/tmp").resolve()
+    assert basetemp.parent == isolated_root
     assert not basetemp.exists()
     assert list(isolated_root.iterdir()) == []

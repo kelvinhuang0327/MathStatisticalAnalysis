@@ -92,7 +92,7 @@ def _probe_process_usage(root: Path, deadline: float | None) -> ProcessUsage:
         if timeout is not None and timeout <= 0:
             return ProcessUsage(None, None, "已達清理時間上限，無法完成程序檢查。")
         open_result = _run_checked(
-            [lsof, "-nP", "-F0n", "-a", "-u", str(os.getuid()), "+D", str(root)],
+            [lsof, "-nP", "-F0n", "-u", str(os.getuid())],
             _DEFAULT_BUDGET_SECONDS if timeout is None else timeout,
         )
         if (
@@ -116,10 +116,14 @@ def _probe_process_usage(root: Path, deadline: float | None) -> ProcessUsage:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return ProcessUsage(None, None, f"程序檢查失敗：{exc}")
 
+    root_key = str(root).casefold().rstrip(os.sep)
+    root_prefix = f"{root_key}{os.sep}"
     open_paths = tuple(
-        field[1:]
+        name
         for field in open_result.stdout.split("\0")
         if field.startswith("n") and len(field) > 1
+        if (name := field[1:]).casefold() == root_key
+        or name.casefold().startswith(root_prefix)
     )
     command_lines = tuple(line for line in process_result.stdout.splitlines() if line.strip())
     return ProcessUsage(open_paths, command_lines)
@@ -584,6 +588,25 @@ def _print_result(
         print(f"無法清理：{result.error}")
 
 
+def cleanup_temp_folders(
+    root: Path, *, budget_seconds: float = 4.5
+) -> CleanupResult:
+    """Best-effort cleanup for an already-running focused-pytest process."""
+    try:
+        result = inspect_temp_folders(
+            root,
+            preview=False,
+            budget_seconds=min(_DEFAULT_BUDGET_SECONDS, max(0.01, budget_seconds)),
+        )
+        _print_result(result, preview=False, root=root, quiet=True)
+        if result.error:
+            print(f"WARNING: 聚焦測試暫存清理略過：{result.error}", file=sys.stderr)
+        return result
+    except Exception as exc:  # cleanup errors must not change the focused-test exit code
+        print(f"WARNING: 聚焦測試暫存清理失敗，測試繼續：{exc}", file=sys.stderr)
+        return CleanupResult((), (), 0.0, False, str(exc))
+
+
 def _expected_cleanup_root() -> Path:
     configured = os.environ.get("TMPDIR")
     path = Path(configured) if configured else Path(tempfile.gettempdir())
@@ -616,11 +639,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if preview
             else min(_DEFAULT_BUDGET_SECONDS, max(0.01, arguments.budget_seconds))
         )
+        if not preview:
+            cleanup_temp_folders(root, budget_seconds=budget or _DEFAULT_BUDGET_SECONDS)
+            return 0
         result = inspect_temp_folders(root, preview=preview, budget_seconds=budget)
         _print_result(result, preview=preview, root=root, quiet=arguments.quiet)
-        if not preview and result.error:
-            print(f"WARNING: 聚焦測試暫存清理略過：{result.error}", file=sys.stderr)
-        return 0 if not preview else (1 if result.error else 0)
+        return 1 if result.error else 0
     except Exception as exc:  # cleanup errors must not change the focused-test exit code
         if arguments.cleanup:
             print(f"WARNING: 聚焦測試暫存清理失敗，測試繼續：{exc}", file=sys.stderr)

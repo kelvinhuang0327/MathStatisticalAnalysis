@@ -10,7 +10,10 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from backend_test_shards import CERTIFICATE_FILES
+from backend_test_shards import CERTIFICATE_FILES  # pyright: ignore[reportMissingTypeStubs]
+from msa_pytest_temp_cleanup import (  # pyright: ignore[reportMissingTypeStubs]
+    cleanup_temp_folders,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 HEAVY_SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"
@@ -155,6 +158,18 @@ def _finish_basetemp(
     return True
 
 
+def _cleanup_previous_basetemps(validated_temp_root_argument: str) -> None:
+    """Run the bounded cleanup inside this already-started Python process."""
+    try:
+        cleanup_temp_folders(Path(validated_temp_root_argument), budget_seconds=4.5)
+    except Exception as exc:
+        print(
+            f"WARNING: focused-pytest temp cleanup failed; continuing with tests: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def partition(arguments: list[str]) -> tuple[list[str], list[list[str]]]:
     """Keep options intact and assign each selected certificate to its own process."""
     options: list[str] = []
@@ -218,6 +233,7 @@ def main() -> int:
     basetemp_argument = sys.argv[1]
     validated_temp_root_argument = sys.argv[2]
     base = Path(basetemp_argument)
+    _cleanup_previous_basetemps(validated_temp_root_argument)
     selected_targets = _target_arguments(sys.argv[3:])
     if _should_use_heavy_slot(selected_targets) and not _enter_heavy_slot(sys.argv[1:]):
         return 75

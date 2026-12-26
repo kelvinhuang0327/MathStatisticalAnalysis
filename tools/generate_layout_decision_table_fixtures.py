@@ -30,7 +30,10 @@ def response_payloads() -> dict[str, dict[str, object]]:
 
 
 def fixture_text() -> str:
-    return json.dumps(response_payloads(), ensure_ascii=False, indent=2) + "\n"
+    round_tripped = json.loads(json.dumps(response_payloads(), ensure_ascii=False))
+    return json.dumps(
+        round_tripped, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ) + "\n"
 
 
 def main() -> None:

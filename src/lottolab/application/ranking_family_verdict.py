@@ -41,7 +41,9 @@ def _number(value: object) -> float | None:
 
 def family_verdict(rows: Sequence[JsonObject], alpha: float = FAMILY_ALPHA) -> JsonObject:
     """Summarize every ranked row into one family-level verdict."""
-    ranked = [row for row in rows if row.get("rank") is not None]
+    ranked = [
+        row for row in rows if row.get("rank") is not None and not row.get("represented_by_run_id")
+    ]
     layout_above_random = 0
     for row in ranked:
         exact = _number(row.get("exact_expectation"))

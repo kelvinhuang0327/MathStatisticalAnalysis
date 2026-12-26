@@ -21,6 +21,17 @@ Guarantees:
   withholds every ambiguous cohort. This tool therefore verifies group counts
   and ranking membership (entered/dropped), not score order.
 * Output is capped at 60 lines regardless of cohort count.
+* ``--list-ambiguous PATH`` writes one TSV row per withheld (non-RESOLVED)
+  cohort: identity, lineage reason, the verdict of the official bounded
+  single-version activation planner (the same plan that
+  ``msa_merge.py --activate-single-version-cohorts`` previews), and the
+  registry entry. It records no decision and writes no evidence file; the
+  planner's boundary filter runs inside SQLite, so no manifest that reaches
+  past a selection end is returned to Python.
+
+Ambiguous-cohort list (read-only, Mac)::
+
+    .venv/bin/python tools/msa_chain_summary.py --list-ambiguous /tmp/ambiguous.tsv
 """
 
 from __future__ import annotations
@@ -45,6 +56,18 @@ SNAPSHOT_SCHEMA = "msa-chain-summary/1"
 DEFAULT_LOTTERIES = ("DAILY_539", "POWER_LOTTO")
 ALL_LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 MAX_LINES = 60
+AMBIGUOUS_TSV_COLUMNS = (
+    "lottery_type",
+    "strategy_id",
+    "strategy_version",
+    "execution_version_count",
+    "execution_versions",
+    "lineage_reason",
+    "activation_plan",
+    "registry",
+    "next_step",
+)
+NOT_REGISTERED = "NOT_REGISTERED"
 # Reserved replacement prefix written by the terminal-evidence chain mode
 # (#784). Read it from the lineage module when available so a rename there
 # cannot silently desync this counter.
@@ -228,6 +251,178 @@ def collect(connection: sqlite3.Connection, lotteries: tuple[str, ...]) -> Snaps
     return Snapshot(tuple(summaries))
 
 
+@dataclass(frozen=True)
+class AmbiguousCohort:
+    """One withheld cohort; identity and verdict text only, never draws or scores."""
+
+    lottery_type: str
+    strategy_id: str
+    strategy_version: str
+    execution_versions: tuple[str, ...]
+    lineage_reason: str
+    activation_plan: str
+    registry: str
+    next_step: str
+
+    def tsv_row(self) -> str:
+        values = (
+            self.lottery_type,
+            self.strategy_id,
+            self.strategy_version,
+            str(len(self.execution_versions)),
+            ",".join(self.execution_versions),
+            self.lineage_reason,
+            self.activation_plan,
+            self.registry,
+            self.next_step,
+        )
+        return "\t".join(value.replace("\t", " ").replace("\n", " ") for value in values)
+
+
+def next_step_for(lineage_reason: str, activation_plan: str, registry: str) -> str:
+    """Advisory routing text for a withheld cohort; it never changes any verdict."""
+    if lineage_reason != "NO_EXPLICIT_LINEAGE":
+        if lineage_reason == "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN":
+            return "PREVIEW_EXTEND_EXISTING_CHAINS"
+        return "INSPECT_EXISTING_LINEAGE_DECISIONS"
+    if activation_plan == "ACTIVATE":
+        return "PREVIEW_ACTIVATE_SINGLE_VERSION"
+    if activation_plan == "MULTI_VERSION":
+        return "PREVIEW_CHAIN_MULTI_VERSION_TERMINAL_EVIDENCE"
+    if activation_plan == "SKIPPED:NO_MATCHING_RUN_MANIFEST":
+        if registry.startswith("EXECUTABLE"):
+            return "NEEDS_IN_WINDOW_REPLAY"
+        return "NOT_REPLAYABLE_KEEP_WITHHELD"
+    return "INSPECT_ACTIVATION_SKIP"
+
+
+def load_registry_labels() -> dict[tuple[str, str, str], str]:
+    """Map registry identities to ``CAPABILITY/SOURCE_KIND``; reads packaged metadata only."""
+    from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+
+    labels: dict[tuple[str, str, str], str] = {}
+    for item in load_replay_strategy_inventory().items:
+        lottery = str(getattr(item.lottery_type, "value", item.lottery_type))
+        capability = str(getattr(item.execution_capability, "value", item.execution_capability))
+        key = (lottery, item.strategy_id, item.strategy_version or "")
+        label = f"{capability}/{item.source_kind}"
+        previous = labels.get(key)
+        # Several sources may register one identity; an executable binding wins.
+        if previous is None or (
+            not previous.startswith("EXECUTABLE") and label.startswith("EXECUTABLE")
+        ):
+            labels[key] = label
+    return labels
+
+
+def _registry_label(
+    registry: dict[tuple[str, str, str], str] | None, key: tuple[str, str, str]
+) -> str:
+    if registry is None:
+        return "NOT_LOADED"
+    label = registry.get(key)
+    if label is not None:
+        return label
+    if any(other[:2] == key[:2] for other in registry):
+        return f"{NOT_REGISTERED}:OTHER_VERSION"
+    return NOT_REGISTERED
+
+
+def list_ambiguous(
+    connection: sqlite3.Connection,
+    lotteries: tuple[str, ...],
+    registry: dict[tuple[str, str, str], str] | None = None,
+) -> tuple[AmbiguousCohort, ...]:
+    """List every non-RESOLVED cohort with the bounded activation plan's verdict.
+
+    The activation planner is called exactly as the ``msa_merge`` preview calls
+    it (experiment-mode selection bounds), so its verdicts match that preview.
+    The evidence directory it is given is only used to build path strings;
+    nothing is materialised.
+    """
+    from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+
+    repository = str(Path(__file__).resolve().parents[1])
+    if repository not in sys.path:
+        sys.path.insert(0, repository)
+    from tools.msa_merge_lineage_decisions import plan_single_version_activations
+
+    wanted = set(lotteries)
+    withheld = [
+        item
+        for item in resolve_execution_lineage_groups(connection)
+        if item.cohort_key[0] in wanted and item.lineage_status != "RESOLVED"
+    ]
+    bounds = {
+        lottery: cast(int, draw_upper_bound(lottery, DrawReadMode.EXPERIMENT))
+        for lottery in lotteries
+    }
+    plan = plan_single_version_activations(
+        connection,
+        Path("lineage-evidence-not-written"),
+        selection_bounds=bounds,
+    )
+    verdicts: dict[tuple[str, str, str], str] = {}
+    for candidate in plan.candidates:
+        verdicts[candidate.cohort_key] = "ACTIVATE"
+    for multi in plan.multi_version_cohorts:
+        verdicts[multi.cohort_key] = "MULTI_VERSION"
+    for skipped in plan.skipped:
+        verdicts[skipped.cohort_key] = f"SKIPPED:{skipped.reason}"
+    rows: list[AmbiguousCohort] = []
+    for item in withheld:
+        key = item.cohort_key
+        verdict = verdicts.get(key, "NOT_PLANNED")
+        label = _registry_label(registry, key)
+        rows.append(
+            AmbiguousCohort(
+                lottery_type=key[0],
+                strategy_id=key[1],
+                strategy_version=key[2],
+                execution_versions=item.observed_execution_versions,
+                lineage_reason=item.reason,
+                activation_plan=verdict,
+                registry=label,
+                next_step=next_step_for(item.reason, verdict, label),
+            )
+        )
+    return tuple(rows)
+
+
+def render_ambiguous(rows: tuple[AmbiguousCohort, ...], path: Path) -> str:
+    """At most 60 lines: counts per lottery/reason/plan/registry and per next step."""
+    lines = [
+        "MSA withheld-cohort list (read-only; no draw/score/holdout read)",
+        f"TSV: {path} ({len(rows)} rows)",
+        "",
+        "lottery | lineage reason | activation plan | registry capability : cohorts",
+    ]
+    groups = Counter(
+        (
+            row.lottery_type,
+            row.lineage_reason,
+            row.activation_plan,
+            row.registry.split("/", 1)[0],
+        )
+        for row in rows
+    )
+    steps = Counter((row.lottery_type, row.next_step) for row in rows)
+    body = [
+        f"  {lottery} | {reason} | {plan} | {registry} : {count}"
+        for (lottery, reason, plan, registry), count in sorted(groups.items())
+    ]
+    step_lines = ["", "next step : cohorts"] + [
+        f"  {lottery} {step} : {count}" for (lottery, step), count in sorted(steps.items())
+    ]
+    room = MAX_LINES - len(lines) - len(step_lines)
+    if len(body) > room:
+        body = [*body[: max(0, room - 1)], f"  ... {len(body) - room + 1} more groups in TSV"]
+    output = [*lines, *body, *step_lines]
+    if len(output) > MAX_LINES:
+        output = [*output[: MAX_LINES - 1], f"... truncated to {MAX_LINES} lines"]
+    return "\n".join(output)
+
+
 def _signed(value: int) -> str:
     return f"{value:+d}"
 
@@ -318,7 +513,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--snapshot-out", type=Path, help="write snapshot JSON (only write)")
     parser.add_argument("--compare", type=Path, help="earlier snapshot JSON to diff against")
     parser.add_argument("--max-lines", type=int, default=MAX_LINES, help="output cap, max 60")
+    parser.add_argument(
+        "--list-ambiguous",
+        type=Path,
+        metavar="TSV",
+        help=(
+            "write one TSV row per withheld cohort (default: all three lotteries) "
+            "and print grouped counts; records nothing"
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.list_ambiguous is not None:
+        if args.snapshot_out is not None or args.compare is not None:
+            parser.error("--list-ambiguous cannot be combined with --snapshot-out/--compare")
+        listed = tuple(dict.fromkeys(args.lottery or ALL_LOTTERIES))
+        registry = load_registry_labels()
+        connection = open_read_only(args.db if args.db is not None else _default_database())
+        try:
+            rows = list_ambiguous(connection, listed, registry)
+        finally:
+            connection.close()
+        args.list_ambiguous.write_text(
+            "\n".join(["\t".join(AMBIGUOUS_TSV_COLUMNS), *(row.tsv_row() for row in rows)])
+            + "\n",
+            encoding="utf-8",
+        )
+        print(render_ambiguous(rows, args.list_ambiguous))
+        return 0
     lotteries = tuple(dict.fromkeys(args.lottery or DEFAULT_LOTTERIES))
     compare = None
     if args.compare is not None:

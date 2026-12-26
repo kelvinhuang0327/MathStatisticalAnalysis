@@ -206,12 +206,13 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         assert row["native_ticket_count"] == 5
         assert row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
         assert row["source_statuses"] == ["RESEARCH_STRATEGY", "UNVERIFIED"]
-        assert row["replay_data_status"] == "NO_HISTORY"
+        assert row["replay_data_status"] == "REBUILDABLE"
         assert row["historical_data_count"] == 0
         assert row["historical_execution_count"] == 0
-        assert row["execution_capability"] == "UNAVAILABLE"
-        assert row["adapter_mapping"] is None
-        assert row["backfill_runnable"] is False
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_native_binding"] is True
+        assert row["backfill_runnable"] is True
 
     research_source_counts = [
         row
@@ -264,12 +265,13 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         assert row["native_ticket_count"] == 5
         assert row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
         assert row["source_statuses"] == ["RESEARCH_STRATEGY", "UNVERIFIED"]
-        assert row["replay_data_status"] == "NO_HISTORY"
+        assert row["replay_data_status"] == "REBUILDABLE"
         assert row["historical_data_count"] == 0
         assert row["historical_execution_count"] == 0
-        assert row["execution_capability"] == "UNAVAILABLE"
-        assert row["adapter_mapping"] is None
-        assert row["backfill_runnable"] is False
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_native_binding"] is True
+        assert row["backfill_runnable"] is True
 
     research_source_counts = [
         row

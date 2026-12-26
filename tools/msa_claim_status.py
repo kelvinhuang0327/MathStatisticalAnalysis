@@ -18,6 +18,7 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 DEFAULT_LOOKBACK_DAYS = 7
 MAX_ATTEMPT_LOG_BYTES = 64 * 1024 * 1024
 MAX_RETURNED_ATTEMPTS = 20
+MAX_BATCH_CODES = 100
 
 
 def _safe_code(value: str) -> str:
@@ -125,6 +126,62 @@ def _dated_roots(scratch_root: Path, as_of: date, days: int) -> list[tuple[date,
     ]
 
 
+def _progress_evidence(
+    owner: dict[str, Any], scratch_root: Path
+) -> tuple[dict[str, Any], str | None]:
+    """Observe only the declared progress file; it never proves task completion."""
+    raw_path = owner.get("output_root_path")
+    normalized = owner.get("output_root_normalized")
+    if isinstance(raw_path, str) and raw_path:
+        output_root = Path(raw_path)
+    elif isinstance(normalized, str) and normalized:
+        output_root = scratch_root.parent / normalized
+    else:
+        return {"status": "NOT_RECORDED", "path": None}, None
+
+    if not output_root.is_absolute() or ".." in output_root.parts:
+        return {"status": "UNKNOWN", "path": str(output_root)}, "owner_output_root_invalid"
+
+    root = Path(os.path.abspath(os.fspath(scratch_root)))
+    candidate = Path(os.path.abspath(os.fspath(output_root)))
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_outside_scratch"
+
+    current = root
+    for part in relative.parts:
+        current = current / part
+        kind = _lstat_kind(current)
+        if kind == "symlink":
+            return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_symlink"
+        if kind.startswith("error:"):
+            return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_unreadable"
+        if kind not in {"directory", "missing"}:
+            return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_not_directory"
+
+    progress_path = candidate / "progress.md"
+    kind = _lstat_kind(progress_path)
+    if kind == "missing":
+        return {"status": "MISSING", "path": str(progress_path)}, None
+    if kind != "file":
+        return {"status": "UNKNOWN", "path": str(progress_path), "file_kind": kind}, (
+            "progress_file_not_regular"
+        )
+    try:
+        metadata = progress_path.lstat()
+    except OSError:
+        return {"status": "UNKNOWN", "path": str(progress_path), "file_kind": "error"}, (
+            "progress_file_stat_failed"
+        )
+    return {
+        "status": "PRESENT",
+        "path": str(progress_path),
+        "size_bytes": metadata.st_size,
+        "mtime_epoch_seconds": metadata.st_mtime,
+    }, None
+
+
 def status_for_code(
     scratch_root: Path,
     code: str,
@@ -170,6 +227,7 @@ def status_for_code(
                         branch = owner.get("branch")
                         goal = owner.get("goal")
                         created_at = owner.get("created_at")
+                        progress, progress_issue = _progress_evidence(owner, scratch_root)
                         owners.append(
                             {
                                 "path": str(owner_path),
@@ -177,8 +235,11 @@ def status_for_code(
                                 "branch": branch if isinstance(branch, str) else None,
                                 "goal": goal if isinstance(goal, str) else None,
                                 "created_at": created_at if isinstance(created_at, str) else None,
+                                "progress_evidence": progress,
                             }
                         )
+                        if progress_issue is not None:
+                            issues.append(f"{progress_issue}:{owner_path}")
                 elif owner_error == "missing":
                     issues.append(f"owner_missing:{owner_path}")
 
@@ -292,6 +353,37 @@ def status_for_code(
     }
 
 
+def status_for_codes(
+    scratch_root: Path,
+    codes: list[str],
+    *,
+    as_of: date | None = None,
+    days: int = DEFAULT_LOOKBACK_DAYS,
+) -> dict[str, Any]:
+    """Reconcile a bounded explicit code list without scanning or changing claims."""
+    if not codes:
+        raise ValueError("at least one code is required")
+    if len(codes) > MAX_BATCH_CODES:
+        raise ValueError(f"batch is limited to {MAX_BATCH_CODES} codes")
+    safe_codes = [_safe_code(code) for code in codes]
+    if len(set(safe_codes)) != len(safe_codes):
+        raise ValueError("batch codes must be unique")
+    if as_of is None:
+        as_of = datetime.now(TAIPEI).date()
+    results = [status_for_code(scratch_root, code, as_of=as_of, days=days) for code in safe_codes]
+    counts: dict[str, int] = {}
+    for result in results:
+        status = str(result["status"])
+        counts[status] = counts.get(status, 0) + 1
+    return {
+        "as_of": as_of.isoformat(),
+        "lookback_days": days,
+        "requested_codes": safe_codes,
+        "status_counts": dict(sorted(counts.items())),
+        "results": results,
+    }
+
+
 def _default_scratch_root() -> Path:
     repository = Path(__file__).resolve().parents[1]
     result = subprocess.run(
@@ -320,7 +412,12 @@ def _positive_days(value: str) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--code", required=True, help="one exact msa_run_guard code")
+    parser.add_argument(
+        "--code",
+        action="append",
+        required=True,
+        help="one exact msa_run_guard code; repeat for a bounded explicit batch",
+    )
     parser.add_argument("--days", type=_positive_days, default=DEFAULT_LOOKBACK_DAYS)
     parser.add_argument(
         "--scratch-root",
@@ -333,10 +430,11 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        result = status_for_code(
-            args.scratch_root or _default_scratch_root(),
-            args.code,
-            days=args.days,
+        scratch_root = args.scratch_root or _default_scratch_root()
+        result = (
+            status_for_code(scratch_root, args.code[0], days=args.days)
+            if len(args.code) == 1
+            else status_for_codes(scratch_root, args.code, days=args.days)
         )
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR={exc}", file=sys.stderr)

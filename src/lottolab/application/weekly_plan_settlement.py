@@ -14,13 +14,12 @@ its draw date. A draw whose number or date disagrees with the record is refused.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Final, cast
 
+from lottolab.application.weekly_plan_record_integrity import weekly_record_sha256
 from lottolab.application.weekly_purchase_plan import (
     FORECAST_STREAM_ID,
     RECORD_STATUS,
@@ -53,23 +52,12 @@ class DrawnNumbers:
     special_number: int | None
 
 
-def _canonical_json(value: object) -> str:
-    try:
-        return json.dumps(
-            json.loads(json.dumps(value, allow_nan=False)),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-    except (TypeError, ValueError) as error:
-        raise SettlementInputError("record contains a non-JSON value") from error
-
-
 def record_sha256(record: Mapping[str, object]) -> str:
     """SHA-256 of the canonical record without its own ``settlement_sha256``."""
-    unsigned = {key: value for key, value in record.items() if key != "settlement_sha256"}
-    return hashlib.sha256(_canonical_json(unsigned).encode("utf-8")).hexdigest()
+    try:
+        return weekly_record_sha256(record)
+    except ValueError as error:
+        raise SettlementInputError(str(error)) from error
 
 
 def _object(value: object, field: str) -> dict[str, object]:

@@ -20,6 +20,7 @@ from typing import Any, cast
 import pytest
 import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_biglotto_selection_evidence as selection_evidence
+import tools.msa_forecast_due as forecast_due
 import tools.msa_forward_final_test as forward_final_test
 import tools.msa_forward_scoreboard as forward_scoreboard
 import tools.msa_weekly_forward_sources as weekly_forward_sources
@@ -429,6 +430,24 @@ def test_forward_scoreboard_holdout_read_fails(
     read_keys = forward_scoreboard._read_database_keys  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(forward_scoreboard.ScoreboardInputError, match="holdout draw"):
         read_keys(database)
+
+
+def test_forecast_due_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paths = _official_paths(tmp_path)
+
+    def no_reserved_ids(_lottery: str) -> tuple[frozenset[int], frozenset[int]]:
+        return frozenset(), frozenset()
+
+    monkeypatch.setattr(
+        forecast_due,
+        "reserved_draw_ids",
+        no_reserved_ids,
+    )
+
+    with pytest.raises(forecast_due.DueCheckError, match="holdout draw"):
+        forecast_due.load_draw_inventory(paths.database)
 
 
 def test_forward_final_test_holdout_read_fails(

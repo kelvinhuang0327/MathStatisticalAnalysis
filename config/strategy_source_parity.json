@@ -167,8 +167,8 @@
       "different_periods": 16,
       "evidence_path": ".task-data/_scratch/psr1-biglotto-remaining-source-parity-20261225/parity.csv",
       "lottery_type": "BIG_LOTTO",
-      "reason": "V6 在 100 期中有 16 期票面不同；PR 1141 修正版尚未合併到 main。",
-      "repaired_strategy_id": null,
+      "reason": "V6 在 100 期中有 16 期票面不同；修正版已在目前 main。",
+      "repaired_strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1",
       "strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d",
       "strategy_version": "v0.1"
     },
@@ -180,7 +180,7 @@
       "inherited_from_strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d",
       "lottery_type": "BIG_LOTTO",
       "reason": "排法版沿用 legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d 的來源差異結論。",
-      "repaired_strategy_id": null,
+      "repaired_strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1",
       "strategy_id": "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d_layout",
       "strategy_version": "v0.1+layout_v1"
     },

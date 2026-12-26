@@ -9,6 +9,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
@@ -269,14 +270,29 @@ def statistic(delta: Float) -> tuple[float, float]:
 
 def z_scores(groups: list[Group], wins: Bool) -> dict[Key, float]:
     return {
-        key: statistic(paired(parts, "selected") - paired(parts, "baseline"))[0]
-        for key, parts in walk(groups, wins, details=False).items()
+        key: statistic(
+            paired(parts, "selected") - paired(parts, "baseline") - paired(parts, "structure")
+        )[0]
+        for key, parts in walk(groups, wins).items()
         if parts
     }
 
 
 def adjusted_p(null_max: Float, observed: float) -> float:
     return (1 + int(np.sum(null_max >= observed))) / (1 + len(null_max))
+
+
+def holm(pvalues: list[float | None]) -> list[float | None]:
+    """Adjust across all 30 settings, including unavailable settings conservatively."""
+    values = [value if value is not None else 1.0 for value in pvalues]
+    order = sorted(range(len(pvalues)), key=values.__getitem__)
+    result: list[float | None] = [None] * len(pvalues)
+    previous = 0.0
+    for rank, i in enumerate(order):
+        if pvalues[i] is not None:
+            previous = max(previous, min(1.0, (len(order) - rank) * values[i]))
+            result[i] = previous
+    return result
 
 
 def summarize(key: Key, parts: list[Comparison], null_max: Float, draws: Int) -> dict[str, Any]:
@@ -299,6 +315,7 @@ def summarize(key: Key, parts: list[Comparison], null_max: Float, draws: Int) ->
     layout = paired(parts, "structure")
     prediction = delta - layout
     z, se = statistic(delta)
+    prediction_z, prediction_se = statistic(prediction)
     effect = float(delta.mean()) * 100
     dates = np.unique(np.concatenate([p.rows for p in parts]))
     row.update(
@@ -316,22 +333,29 @@ def summarize(key: Key, parts: list[Comparison], null_max: Float, draws: Int) ->
         prediction_pp=100 * float(prediction.mean()),
         z=z if se > 1e-14 else None,
         ci95_pp=[effect - 196 * se, effect + 196 * se] if se > 1e-14 else None,
+        prediction_z=prediction_z if prediction_se > 1e-14 else None,
+        prediction_ci95_pp=[100 * float(prediction.mean()) - 196 * prediction_se,
+                            100 * float(prediction.mean()) + 196 * prediction_se]
+        if prediction_se > 1e-14 else None,
+        delta_p_raw=NormalDist().cdf(-z) if se > 1e-14 else None,
+        delta_p=None,
+        delta_mde_pp=100 * se * (NormalDist().inv_cdf(1 - 0.05 / 30) + 0.8416212336)
+        if se > 1e-14 else None,
+        prediction_p=adjusted_p(null_max, prediction_z) if prediction_se > 1e-14 else None,
+        prediction_mde_pp=100 * prediction_se * (float(np.quantile(null_max, 0.95)) + 0.8416212336)
+        if prediction_se > 1e-14 else None,
     )
-    if se > 1e-14:
-        row.update(
-            p=adjusted_p(null_max, z),
-            mde_pp=100 * se * (float(np.quantile(null_max, 0.95)) + 0.8416212336),
-        )
     return row
 
 
 def verdict(rows: list[dict[str, Any]], metric: str) -> str:
-    informative = [r for r in rows if r["metric"] == metric and r["p"] is not None]
-    if any(r["delta_pp"] > 0 and r["p"] < 0.05 for r in informative):
-        return "有幫助"
-    if not any(r["mde_pp"] <= 2 for r in informative):
-        return "資料不足以分辨"
-    return "沒看到幫助"
+    informative = [r for r in rows if r["metric"] == metric and r.get("delta_pp") is not None]
+    confirmed = sum(r.get("delta_p") is not None and r["delta_pp"] > 0
+                    and r["delta_p"] < 0.05 for r in informative)
+    predicted = sum(r.get("prediction_p") is not None and r["prediction_pp"] > 0
+                    and r["prediction_p"] < 0.05 for r in informative)
+    return (f"{len(informative)} 種設定中 {confirmed} 種下一期成功率差通過檢定；"
+            f"{predicted} 種預測部分通過檢定，其餘未能確認。")
 
 
 def permute(
@@ -388,6 +412,10 @@ def analyze(
     observed = walk(groups, wins)
     null = permute(tickets, groups, simulations, seed, checkpoint)
     rows = [summarize(key, observed[key], null, draws) for key in SETTINGS]
+    for row, p in zip(rows, holm([r.get("delta_p_raw") for r in rows]), strict=True):
+        row["delta_p"] = p
+        row["p"] = p
+        row["mde_pp"] = row.get("delta_mde_pp")
     return dict(
         lottery=lottery,
         seed=seed,
@@ -420,11 +448,13 @@ def render(result: dict[str, Any]) -> str:
         "成功數按策略期次計，百分率先按注數組內平均，再按期等權。",
         f"差、結構、預測、區間及最小差均為百分點。{result['simulations']} 次整期置換，"
         f"種子 {result['seed']}。逐期配對標準誤，雙尾常態 95% 區間未校正。"
-        "p 為同彩種 30 設定單尾最大 z 校正。最小差以置換 95% 分位加 0.842 倍數估算"
-        "（80% 檢出力）。無變異或樣本不足以 — 表示。置換保留票組結構。",
+        "總差 p 以 30 設定 Holm 校正；預測 p 以置換的最大預測 z 校正，均為單尾。"
+        "總差最小差使用 Holm 首階門檻，預測最小差使用置換 95% 分位，均估算 80% 檢出力。"
+        "票面期望是精確值，沒有抽樣 p 或區間。無變異或樣本不足以 — 表示。",
         "",
-        "|依據|視窗|前幾名|期數|略過|策略|成功/入選|成功%|基準%|差|結構|預測|z|95% 區間|p|最小差|",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|依據|視窗|前幾名|期數|略過|策略|成功/入選|成功%|基準%|差|結構|預測|"
+        "總差 z|總差 95% 區間|總差 p|總差最小差|預測 z|預測 95% 區間|預測 p|預測最小差|",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in result["rows"]:
 
@@ -433,6 +463,8 @@ def render(result: dict[str, Any]) -> str:
 
         ci = r.get("ci95_pp")
         interval = f"{ci[0]:.3f} ～ {ci[1]:.3f}" if ci else "—"
+        pci = r.get("prediction_ci95_pp")
+        prediction_interval = f"{pci[0]:.3f} ～ {pci[1]:.3f}" if pci else "—"
         fields = [
             r["metric"],
             r["window"],
@@ -453,10 +485,29 @@ def render(result: dict[str, Any]) -> str:
                 )
             ),
             interval,
-            fmt("p"),
-            fmt("mde_pp"),
+            fmt("delta_p"),
+            fmt("delta_mde_pp"),
+            fmt("prediction_z"),
+            prediction_interval,
+            fmt("prediction_p"),
+            fmt("prediction_mde_pp"),
         ]
         lines.append("|" + "|".join(map(str, fields)) + "|")
+    lines.extend(["", "## 各設定判讀", ""])
+    for r in result["rows"]:
+        if not r["periods"]:
+            continue
+        passed = r["delta_p"] is not None and r["delta_p"] < 0.05 and r["delta_pp"] > 0
+        pred_passed = (r["prediction_p"] is not None and r["prediction_p"] < 0.05
+                       and r["prediction_pp"] > 0)
+        first = "通過檢定" if passed else "未通過檢定"
+        second = "預測部分通過檢定" if pred_passed else "預測部分未通過檢定"
+        caveat = ("；票面期望較高，實際成績的期數還不足以單獨確認"
+                  if r["structure_pp"] > 0 and not passed else "")
+        lines.append(f"- {r['metric']}／{r['window']}／前 {r['top']}：下一期成功率差 "
+                     f"{r['delta_pp']:+.3f} 個百分點，{first}。其中票面期望差 "
+                     f"{r['structure_pp']:+.3f}、預測部分 {r['prediction_pp']:+.3f} "
+                     f"個百分點，{second}{caveat}。")
     return "\n".join(lines) + "\n"
 
 

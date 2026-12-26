@@ -142,11 +142,42 @@ def test_cli_replay_resume_and_reject_bad_evidence(tmp_path: Path) -> None:
 
 def test_verdict_thresholds() -> None:
     assert rft.adjusted_p(np.array([1.0, 2.0, 3.0]), 2.0) == 0.75
-    for p, mde, answer in (
-        (0.05, 2, "沒看到幫助"),
-        (0.2, 2.1, "資料不足以分辨"),
-        (0.049, 2, "有幫助"),
-    ):
-        row = dict(metric="structure", delta_pp=0.5, p=p, mde_pp=mde)
-        assert rft.verdict([row], "structure") == answer
-        assert rft.verdict([row], "prediction") == "資料不足以分辨"
+    for p, confirmed in ((0.05, 0), (0.2, 0), (0.049, 1)):
+        row = dict(metric="structure", delta_pp=0.5, delta_p=p,
+                   prediction_pp=0.5, prediction_p=p)
+        assert f"{confirmed} 種下一期成功率差通過檢定" in rft.verdict([row], "structure")
+        assert "0 種設定" in rft.verdict([row], "prediction")
+
+
+def test_permutation_scores_subtract_structure_each_period() -> None:
+    c = panel(120, 6)
+    groups = rft.make_groups(c, "DAILY_539")
+    wins = c["cell_successes"]
+    parts = rft.walk(groups, wins)[50, "structure", 1]
+    delta = rft.paired(parts, "selected") - rft.paired(parts, "baseline")
+    structure = rft.paired(parts, "structure")
+    score = rft.z_scores(groups, wins)[50, "structure", 1]
+    assert score == pytest.approx(rft.statistic(delta - structure)[0], abs=1e-12)
+    assert abs(score - rft.statistic(delta)[0]) > 0.1
+
+
+def test_total_delta_mutation_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
+    def old_scores(groups: list[rft.Group], wins: rft.Bool) -> dict[rft.Key, float]:
+        return {
+            key: rft.statistic(rft.paired(parts, "selected") - rft.paired(parts, "baseline"))[0]
+            for key, parts in rft.walk(groups, wins).items()
+            if parts
+        }
+
+    monkeypatch.setattr(rft, "z_scores", old_scores)
+    with pytest.raises(AssertionError):
+        test_permutation_scores_subtract_structure_each_period()
+
+
+def test_holm_adjustment_and_distinct_standard_errors() -> None:
+    assert rft.holm([0.01, 0.02, 0.9]) == pytest.approx([0.03, 0.04, 0.9])
+    c = panel(120, 6)
+    parts = rft.walk(rft.make_groups(c, "DAILY_539"), c["cell_successes"])[50, "structure", 1]
+    row = rft.summarize((50, "structure", 1), parts, np.arange(10, dtype=float), c["draw_ids"])
+    assert row["prediction_z"] != row["z"]
+    assert row["prediction_ci95_pp"] != row["ci95_pp"]

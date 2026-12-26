@@ -590,5 +590,7 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "comparison_note",
         "same_tickets_as",
         "ticket_sequence_fingerprint",
+        "represented_by_run_id",
+        "run_outcome_conflict",
     }
     assert readonly_store.read_only is True

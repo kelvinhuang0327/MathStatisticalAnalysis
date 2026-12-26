@@ -16,6 +16,7 @@ from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_P
 from lottolab.application.biglotto_selection_layout import MAX_LAYOUT_TICKETS
 from lottolab.application.biglotto_source_order_v1 import SOURCE_ORDER_V1_PARENT_IDS
 from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
+from lottolab.application.fixed_layout_flr5_registration import fixed_layout_flr5_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
     fixed_layout_reference_bindings,
@@ -230,7 +231,10 @@ _FIXED_REFERENCE_IDENTITIES = {
     (lottery, binding.strategy.strategy_id, binding.strategy.strategy_version)
     for lottery in (LotteryType.DAILY_539, LotteryType.POWER_LOTTO)
     for binding in fixed_best_known_layout_reference_bindings(lottery)
-} | _STR4_FIXED_REFERENCE_IDENTITIES | _FLR2_FIXED_REFERENCE_IDENTITIES
+} | _STR4_FIXED_REFERENCE_IDENTITIES | _FLR2_FIXED_REFERENCE_IDENTITIES | {
+    (LotteryType.BIG_LOTTO, binding.strategy.strategy_id, binding.strategy.strategy_version)
+    for binding in fixed_layout_flr5_bindings(LotteryType.BIG_LOTTO)
+}
 
 # LGV1: best-layout variants of fourteen listed parents above ten tickets. The
 # last three parents are catalog adapters; the first eleven are ledger extracts.
@@ -341,15 +345,21 @@ def test_inventory_conserves_sources_and_executable_identities() -> None:
             "research_biglotto__k30_fixed_random_control_20261119_r1",
         )
     }
+    eh5_strategy_ids = {
+        "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh06_k5_event_kernel_gate_v1",
+        "research_biglotto_eh07_k5_nvar_gate_v1",
+        "research_biglotto_eh08_k5_h0_persistence_gate_v1",
+        "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
+        "research_biglotto_eh15_k5_changepoint_gate_v1",
+    }
     eh5_identities = {
         (LotteryType.BIG_LOTTO, strategy_id, "v1.0.0")
-        for strategy_id in (
-            "research_biglotto_eh03_k5_saved_portfolio_gate_v1",
-            "research_biglotto_eh06_k5_event_kernel_gate_v1",
-            "research_biglotto_eh07_k5_nvar_gate_v1",
-            "research_biglotto_eh11_k5_saved_portfolio_gate_v1",
-            "research_biglotto_eh12_k5_saved_portfolio_gate_v1",
-        )
+        for strategy_id in eh5_strategy_ids
+    } | {
+        (LotteryType.BIG_LOTTO, f"{strategy_id}_layout", "v1.0.0+layout_v1")
+        for strategy_id in eh5_strategy_ids
     }
     native_identities = (
         _NATIVE_K235_IDENTITIES

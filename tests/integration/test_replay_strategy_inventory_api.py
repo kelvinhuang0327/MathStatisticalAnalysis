@@ -13,6 +13,7 @@ from tools import msa_regen_snapshots as regen
 
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_flr2_registration import FIXED_LAYOUT_FLR2_SPECS
+from lottolab.application.fixed_layout_flr5_registration import FIXED_LAYOUT_FLR5_SPECS
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
 )
@@ -205,12 +206,13 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         assert row["native_ticket_count"] == 5
         assert row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
         assert row["source_statuses"] == ["RESEARCH_STRATEGY", "UNVERIFIED"]
-        assert row["replay_data_status"] == "NO_HISTORY"
+        assert row["replay_data_status"] == "REBUILDABLE"
         assert row["historical_data_count"] == 0
         assert row["historical_execution_count"] == 0
-        assert row["execution_capability"] == "UNAVAILABLE"
-        assert row["adapter_mapping"] is None
-        assert row["backfill_runnable"] is False
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_native_binding"] is True
+        assert row["backfill_runnable"] is True
 
     research_source_counts = [
         row
@@ -263,12 +265,13 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
         assert row["native_ticket_count"] == 5
         assert row["source_kind"] == "HISTORICAL_RESEARCH_ARTIFACT"
         assert row["source_statuses"] == ["RESEARCH_STRATEGY", "UNVERIFIED"]
-        assert row["replay_data_status"] == "NO_HISTORY"
+        assert row["replay_data_status"] == "REBUILDABLE"
         assert row["historical_data_count"] == 0
         assert row["historical_execution_count"] == 0
-        assert row["execution_capability"] == "UNAVAILABLE"
-        assert row["adapter_mapping"] is None
-        assert row["backfill_runnable"] is False
+        assert row["execution_capability"] == "EXECUTABLE"
+        assert row["adapter_mapping"] is not None
+        assert row["backfill_native_binding"] is True
+        assert row["backfill_runnable"] is True
 
     research_source_counts = [
         row
@@ -372,13 +375,15 @@ def test_replay_strategy_inventory_api_lists_each_registered_successor_once() ->
     )
 
 
-def test_replay_strategy_inventory_api_lists_all_40_fixed_layout_references() -> None:
+def test_replay_strategy_inventory_api_lists_fixed_layout_references() -> None:
     response = _client().get("/api/v1/replay-strategy-inventory")
     assert response.status_code == 200
     rows = response.json()["strategies"]
     expected = {
         (spec.lottery_type.value, spec.strategy_id, spec.strategy_version)
-        for spec in (*FIXED_LAYOUT_REFERENCE_SPECS, *FIXED_LAYOUT_FLR2_SPECS)
+        for spec in (
+            *FIXED_LAYOUT_REFERENCE_SPECS, *FIXED_LAYOUT_FLR2_SPECS, *FIXED_LAYOUT_FLR5_SPECS
+        )
     }
     registered = {
         (row["lottery_type"], row["strategy_id"], row["strategy_version"]): row

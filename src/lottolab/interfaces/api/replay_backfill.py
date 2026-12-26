@@ -258,6 +258,12 @@ class OfficialRankingRow(BaseModel):
     same_tickets_as: str | None = Field(
         default=None, description="Another strategy with the same evaluated tickets."
     )
+    represented_by_run_id: str | None = Field(
+        default=None, description="Run representing this shorter or identical outcome history."
+    )
+    run_outcome_conflict: bool = Field(
+        default=False, description="An overlapping run has an inconsistent period outcome."
+    )
     comparison_p_holm: float | None = Field(
         default=None,
         description=(
@@ -317,7 +323,7 @@ class OfficialRankingFamilyVerdict(BaseModel):
 
     verdict: Literal["PREDICTION_SIGNIFICANT", "LAYOUT_ONLY", "NO_EDGE", "NOT_ENOUGH_DATA"]
     alpha: float
-    ranked: int = Field(description="Ranked rows on this page, including identical tickets.")
+    ranked: int = Field(description="Ranked representative rows, including identical tickets.")
     layout_above_random: int = Field(
         description="Ranked rows whose exact expectation is above the random baseline."
     )

@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lottolab.application.strategy_source_parity import (
+    StrategySourceParityError,
+    load_strategy_source_parity,
+)
+
+
+def _entry(**overrides: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "lottery_type": "POWER_LOTTO",
+        "strategy_id": "ported_strategy",
+        "strategy_version": "v1",
+        "conclusion": "DIFFERENT",
+        "compared_periods": 40,
+        "different_periods": 3,
+        "reason": "候選排序與原始程式不同",
+        "evidence_path": ".task-data/_scratch/parity/report.csv",
+        "repaired_strategy_id": "ported_strategy__source_v1",
+    }
+    entry.update(overrides)
+    return entry
+
+
+def _write_registry(path: Path, entries: list[dict[str, object]]) -> None:
+    path.write_text(
+        json.dumps({"schema_version": 1, "entries": entries}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def test_loader_returns_exact_key_and_treats_absent_as_unchecked(tmp_path: Path) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    _write_registry(path, [_entry()])
+
+    registry = load_strategy_source_parity(path)
+
+    assert registry.resolve("POWER_LOTTO", "ported_strategy", "v1") is not None
+    assert registry.resolve("POWER_LOTTO", "ported_strategy", "v2") is None
+    assert registry.resolve("BIG_LOTTO", "ported_strategy", "v1") is None
+
+
+def test_different_count_can_be_unreported_without_downgrading_known_mismatch(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    _write_registry(path, [_entry(different_periods=None)])
+
+    entry = load_strategy_source_parity(path).resolve("POWER_LOTTO", "ported_strategy", "v1")
+
+    assert entry is not None
+    assert entry.conclusion == "DIFFERENT"
+    assert entry.different_periods is None
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (None, "FILE_MISSING"),
+        ("{broken", "INVALID_JSON"),
+        (
+            json.dumps({"schema_version": 1, "entries": [_entry(conclusion="UNKNOWN")]}),
+            "UNKNOWN_CONCLUSION",
+        ),
+        (json.dumps({"schema_version": True, "entries": []}), "INVALID_SCHEMA"),
+        (
+            json.dumps({"schema_version": 1, "entries": [_entry(), _entry()]}),
+            "DUPLICATE_STRATEGY_VERSION",
+        ),
+    ],
+)
+def test_invalid_registry_fails_closed(
+    tmp_path: Path, content: str | None, reason: str
+) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(StrategySourceParityError) as error:
+        load_strategy_source_parity(path)
+
+    assert error.value.reason_code == reason
+
+
+def test_duplicate_json_field_fails_closed(tmp_path: Path) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    path.write_text(
+        '{"schema_version":1,"entries":[],"entries":[]}', encoding="utf-8"
+    )
+
+    with pytest.raises(StrategySourceParityError) as error:
+        load_strategy_source_parity(path)
+
+    assert error.value.reason_code == "DUPLICATE_JSON_KEY"
+
+
+def test_layout_entry_can_record_its_parent(tmp_path: Path) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    _write_registry(
+        path,
+        [
+            _entry(),
+            _entry(
+                strategy_id="ported_strategy_layout",
+                strategy_version="v1+layout_v1",
+                inherited_from_strategy_id="ported_strategy",
+            )
+        ],
+    )
+
+    entry = load_strategy_source_parity(path).resolve(
+        "POWER_LOTTO", "ported_strategy_layout", "v1+layout_v1"
+    )
+
+    assert entry is not None
+    assert entry.inherited_from_strategy_id == "ported_strategy"
+    assert entry.blocks_activation
+
+
+def test_layout_entry_requires_matching_parent(tmp_path: Path) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    _write_registry(
+        path,
+        [
+            _entry(
+                strategy_id="ported_strategy_layout",
+                strategy_version="v1+layout_v1",
+                inherited_from_strategy_id="missing_parent",
+            )
+        ],
+    )
+
+    with pytest.raises(StrategySourceParityError) as error:
+        load_strategy_source_parity(path)
+
+    assert error.value.reason_code == "LAYOUT_PARENT_MISSING"

@@ -64,7 +64,9 @@ def test_descriptor_backfill_excludes_target_and_future(descriptor: object) -> N
     assert descriptor.lottery_type is LotteryType.BIG_LOTTO
     binding = next(
         item
-        for item in native_strategy_inventory(descriptor.lottery_type)[0]
+        for item in native_strategy_inventory(
+            descriptor.lottery_type, include_explicit_k5_research=True
+        )[0]
         if item.strategy.strategy_id == descriptor.strategy_id
     )
     assert (binding.strategy.strategy_version, binding.strategy.native_ticket_count) == (

@@ -34,6 +34,7 @@ class StrategyDescriptor:
         "disjoint_repair",
         "marginal_coverage",
         "marginal_coverage_wide",
+        "k5_borda_interleaved",
         "bhy1",
         "ehg4",
     ]

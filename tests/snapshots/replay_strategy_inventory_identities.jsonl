@@ -1708,6 +1708,7 @@
 {"fingerprint":"cada40ecd886d77f1188c7ad8710489aae20318aa1acf95d8c470a764ba237cd","lottery_type":"BIG_LOTTO","strategy_id":"research_conditional_transfer_entropy_k3_layout","strategy_version":"EH02_V1+layout_v1"}
 {"fingerprint":"f76d0b86b837e93f0b495937750726fa63461810bd88764da0fee9ae3afc95b3","lottery_type":"BIG_LOTTO","strategy_id":"research_conditional_transfer_entropy_k5","strategy_version":"EH02_V1"}
 {"fingerprint":"ab4e03c320338558927e235e089f3e6fe1a1923f6f4be47be72d349fff2240ba","lottery_type":"BIG_LOTTO","strategy_id":"research_conditional_transfer_entropy_k5_layout","strategy_version":"EH02_V1+layout_v1"}
+{"fingerprint":"cd91cfc59402fde4646bbd658f5a4c10b1c54e3a2f2eef1fd2056961eb98ab03","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_borda10_interleaved_tail_k5_r8","strategy_version":"CWMC_BORDA10_INTERLEAVED_TAIL_V1"}
 {"fingerprint":"1603b651e9b4527af1fa617d5779a08b0bc7842f457081922adccc903a3e8b8a","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_consensus_borda10_ascending_k5_r6","strategy_version":"CWMC_CONSENSUS_V1"}
 {"fingerprint":"0c65e15e37224a84ab7f60d1c49299998ab54ec3437b92923fba813a54dc426a","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_consensus_borda10_ranked_k5_r6","strategy_version":"CWMC_CONSENSUS_V1"}
 {"fingerprint":"7e599a95e9700dd044688078059700be22d5bcbcf1f9c89b5c884e47259e518d","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_fixed_disjoint_k5_r2","strategy_version":"CWMC_POOL_V2"}

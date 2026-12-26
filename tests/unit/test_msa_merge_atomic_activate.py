@@ -25,6 +25,7 @@ from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_space_lease
 
 from lottolab.application.holdout.promotion import DrawReadMode
+from lottolab.application.strategy_source_parity import load_strategy_source_parity
 from lottolab.infrastructure.persistence import replay_backfill_store
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageDecision,
@@ -169,12 +170,13 @@ def _seed_target_run(
         )
 
 
-def _stage(path: Path) -> Path:
+def _stage(
+    path: Path, *, strategies: tuple[str, ...] = ("atomic-strategy",)
+) -> Path:
     path.parent.mkdir(parents=True)
     source_hash = "a" * 64
     run_id = "atomic-run"
     lottery_type = "DAILY_539"
-    strategy_id = "atomic-strategy"
     strategy_version = "v1"
     execution_version = "exec-1"
     dataset_identity = "dataset:atomic"
@@ -193,14 +195,15 @@ def _stage(path: Path) -> Path:
                 "source_identity": dataset_identity,
             }
         ],
-        "expected_cells": 1,
+        "expected_cells": len(strategies),
         "strategies": [
             {
                 "strategy_id": strategy_id,
                 "strategy_version": strategy_version,
-                "strategy_name": "Atomic Strategy",
+                "strategy_name": strategy_id,
                 "execution_version": execution_version,
             }
+            for strategy_id in strategies
         ],
     }
     with sqlite3.connect(path) as connection:
@@ -211,8 +214,8 @@ def _stage(path: Path) -> Path:
             (SCHEMA_VERSION, SCHEMA_CHECKSUM),
         )
         connection.execute(
-            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) VALUES(?,?,1)",
-            (run_id, json.dumps(run_manifest, separators=(",", ":"))),
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) VALUES(?,?,?)",
+            (run_id, json.dumps(run_manifest, separators=(",", ":")), len(strategies)),
         )
         connection.execute(
             "INSERT INTO replay_backfill_targets VALUES(?,?,?,?,?,?,?)",
@@ -230,43 +233,45 @@ def _stage(path: Path) -> Path:
             "INSERT INTO replay_backfill_sources VALUES(?,?,?,?,?,?)",
             (run_id, dataset_identity, "synthetic", "synthetic://atomic", source_hash, 0),
         )
-        connection.execute(
-            "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                run_id,
-                lottery_type,
-                strategy_id,
-                strategy_version,
-                "Atomic Strategy",
-                "ONLINE",
-                "REBUILDABLE",
-                "NATIVE_REPLAY",
-                1,
-                1,
-                "UNKNOWN",
-                "synthetic",
-            ),
-        )
-        connection.execute(
-            "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
-            (
-                f"cell:{run_id}",
-                lottery_type,
-                strategy_id,
-                strategy_version,
-                execution_version,
-                dataset_identity,
-                target_draw_id,
-                "2026-01-01",
-                "COMPLETE",
-                f"result:{run_id}",
-                json.dumps({"source_history_provenance_status": "VERIFIED"}),
-            ),
-        )
-        connection.execute(
-            "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
-            (run_id, f"cell:{run_id}"),
-        )
+        for strategy_id in strategies:
+            connection.execute(
+                "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    lottery_type,
+                    strategy_id,
+                    strategy_version,
+                    strategy_id,
+                    "ONLINE",
+                    "REBUILDABLE",
+                    "NATIVE_REPLAY",
+                    1,
+                    1,
+                    "UNKNOWN",
+                    "synthetic",
+                ),
+            )
+            cell_identity = f"cell:{run_id}:{strategy_id}"
+            connection.execute(
+                "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                (
+                    cell_identity,
+                    lottery_type,
+                    strategy_id,
+                    strategy_version,
+                    execution_version,
+                    dataset_identity,
+                    target_draw_id,
+                    "2026-01-01",
+                    "COMPLETE",
+                    f"result:{run_id}:{strategy_id}",
+                    json.dumps({"source_history_provenance_status": "VERIFIED"}),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
+                (run_id, cell_identity),
+            )
     with sqlite3.connect(path) as connection:
         manifest = build_stage_merge_manifest(
             connection,
@@ -693,6 +698,80 @@ def test_atomic_activation_execute_only_records_stage_run_and_reports_outside_ca
             "FROM replay_backfill_execution_lineage"
         ).fetchall()
     assert recorded == [("DAILY_539", "atomic-strategy", "v1", "exec-1")]
+
+
+def test_atomic_import_skips_different_strategy_but_activates_same_strategy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, _ = _world(tmp_path, monkeypatch)
+    source = _stage(
+        tmp_path / "stage-mixed" / "stage.sqlite3",
+        strategies=("safe-strategy", "different-strategy"),
+    )
+    registry_path = tmp_path / "strategy_source_parity.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "DAILY_539",
+                        "strategy_id": "safe-strategy",
+                        "strategy_version": "v1",
+                        "conclusion": "SAME",
+                        "compared_periods": 40,
+                        "different_periods": 0,
+                        "reason": "audit found identical source behavior",
+                        "evidence_path": ".task-data/_scratch/parity/report.csv",
+                    },
+                    {
+                        "lottery_type": "DAILY_539",
+                        "strategy_id": "different-strategy",
+                        "strategy_version": "v1",
+                        "conclusion": "DIFFERENT",
+                        "compared_periods": 40,
+                        "different_periods": 3,
+                        "reason": "audit found source behavior differences",
+                        "evidence_path": ".task-data/_scratch/parity/report.csv",
+                        "repaired_strategy_id": "different-strategy__source_v1",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        merge_module,
+        "load_strategy_source_parity",
+        lambda: load_strategy_source_parity(registry_path),
+    )
+    before = target.read_bytes()
+
+    assert merge_module.main(["--source", str(source), FLAG, "--clone-target", str(target)]) == 0
+    preview = capsys.readouterr().out
+    assert "ACTIVATE DAILY_539|safe-strategy|v1|exec-1" in preview
+    assert "ACTIVATE DAILY_539|different-strategy|v1|exec-1" not in preview
+    assert "SKIPPED_SOURCE_PARITY DAILY_539|different-strategy|v1|DIFFERENT" in preview
+    assert target.read_bytes() == before
+
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 0
+
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (2,)
+        assert connection.execute(
+            "SELECT strategy_id FROM replay_backfill_execution_lineage"
+        ).fetchall() == [("safe-strategy",)]
+    record = json.loads(
+        (target.parent / "clone-merge-changelog.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert record["source_parity_skipped"] == ["DAILY_539|different-strategy|v1"]
+    assert record["source_parity_allowed"] == []
 
 
 def test_activated_cohort_would_hold_gate_is_preserved(

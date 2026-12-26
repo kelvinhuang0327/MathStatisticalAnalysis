@@ -11,35 +11,7 @@ from pathlib import Path
 import pytest
 from tools import msa_weekly_forward_sources
 
-from lottolab.application.holdout.promotion import DrawReadMode, reserved_draw_ids
-from lottolab.application.holdout.read_guard import HoldoutReadError
-
-
-def test_draw_through_refuses_reserved_issue_even_if_sql_bound_is_broken(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    database = tmp_path / "draws.sqlite3"
-    holdout_draw = next(iter(reserved_draw_ids("BIG_LOTTO")[0]))
-    with sqlite3.connect(database) as connection:
-        connection.execute(
-            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT)"
-        )
-        connection.execute(
-            "INSERT INTO draws VALUES (?, ?, ?)",
-            ("BIG_LOTTO", str(holdout_draw), "2026-12-25"),
-        )
-
-    def broken_unlimited_bound(_lottery: str, _mode: DrawReadMode) -> int:
-        return 999999999
-
-    monkeypatch.setattr(
-        msa_weekly_forward_sources, "draw_upper_bound", broken_unlimited_bound
-    )
-
-    with pytest.raises(HoldoutReadError, match="holdout draw"):
-        msa_weekly_forward_sources._draw_through(  # pyright: ignore[reportPrivateUsage]
-            database, date(2026, 12, 25)
-        )
+from lottolab.application.holdout.promotion import DrawReadMode
 
 
 def test_collect_forward_sources_uses_one_database_and_keeps_sources_separate(

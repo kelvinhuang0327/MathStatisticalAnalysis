@@ -1301,7 +1301,9 @@ def test_check_yields_exact_minimum_number_when_capacity_shortfall_exceeds_newes
     write_lease(tmp_path, "newest", 1, created_at="2025-01-03T00:00:00+08:00")
     monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(1.4 * lease.GIB))
 
-    results = {code: check(code) for code in ("oldest", "middle", "newest")}
+    results = {
+        code: check(code, "--floor-gib", "1") for code in ("oldest", "middle", "newest")
+    }
     output = capsys.readouterr().out
 
     assert results == {"oldest": 0, "middle": 5, "newest": 5}
@@ -1357,7 +1359,10 @@ def test_two_process_checks_choose_same_yield_set_without_changing_lease_files(
         results = [(*child.communicate(timeout=10), child.returncode) for child in children]
 
         assert [result[2] for result in results] == [0, 5], f"attempt={attempt}"
-        assert all("yield_codes=late" in result[0] for result in results), f"attempt={attempt}"
+        assert "CAPACITY_WARN code=early" in results[0][0], f"attempt={attempt}"
+        assert "yield_codes=late" in results[0][0], f"attempt={attempt}"
+        assert "REACTIVATION_BLOCKED code=late" in results[1][0], f"attempt={attempt}"
+        assert results[1][0].count("WAIT_COMMAND=") == 1, f"attempt={attempt}"
         assert [path.read_bytes() for path in paths] == original, f"attempt={attempt}"
 
 

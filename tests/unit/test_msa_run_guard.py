@@ -351,6 +351,19 @@ def test_same_identifier_is_rejected(isolate_guard_root: Path) -> None:
     assert (isolate_guard_root / "same-task" / "owner.json").is_file()
 
 
+def test_same_identifier_with_different_branch_is_still_rejected() -> None:
+    first = _run_guard(
+        "same-branch-code", "--branch", "codex/first-branch", "--goal", "first target"
+    )
+    second = _run_guard(
+        "same-branch-code", "--branch", "codex/other-branch", "--goal", "second target"
+    )
+
+    assert first.returncode == 0
+    assert second.returncode == 3
+    assert "DUPLICATE_RUN=same-branch-code" in second.stdout
+
+
 def test_same_pr_is_rejected_and_new_identifier_is_rolled_back(
     isolate_guard_root: Path,
 ) -> None:
@@ -933,12 +946,8 @@ def test_release_frees_goal_and_branch_for_reoccupation(
 def test_same_identifier_with_changed_goal_prints_original_target(
     isolate_guard_root: Path,
 ) -> None:
-    first = _run_guard(
-        "same-code", "--branch", "codex/first-branch", "--goal", "original_target"
-    )
-    retry = _run_guard(
-        "same-code", "--branch", "codex/other-branch", "--goal", "different target"
-    )
+    first = _run_guard("same-code", "--goal", "original_target")
+    retry = _run_guard("same-code", "--goal", "different target")
 
     assert first.returncode == 0
     assert retry.returncode == 3

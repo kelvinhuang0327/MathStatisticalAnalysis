@@ -456,6 +456,28 @@ def test_restore_refuses_existing_destination(
     assert source.read_bytes() == b"keep existing file"
 
 
+def test_restore_refuses_destination_created_at_atomic_publish(
+    scratch_root: Path, monkeypatch: pytest.MonkeyPatch, zstd: str
+) -> None:
+    source = _database(scratch_root / "restore-publish-race" / "stage.sqlite3")
+    _archive_one(source, scratch_root, monkeypatch, zstd=zstd)
+    compressed = Path(f"{source}.zst")
+    (source.parent / "task-trash").joinpath(source.name).rename(source)
+    source.unlink()
+    real_publish = archive._publish_no_replace
+
+    def publish_with_competing_destination(temporary: Path, destination: Path) -> None:
+        destination.write_bytes(b"created by another process")
+        real_publish(temporary, destination)
+
+    monkeypatch.setattr(archive, "_publish_no_replace", publish_with_competing_destination)
+
+    result = archive._restore_one(compressed, scratch_root, executable=zstd, min_size=0)
+
+    assert result.status == "FAILED"
+    assert source.read_bytes() == b"created by another process"
+
+
 def test_corrupt_restore_archive_keeps_destination_absent(
     scratch_root: Path, monkeypatch: pytest.MonkeyPatch, zstd: str
 ) -> None:

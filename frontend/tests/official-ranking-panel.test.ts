@@ -68,6 +68,21 @@ const failedItem = {
 afterEach(() => vi.restoreAllMocks())
 
 describe('official ranking status counts', () => {
+  it('shows legacy rows without source parity as unchecked', async () => {
+    const legacyItem: Record<string, unknown> = { ...failedItem }
+    delete legacyItem.source_parity
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => response(legacyItem),
+    } as Response)
+
+    const wrapper = mount(OfficialRankingPanel)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="source-parity-status"]').text()).toBe('尚未核對')
+    const historyHref = wrapper.get('a[href*="replay-history"]').attributes('href') ?? ''
+    expect(new URL(historyHref, 'http://localhost').searchParams.get('replay_source_parity')).toBe('NOT_CHECKED')
+  })
+
   it('defaults missing additive counts from older responses to zero', async () => {
     const olderItem: Record<string, unknown> = { ...failedItem }
     delete olderItem.failed_count
@@ -201,7 +216,9 @@ describe('official ranking status counts', () => {
 
     const wrapper = mount(OfficialRankingPanel)
     await flushPromises()
-    const historyHref = wrapper.get('a[href*="replay-history"]').attributes('href') ?? ''
+    const historyHref = wrapper.get(
+      '[data-ranking-row][data-strategy-id="wrong-strategy"] a[href*="replay-history"]',
+    ).attributes('href') ?? ''
     const historyUrl = new URL(historyHref, 'http://localhost')
     expect(historyUrl.searchParams.get('replay_source_parity')).toBe('DIFFERENT')
     expect(historyUrl.searchParams.get('replay_source_different_periods')).toBe('7')

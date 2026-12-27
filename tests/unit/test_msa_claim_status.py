@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -371,7 +371,7 @@ def test_cli_repeated_codes_emits_bounded_batch_json(
 ) -> None:
     from tools import msa_claim_status
 
-    today = date(2026, 12, 25)
+    today = datetime.now(msa_claim_status.TAIPEI).date()
     _write_owner(tmp_path, today, "active")
     monkeypatch.setattr(msa_claim_status, "_default_scratch_root", lambda: tmp_path)
 

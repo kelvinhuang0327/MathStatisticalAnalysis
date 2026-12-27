@@ -16,9 +16,7 @@ import {
   type B649PrefixCount,
 } from './b649MultiTicketRecords'
 import {
-  listP638Runs,
-  getP638Rankings,
-  P638HistoricalRequestError,
+  getP638CurrentRankings,
   type P638Ranking,
 } from './p638Historical'
 import {
@@ -258,7 +256,9 @@ export interface RankingSourceRun {
   firstDrawDate: string | null
   lastDraw: string | null
   lastDrawDate: string | null
-  drawCount: number
+  drawCount: number | null
+  selectionEndDrawId?: string | null
+  strategyCount?: number | null
 }
 
 export interface MatrixCell {
@@ -957,33 +957,18 @@ async function loadP638RankingRows(
   window: RankingWindow,
   signal?: AbortSignal,
 ): Promise<RankingRow[]> {
-  const runsPage = await listP638Runs({ limit: 25, offset: 0 }, signal)
-  if (!runsPage.items.length) return []
-  const run = runsPage.items.find((candidate) => candidate.status === 'COMPLETE')
-  if (!run) {
-    throw new P638HistoricalRequestError(
-      'UNAVAILABLE',
-      'P638 Historical Results has no completed run available.',
-      503,
-    )
-  }
-
-  const rankingPage = await getP638Rankings(run.run_id, signal)
-  if (rankingPage.run_id !== run.run_id || rankingPage.items.some((row) => row.run_id !== run.run_id)) {
-    throw new P638HistoricalRequestError(
-      'MALFORMED_RESPONSE',
-      'P638 Historical Results returned an unexpected response.',
-    )
-  }
+  const rankingPage = await getP638CurrentRankings('latest', signal)
 
   const sourceRun: RankingSourceRun = {
-    runId: run.run_id,
-    status: run.status,
-    firstDraw: run.first_draw_number,
-    firstDrawDate: run.first_draw_date,
-    lastDraw: run.last_draw_number,
-    lastDrawDate: run.last_draw_date,
-    drawCount: run.draw_count,
+    runId: rankingPage.run_id,
+    status: 'REGISTERED CURRENT RANKING',
+    firstDraw: null,
+    firstDrawDate: null,
+    lastDraw: rankingPage.selection_end_draw_id,
+    lastDrawDate: null,
+    drawCount: null,
+    selectionEndDrawId: rankingPage.selection_end_draw_id,
+    strategyCount: rankingPage.items.length,
   }
 
   return rankingPage.items.map((r: P638Ranking): RankingRow => {

@@ -14,7 +14,7 @@ import {
 } from '../types'
 
 import {
-  getP638Rankings,
+  getP638CurrentRankings,
   listP638Replay,
   listP638Runs,
   listP638Strategies,
@@ -230,7 +230,7 @@ export const p638Adapter: ReplayExplorerAdapter = {
 
     const [stratPage, rankingPage] = await Promise.all([
       listP638Strategies(runId, { limit: 200, offset: 0 }, signal),
-      getP638Rankings(runId, signal).catch(() => ({ run_id: runId, items: [] as P638Ranking[] })),
+      getP638CurrentRankings(runId, signal),
     ])
 
     const rankingMap = new Map<string, P638Ranking>()

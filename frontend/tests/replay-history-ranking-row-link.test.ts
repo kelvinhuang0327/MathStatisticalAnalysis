@@ -55,8 +55,12 @@ function response(payload: unknown, status = 200): Response {
   } as unknown as Response
 }
 
-function installApi(options: { includeRepresented?: boolean; predictionRunId?: string | null } = {}) {
-  const fetchMock = vi.fn<typeof fetch>((input) => {
+function installApi(options: {
+  includeRepresented?: boolean
+  predictionRunId?: string | null
+  predictionResponse?: (url: URL, init: RequestInit | undefined) => Promise<Response>
+} = {}) {
+  const fetchMock = vi.fn<typeof fetch>((input, init) => {
     const url = new URL(String(input), 'http://localhost')
     if (url.pathname === '/api/v1/replay-backfill/official-ranking') {
       const lotteryType = url.searchParams.get('lottery_type') as ReplayBackfillLotteryType
@@ -93,6 +97,7 @@ function installApi(options: { includeRepresented?: boolean; predictionRunId?: s
       }))
     }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
+      if (options.predictionResponse) return options.predictionResponse(url, init)
       const runId = options.predictionRunId === undefined
         ? url.searchParams.get('run_id')
         : options.predictionRunId
@@ -199,6 +204,92 @@ describe('ranking row direct history links', () => {
     },
   )
 
+  it('retains exact Run×version when the period changes while a request is pending', async () => {
+    let resolveFirstRequest: (value: Response) => void = () => undefined
+    const firstRequest = new Promise<Response>((resolve) => {
+      resolveFirstRequest = resolve
+    })
+    let predictionCallCount = 0
+    let firstRequestSignal: AbortSignal | undefined
+    const fetchMock = installApi({
+      predictionResponse: (url, init) => {
+        predictionCallCount += 1
+        if (predictionCallCount === 1) {
+          firstRequestSignal = init?.signal ?? undefined
+          return firstRequest
+        }
+        const runId = url.searchParams.get('run_id')
+        const strategyVersion = url.searchParams.get('strategy_version')
+        return Promise.resolve(response({
+          run_id: runId,
+          total_count: 1,
+          items: [{
+            lottery_type: url.searchParams.get('lottery_type'),
+            strategy_id: url.searchParams.get('strategy_id'),
+            strategy_version: strategyVersion,
+            target_draw_number: '115000011',
+            target_draw_date: '2026-01-01',
+            prediction_status: 'COMPLETE',
+            predicted_tickets: [],
+            actual_main_numbers: [],
+            actual_special_numbers: [],
+            portfolio_any_prize: null,
+            best_main_hits: null,
+            source_kind: 'test',
+            data_status: 'VERIFIED',
+            training: {
+              training_status: 'UNKNOWN',
+              model_version: null,
+              training_cutoff: null,
+              training_artifact_id: null,
+            },
+          }],
+          next_cursor: null,
+        }))
+      },
+    })
+    window.history.replaceState(
+      null,
+      '',
+      '/?replay_lottery_type=BIG_LOTTO&replay_strategy_id=strategy-a&replay_strategy_version=v3&replay_run_id=run-7#/replay-history',
+    )
+    const wrapper = mount(ReplayHistoryPage)
+    await vi.waitFor(() => {
+      expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(1)
+    })
+    const initialRequest = requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')[0]
+    expect(initialRequest?.searchParams.get('period')).toBe('ALL')
+    expect(initialRequest?.searchParams.get('strategy_version')).toBe('v3')
+
+    await wrapper.get('select[name="period"]').setValue('50')
+    expect(firstRequestSignal?.aborted).toBe(true)
+    await wrapper.get('form.filter-panel').trigger('submit')
+    await vi.waitFor(() => {
+      expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(2)
+    })
+    const recentRequest = requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')[1]
+    expect(recentRequest?.searchParams.get('period')).toBe('50')
+    expect(recentRequest?.searchParams.get('strategy_version')).toBe('v3')
+    expect(recentRequest?.searchParams.get('run_id')).toBe('run-7')
+
+    await flushPromises()
+    await wrapper.get('select[name="period"]').setValue('ALL')
+    await wrapper.get('form.filter-panel').trigger('submit')
+    await vi.waitFor(() => {
+      expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(3)
+    })
+    const allRequest = requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')[2]
+    expect(allRequest?.searchParams.get('period')).toBe('ALL')
+    expect(allRequest?.searchParams.get('strategy_version')).toBe('v3')
+    expect(allRequest?.searchParams.get('run_id')).toBe('run-7')
+
+    resolveFirstRequest(response({ run_id: 'run-7', total_count: 0, items: [], next_cursor: null }))
+    await flushPromises()
+    expect(wrapper.text()).toContain('115000011')
+    expect(wrapper.text()).not.toContain('找不到這個版本')
+    wrapper.unmount()
+  })
+
   it('K2 reports a missing exact Run×version and never queries another Run', async () => {
     const fetchMock = installApi({ predictionRunId: 'different-run' })
     window.history.replaceState(
@@ -237,7 +328,7 @@ describe('ranking row direct history links', () => {
     wrapper.unmount()
   })
 
-  it('K2 returns invalid URL parameters to defaults with a visible explanation', async () => {
+  it('K2 returns invalid URL parameters to Strategy history replay defaults with a visible explanation', async () => {
     const fetchMock = installApi()
     window.history.replaceState(
       null,
@@ -250,11 +341,13 @@ describe('ranking row direct history links', () => {
     expect(wrapper.get('[data-testid="replay-history-link-message"]').text()).toContain('參數不完整或無效')
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(0)
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/strategy-runs')).toHaveLength(0)
-    expect(wrapper.get('nav[aria-label="Replay history sections"] button').attributes('aria-pressed')).toBe('true')
+    const defaultTab = wrapper.findAll('nav[aria-label="Replay history sections"] button')
+      .find((button) => button.text().trim() === 'Strategy history replay')
+    expect(defaultTab?.attributes('aria-pressed')).toBe('true')
     wrapper.unmount()
   })
 
-  it('K2 keeps the no-parameter page on its existing default tab without querying predictions', async () => {
+  it('K2 keeps the no-parameter page on Strategy history replay without querying predictions', async () => {
     const fetchMock = installApi()
     window.history.replaceState(null, '', '/#/replay-history')
     const wrapper = mount(ReplayHistoryPage)
@@ -263,7 +356,9 @@ describe('ranking row direct history links', () => {
     expect(wrapper.find('[data-testid="replay-history-link-message"]').exists()).toBe(false)
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(0)
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/strategy-runs')).toHaveLength(0)
-    expect(wrapper.get('nav[aria-label="Replay history sections"] button').attributes('aria-pressed')).toBe('true')
+    const defaultTab = wrapper.findAll('nav[aria-label="Replay history sections"] button')
+      .find((button) => button.text().trim() === 'Strategy history replay')
+    expect(defaultTab?.attributes('aria-pressed')).toBe('true')
     wrapper.unmount()
   })
 

@@ -88,7 +88,7 @@ jobs:
           fi
           # Keep the original dispatcher contract exercised by
           # tests/test_b649_certificate_ci_dispatch.py. CI runs the certificate
-          # files here and the remaining files in the five parallel shard jobs.
+          # files here and the remaining files in the six parallel shard jobs.
           remaining_args=()
           for path in \
             tests/unit/test_b649_three_max_profiles_shared_certificate_r2.py \
@@ -196,6 +196,23 @@ jobs:
       - name: Run backend test shard 5
         run: uv run --python 3.13.8 --no-sync python -B tools/backend_test_shards.py --run-shard shard-5
 
+  backend-shard-6:
+    runs-on: ubuntu-24.04
+    needs: backend-integrity
+    env:
+      LOTTOLAB_B649_PAIR_RULE_FORWARD_SHADOW_READINESS_ROOT: ${{ github.workspace }}/tests/fixtures/b649_pair_rule_forward_shadow_readiness
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+      MSA_PYTHON_EXECUTABLE: ${{ github.workspace }}/.venv/bin/python
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/backend-ci-setup
+        with:
+          run-test-contracts: "false"
+      - name: Run backend test shard 6
+        run: uv run --python 3.13.8 --no-sync python -B tools/backend_test_shards.py --run-shard shard-6
+
   backend:
     runs-on: ubuntu-24.04
     permissions:
@@ -210,6 +227,7 @@ jobs:
       - backend-shard-3
       - backend-shard-4
       - backend-shard-5
+      - backend-shard-6
     # Keep the required summary job scheduled so it can fail with the cancelled dependency name.
     if: ${{ always() }}
     env:
@@ -239,6 +257,7 @@ jobs:
           SHARD_3_RESULT: ${{ needs.backend-shard-3.result }}
           SHARD_4_RESULT: ${{ needs.backend-shard-4.result }}
           SHARD_5_RESULT: ${{ needs.backend-shard-5.result }}
+          SHARD_6_RESULT: ${{ needs.backend-shard-6.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -260,6 +279,7 @@ jobs:
           check_result backend-shard-3 "$SHARD_3_RESULT"
           check_result backend-shard-4 "$SHARD_4_RESULT"
           check_result backend-shard-5 "$SHARD_5_RESULT"
+          check_result backend-shard-6 "$SHARD_6_RESULT"
           if [[ "$failed" -ne 0 ]]; then
             exit 1
           fi

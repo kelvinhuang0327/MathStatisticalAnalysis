@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from tools import msa_merge
+from tools.msa_merge_lineage_extend import ExtensionPlan
 
 
 def _retention_output(
@@ -291,10 +292,6 @@ def test_no_write_path_does_not_call_reclaim_hint(
         def close(self) -> None:
             pass
 
-    class EmptyPlan:
-        candidates: tuple[object, ...] = ()
-        skipped: tuple[object, ...] = ()
-
     def fake_root() -> Path:
         return tmp_path
 
@@ -316,10 +313,10 @@ def test_no_write_path_does_not_call_reclaim_hint(
     def fake_verify_schema(_connection: Any) -> None:
         return None
 
-    def fake_extension_plan(_connection: Any, _evidence_directory: Path) -> EmptyPlan:
-        return EmptyPlan()
+    def fake_extension_plan(_connection: Any, _evidence_directory: Path) -> ExtensionPlan:
+        return ExtensionPlan(candidates=(), skipped=())
 
-    def fake_print_plan(_plan: EmptyPlan) -> None:
+    def fake_print_plan(_plan: ExtensionPlan) -> None:
         return None
 
     def fail_hint(_root: Path) -> None:

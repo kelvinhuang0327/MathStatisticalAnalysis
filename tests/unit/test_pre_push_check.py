@@ -681,6 +681,7 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     source_dir.mkdir()
     modified_source = source_dir / "modified.py"
     modified_source.write_text("def baseline() -> int:\n    return 0\n", encoding="utf-8")
+    (repository / ".gitignore").write_text(".task-data/\n", encoding="utf-8")
     (repository / "README.md").write_text("baseline\n", encoding="utf-8")
     _commit(repository, "baseline")
     _git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")

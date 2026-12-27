@@ -25,6 +25,9 @@ const ticketCountLabel = computed(() => props.item.ticketCount === null
   <small v-if="item.sourceCompletedAt" class="source-evidence">
     Source completed: {{ item.sourceCompletedAt }}
   </small>
+  <small v-if="item.sourceSelectionEndDrawId" class="source-evidence">
+    Ranking selection cutoff draw: {{ item.sourceSelectionEndDrawId }}
+  </small>
   <small class="source-evidence">
     Source last eligible draw: {{ item.sourceAsOfDate || 'Not provided' }}
   </small>

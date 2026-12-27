@@ -13,6 +13,7 @@ from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from lottolab.application.biglotto_borda_interleaved_k5 import BordaInterleavedTailK5
 from lottolab.application.biglotto_consensus_k5 import (
     ConsensusAscendingSupplementK5,
     ConsensusRankedSupplementK5,
@@ -152,6 +153,7 @@ SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS = frozenset(
         ConsensusAscendingSupplementK5,
         ConsensusRankedSupplementK5,
         InterleavedRank30TailK5,
+        BordaInterleavedTailK5,
     )
 )
 
@@ -181,7 +183,7 @@ _LAYOUT_SOURCES = (
     "src/lottolab/application/biglotto_searched_layouts.py",
     "src/lottolab/application/b649_sealed_geometry_portfolio.py",
 )
-_NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES: dict[str, tuple[str, ...]] = {
     "bhy1": (
         "src/lottolab/strategies/adapters/biglotto_bocpd_conditional_portfolio.py",
         "src/lottolab/strategies/adapters/biglotto_causal_hypergeometric_transition.py",
@@ -279,6 +281,21 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/strategies/adapters/biglotto_wave14.py",
     ),
 }
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_borda_interleaved"] = (
+    "src/lottolab/application/biglotto_borda_interleaved_k5.py",
+    *_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_consensus"],
+    "src/lottolab/application/biglotto_tail_blocks_k5.py",
+    "src/lottolab/application/biglotto_rank30_k5.py",
+)
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_switch_r9"] = (
+    "src/lottolab/strategies/adapters/biglotto_switch_r9.py",
+    "src/lottolab/strategies/adapters/biglotto_orthogonal_5bet.py",
+    "src/lottolab/strategies/adapters/biglotto_composite_quick_predict_5bet.py",
+    "src/lottolab/strategies/adapters/base.py",
+    "src/lottolab/domain/prize_evaluation.py",
+    "src/lottolab/domain/era_scorer.py",
+    "src/lottolab/application/historical_replay_adapters.py",
+)
 
 
 # These aliases preserve fingerprints already stored in replay cells.  A key is
@@ -403,9 +420,11 @@ def _native_implementation_fingerprint(
         "k5_front12",
         "k5_consensus",
         "rank30_interleaved_tail",
+        "k5_borda_interleaved",
         "layout",
         "bhy1",
         "ehg4",
+        "k5_switch_r9",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -438,6 +457,7 @@ def _native_implementation_fingerprint(
             "marginal_coverage",
             "marginal_coverage_wide",
             "single_exchange",
+            "k5_borda_interleaved",
             "ehg4",
         }
         else {}
@@ -470,7 +490,7 @@ def native_strategy_inventory(
 
     Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
     their frozen parent population. Backfill and replay registry callers pass
-    ``include_explicit_k5_research=True`` to expose those eight executable IDs
+    ``include_explicit_k5_research=True`` to expose those executable IDs
     and the selection-only ledger bindings without changing layout parents.
 
     P638's complete replay specs retain genuine second-zone history. A catalog
@@ -743,6 +763,11 @@ def native_strategy_inventory(
         bindings[reference_id] = binding
     for descriptor in strategy_descriptors():
         if descriptor.lottery_type is not lottery_type:
+            continue
+        if (
+            descriptor.strategy_id in SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
+            and not include_explicit_k5_research
+        ):
             continue
         implementation = descriptor.implementation()
         fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(

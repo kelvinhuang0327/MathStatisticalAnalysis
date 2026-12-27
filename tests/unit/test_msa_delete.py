@@ -3680,6 +3680,24 @@ def test_merge_pending_blocks_managed_clone_when_holder_source_is_target(
     assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
 
 
+def test_merge_pending_blocks_managed_clone_when_holder_source_aliases_target(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    source_alias = clone.with_name("source-alias.sqlite3")
+    source_alias.symlink_to(clone)
+    holder_path = Path(f"{clone}.holder.json")
+    record = json.loads(json.dumps(json.loads(holder_path.read_text(encoding="utf-8"))))
+    record["source_path"] = str(source_alias)
+    holder_path.write_text(json.dumps(record), encoding="utf-8")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+
+
 def test_merge_pending_blocks_managed_clone_when_holder_changes_during_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

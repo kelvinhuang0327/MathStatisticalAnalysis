@@ -24,6 +24,7 @@
 - 每個對話在自己的 worktree 與分支上工作，從最新的 origin/main 開出來。主 checkout `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis` 只跟隨 origin/main，不在上面改檔。
 - 官方工具一律用主 checkout 的版本執行。
 - 查匯入進度用 `tools/msa_merge.py --status`。
+- 需要 main 的排行時先用 `tools/msa_shared_ranking.py get`；main 前進後先用 `check`，仍有效就不必重跑。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
 - 推送被拒或遠端 PR 分支有新提交時，先跑 `tools/msa_branch_adopt.py`；只有 main 合併就接上續做，不結案、不等 Owner。
 - PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
@@ -77,6 +78,7 @@ msa_start() (
    - 以下路徑一律不動：正式排程 launchd `com.lottolab.b649-goalc-r1` 和它的 worktree `B649_PRODUCTION_56c9715c…`、`~/Library/Application Support/LottoLab/`、`/Users/kelvin/VibeCoding-WorkSpace/.task-data/*_OPERATIONAL_PREDICTION_LOOP_R1/`、產品程式有引用的專案外路徑、`data/` 和所有備份。例外：msa_merge 寫入前建立的 APFS clone 備份只保留最新一份，較舊的用 tools/msa_backup_retention.py（預設預覽；--execute 由 Owner 在終端機輸入 y）處理。
    - 窄例外：`data/databases/legacy/`、`imported/`、`backups/` 中，本機 SHA-256 等於雲端 SHA256SUMS、雲端物件大小／雜湊相符、無引用且未被開啟的檔，可用 `tools/msa_cloud_verified_delete.py`（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）移到 Trash；msa_merge 最新 clone 與其他 `data/` 路徑照舊不動。
    - 窄例外：`tools/msa_scratch_clone_guard.py release` 可刪除它自己建立、檔頭版本未變、沒有人開啟的 `_scratch` 複本。
+   - 窄例外：`tools/msa_shared_ranking.py` 為維持共享上限，可自動刪除它自己建立且簽章及內容驗證通過的 `_scratch/shared-ranking/` 舊排行結果與對應證明檔；其他檔案不適用。
    - 主 checkout 不准執行 `git clean -x` 或 `git clean -X`。
 3. **實驗與正式分開**：實驗結果和正式結果分開存放、分開顯示。同一個策略重跑時，用同一個識別碼覆寫。這道護欄生效之前，實驗結果只寫進 `_scratch`。
 4. **封存保留期**：

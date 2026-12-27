@@ -11,6 +11,8 @@ from typing import Any, cast
 
 # Disabled until every ranking input is proven selection-bound.
 SELECTION_SAFE_ENABLED = False
+MAX_SHARED_BYTES = 500 * 1024**2
+PROOF_RESERVE_BYTES = 2 * 1024**2
 
 
 def stable_file_digest(path: Path) -> str:
@@ -38,23 +40,103 @@ def canonical_json(value: Any) -> bytes:
     return json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def ranking_sources(root: Path) -> dict[str, str]:
-    """Fingerprint the ranking import closure and the executable snapshot driver."""
-    if not SELECTION_SAFE_ENABLED:
-        raise ValueError("ranking source inventory is not yet selection-bound")
-    from lottolab.infrastructure.persistence.official_ranking_result_cache import (
-        ranking_program_files,
+def source_paths(root: Path) -> set[str]:
+    """Enumerate inputs without opening their contents."""
+    roots = (root / "src/lottolab", root / "config")
+    selected: set[str] = set()
+    for directory in roots:
+        if not directory.is_dir() or directory.is_symlink():
+            raise ValueError(f"missing or symlinked source directory: {directory}")
+        for item in directory.rglob("*"):
+            if item.is_symlink():
+                raise ValueError("symlinked ranking input")
+            if item.is_file():
+                selected.add(item.relative_to(root).as_posix())
+    selected.update(
+        {"tools/msa_ranking_acceptance.py", "tests/fixtures/legacy/p600b/strategy_catalog.json"}
     )
+    return selected
+
+
+def source_path_key(name: str) -> str:
+    """Keep source filenames, including any future-period identifiers, out of results."""
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()
+
+
+def display_input_name(name: str) -> str:
+    import re
+
+    return re.sub(r"(?<!\d)\d{9}(?!\d)", "[redacted]", name)
+
+
+def ranking_sources(root: Path) -> dict[str, str]:
+    """Identify tracked inputs from Git and filesystem metadata, without reading data files."""
+    import re
+    import stat
+    import subprocess
 
     root = root.resolve(strict=True)
-    selected = set(ranking_program_files(root))
-    selected.add(root / "tools" / "msa_ranking_acceptance.py")
-    selected.add(root / "tests/fixtures/legacy/p600b/strategy_catalog.json")
+    selected = source_paths(root)
+    command = [
+        "git",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "--stage",
+        "--debug",
+        "-z",
+        "--",
+        "src/lottolab",
+        "config",
+        "tools/msa_ranking_acceptance.py",
+        "tests/fixtures/legacy/p600b/strategy_catalog.json",
+    ]
+    output = subprocess.run(command, cwd=root, check=True, capture_output=True).stdout
+    pattern = re.compile(
+        rb"(\d{6}) ([0-9a-f]{40,64}) ([0-3])\t([^\x00]+)\x00"
+        rb"  ctime: (\d+):(\d+)\n  mtime: (\d+):(\d+)\n"
+        rb"  dev: (\d+)\tino: (\d+)\n  uid: (\d+)\tgid: (\d+)\n"
+        rb"  size: (\d+)\tflags: ([0-9a-f]+)\n"
+    )
     result: dict[str, str] = {}
-    for item in sorted(selected):
-        relative = item.relative_to(root).as_posix()
-        result[relative] = stable_file_digest(item)
-    return result
+    offset = 0
+    while offset < len(output):
+        match = pattern.match(output, offset)
+        if match is None:
+            raise ValueError("cannot parse Git index metadata")
+        mode, oid, stage, raw_name = match.group(1, 2, 3, 4)
+        name = raw_name.decode("utf-8")
+        if name in result or stage != b"0" or mode not in {b"100644", b"100755"}:
+            raise ValueError(f"unusable Git index entry: {display_input_name(name)}")
+        if int(match.group(14), 16) != 0:
+            raise ValueError(f"Git index flags are not verifiable: {display_input_name(name)}")
+        path = root / name
+        if path.is_symlink():
+            raise ValueError(f"symlinked ranking input: {display_input_name(name)}")
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular ranking input: {display_input_name(name)}")
+        ctime = int(match.group(5)) * 1_000_000_000 + int(match.group(6))
+        mtime = int(match.group(7)) * 1_000_000_000 + int(match.group(8))
+        if (
+            st.st_ctime_ns != ctime
+            or st.st_mtime_ns != mtime
+            or st.st_dev & 0xFFFFFFFF != int(match.group(9))
+            or st.st_ino & 0xFFFFFFFF != int(match.group(10))
+            or st.st_size & 0xFFFFFFFF != int(match.group(13))
+        ):
+            raise ValueError(
+                f"Git index cannot establish unchanged input: {display_input_name(name)}"
+            )
+        result[name] = oid.decode("ascii")
+        offset = match.end()
+    if set(result) != selected:
+        raise ValueError("some ranking inputs are not tracked by Git")
+    hashed = {source_path_key(name): oid for name, oid in result.items()}
+    if len(hashed) != len(result) or not committed_program(root, hashed, "HEAD"):
+        raise ValueError("Git index differs from the committed ranking inputs")
+    return hashed
 
 
 def changed_inputs(before: dict[str, str], after: dict[str, str]) -> list[str]:
@@ -121,7 +203,9 @@ def request_evidence(
         raise ValueError("selection bounds must be positive integers")
     return {
         "version": 1,
+        "requires_environment": True,
         "program": ranking_sources(root),
+        "engine_source_sha256": stable_file_digest(root / "tools/msa_shared_ranking.py"),
         "database": source_file_identity(database),
         "exact_expectation_path": str(expectation_cache.resolve(strict=True)),
         "exact_expectation_identity": source_file_identity(expectation_cache),
@@ -133,12 +217,114 @@ def request_evidence(
     }
 
 
-def verify_snapshot(snapshot_path: Path, proof: dict[str, Any], expected: dict[str, Any]) -> bool:
+def snapshot_identity(path: Path) -> dict[str, int]:
+    """Describe a regular snapshot without opening or decoding its contents."""
+    import stat
+
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise ValueError("snapshot must be a single-link regular file")
+    return {
+        "device": metadata.st_dev,
+        "inode": metadata.st_ino,
+        "size": metadata.st_size,
+        "mtime_ns": metadata.st_mtime_ns,
+        "ctime_ns": metadata.st_ctime_ns,
+    }
+
+
+def bounded_row(value: Any, bound: int) -> bool:
+    """Reject any draw identifiers outside the selection window, including nested fields."""
+    draw_fields = {
+        "draw",
+        "draw_id",
+        "draw_number",
+        "target",
+        "target_draw_id",
+        "target_ids",
+        "period",
+        "period_id",
+        "first_target",
+        "last_target",
+        "first_evaluated_draw",
+        "last_evaluated_draw",
+    }
+    if isinstance(value, dict):
+        values = cast(dict[str, Any], value)
+        for key, child in values.items():
+            if key.lower() in draw_fields:
+                parts: list[Any] = cast(list[Any], child) if isinstance(child, list) else [child]
+                for part in parts:
+                    if part is None:
+                        continue
+                    if isinstance(part, bool) or not isinstance(part, (str, int)):
+                        return False
+                    text = str(part)
+                    if not text.isascii() or not text.isdigit() or not 0 < int(text) <= bound:
+                        return False
+            elif not bounded_row(child, bound):
+                return False
+    elif isinstance(value, list):
+        return all(bounded_row(item, bound) for item in cast(list[Any], value))
+    return True
+
+
+def environment_changes(provenance: dict[str, Any], expected: dict[str, Any]) -> list[str]:
+    """Check recorded runtime and loaded program metadata without reading file contents."""
+    import sys
+
+    if expected.get("requires_environment") is not True:
+        return []
+    changes: list[str] = []
+    if provenance.get("runtime") != [sys.implementation.name, sys.version]:
+        changes.append("Python runtime")
+    dependencies: Any = provenance.get("external_dependencies")
+    if not isinstance(dependencies, dict) or not dependencies:
+        raise ValueError("missing external program evidence")
+    for raw_path, identity in cast(dict[str, Any], dependencies).items():
+        if not isinstance(identity, list) or len(cast(list[Any], identity)) != 5:
+            raise ValueError("invalid external program evidence")
+        file = Path(raw_path)
+        if not file.is_absolute() or file.is_symlink():
+            raise ValueError("invalid external program path")
+        try:
+            metadata = file.stat()
+        except FileNotFoundError:
+            changes.append(display_input_name(raw_path))
+            continue
+        actual = [
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        ]
+        if actual != identity:
+            changes.append(display_input_name(raw_path))
+    return changes
+
+
+def verify_snapshot(
+    snapshot_path: Path,
+    proof: dict[str, Any],
+    expected: dict[str, Any],
+    *,
+    check_environment: bool = True,
+) -> bool:
     """Reject incomplete, changed, differently scoped or unbounded snapshots."""
     try:
-        if proof.get("version") != 1 or proof.get("evidence") != expected:
+        if (
+            proof.get("version") != 1
+            or proof.get("selection_safe") is not True
+            or proof.get("evidence") != expected
+        ):
+            return False
+        before = snapshot_identity(snapshot_path)
+        if before != proof.get("snapshot_identity"):
             return False
         raw = snapshot_path.read_bytes()
+        if snapshot_identity(snapshot_path) != before:
+            return False
         if proof.get("sha256") != hashlib.sha256(raw).hexdigest():
             return False
         parsed: Any = json.loads(raw)
@@ -156,6 +342,8 @@ def verify_snapshot(snapshot_path: Path, proof: dict[str, Any], expected: dict[s
         if provenance.get("boundary_isolation") != "selection_end_only":
             return False
         if provenance.get("bounds") != expected["bounds"]:
+            return False
+        if check_environment and environment_changes(provenance, expected):
             return False
         requested = {
             f"{lottery}/{window}"
@@ -187,6 +375,8 @@ def verify_snapshot(snapshot_path: Path, proof: dict[str, Any], expected: dict[s
                 return False
             if not isinstance(rankings[name], list):
                 return False
+            if not bounded_row(rankings[name], expected["bounds"][lottery]):
+                return False
             digest = fingerprints[name]
             if not isinstance(digest, str) or len(digest) != 64:
                 return False
@@ -210,6 +400,8 @@ def compare_git_inputs(
                 "--name-status",
                 "-z",
                 "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
                 source_revision,
                 target_revision,
                 "--",
@@ -228,11 +420,11 @@ def compare_git_inputs(
     changes: list[str] = []
     for state, name in zip(output[::2], output[1::2], strict=True):
         if (
-            name in program
+            source_path_key(name) in program
             or name.startswith(("config/", "src/lottolab/strategies/", "data/"))
             or (state in {"A", "D"} and name.startswith("src/lottolab/"))
         ):
-            changes.append(name)
+            changes.append(display_input_name(name))
     if not committed_program(root, program, target_revision) and not changes:
         raise ValueError("target revision cannot verify all ranking inputs")
     return sorted(changes)
@@ -281,16 +473,32 @@ def check_snapshot(
         if not isinstance(evidence, dict) or not proof_authentic(proof, key):
             return 2, ["無法判斷: 產生紀錄或驗證碼無效"]
         evidence = cast(dict[str, Any], evidence)
-        if not verify_snapshot(snapshot_path, proof, evidence):
+        if not verify_snapshot(snapshot_path, proof, evidence, check_environment=False):
             return 2, ["無法判斷: 排行結果或範圍驗證失敗"]
+        raw_snapshot = snapshot_path.read_bytes()
+        if snapshot_identity(snapshot_path) != proof.get("snapshot_identity") or hashlib.sha256(
+            raw_snapshot
+        ).hexdigest() != proof.get("sha256"):
+            return 2, ["無法判斷: 排行結果在檢查期間改變"]
+        snapshot_data: Any = json.loads(raw_snapshot)
+        if not isinstance(snapshot_data, dict):
+            return 2, ["無法判斷: 排行資料格式錯誤"]
+        recorded: Any = cast(dict[str, Any], snapshot_data).get("provenance")
+        if not isinstance(recorded, dict):
+            return 2, ["無法判斷: 缺少來源紀錄"]
+        runtime_changes = environment_changes(cast(dict[str, Any], recorded), evidence)
         revision = proof.get("revision")
         if not isinstance(revision, str) or proof.get("committed_inputs") is not True:
             return 2, ["無法判斷: 缺少可核對的程式版本"]
-        source_program: Any = evidence.get("program")
+        source_program: Any = proof.get("relevant_program")
         if not isinstance(source_program, dict) or not source_program:
             return 2, ["無法判斷: 缺少排行程式來源"]
         source_program = cast(dict[str, str], source_program)
         changes = compare_git_inputs(root, revision, target_revision, source_program)
+        changes.extend(runtime_changes)
+        engine = root / "tools/msa_shared_ranking.py"
+        if stable_file_digest(engine) != evidence.get("engine_source_sha256"):
+            changes.append("tools/msa_shared_ranking.py")
         if source_file_identity(database) != evidence.get("database"):
             changes.append("正式庫身分或 SQLite 側檔")
         cache_path = str(expectation_cache.resolve(strict=True))
@@ -312,35 +520,45 @@ def check_snapshot(
 
 
 def committed_program(root: Path, sources: dict[str, str], revision: str = "HEAD") -> bool:
-    """Compare each current source digest with bytes in the specified Git tree."""
+    """Compare hashed paths and Git tree object IDs without opening data blobs."""
     import subprocess
-    import tarfile
 
     if not sources:
         return False
-    found: dict[str, str] = {}
-    command = ["git", "archive", "--format=tar", revision, "--", *sorted(sources)]
-    try:
-        with subprocess.Popen(
-            command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        ) as proc:
-            if proc.stdout is None:
-                return False
-            with tarfile.open(fileobj=proc.stdout, mode="r|*") as archive:
-                for member in archive:
-                    if member.isdir():
-                        continue
-                    stream = archive.extractfile(member) if member.isfile() else None
-                    if stream is None or member.name not in sources or member.name in found:
-                        return False
-                    digest = hashlib.sha256()
-                    with stream:
-                        while chunk := stream.read(1024 * 1024):
-                            digest.update(chunk)
-                    found[member.name] = digest.hexdigest()
-            return proc.wait() == 0 and found == sources
-    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError):
+    result = subprocess.run(
+        [
+            "git",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            revision,
+            "--",
+            "src/lottolab",
+            "config",
+            "tools/msa_ranking_acceptance.py",
+            "tests/fixtures/legacy/p600b/strategy_catalog.json",
+        ],
+        cwd=root,
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode:
         return False
+    found: dict[str, str] = {}
+    try:
+        for entry in result.stdout.split(b"\0"):
+            if not entry:
+                continue
+            header, raw_name = entry.split(b"\t", 1)
+            mode, kind, oid = header.split(b" ")
+            key = source_path_key(raw_name.decode("utf-8"))
+            if mode not in {b"100644", b"100755"} or kind != b"blob" or key in found:
+                return False
+            found[key] = oid.decode("ascii")
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return all(found.get(key) == oid for key, oid in sources.items())
 
 
 def bounded_inputs(
@@ -381,43 +599,226 @@ def bounded_inputs(
     return evidence, database, cache, main_root
 
 
+def frozen_inputs_match_main(root: Path, program: dict[str, str]) -> bool:
+    """Never trust modified inputs that establish the selection-only read boundary."""
+    fixed = {
+        "config/holdout_boundaries.json",
+        "src/lottolab/application/holdout/promotion.py",
+        "src/lottolab/application/selection_ledger_replay.py",
+        "src/lottolab/application/native_source_replay.py",
+        "src/lottolab/domain/biglotto_full_strategy_catalog.py",
+        "src/lottolab/strategies/data/biglotto_full_strategy_catalog_v1.json",
+        "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json",
+    }
+    paths = source_paths(root)
+    fixed.update(
+        name
+        for name in paths
+        if name.startswith(
+            (
+                "src/lottolab/strategies/data/l8a1_selection_",
+                "src/lottolab/strategies/data/l8a10_selection_",
+            )
+        )
+    )
+    keys = {source_path_key(name) for name in fixed}
+    if not keys.issubset(program):
+        return False
+    return committed_program(root, {key: program[key] for key in keys}, "origin/main")
+
+
 def observe_sources(
     root: Path, sources: dict[str, str]
 ) -> dict[str, tuple[int, int, int, int, int]]:
     """Capture source metadata to detect changes that are later reverted."""
     result: dict[str, tuple[int, int, int, int, int]] = {}
-    for name in sorted(sources):
+    for name in sorted(source_paths(root)):
+        if source_path_key(name) not in sources:
+            raise ValueError("source enumeration changed")
         item = root / name
         if item.is_symlink():
-            raise ValueError(f"source is a symlink: {name}")
-        stat = item.stat()
-        result[name] = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            raise ValueError(f"source is a symlink: {display_input_name(name)}")
+        st = item.stat()
+        result[name] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if len(result) != len(sources):
+        raise ValueError("source enumeration changed")
     return result
 
 
 def shared_usage_bytes(shared: Path) -> int:
-    """Count shared records and snapshots; guarded SQLite clones are temporary inputs."""
+    """Count all entries in shared storage without following links."""
+    import stat
+
     total = 0
-    for item in shared.iterdir():
-        if item.is_symlink() or not item.is_file():
+    for item in shared.rglob("*"):
+        metadata = item.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or not (
+            stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode)
+        ):
             raise ValueError(f"unexpected shared ranking entry: {item}")
-        clone_suffixes = (".sqlite3", ".sqlite3.holder.json", ".sqlite3.writer.lock")
-        if not item.name.endswith(clone_suffixes):
-            total += item.stat().st_size
+        total += metadata.st_size
     return total
 
 
 def snapshot_launcher() -> str:
-    """Load the official driver while guarding its final snapshot write."""
+    """Load the driver with bounded inventory and guarded snapshot writes."""
     return "\n".join(
         (
-            "import importlib.util, shutil, sys",
+            "import hashlib, importlib.util, os, re, shutil, stat, sys",
             "from pathlib import Path",
+            "from urllib.parse import unquote, urlsplit",
             "main = Path(sys.argv.pop(1)); budget = int(sys.argv.pop(1))",
             "p = sys.argv.pop(1); w = sys.argv.pop(1)",
+            "root = Path(w).resolve().parents[1]; data = root / 'src/lottolab/strategies/data'",
+            "cache = Path(os.environ['LOTTOLAB_EXACT_EXPECTATION_CACHE_DB']).resolve()",
+            "scratch = main / '.task-data/_scratch'",
+            "registry = main / 'data/databases/database-locations.json'",
+            "clone = Path(sys.argv[sys.argv.index('--db') + 1]).resolve()",
+            "out = Path(sys.argv[sys.argv.index('--out') + 1]).resolve()",
+            "if not clone.is_relative_to(scratch) or not out.is_relative_to(scratch):",
+            "    raise ValueError('snapshot paths are outside scratch')",
+            "scratch_allowed = {clone, out, Path(str(clone) + '.holder.json'),",
+            "                   Path(str(clone) + '.writer.lock')}",
+            "blocked = []; opened = set(); external = {}; unresolved = set()",
+            "def capture_external(path, required=False):",
+            "    if path.is_relative_to(root) or path.is_relative_to(scratch): return",
+            "    if path in {cache, registry, Path(p).resolve()}: return",
+            "    suffixes = {'.py', '.pyc', '.so', '.dylib', '.pyd',",
+            "                '.json', '.gz', '.csv', '.sqlite3', '.db'}",
+            "    if path.suffix.lower() not in suffixes: return",
+            "    try: info = path.stat()",
+            "    except OSError:",
+            "        if required: unresolved.add(str(path))",
+            "        return",
+            "    if stat.S_ISREG(info.st_mode):",
+            "        external.setdefault(str(path), [info.st_dev, info.st_ino, info.st_size,",
+            "                                       info.st_mtime_ns, info.st_ctime_ns])",
+            "for loaded in tuple(sys.modules.values()):",
+            "    name = getattr(loaded, '__file__', None)",
+            "    if isinstance(name, str): capture_external(Path(name).resolve(), True)",
+            "capture_external(Path(sys.executable).resolve(), True)",
+            "def reject(name):",
+            "    blocked.append(name)",
+            "    safe = re.sub(r'(?<!\\d)\\d{9}(?!\\d)', '[hidden]', name)",
+            "    raise PermissionError('selection-isolation blocked input: ' + safe)",
+            "def guard(event, args):",
+            "    if not args: return",
+            "    if event == 'import' and len(args) > 1 and isinstance(args[1], str):",
+            "        capture_external(Path(args[1]).resolve())",
+            "    if event == 'sqlite3.connect':",
+            "        value = args[0]",
+            "        if not isinstance(value, str) or not value.startswith('file:'):",
+            "            reject('non-read-only database'); return",
+            "        uri = urlsplit(value); path = Path(unquote(uri.path)).resolve()",
+            "        if uri.query != 'mode=ro' or path not in {cache, clone}:",
+            "            reject('unapproved database'); return",
+            "    if event != 'open' or not isinstance(args[0], (str, bytes)): return",
+            "    path = Path(os.fsdecode(args[0])).resolve()",
+            "    capture_external(path)",
+            "    if path.is_relative_to(root) and path.is_file():",
+            "        relative = path.relative_to(root).as_posix()",
+            "        wanted = relative.startswith(('src/lottolab/', 'config/'))",
+            "        fixture_name = 'tests/fixtures/legacy/p600b/strategy_catalog.json'",
+            "        wanted = wanted or relative == fixture_name",
+            "        if wanted: opened.add(hashlib.sha256(relative.encode()).hexdigest())",
+            "    mode = args[1] if len(args) > 1 else None",
+            "    flags = args[2] if len(args) > 2 else 0",
+            "    writing = (isinstance(mode, str) and any(c in mode for c in 'wax+'))",
+            "    writing = writing or (isinstance(flags, int) and bool(flags & ",
+            "        (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)))",
+            "    if writing and path != out: reject('unapproved write')",
+            "    if path.is_relative_to(data):",
+            "        name = path.name",
+            "        allowed = name in {'__init__.py', 'biglotto_full_strategy_catalog_v1.json',",
+            "                           'l8a1_native_source_manifest_v1.json'}",
+            "        allowed = allowed or name.startswith(('l8a1_selection_', 'l8a10_selection_'))",
+            "        absent_bytecode = (path.parent.name == '__pycache__' and",
+            "                           name.startswith('__init__.') and name.endswith('.pyc')",
+            "                           and not path.exists())",
+            "        allowed = allowed or absent_bytecode",
+            "        if not allowed: reject(name)",
+            "        return",
+            "    if path.is_relative_to(main / 'data'):",
+            "        if path not in {registry, cache}: reject('unapproved project data')",
+            "        return",
+            "    if path.is_relative_to(scratch):",
+            "        if path not in scratch_allowed: reject('unapproved scratch data')",
+            "        return",
+            "    suffixes = {'.json', '.gz', '.csv', '.db', '.sqlite3'}",
+            "    if path.is_relative_to(root) and path.suffix.lower() in suffixes:",
+            "        config = root / 'config'",
+            "        allowed_config = {'holdout_boundaries.json',",
+            "                          'holdout_legacy_strategies.json',",
+            "                          'ranking_coverage_exclusions.json',",
+            "                          'strategy_source_parity.json'}",
+            "        fixture = root / 'tests/fixtures/legacy/p600b/strategy_catalog.json'",
+            "        config_ok = path.parent == config and path.name in allowed_config",
+            "        if path != fixture and not config_ok: reject('unapproved worktree data')",
+            "        return",
+            "    external_data = {'.json', '.jsonl', '.gz', '.csv',",
+            "                     '.tsv', '.db', '.sqlite', '.sqlite3'}",
+            "    libraries = (Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve())",
+            "    in_library = any(path.is_relative_to(p) for p in libraries)",
+            "    if path.suffix.lower() in external_data and not in_library:",
+            "        reject('unapproved external data')",
+            "sys.addaudithook(guard)",
+            "import lottolab.application.replay_strategy_inventory as inventory",
+            "stable = set()",
+            "def safe_evidence(_catalog): return ({}, {}, {}, 0, 0, (), None)",
+            "def capture(items, _payload):",
+            "    stable.update((lottery.value, strategy, version or '')",
+            "                  for lottery, strategy, version in items)",
+            "    return (0, 0)",
+            "inventory._historical_evidence = safe_evidence",
+            "inventory._add_exact_native_artifact = capture",
+            "safe_inventory = inventory.load_replay_strategy_inventory()",
+            "for item in safe_inventory.items:",
+            "    if item.lottery_type.value != 'BIG_LOTTO':",
+            "        stable.add((item.lottery_type.value, item.strategy_id,",
+            "                    item.strategy_version or ''))",
+            "if blocked:",
+            "    names = [re.sub(r'(?<!\\d)\\d{9}(?!\\d)', '[hidden]', n) for n in blocked]",
+            "    message = 'selection-isolation blocked packaged evidence: '",
+            "    raise ValueError(message + ', '.join(names))",
             "spec = importlib.util.spec_from_file_location('msa_ranking_acceptance', p)",
             "module = importlib.util.module_from_spec(spec)",
             "sys.modules[spec.name] = module; spec.loader.exec_module(module); module.__file__ = w",
+            "import lottolab.application.replay_official_ranking as ranking",
+            "counts = {'persistent_hits': 0, 'persistent_misses': 0}",
+            "persistent = ranking._persistent_exact_expectation",
+            "def counted(*args, **kwargs):",
+            "    value = persistent(*args, **kwargs)",
+            "    counts['persistent_hits' if value is not None else 'persistent_misses'] += 1",
+            "    return value",
+            "ranking._persistent_exact_expectation = counted",
+            "strict = module.take_strict_snapshot",
+            "def safe_strict(*args, **kwargs):",
+            "    result = strict(*args, **kwargs)",
+            "    for name, rows in result['rankings'].items():",
+            "        lottery = name.split('/', 1)[0]",
+            "        for row in rows:",
+            "            version = row.get('strategy_version') or ''",
+            "            identity = (lottery, row['strategy_id'], version)",
+            "            if identity not in stable:",
+            "                raise ValueError('display name has unverified source')",
+            "    if blocked: raise ValueError('selection-isolation blocked packaged evidence')",
+            "    for loaded in tuple(sys.modules.values()):",
+            "        name = getattr(loaded, '__file__', None)",
+            "        if isinstance(name, str): capture_external(Path(name).resolve(), True)",
+            "    if unresolved: raise ValueError('unverifiable external program')",
+            "    for path, expected in external.items():",
+            "        info = Path(path).stat()",
+            "        actual = [info.st_dev, info.st_ino, info.st_size,",
+            "                  info.st_mtime_ns, info.st_ctime_ns]",
+            "        if actual != expected:",
+            "            raise ValueError('external program changed during calculation')",
+            "    result['provenance']['runtime'] = [sys.implementation.name, sys.version]",
+            "    result['provenance']['external_dependencies'] = external",
+            "    result['provenance']['opened_path_keys'] = sorted(opened)",
+            "    print('expectation_cache', counts, 'geometry_lru',",
+            "          ranking._geometry_probability.cache_info(), file=sys.stderr)",
+            "    return result",
+            "module.take_strict_snapshot = safe_strict",
             "class CheckedPath(type(Path())):",
             "    def write_text(self, data, *args, **kwargs):",
             "        size = len(data.encode(kwargs.get('encoding') or 'utf-8'))",
@@ -449,6 +850,8 @@ def calculate_snapshot(
     if current != request:
         raise ValueError("ranking inputs changed before calculation")
     sources = cast(dict[str, str], current["program"])
+    if not frozen_inputs_match_main(root, sources):
+        raise ValueError("selection-only source inputs do not match origin/main")
     observed = observe_sources(root, sources)
     revision = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
@@ -466,11 +869,15 @@ def calculate_snapshot(
     if shared.is_symlink():
         raise ValueError("shared ranking directory is a symlink")
     shared.mkdir(parents=True, exist_ok=True)
-    clone = shared / f"{work_name}.sqlite3"
-    output = shared / f"{work_name}.snapshot.json"
-    if output.exists() or output.is_symlink():
-        raise ValueError("snapshot output already exists")
-    budget = 500 * 1024**2 - shared_usage_bytes(shared) - 2 * 1024**2
+    pending = main_root / ".task-data/_scratch/shared-ranking-pending"
+    if pending.is_symlink():
+        raise ValueError("pending ranking directory is a symlink")
+    pending.mkdir(parents=True, exist_ok=True)
+    clone = pending / f"{work_name}.sqlite3"
+    stage = pending / work_name
+    stage.mkdir(exist_ok=False)
+    output = stage / "snapshot.json"
+    budget = MAX_SHARED_BYTES - PROOF_RESERVE_BYTES
     if budget <= 0:
         raise ValueError("shared ranking capacity is exhausted")
     status = subprocess.run(
@@ -534,7 +941,9 @@ def calculate_snapshot(
             if observed.get(name) != after_observed.get(name)
         )
         if current != after or changed:
-            changed.extend(changed_inputs(sources, after_sources))
+            changed = [display_input_name(name) for name in changed]
+            if current.get("engine_source_sha256") != after.get("engine_source_sha256"):
+                changed.append("tools/msa_shared_ranking.py")
             if current.get("database") != after.get("database"):
                 changed.append("formal database")
             if current.get("exact_expectation_sha256") != after.get("exact_expectation_sha256"):
@@ -546,18 +955,47 @@ def calculate_snapshot(
             main_driver
         ) != stable_file_digest(worktree_driver):
             raise ValueError("main ranking acceptance tool changed during calculation")
+        if not frozen_inputs_match_main(root, after_sources):
+            raise ValueError("selection-only source inputs changed during calculation")
         if not committed_program(root, cast(dict[str, str], after["program"]), revision):
             raise ValueError("ranking program inputs changed during calculation")
         proof: dict[str, Any] = {
             "version": 1,
             "evidence": current,
             "sha256": stable_file_digest(output),
+            "snapshot_identity": snapshot_identity(output),
+            "selection_safe": True,
             "revision": revision,
             "committed_inputs": True,
         }
         if not verify_snapshot(output, proof, current):
             raise ValueError("calculated snapshot failed validation")
-        return publish_snapshot(shared, output, current, revision)
+        decoded: Any = json.loads(output.read_bytes())
+        if not isinstance(decoded, dict):
+            raise ValueError("invalid snapshot object")
+        provenance: Any = cast(dict[str, Any], decoded).get("provenance")
+        if not isinstance(provenance, dict):
+            raise ValueError("invalid snapshot provenance")
+        trace: Any = cast(dict[str, Any], provenance).get("opened_path_keys")
+        if not isinstance(trace, list) or not all(
+            isinstance(item, str) for item in cast(list[Any], trace)
+        ):
+            raise ValueError("snapshot lacks verified program trace")
+        mandatory = {
+            source_path_key(name)
+            for name in source_paths(root)
+            if name.startswith(("config/", "src/lottolab/strategies/"))
+            or name
+            in {
+                "tools/msa_ranking_acceptance.py",
+                "tests/fixtures/legacy/p600b/strategy_catalog.json",
+            }
+        }
+        relevant_keys = set(cast(list[str], trace)) | mandatory
+        if not relevant_keys.issubset(sources):
+            raise ValueError("snapshot program trace is outside tracked inputs")
+        relevant = {key: sources[key] for key in sorted(relevant_keys)}
+        return publish_snapshot(shared, output, current, revision, relevant)
     finally:
         subprocess.run(
             [
@@ -575,28 +1013,45 @@ def calculate_snapshot(
         )
 
 
-def publish_snapshot(shared: Path, output: Path, evidence: dict[str, Any], revision: str) -> Path:
-    """Authenticate and publish a verified snapshot without deleting files."""
+def publish_snapshot(
+    shared: Path,
+    output: Path,
+    evidence: dict[str, Any],
+    revision: str,
+    relevant: dict[str, str] | None = None,
+) -> Path:
+    """Publish one bounded snapshot, evicting only authenticated old results."""
     import fcntl
     import hmac
     import secrets
+    import shutil
     import time
 
-    if output.parent != shared or output.is_symlink():
-        raise ValueError("snapshot is outside the shared directory")
+    scratch = shared.parent
+    if (
+        shared.is_symlink()
+        or output.is_symlink()
+        or output.parent.is_symlink()
+        or not output.resolve(strict=True).is_relative_to(scratch.resolve(strict=True))
+        or output.parent == shared
+        or output.name != "snapshot.json"
+    ):
+        raise ValueError("snapshot staging path is invalid")
+    staged_identity = snapshot_identity(output)
     proof: dict[str, Any] = {
         "version": 1,
         "evidence": evidence,
         "sha256": stable_file_digest(output),
+        "snapshot_identity": staged_identity,
+        "selection_safe": True,
         "revision": revision,
         "committed_inputs": True,
+        "relevant_program": relevant if relevant is not None else evidence.get("program", {}),
         "published_ns": time.time_ns(),
     }
     if not verify_snapshot(output, proof, evidence):
         raise ValueError("snapshot failed validation before publication")
-    import shutil
-
-    if shutil.disk_usage(shared).free < 3 * 1024**3 + 2 * 1024**2:
+    if shutil.disk_usage(shared).free < 3 * 1024**3 + PROOF_RESERVE_BYTES:
         raise OSError("less than 3 GiB of free disk space")
     with (shared / ".publish.lock").open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
@@ -604,7 +1059,7 @@ def publish_snapshot(shared: Path, output: Path, evidence: dict[str, Any], revis
         if key_path.is_symlink():
             raise ValueError("authentication key is a symlink")
         if not key_path.exists():
-            if any(shared.glob("*.proof.json")):
+            if any(shared.glob("*/snapshot.json.proof.json")):
                 raise ValueError("authentication key is missing for existing results")
             fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(fd, "wb") as key_file:
@@ -612,32 +1067,80 @@ def publish_snapshot(shared: Path, output: Path, evidence: dict[str, Any], revis
         key = key_path.read_bytes()
         if len(key) != 32:
             raise ValueError("invalid authentication key")
-        database_versions: set[bytes] = set()
-        total = 0
-        for other_proof in shared.glob("*.proof.json"):
-            if other_proof.is_symlink():
-                raise ValueError(f"unexpected proof symlink: {other_proof}")
-            parsed: Any = json.loads(other_proof.read_bytes())
+        records: list[tuple[int, bytes, Path, Path, dict[str, Any], dict[str, int]]] = []
+        snapshots = set(shared.glob("*/snapshot.json"))
+        for proof_path in shared.glob("*/snapshot.json.proof.json"):
+            proof_stat = snapshot_identity(proof_path)
+            parsed: Any = json.loads(proof_path.read_bytes())
             if not isinstance(parsed, dict):
-                raise ValueError(f"invalid existing proof: {other_proof}")
+                raise ValueError(f"invalid existing proof: {proof_path}")
             parsed = cast(dict[str, Any], parsed)
             if not proof_authentic(parsed, key):
-                raise ValueError(f"unauthenticated existing proof: {other_proof}")
+                raise ValueError(f"unauthenticated existing proof: {proof_path}")
             saved: Any = parsed.get("evidence")
-            if not isinstance(saved, dict) or "database" not in saved:
-                raise ValueError(f"invalid existing evidence: {other_proof}")
+            published = parsed.get("published_ns")
+            if not isinstance(saved, dict) or type(published) is not int:
+                raise ValueError(f"invalid existing evidence: {proof_path}")
             saved = cast(dict[str, Any], saved)
-            database_versions.add(canonical_json(saved["database"]))
-        for item in shared.glob("*.snapshot.json"):
-            if item.is_symlink() or not item.is_file():
-                raise ValueError(f"invalid shared snapshot: {item}")
-            total += item.stat().st_size
-        database_versions.add(canonical_json(evidence["database"]))
-        total = max(total, shared_usage_bytes(shared))
-        if len(database_versions) > 2 or total + 2 * 1024**2 > 500 * 1024**2:
-            raise ValueError(
-                "shared ranking capacity exceeded; existing files require owner review"
+            snapshot = Path(str(proof_path).removesuffix(".proof.json"))
+            if snapshot not in snapshots or not verify_snapshot(snapshot, parsed, saved):
+                raise ValueError(f"existing snapshot cannot be verified: {snapshot}")
+            if snapshot_identity(proof_path) != proof_stat:
+                raise ValueError(f"existing proof changed while reading: {proof_path}")
+            records.append(
+                (
+                    published,
+                    canonical_json(saved["database"]),
+                    snapshot,
+                    proof_path,
+                    parsed,
+                    proof_stat,
+                )
             )
+            snapshots.remove(snapshot)
+        if snapshots:
+            raise ValueError("unverified shared snapshots require owner review")
+        incoming = canonical_json(evidence["database"])
+        proof["published_ns"] = max(
+            time.time_ns(), max((entry[0] for entry in records), default=0) + 1
+        )
+        versions: dict[bytes, int] = {incoming: proof["published_ns"]}
+        for published, version, *_ in records:
+            versions[version] = max(versions.get(version, 0), published)
+        keep_versions = {
+            version
+            for version, _ in sorted(versions.items(), key=lambda item: item[1], reverse=True)[:2]
+        }
+        target_dir = shared / output.parent.name
+        target = target_dir / output.name
+        if target_dir.exists() or target_dir.is_symlink():
+            raise ValueError("published snapshot directory already exists")
+        needed = int(staged_identity["size"]) + PROOF_RESERVE_BYTES
+        candidates = sorted(records, key=lambda item: (item[1] in keep_versions, item[0]))
+        removable = sum(item[2].stat().st_size + item[3].stat().st_size for item in candidates)
+        if (
+            needed > MAX_SHARED_BYTES
+            or shared_usage_bytes(shared) - removable + needed > MAX_SHARED_BYTES
+        ):
+            raise ValueError("shared ranking capacity is occupied by unverified files")
+        for _when, version, snapshot, proof_path, saved_proof, proof_stat in candidates:
+            must_evict = (
+                version not in keep_versions
+                or shared_usage_bytes(shared) + needed > MAX_SHARED_BYTES
+            )
+            if not must_evict:
+                continue
+            if (
+                snapshot_identity(snapshot) != saved_proof.get("snapshot_identity")
+                or snapshot_identity(proof_path) != proof_stat
+            ):
+                raise ValueError("eviction candidate changed after validation")
+            os.unlink(snapshot)
+            os.unlink(proof_path)
+        if shared_usage_bytes(shared) + needed > MAX_SHARED_BYTES:
+            raise ValueError("shared ranking capacity is occupied by unverified files")
+        if snapshot_identity(output) != staged_identity:
+            raise ValueError("staged snapshot changed before publication")
         proof["tag"] = hmac.digest(key, canonical_json(proof), "sha256").hex()
         proof_path = Path(f"{output}.proof.json")
         fd = os.open(proof_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -645,63 +1148,23 @@ def publish_snapshot(shared: Path, output: Path, evidence: dict[str, Any], revis
             stream.write(canonical_json(proof) + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
-    return output
+        if set(output.parent.iterdir()) != {output, proof_path}:
+            raise ValueError("staging directory has unexpected entries")
+        if snapshot_identity(output) != staged_identity:
+            raise ValueError("staged snapshot changed before publication")
+        os.rename(output.parent, target_dir)
+    return target
 
 
 def worktree_sources_clean(root: Path) -> bool:
-    """Fail closed on worktree changes, ignored inputs and Git index shortcuts."""
+    """Reject untracked or changed inputs using Git index metadata only."""
     import subprocess
 
-    paths = [
-        "src/lottolab",
-        "config",
-        "tests/fixtures/legacy/p600b/strategy_catalog.json",
-        "tools/msa_ranking_acceptance.py",
-    ]
-    status = subprocess.run(
-        [
-            "git",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            "--",
-            *paths,
-        ],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    ).stdout
-    if status:
+    try:
+        ranking_sources(root)
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    ignored = subprocess.run(
-        [
-            "git",
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--",
-            "src/lottolab",
-            "config",
-        ],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    ).stdout
-    if ignored:
-        return False
-    indexed = subprocess.run(
-        ["git", "ls-files", "-v", "-z", "--", *paths],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    ).stdout.split(b"\0")
-    return bool(indexed) and all(item.startswith(b"H ") for item in indexed if item)
 
 
 def find_cached_snapshot(
@@ -714,10 +1177,11 @@ def find_cached_snapshot(
     windows: tuple[str, ...],
 ) -> Path | None:
     """Reuse only a signed snapshot matching a clean checkout and exact scope."""
-    if not shared_root.is_dir() or not worktree_sources_clean(root):
+    if not shared_root.is_dir():
         return None
+    current_program = ranking_sources(root)
     target = resolved_commit(root, "HEAD")
-    for proof_path in sorted(shared_root.glob("*.snapshot.json.proof.json")):
+    for proof_path in sorted(shared_root.glob("*/snapshot.json.proof.json")):
         try:
             proof: Any = json.loads(proof_path.read_bytes())
             if not isinstance(proof, dict):
@@ -727,13 +1191,24 @@ def find_cached_snapshot(
             if not isinstance(evidence, dict):
                 continue
             evidence = cast(dict[str, Any], evidence)
-            if evidence.get("lotteries") != sorted(lotteries) or evidence.get("windows") != sorted(
-                windows
+            original: Any = evidence.get("program")
+            relevant: Any = proof.get("relevant_program")
+            if not isinstance(original, dict) or not isinstance(relevant, dict):
+                continue
+            original = cast(dict[str, str], original)
+            relevant = cast(dict[str, str], relevant)
+            if (
+                stable_file_digest(root / "tools/msa_shared_ranking.py")
+                != evidence.get("engine_source_sha256")
+                or set(original) != set(current_program)
+                or any(current_program.get(key) != value for key, value in relevant.items())
+                or evidence.get("lotteries") != sorted(lotteries)
+                or evidence.get("windows") != sorted(windows)
             ):
                 continue
             snapshot = Path(str(proof_path).removesuffix(".proof.json"))
             code, _ = check_snapshot(root, snapshot, shared_root, target, database, cache, registry)
-            if code == 0 and worktree_sources_clean(root):
+            if code == 0 and ranking_sources(root) == current_program:
                 return snapshot
         except (OSError, ValueError, TypeError):
             continue
@@ -799,6 +1274,29 @@ def _alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def release_abandoned_clone(main_root: Path, task_id: str, name: str) -> None:
+    """Release only this failed worker's guarded clone, if one was created."""
+    import subprocess
+    import sys
+
+    clone = main_root / ".task-data/_scratch/shared-ranking-pending" / f"{name}.sqlite3"
+    if not clone.exists() and not clone.is_symlink():
+        return
+    command = [
+        sys.executable,
+        "-B",
+        str(main_root / "tools/msa_scratch_clone_guard.py"),
+        "release",
+        "--clone",
+        str(clone),
+        "--holder",
+        task_id,
+    ]
+    result = subprocess.run(command, cwd=main_root, capture_output=True, text=True, check=False)
+    if result.returncode or "KEPT" in result.stdout:
+        print(result.stdout, result.stderr, file=sys.stderr)
 
 
 def get_snapshot(
@@ -892,6 +1390,12 @@ def get_snapshot(
                             raise ValueError("cannot determine launchd job status")
                 elif state.get("state") not in {"succeeded", "failed", "stopped", "disappeared"}:
                     wait = True
+                elif state.get("state") in {"stopped", "disappeared"}:
+                    pid = state.get("pid")
+                    if type(pid) is int and pid > 0 and _alive(pid):
+                        wait = True
+                    else:
+                        release_abandoned_clone(main_root, active_task, active_name)
             if not wait:
                 if shutil.disk_usage(main_root).free < 3 * 1024**3 + 2 * 1024**2:
                     raise OSError("less than 3 GiB of free disk space")
@@ -899,7 +1403,15 @@ def get_snapshot(
                 revision = resolved_commit(root, "HEAD")
                 own_script = root / "tools/msa_shared_ranking.py"
                 own_hash = stable_file_digest(own_script)
-                if not committed_program(root, {"tools/msa_shared_ranking.py": own_hash}, revision):
+                import subprocess as _subprocess
+
+                blob = _subprocess.run(
+                    ["git", "show", f"{revision}:tools/msa_shared_ranking.py"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                ).stdout
+                if hashlib.sha256(blob).hexdigest() != own_hash:
                     raise ValueError("commit the shared ranking tool before submitting work")
                 key = evidence_key(evidence)
                 if (

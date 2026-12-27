@@ -1040,6 +1040,120 @@ def test_scratch_recent_conversation_scan_failure_disables_cleanable_classificat
     ]
 
 
+@pytest.mark.parametrize("nested_state", ["dirty", "unpushed"])
+def test_nested_worktree_protects_parent_scratch_from_delete(
+    tmp_path: Path, nested_state: str
+) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    parent = scratch_root / f"old-{nested_state}-parent"
+    nested = parent / "runs" / f"{nested_state}-worktree"
+    nested.mkdir(parents=True)
+    git_marker = nested / ".git"
+    git_marker.write_text("gitdir: /synthetic/.git/worktrees/test\n", encoding="utf-8")
+    state_marker = nested / f"{nested_state}-evidence.txt"
+    state_marker.write_text(nested_state, encoding="utf-8")
+    old = FIXED_NOW_2026 - 20 * 86400
+    for entry in (parent, parent / "runs", nested, git_marker, state_marker):
+        os.utime(entry, (old, old))
+
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root),
+        now_epoch=FIXED_NOW_2026,
+    )
+
+    item = next(row for row in items if row.get("path") == str(parent))
+    assert item["category"] == "SCRATCH_REFERENCED"
+    assert "nested Git metadata/worktree" in str(item["reason"])
+    assert failures == []
+
+
+def test_nested_merge_pending_marker_protects_parent_scratch(tmp_path: Path) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    parent = scratch_root / "old-pending-parent"
+    nested = parent / "deep" / "stage"
+    nested.mkdir(parents=True)
+    marker = nested / "MERGE_PENDING.json"
+    marker.write_text("{}", encoding="utf-8")
+    old = FIXED_NOW_2026 - 20 * 86400
+    for entry in (parent, parent / "deep", nested, marker):
+        os.utime(entry, (old, old))
+
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root),
+        now_epoch=FIXED_NOW_2026,
+    )
+
+    item = next(row for row in items if row.get("path") == str(parent))
+    assert item["category"] == "SCRATCH_REFERENCED"
+    assert "MERGE_PENDING.json" in str(item["reason"])
+    assert failures == []
+
+
+def test_scratch_symlink_fails_closed(tmp_path: Path) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    parent = scratch_root / "old-with-symlink"
+    parent.mkdir()
+    target = tmp_path / "outside.txt"
+    target.write_text("outside", encoding="utf-8")
+    try:
+        (parent / "link.txt").symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+    old = FIXED_NOW_2026 - 20 * 86400
+    os.utime(parent, (old, old))
+
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root),
+        now_epoch=FIXED_NOW_2026,
+    )
+
+    item = next(row for row in items if row.get("path") == str(parent))
+    assert item["category"] == "SCRATCH_UNKNOWN"
+    assert "symlink prevents complete scratch inspection" in str(item["reason"])
+    assert failures == []
+
+
+def test_scratch_incomplete_nested_scan_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, scratch_root, output_dir = _scratch_fixture(tmp_path)
+    parent = scratch_root / "old-unreadable-child"
+    unreadable = parent / "private"
+    unreadable.mkdir(parents=True)
+    old = FIXED_NOW_2026 - 20 * 86400
+    os.utime(unreadable, (old, old))
+    os.utime(parent, (old, old))
+    real_scandir = os.scandir
+
+    def fail_nested(path: str | os.PathLike[str]) -> object:
+        if Path(path).resolve() == unreadable.resolve():
+            raise PermissionError("synthetic nested scan denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(msa_reclaim_plan.os, "scandir", fail_nested)
+    items, failures = _classify_fixture(
+        root,
+        scratch_root,
+        output_dir,
+        runner=_scratch_runner(root),
+        now_epoch=FIXED_NOW_2026,
+    )
+
+    item = next(row for row in items if row.get("path") == str(parent))
+    assert item["category"] == "SCRATCH_UNKNOWN"
+    assert "synthetic nested scan denied" in str(item["reason"])
+    assert failures == []
+
+
 def test_clone_with_merge_pending_marker_is_not_a_delete_candidate(tmp_path: Path) -> None:
     scratch_root = tmp_path / ".task-data/_scratch"
     clone_dir = scratch_root / "clone-run"
@@ -1075,6 +1189,121 @@ def test_clone_with_merge_pending_marker_is_not_a_delete_candidate(tmp_path: Pat
     assert by_path[str(clone)]["category"] == "CLONE_UNKNOWN"
     assert "MERGE_PENDING.json" in str(by_path[str(clone)]["reason"])
     assert by_path[str(safe_clone)]["category"] == "CLONE_DELETE_NOW"
+
+
+def test_write_outputs_replaces_stale_clone_list_with_final_classifications(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    output_dir = root / ".task-data/_scratch/report"
+    output_dir.mkdir(parents=True)
+    clones_path = output_dir / "clones.txt"
+    clones_path.write_text("/stale/previous/candidate.sqlite3\n", encoding="utf-8")
+    final_path = root / ".task-data/_scratch/current/candidate.sqlite3"
+    plan: msa_reclaim_plan.JsonObject = {
+        "items": [
+            {
+                "path": str(final_path),
+                "category": "CLONE_DELETE_NOW",
+                "reason": "synthetic final classification",
+            }
+        ],
+        "counts": {
+            "STALE_PREVIEW_DELETE_NOW": 0,
+            "BACKUP_DELETE_NOW": 0,
+            "CLONE_DELETE_NOW": 1,
+            "DELETE_NOW": 0,
+            "SALVAGE_NOW": 0,
+        },
+        "project_root": str(root),
+        "main_checkout": {"matches_remote_main": True},
+        "sources": {
+            "retention": {"status": "ok"},
+            "holders": {"status": "ok"},
+            "stale_previews": {"status": "ok", "private_bytes": 0},
+            "scratch": {"status": "ok"},
+            "worktrees": {"status": "ok"},
+            "protection_snapshot": {"status": "ok"},
+            "worktree_context": {"status": "ok"},
+            "salvage": {"status": "ok"},
+        },
+        "failures": [],
+        "owner_list_status": {
+            name: {"status": "available"}
+            for name in msa_reclaim_plan.LIST_SOURCE_DEPENDENCIES
+        },
+        "scratch_delete_count": 0,
+        "scratch_only": False,
+    }
+
+    msa_reclaim_plan.write_outputs(output_dir, plan)
+
+    assert clones_path.read_text(encoding="utf-8") == f"{final_path}\n"
+
+
+@pytest.mark.parametrize(
+    ("conflicting_unknown", "clone_count", "expected_reason"),
+    [
+        (False, 2, "final clone classification count does not match actionable paths"),
+        (True, 1, "conflicting final clone classifications share a path"),
+    ],
+)
+def test_write_outputs_clears_stale_clone_list_when_final_gate_is_invalid(
+    tmp_path: Path,
+    conflicting_unknown: bool,
+    clone_count: int,
+    expected_reason: str,
+) -> None:
+    root = tmp_path / "project"
+    output_dir = root / ".task-data/_scratch/report"
+    output_dir.mkdir(parents=True)
+    clones_path = output_dir / "clones.txt"
+    clones_path.write_text("/stale/previous/candidate.sqlite3\n", encoding="utf-8")
+    path = str(root / ".task-data/_scratch/current/candidate.sqlite3")
+    items: list[msa_reclaim_plan.JsonObject] = [
+        {"path": path, "category": "CLONE_DELETE_NOW", "reason": "candidate"}
+    ]
+    if conflicting_unknown:
+        items.append({"path": path, "category": "CLONE_UNKNOWN", "reason": "uncertain"})
+    plan: msa_reclaim_plan.JsonObject = {
+        "items": items,
+        "counts": {
+            "STALE_PREVIEW_DELETE_NOW": 0,
+            "BACKUP_DELETE_NOW": 0,
+            "CLONE_DELETE_NOW": clone_count,
+            "DELETE_NOW": 0,
+            "SALVAGE_NOW": 0,
+        },
+        "project_root": str(root),
+        "main_checkout": {"matches_remote_main": True},
+        "sources": {
+            "retention": {"status": "ok"},
+            "holders": {"status": "ok"},
+            "stale_previews": {"status": "ok", "private_bytes": 0},
+            "scratch": {"status": "ok"},
+            "worktrees": {"status": "ok"},
+            "protection_snapshot": {"status": "ok"},
+            "worktree_context": {"status": "ok"},
+            "salvage": {"status": "ok"},
+        },
+        "failures": [],
+        "owner_list_status": {
+            name: {"status": "available"}
+            for name in msa_reclaim_plan.LIST_SOURCE_DEPENDENCIES
+        },
+        "scratch_delete_count": 0,
+        "scratch_only": False,
+    }
+
+    msa_reclaim_plan.write_outputs(output_dir, plan)
+
+    assert clones_path.read_text(encoding="utf-8") == ""
+    counts = cast(dict[str, int | None], plan["counts"])
+    owner_status = cast(msa_reclaim_plan.JsonObject, plan["owner_list_status"])
+    clone_status = cast(msa_reclaim_plan.JsonObject, owner_status["clones"])
+    assert counts["CLONE_DELETE_NOW"] is None
+    assert clone_status["status"] == "disabled"
+    assert clone_status["reason"] == expected_reason
 
 
 def test_scratch_inspections_use_bounded_parallel_workers(

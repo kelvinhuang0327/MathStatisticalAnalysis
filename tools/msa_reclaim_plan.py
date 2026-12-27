@@ -1183,10 +1183,14 @@ def _scratch_top_dirs(scratch_root: Path) -> list[Path]:
         raise RuntimeError(f"cannot enumerate _scratch: {exc}") from exc
 
 
-def _scratch_metadata(path: Path) -> tuple[float, bool]:
-    """Return newest descendant mtime and whether a database name occurs."""
-    newest = path.lstat().st_mtime
+def _scratch_metadata(path: Path) -> tuple[float, bool, str | None]:
+    """Return descendant metadata and any reason the parent scratch is protected."""
+    root_info = path.lstat()
+    if stat.S_ISLNK(root_info.st_mode):
+        raise OSError(f"symlink prevents complete scratch inspection: {path}")
+    newest = root_info.st_mtime
     has_database = False
+    protection_reason: str | None = None
 
     def failed(error: OSError) -> None:
         raise error
@@ -1200,11 +1204,17 @@ def _scratch_metadata(path: Path) -> tuple[float, bool]:
         for name in (*directories, *files):
             child = current_path / name
             info = child.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise OSError(f"symlink prevents complete scratch inspection: {child}")
             newest = max(newest, info.st_mtime)
             folded = name.casefold()
             if folded.endswith(DATABASE_SUFFIXES):
                 has_database = True
-    return newest, has_database
+            if folded == "merge_pending.json":
+                protection_reason = "contains MERGE_PENDING.json"
+            elif folded == ".git" and current_path != path:
+                protection_reason = "contains nested Git metadata/worktree"
+    return newest, has_database, protection_reason
 
 
 def _scratch_du(runner: Runner, path: Path, root: Path) -> tuple[int | None, str | None]:
@@ -1503,17 +1513,19 @@ def classify_scratch(
         except OSError:
             continue
 
-    def inspect(path: Path) -> tuple[float | None, bool, int | None, str | None, str | None]:
+    def inspect(
+        path: Path,
+    ) -> tuple[float | None, bool, str | None, int | None, str | None, str | None]:
         try:
-            newest, has_database = _scratch_metadata(path)
+            newest, has_database, protection_reason = _scratch_metadata(path)
         except OSError as exc:
-            return None, False, None, None, f"cannot read directory metadata: {exc}"
+            return None, False, None, None, None, f"cannot read directory metadata: {exc}"
         size, size_error = _scratch_du(runner, path, root)
-        return newest, has_database, size, size_error, None
+        return newest, has_database, protection_reason, size, size_error, None
 
-    measurements: list[tuple[float | None, bool, int | None, str | None, str | None] | None] = [
-        None
-    ] * len(paths)
+    measurements: list[
+        tuple[float | None, bool, str | None, int | None, str | None, str | None] | None
+    ] = [None] * len(paths)
     if paths:
         worker_count = min(worker_count, len(paths))
         with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="msa-scratch") as pool:
@@ -1523,7 +1535,7 @@ def classify_scratch(
                 try:
                     measurements[index] = future.result()
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                    measurements[index] = (None, False, None, None, str(exc))
+                    measurements[index] = (None, False, None, None, None, str(exc))
                 if completed == 1 or completed % 25 == 0 or completed == len(paths):
                     print(
                         f"msa_reclaim_plan: scratch assessment {completed}/{len(paths)}",
@@ -1561,7 +1573,7 @@ def classify_scratch(
                 }
             )
             continue
-        newest, has_database, size, size_error, metadata_error = measurement
+        newest, has_database, protection_reason, size, size_error, metadata_error = measurement
         if metadata_error is not None or newest is None:
             items.append(
                 {
@@ -1601,6 +1613,8 @@ def classify_scratch(
             category, reason = "SCRATCH_UNKNOWN", reference_error
         elif git_metadata_error is not None:
             category, reason = "SCRATCH_UNKNOWN", git_metadata_error
+        elif protection_reason is not None:
+            category, reason = "SCRATCH_REFERENCED", protection_reason
         elif path.name.casefold().startswith("run-guard-"):
             category, reason = "SCRATCH_INFRA", "run-guard owner and completion records"
         elif path.name.casefold().startswith("next-round-"):
@@ -2595,14 +2609,51 @@ def validate_output_dir(output_dir: Path, scratch_root: Path) -> Path:
 def write_outputs(output_dir: Path, plan: JsonObject) -> None:
     sources = _object(plan["sources"], "sources")
     owner_list_status = _object(plan.get("owner_list_status", {}), "owner list status")
+    counts = cast(dict[str, int | None], plan["counts"])
 
     def list_available(name: str) -> bool:
         status = _object(owner_list_status.get(name, {}), f"{name} list status")
         return status.get("status") == "available"
 
     clones_path = output_dir / "clones.txt"
-    if not list_available("clones") or not clones_path.exists():
-        clones_path.write_text("", encoding="utf-8")
+    clone_categories: dict[str, set[str]] = {}
+    for item in _object_list(plan["items"]):
+        category = item.get("category")
+        path = item.get("path")
+        if category in {"CLONE_DELETE_NOW", "CLONE_UNKNOWN"} and isinstance(path, str):
+            key = os.path.normcase(os.path.normpath(path))
+            clone_categories.setdefault(key, set()).add(cast(str, category))
+    clone_conflict = any(
+        "CLONE_DELETE_NOW" in categories and categories != {"CLONE_DELETE_NOW"}
+        for categories in clone_categories.values()
+    )
+    clone_paths = sorted(
+        {
+            str(item["path"])
+            for item in _object_list(plan["items"])
+            if item.get("category") == "CLONE_DELETE_NOW"
+            and isinstance(item.get("path"), str)
+        }
+    )
+    clone_count = counts.get("CLONE_DELETE_NOW")
+    if not list_available("clones"):
+        counts["CLONE_DELETE_NOW"] = None
+        clone_paths = []
+    elif clone_conflict:
+        owner_list_status["clones"] = {
+            "status": "disabled",
+            "reason": "conflicting final clone classifications share a path",
+        }
+        counts["CLONE_DELETE_NOW"] = None
+        clone_paths = []
+    elif type(clone_count) is not int or clone_count < 0 or clone_count != len(clone_paths):
+        owner_list_status["clones"] = {
+            "status": "disabled",
+            "reason": "final clone classification count does not match actionable paths",
+        }
+        counts["CLONE_DELETE_NOW"] = None
+        clone_paths = []
+    clones_path.write_text("".join(f"{path}\n" for path in clone_paths), encoding="utf-8")
     stale_preview_paths = [
         str(item["path"])
         for item in _object_list(plan["items"])
@@ -2647,7 +2698,6 @@ def write_outputs(output_dir: Path, plan: JsonObject) -> None:
     (output_dir / "plan.json").write_text(
         json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    counts = cast(dict[str, int | None], plan["counts"])
     stale_source = _object(sources.get("stale_previews", {}), "stale preview source")
     stale_bytes = stale_source.get("private_bytes")
     commands = owner_commands(

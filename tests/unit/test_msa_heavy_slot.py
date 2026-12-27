@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -48,6 +49,7 @@ def _environment(lock_directory: Path, *, capacity: int = 2) -> dict[str, str]:
             "MSA_HEAVY_SLOT_WAIT_SECONDS": "2",
             "MSA_HEAVY_SLOT_GUARD_ROOT": str(guard_root),
             "MSA_HEAVY_SLOT_TESTING": "1",
+            "MSA_HEAVY_SLOT_TEST_MEMORY_PERCENT": "80",
             "MSA_HEAVY_SLOT_TEST_POWER_STATE": "ac",
         }
     )
@@ -121,10 +123,13 @@ def _spawn_worker(
     *,
     capacity: int = 2,
     wait_forever: bool = False,
+    short: bool = False,
 ) -> subprocess.Popen[str]:
     command = [sys.executable, "-B", str(TOOL), "run", "--label", label]
     if wait_forever:
         command.append("--wait-forever")
+    if short:
+        command.extend(["--max-minutes", "1"])
     command.extend(
         [
             "--",
@@ -171,6 +176,26 @@ def _write_line(process: subprocess.Popen[str]) -> None:
     assert process.stdin is not None
     process.stdin.write("go\n")
     process.stdin.flush()
+
+
+def _hold_waiter_record(path: Path, value: dict[str, Any]) -> subprocess.Popen[str]:
+    code = (
+        "import fcntl, os, sys\n"
+        "descriptor = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o666)\n"
+        "fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "os.ftruncate(descriptor, 0)\n"
+        "os.write(descriptor, sys.argv[2].encode())\n"
+        "print('HELD', flush=True)\n"
+        "sys.stdin.readline()\n"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-B", "-c", code, str(path), json.dumps(value)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
 
 
 def _wait_for_next_started(state_path: Path, current_count: int) -> list[str]:
@@ -264,7 +289,9 @@ def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
         )
         assert status.returncode == 0, status.stderr
         waiter_lines = [
-            line for line in status.stdout.splitlines() if line.startswith("WAITING ticket=")
+            line
+            for line in status.stdout.splitlines()
+            if line.startswith("WAITING lane=general ")
         ]
         waiter_labels = [line.split("label=", 1)[1].split(" ", 1)[0] for line in waiter_lines]
         waiter_tickets = [
@@ -297,6 +324,404 @@ def test_two_slots_serve_six_workers_in_fifo_order(tmp_path: Path) -> None:
             if process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+def test_short_lane_uses_extra_slot_and_keeps_its_fifo_order(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    state_path = tmp_path / "state.json"
+    processes: list[subprocess.Popen[str]] = []
+    releases = [tmp_path / "release-first", tmp_path / "release-second"]
+    start_markers = [tmp_path / "started-first", tmp_path / "started-second"]
+
+    def spawn_short(label: str, release: Path, start_marker: Path) -> subprocess.Popen[str]:
+        code = (
+                "import time\n"
+                "from pathlib import Path\n"
+                f"Path({str(start_marker)!r}).touch()\n"
+                f"print('READY {label}', flush=True)\n"
+                f"release = Path({str(release)!r})\n"
+                "while not release.exists():\n"
+                "    time.sleep(.01)\n"
+        )
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(TOOL),
+                "run",
+                "--label",
+                label,
+                "--wait-forever",
+                "--max-minutes",
+                "1",
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                code,
+            ],
+            env=_environment(lock_directory, capacity=3),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+    def wait_for_start(marker: Path, timeout: float = 10) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not marker.exists():
+            time.sleep(0.01)
+        return marker.exists()
+
+    try:
+        general = [
+            _spawn_worker(
+                lock_directory,
+                state_path,
+                f"general-{index}",
+                capacity=3,
+                wait_forever=True,
+            )
+            for index in range(3)
+        ]
+        processes.extend(general)
+        assert [_read_until(process, "READY ") for process in general] == [
+            "READY general-0",
+            "READY general-1",
+            "READY general-2",
+        ]
+
+        started_at = time.monotonic()
+        short_first = spawn_short("short-first", releases[0], start_markers[0])
+        processes.append(short_first)
+        assert wait_for_start(start_markers[0])
+        assert time.monotonic() - started_at < 10
+        assert _read_until(short_first, "READY ") == "READY short-first"
+        short_second = spawn_short("short-second", releases[1], start_markers[1])
+        processes.append(short_second)
+        general_waiter = _spawn_worker(
+            lock_directory,
+            state_path,
+            "general-waiter",
+            capacity=3,
+            wait_forever=True,
+        )
+        processes.append(general_waiter)
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (
+            list(lock_directory.glob("wait-short-*.lock"))
+            and list(lock_directory.glob("wait-general-*.lock"))
+        ):
+            time.sleep(0.01)
+        status = subprocess.run(
+            [sys.executable, "-B", str(TOOL), "status"],
+            env=_environment(lock_directory, capacity=3),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        status_output = status.stdout
+        assert "MSA_HEAVY_SLOT_GENERAL_ACTIVE=3" in status_output
+        assert "MSA_HEAVY_SLOT_SHORT_ACTIVE=1" in status_output
+        assert "WAITING lane=short" in status_output
+        assert "WAITING lane=general" in status_output
+        assert not start_markers[1].exists()
+
+        _write_line(general[0])
+        assert _read_until(general_waiter, "READY ") == "READY general-waiter"
+        assert general[0].wait(timeout=5) == 0
+        assert list(lock_directory.glob("wait-short-*.lock"))
+        started_at = time.monotonic()
+        _write_line(general[1])
+        assert wait_for_start(start_markers[1])
+        assert time.monotonic() - started_at < 10
+        assert _read_until(short_second, "READY ") == "READY short-second"
+
+        releases[0].touch()
+        assert short_first.wait(timeout=5) == 0
+        for process in [general[2], general_waiter]:
+            _write_line(process)
+        releases[1].touch()
+        assert [process.wait(timeout=5) for process in processes] == [0] * len(processes)
+    finally:
+        for release in releases:
+            release.touch()
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def test_second_short_worker_borrows_idle_general_slot(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    processes: list[subprocess.Popen[str]] = []
+    markers = [tmp_path / "first-started", tmp_path / "second-started"]
+    releases = [tmp_path / "first-release", tmp_path / "second-release"]
+
+    def spawn_short(index: int) -> subprocess.Popen[str]:
+        code = (
+            "import time; from pathlib import Path\n"
+            f"Path({str(markers[index])!r}).touch()\n"
+            f"release = Path({str(releases[index])!r})\n"
+            "while not release.exists():\n"
+            "    time.sleep(.01)\n"
+        )
+        return subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(TOOL),
+                "run",
+                "--label",
+                f"borrow-{index}",
+                "--wait-forever",
+                "--max-minutes",
+                "1",
+                "--",
+                sys.executable,
+                "-B",
+                "-c",
+                code,
+            ],
+            env=_environment(lock_directory, capacity=3),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    try:
+        processes = [spawn_short(index) for index in range(2)]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not all(marker.exists() for marker in markers):
+            time.sleep(0.01)
+        assert all(marker.exists() for marker in markers)
+        status = subprocess.run(
+            [sys.executable, "-B", str(TOOL), "status"],
+            env=_environment(lock_directory, capacity=3),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        assert "MSA_HEAVY_SLOT_GENERAL_ACTIVE=1" in status.stdout
+        assert "MSA_HEAVY_SLOT_SHORT_ACTIVE=1" in status.stdout
+        for release in releases:
+            release.touch()
+        assert [process.wait(timeout=5) for process in processes] == [0, 0]
+    finally:
+        for release in releases:
+            release.touch()
+        for process in processes:
+            if process.poll() is None:
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=5)
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+
+
+def test_legacy_general_waiter_blocks_short_borrow_of_idle_general_slot(
+    tmp_path: Path,
+) -> None:
+    lock_directory = tmp_path / "locks"
+    lock_directory.mkdir()
+    (lock_directory / "queue.counter").write_text("1", encoding="ascii")
+    legacy_path = lock_directory / "wait-00000000000000000001-99999-aaaaaaaaaaaa.lock"
+    legacy_holder = _hold_waiter_record(
+        legacy_path,
+        {"label": "legacy-general", "pid": 99999, "ticket": 1},
+    )
+    processes: list[subprocess.Popen[str]] = []
+    state_path = tmp_path / "state.json"
+    try:
+        assert _read_line(legacy_holder) == "HELD"
+        first = _spawn_worker(
+            lock_directory,
+            state_path,
+            "short-first",
+            capacity=1,
+            wait_forever=True,
+            short=True,
+        )
+        processes.append(first)
+        assert _read_until(first, "READY ") == "READY short-first"
+        second = _spawn_worker(
+            lock_directory,
+            state_path,
+            "short-second",
+            capacity=1,
+            wait_forever=True,
+            short=True,
+        )
+        processes.append(second)
+        assert _read_stderr_line(second).startswith("WAITING elapsed=")
+
+        status = subprocess.run(
+            [sys.executable, "-B", str(TOOL), "status"],
+            env=_environment(lock_directory, capacity=1),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        waiters = [line for line in status.stdout.splitlines() if line.startswith("WAITING ")]
+        assert status.returncode == 0, status.stderr
+        assert len(waiters) == 2
+        assert "lane=general ticket=1 label=legacy-general" in waiters[0]
+        assert "lane=short ticket=3 label=short-second" in waiters[1]
+        time.sleep(0.1)
+        state = cast(dict[str, Any], json.loads(state_path.read_text(encoding="utf-8")))
+        assert state["started"] == ["short-first"]
+
+        _write_line(first)
+        assert _read_until(second, "READY ") == "READY short-second"
+        _write_line(second)
+        assert [process.wait(timeout=5) for process in processes] == [0, 0]
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        if legacy_holder.poll() is None:
+            assert legacy_holder.stdin is not None
+            legacy_holder.stdin.write("release\n")
+            legacy_holder.stdin.flush()
+            legacy_holder.wait(timeout=5)
+
+
+def test_active_waiters_sorts_legacy_and_lane_tickets_numerically(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    lock_directory.mkdir()
+    records = [
+        (
+            lock_directory / "wait-00000000000000000012-99999-bbbbbbbbbbbb.lock",
+            {"label": "legacy-12", "pid": 99999, "ticket": 12},
+        ),
+        (
+            lock_directory / "wait-general-00000000000000000002-99998-cccccccccccc.lock",
+            {"label": "general-2", "pid": 99998, "ticket": 2, "lane": "general"},
+        ),
+        (
+            lock_directory / "wait-short-00000000000000000010-99997-dddddddddddd.lock",
+            {"label": "short-10", "pid": 99997, "ticket": 10, "lane": "short"},
+        ),
+    ]
+    holders = [_hold_waiter_record(path, value) for path, value in records]
+    try:
+        assert [_read_line(holder) for holder in holders] == ["HELD"] * len(holders)
+        active = _load_module()._active_waiters(lock_directory, Path())
+        assert [(value["label"], value["ticket"], value["lane"]) for _, value in active] == [
+            ("general-2", 2, "general"),
+            ("short-10", 10, "short"),
+            ("legacy-12", 12, "general"),
+        ]
+    finally:
+        for holder in holders:
+            if holder.poll() is None:
+                assert holder.stdin is not None
+                holder.stdin.write("release\n")
+                holder.stdin.flush()
+                holder.wait(timeout=5)
+
+
+def test_declared_time_limit_kills_the_owned_process_group(tmp_path: Path) -> None:
+    heartbeat = tmp_path / "child-heartbeat"
+    child_code = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(sys.argv[1], 'w').write('ready\\n')\n"
+        "while True:\n"
+        "    open(sys.argv[1], 'a').write('x')\n"
+        "    time.sleep(.01)\n"
+    )
+    child_arguments = [sys.executable, "-B", "-c", child_code, str(heartbeat)]
+    parent_code = (
+        "import os, subprocess, sys, time\n"
+        f"child = subprocess.Popen({child_arguments!r})\n"
+        f"ready = {str(heartbeat)!r}\n"
+        "deadline = time.monotonic() + 5\n"
+        "while not os.path.exists(ready) and time.monotonic() < deadline:\n"
+        "    time.sleep(.01)\n"
+        "print('CHILD ' + str(child.pid), flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    environment = _environment(tmp_path / "locks", capacity=1)
+    environment["MSA_HEAVY_SLOT_TEST_TIME_LIMIT_SECONDS"] = "1.0"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            "timed-command",
+            "--max-minutes",
+            "1",
+            "--",
+            sys.executable,
+            "-B",
+            "-c",
+            parent_code,
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    assert result.returncode == 124
+    assert "TIME_LIMIT" in result.stderr
+    before = heartbeat.read_text(encoding="utf-8")
+    time.sleep(0.05)
+    assert heartbeat.read_text(encoding="utf-8") == before
+
+
+def test_resumable_yields_after_three_consecutive_low_resource_readings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_module()
+    readings = iter(
+        [
+            module.MemoryStatus(5),
+            module.MemoryStatus(5),
+            module.MemoryStatus(reason="unavailable"),
+            module.MemoryStatus(5),
+            module.MemoryStatus(5),
+            module.MemoryStatus(5),
+        ]
+    )
+    calls = 0
+
+    def read_memory() -> Any:
+        nonlocal calls
+        calls += 1
+        return next(readings)
+
+    monkeypatch.setattr(module, "read_memory_status", read_memory)
+    stderr_path = tmp_path / "stderr"
+    with (
+        open(os.devnull, encoding="utf-8") as stdin,
+        open(os.devnull, "w", encoding="utf-8") as stdout,
+        stderr_path.open("w", encoding="utf-8") as stderr,
+    ):
+        monkeypatch.setattr(
+            module, "sys", SimpleNamespace(stdin=stdin, stdout=stdout, stderr=stderr)
+        )
+        result = module._run_supervised(
+            [sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+            None,
+            label="synthetic-resumable",
+            max_minutes=None,
+            resumable=True,
+            min_free_gib=None,
+            min_free_memory_percent=20,
+        )
+    stderr = stderr_path.read_text(encoding="utf-8")
+    assert result == 75
+    assert calls == 6
+    assert "WAITING_RESOURCES" in stderr
 
 
 def test_sigkill_releases_slot_while_detached_child_keeps_running(tmp_path: Path) -> None:
@@ -494,7 +919,8 @@ def test_status_reports_active_owner_and_fifo_waiter(tmp_path: Path) -> None:
         )
         assert status.returncode == 0
         assert "ACTIVE slot=1 label=status-owner" in status.stdout
-        assert "WAITING ticket=" in status.stdout and "label=status-waiter" in status.stdout
+        assert "WAITING lane=general ticket=" in status.stdout
+        assert "label=status-waiter" in status.stdout
 
         _write_line(owner)
         assert owner.wait(timeout=5) == 0

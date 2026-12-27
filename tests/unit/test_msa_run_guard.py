@@ -541,6 +541,198 @@ def test_parent_itself_does_not_block_first_same_goal_continuation() -> None:
     assert source.returncode == continuation.returncode == 0
 
 
+@pytest.mark.parametrize("dimension", ["pr", "branch"])
+@pytest.mark.parametrize("first_kind", ["general", "continuation"])
+def test_general_and_continuation_share_live_pr_and_branch_claims(
+    isolate_guard_root: Path,
+    dimension: str,
+    first_kind: str,
+) -> None:
+    parent = _run_guard("shared-key-parent", "--goal", "parent target")
+    key_args = ["--pr", "1170"] if dimension == "pr" else ["--branch", "codex/shared-key"]
+    if first_kind == "general":
+        first = _run_guard("first-general", *key_args, "--goal", "existing target")
+        second = _run_guard(
+            "second-continuation",
+            "--continue-of",
+            "shared-key-parent",
+            *key_args,
+            "--goal",
+            "different continuation target",
+        )
+    else:
+        first = _run_guard(
+            "first-continuation",
+            "--continue-of",
+            "shared-key-parent",
+            *key_args,
+            "--goal",
+            "first continuation target",
+        )
+        second = _run_guard("second-general", *key_args, "--goal", "later target")
+
+    assert parent.returncode == first.returncode == 0
+    assert second.returncode == 3
+    assert "LIVE_KEY_CONFLICT=" in second.stdout
+    assert "CONFLICT_CODE=" in second.stdout
+    assert "CONFLICT_CONVERSATION=" in second.stdout
+    assert "CONFLICT_CREATED_AT=" in second.stdout
+    assert "NEXT=" in second.stdout
+
+
+def test_continuation_can_reuse_pr_and_branch_from_its_ancestor(
+    isolate_guard_root: Path,
+) -> None:
+    source = _run_guard(
+        "ancestor-root",
+        "--pr",
+        "812",
+        "--branch",
+        "codex/ancestor-shared",
+        "--goal",
+        "ancestor target",
+    )
+    parent = _run_guard(
+        "ancestor-child",
+        "--continue-of",
+        "ancestor-root",
+        "--pr",
+        "812",
+        "--branch",
+        "codex/ancestor-shared",
+        "--goal",
+        "child target",
+    )
+    grandchild = _run_guard(
+        "ancestor-grandchild",
+        "--continue-of",
+        "ancestor-child",
+        "--pr",
+        "812",
+        "--branch",
+        "codex/ancestor-shared",
+        "--goal",
+        "grandchild target",
+    )
+
+    assert source.returncode == parent.returncode == grandchild.returncode == 0
+
+
+@pytest.mark.parametrize("terminal", ["released", "done"])
+def test_terminal_pr_claim_does_not_block_a_new_registration(
+    isolate_guard_root: Path,
+    terminal: str,
+) -> None:
+    parent = _run_guard("terminal-pr-parent", "--goal", "parent target")
+    original = _run_guard("terminal-pr-owner", "--pr", "917")
+    if terminal == "released":
+        closed = _run_guard(
+            "--release", "terminal-pr-owner", "--reason", "synthetic release fixture"
+        )
+        assert closed.returncode == 0
+    else:
+        (isolate_guard_root / "terminal-pr-owner" / "DONE").write_text("{}\n")
+    replacement = _run_guard(
+        "replacement-pr-owner",
+        "--continue-of",
+        "terminal-pr-parent",
+        "--pr",
+        "917",
+        "--goal",
+        "replacement target",
+    )
+
+    assert parent.returncode == original.returncode == 0
+    assert replacement.returncode == 0
+
+
+def test_malformed_owner_fails_closed_for_live_key_scan(
+    isolate_guard_root: Path,
+) -> None:
+    malformed = isolate_guard_root / "uncertain-owner"
+    malformed.mkdir()
+    (malformed / "owner.json").write_text("{not-json", encoding="utf-8")
+
+    blocked = _run_guard("candidate-owner", "--pr", "918")
+
+    assert blocked.returncode == 3
+    assert f"EXISTS={malformed / 'owner.json'}" in blocked.stdout
+    assert "CONFLICT_CODE=uncertain-owner" in blocked.stdout
+
+
+def test_local_pr_branch_mapping_blocks_cross_dimension_collision(
+    isolate_guard_root: Path,
+) -> None:
+    pr_owner = _run_guard("pr-only-owner", "--pr", "923")
+    mapping = isolate_guard_root / "historical-pr-branch-link"
+    mapping.mkdir()
+    (mapping / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "historical-pr-branch-link",
+                "pr": 923,
+                "branch": "codex/linked-branch",
+                "continued_from": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mapping / "DONE").write_text("{}\n", encoding="utf-8")
+
+    blocked = _run_guard(
+        "branch-only-owner",
+        "--branch",
+        "codex/linked-branch",
+        "--goal",
+        "linked branch target",
+    )
+
+    assert pr_owner.returncode == 0
+    assert blocked.returncode == 3
+    assert "LIVE_KEY_CONFLICT=BRANCH_PR=codex/linked-branch" in blocked.stdout
+    assert "CONFLICT_CODE=pr-only-owner" in blocked.stdout
+
+
+def test_concurrent_general_and_continuation_same_pr_exactly_one_for_20_rounds(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for round_index in range(20):
+        guard_root = tmp_path / f"concurrent-round-{round_index}"
+        monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(guard_root))
+        parent = _run_guard(
+            f"concurrent-parent-{round_index}",
+            "--goal",
+            f"parent target {round_index}",
+        )
+        assert parent.returncode == 0
+        commands: tuple[tuple[str, ...], ...] = tuple(
+            [
+                (f"general-{round_index}-{index}", "--pr", "991")
+                for index in range(10)
+            ]
+            + [
+                (
+                    f"continuation-{round_index}-{index}",
+                    "--continue-of",
+                    f"concurrent-parent-{round_index}",
+                    "--pr",
+                    "991",
+                    "--goal",
+                    f"child target {round_index}-{index}",
+                )
+                for index in range(10)
+            ]
+        )
+
+        results = _run_guards_concurrently(commands)
+
+        assert sum(result.returncode == 0 for result in results) == 1
+        assert sum(result.returncode == 3 for result in results) == 19
+        assert all(result.returncode in {0, 3} for result in results)
+
+
 def test_check_only_for_continuation_is_read_only(tmp_path: Path) -> None:
     guard_root = tmp_path / "run-guard-root"
     environment = {
@@ -741,8 +933,12 @@ def test_release_frees_goal_and_branch_for_reoccupation(
 def test_same_identifier_with_changed_goal_prints_original_target(
     isolate_guard_root: Path,
 ) -> None:
-    first = _run_guard("same-code", "--goal", "original_target")
-    retry = _run_guard("same-code", "--goal", "different target")
+    first = _run_guard(
+        "same-code", "--branch", "codex/first-branch", "--goal", "original_target"
+    )
+    retry = _run_guard(
+        "same-code", "--branch", "codex/other-branch", "--goal", "different target"
+    )
 
     assert first.returncode == 0
     assert retry.returncode == 3

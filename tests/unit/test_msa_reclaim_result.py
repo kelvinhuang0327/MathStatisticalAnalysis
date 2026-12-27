@@ -462,6 +462,8 @@ def test_cross_phase_reconciliation_is_incomplete_when_compression_input_is_not_
     assert payload["status"] == "INCOMPLETE"
     assert payload["cross_phase_reconciliation_status"] == "INCOMPLETE_INPUT"
     assert payload["physical_reclaimed_bytes"] is None
+    if compression_input == "missing":
+        assert payload["compression_input_errors"] == ["compression log: FileNotFoundError"]
 
 
 def test_compression_duplicate_and_mismatched_hash_are_not_credited(
@@ -524,8 +526,20 @@ def test_distinct_compression_hashes_for_same_path_are_not_linked(
     assert payload["physical_reclaimed_status"] == "UNKNOWN"
 
 
-def test_compression_success_with_mismatched_hash_is_unverified(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("before_sha256", "after_sha256"),
+    [
+        ("a" * 64, "b" * 64),
+        (None, "a" * 64),
+        ("a" * 64, None),
+        (None, None),
+    ],
+)
+def test_compression_success_without_matching_digest_cannot_reconcile_complete(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    before_sha256: str | None,
+    after_sha256: str | None,
 ) -> None:
     targets = tmp_path / "targets.txt"
     compression_log = tmp_path / "compression.jsonl"
@@ -534,9 +548,19 @@ def test_compression_success_with_mismatched_hash_is_unverified(
     targets.write_text(f"{target}\n")
     _write_compression_log(
         compression_log,
-        [_compression_record(target, "COMPRESSED", after_sha256="b" * 64)],
+        [
+            _compression_record(
+                target,
+                "COMPRESSED",
+                before_sha256=before_sha256,
+                after_sha256=after_sha256,
+            )
+        ],
     )
-    trash_log.write_text("", encoding="utf-8")
+    _write_jsonl(
+        trash_log,
+        [_record(target, "2026-12-14T10:00:00+00:00", "MOVED_TO_TRASH")],
+    )
 
     code, payload, _ = _run([targets], trash_log, capsys, compression_log=compression_log)
 
@@ -544,6 +568,10 @@ def test_compression_success_with_mismatched_hash_is_unverified(
     assert payload["status"] == "INCOMPLETE"
     assert payload["unverified_compression_success_event_count"] == 1
     assert payload["compression_verified_success_target_count"] == 0
+    assert payload["cross_phase_reconciliation_status"] == "UNKNOWN_UNVERIFIED_COMPRESSION_SUCCESS"
+    assert payload["logical_size_bytes_known_sum"] == 100
+    assert payload["physical_reclaimed_bytes"] is None
+    assert payload["physical_reclaimed_status"] == "UNKNOWN"
 
 
 def test_deletion_only_cli_keeps_legacy_summary_shape(

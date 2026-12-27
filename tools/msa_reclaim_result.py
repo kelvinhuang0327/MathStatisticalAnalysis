@@ -556,6 +556,8 @@ def summarize(
             if not reconciliation_inputs_complete
             else "UNKNOWN_MULTIPLE_COMPRESSION_IDENTITIES"
             if compression_identity_conflicts
+            else "UNKNOWN_UNVERIFIED_COMPRESSION_SUCCESS"
+            if unverified_compression_successes
             else "UNKNOWN_PATH_MATCH_WITHOUT_IMMUTABLE_IDENTITY"
             if cross_phase_path_overlaps
             else "COMPLETE"

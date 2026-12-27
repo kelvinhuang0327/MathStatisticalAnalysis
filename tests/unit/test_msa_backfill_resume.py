@@ -429,7 +429,8 @@ def test_existing_manifest_is_decoded_once_for_many_cells_and_run_cells_is_scann
 ) -> None:
     source = _source_database(tmp_path, draw_count=2000)
     database = _output_database(project_root, "manifest-once-2000")
-    assert replay_backfill_cli.main(_cli_args(source, database)) == 0
+    assert replay_backfill_cli.main(_cli_args(source, database)) == 2
+    assert SQLiteBackfillStore(database, read_only=True).query()["total_count"] == 2000
     capsys.readouterr()
 
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
@@ -592,6 +593,7 @@ def gate(self, request):
     return result
 HistoricalReplayController.execute = gate
 import msa_backfill_resume
+msa_backfill_resume.check_official_tool_version = lambda *_args, **_kwargs: 0
 raise SystemExit(msa_backfill_resume.main({argv_literal}))
 """
     repository_root = Path(resume.__file__).resolve().parents[1]

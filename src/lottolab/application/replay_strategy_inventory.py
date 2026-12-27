@@ -1144,6 +1144,12 @@ def _add_code_sources(
 
 
 def _direct_binding_reason(identity: _CodeIdentity) -> str:
+    if identity.strategy_id == "research_k5_switch_r9_orthogonal_quick_251":
+        return (
+            "This identity is executable through the historical Replay Backfill adapter only. "
+            "Live prediction is intentionally unsupported, and the identity is not registered "
+            "in the production catalog."
+        )
     if identity.strategy_id == "research_biglotto__quick_ml_corrected_successor_v1":
         return (
             "A deterministic Replay adapter wraps the checked-in successor implementation. "

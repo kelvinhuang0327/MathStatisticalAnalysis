@@ -6,11 +6,15 @@ from typing import ClassVar
 import pytest
 
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
+from lottolab.domain.replay_strategy_inventory import ReplayExecutionCapability
 from lottolab.strategies.adapters import biglotto_switch_r9 as switch
 from lottolab.strategies.adapters.base import CausalDrawRow
+from lottolab.strategies.catalog import UnknownStrategyError, production_catalog
+from lottolab.strategies.executable_registry import ExecutableRegistry
 
 pytestmark = pytest.mark.synthetic
 
@@ -142,3 +146,36 @@ def test_switch_r9_is_registered_in_native_inventory() -> None:
     assert descriptor.fingerprint_algorithm == "k5_switch_r9"
     assert binding.strategy.min_history == 751
     assert binding.strategy.fingerprint is not None
+
+
+def test_switch_r9_is_historical_backfill_only_and_fails_closed_for_live_prediction() -> None:
+    strategy_id = switch.BigLottoSwitchR9Adapter.strategy_id
+    adapter = switch.BigLottoSwitchR9Adapter()
+    history = tuple(
+        CausalDrawRow(
+            draw=str(100000000 + index),
+            date=(date(2000, 1, 1) + timedelta(days=index)).isoformat(),
+            numbers=(1, 2, 3, 4, 5, 6),
+        )
+        for index in range(adapter.min_history)
+    )
+
+    assert strategy_id not in ExecutableRegistry(production_catalog()).executable_ids()
+    with pytest.raises(UnknownStrategyError, match=strategy_id):
+        ExecutableRegistry(production_catalog()).load_adapter(strategy_id)
+    with pytest.raises(switch.RejectPrediction, match="historical replay hook"):
+        adapter.get_bets(history, LotteryType.BIG_LOTTO)
+
+    item = next(
+        candidate
+        for candidate in load_replay_strategy_inventory().items
+        if candidate.strategy_id == strategy_id
+        and candidate.strategy_version == adapter.strategy_version
+    )
+    assert item.execution_capability is ReplayExecutionCapability.EXECUTABLE
+    assert item.reconstructable is True
+    assert item.wrapper_callable is True
+    assert item.backfill_native_binding is True
+    assert item.backfill_runnable is True
+    assert "historical Replay Backfill adapter only" in item.reconstruction_reason
+    assert "not registered in the production catalog" in item.reconstruction_reason

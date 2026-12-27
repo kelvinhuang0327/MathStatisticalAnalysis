@@ -21,6 +21,43 @@ if (( total_diff_status > 1 )); then
     exit 2
 fi
 
+forbidden_tracked_files=()
+if git -C "$repo_root" ls-files -z >/dev/null; then
+    :
+else
+    ls_files_status=$?
+    printf 'ERROR: could not list tracked files (exit code %d).\n' \
+        "$ls_files_status" >&2
+    exit 2
+fi
+while IFS= read -r -d '' tracked_path; do
+    base_name=${tracked_path##*/}
+    case "$tracked_path" in
+        .task-data|.task-data/*)
+            forbidden_tracked_files+=("$tracked_path")
+            continue
+            ;;
+    esac
+    case "$base_name" in
+        progress.md|*-progress.md)
+            forbidden_tracked_files+=("$tracked_path")
+            ;;
+    esac
+done < <(git -C "$repo_root" ls-files -z)
+if (( ${#forbidden_tracked_files[@]} > 0 )); then
+    printf 'ERROR: tracked .task-data/ or progress.md files are forbidden in this repository.\n' >&2
+    printf 'Remove them from the Git index without deleting local files:\n' >&2
+    for tracked_path in "${forbidden_tracked_files[@]}"; do
+        if [[ "$tracked_path" == -* ]]; then
+            printf '  git rm --cached -- %q\n' "$tracked_path" >&2
+        else
+            printf '  git rm --cached %q\n' "$tracked_path" >&2
+        fi
+    done
+    printf 'Pre-push checks failed; push was blocked.\n' >&2
+    exit 1
+fi
+
 uncommitted_python_changes=false
 for diff_scope in staged working-tree; do
     if [[ "$diff_scope" == staged ]]; then

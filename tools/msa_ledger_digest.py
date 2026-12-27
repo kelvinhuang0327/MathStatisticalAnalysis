@@ -463,11 +463,26 @@ def build_digest(
             if isinstance(status_value, str) and status_value in valid_resource_statuses
             else "HOLD"
         )
+        reason_code = _text(
+            resource.get("reason_code"),
+            "UNCLASSIFIED_HOLD_REASON" if status == "HOLD" else "UNCLASSIFIED_RESOURCE_REASON",
+        )
+        evidence_value = resource.get("required_release_evidence")
+        required_release_evidence = (
+            [value.strip() for value in cast(list[str], evidence_value) if value.strip()]
+            if isinstance(evidence_value, list)
+            and all(isinstance(value, str) for value in cast(list[object], evidence_value))
+            else []
+        )
+        if status == "HOLD" and not required_release_evidence:
+            required_release_evidence = ["原始盤點列、精確路徑、任務身份與可追溯的解鎖證據"]
         item = {
             "code": _text(resource.get("code"), "UNKNOWN"),
             "path": _full_text(resource.get("path"), "UNKNOWN"),
             "status": status,
             "reason": _text(resource.get("reason"), "原因未知"),
+            "reason_code": reason_code,
+            "required_release_evidence": required_release_evidence,
             "category": _text(resource.get("category"), "UNKNOWN"),
             "logical_bytes": resource.get("logical_bytes")
             if isinstance(resource.get("logical_bytes"), int)
@@ -520,6 +535,40 @@ def build_digest(
         if resource["status"] == "HOLD"
     ]
     hold_reason_counts = dict(sorted(Counter(hold_reason_values).items()))
+    hold_reason_rows = [resource for resource in resource_rows if resource["status"] == "HOLD"]
+    hold_reason_codes: dict[str, dict[str, Any]] = {}
+    for resource in hold_reason_rows:
+        code = cast(str, resource["reason_code"])
+        entry = hold_reason_codes.setdefault(
+            code,
+            {"count": 0, "required_release_evidence": set()},
+        )
+        entry["count"] += 1
+        evidence = entry["required_release_evidence"]
+        if isinstance(evidence, set):
+            cast(set[str], evidence).update(cast(list[str], resource["required_release_evidence"]))
+    hold_reason_denominator = len(hold_reason_rows)
+    hold_reason_breakdown = {
+        "denominator": hold_reason_denominator,
+        "unclassified_count": cast(
+            int,
+            hold_reason_codes.get("UNCLASSIFIED_HOLD_REASON", {}).get("count", 0),
+        ),
+        "by_reason_code": {
+            code: {
+                "count": cast(int, entry["count"]),
+                "ratio": (
+                    cast(int, entry["count"]) / hold_reason_denominator
+                    if hold_reason_denominator
+                    else None
+                ),
+                "required_release_evidence": sorted(
+                    cast(set[str], entry["required_release_evidence"])
+                ),
+            }
+            for code, entry in sorted(hold_reason_codes.items())
+        },
+    }
     blocker_ownership = {
         state: {
             owner: sum(
@@ -564,6 +613,7 @@ def build_digest(
             for status in sorted(valid_resource_statuses)
         },
         "hold_reason_counts": hold_reason_counts,
+        "hold_reason_breakdown": hold_reason_breakdown,
     }
     return {
         "generated_at": current.isoformat(),

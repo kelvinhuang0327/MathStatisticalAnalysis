@@ -30,6 +30,7 @@ import json
 import os
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -364,6 +365,7 @@ def record_latest_complete_chains(
     evidence_directory: Path,
     *,
     decision_actor: str = "msa_merge",
+    select: Callable[[ChainPlan], ChainPlan] | None = None,
 ) -> ChainPlan:
     """Materialise the manifests and record each planned chain, then read it back."""
     if not connection.in_transaction:
@@ -371,6 +373,8 @@ def record_latest_complete_chains(
     if not decision_actor.strip():
         raise ValueError("decision actor must not be empty")
     plan = plan_latest_complete_chains(connection, evidence_directory)
+    if select is not None:
+        plan = select(plan)
     if plan.candidates:
         prepare_evidence_directory(evidence_directory)
     timestamp = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")

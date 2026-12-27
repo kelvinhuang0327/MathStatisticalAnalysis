@@ -701,7 +701,10 @@ def test_cli_unknown_argument_errors_without_running_git(tmp_path: Path) -> None
 def test_noninteractive_terminal_refuses_when_process_is_using_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    primary, _origin = init_repo(tmp_path)
+    primary, origin = init_repo(tmp_path)
+    head_before = git("rev-parse", "HEAD", cwd=primary)
+    status_before = git_status(primary)
+    advance_origin(tmp_path, origin)
     module = load_update_module()
     def find_primary(_script: Path | None = None) -> Path:
         return primary
@@ -725,7 +728,8 @@ def test_noninteractive_terminal_refuses_when_process_is_using_checkout(
     assert result != 0
     assert "interactive terminal is required" in error_stream.getvalue()
     assert "pid=123" in output_stream.getvalue()
-    assert git("rev-parse", "HEAD", cwd=primary) == git("rev-parse", "origin/main", cwd=primary)
+    assert git("rev-parse", "HEAD", cwd=primary) == head_before
+    assert git_status(primary) == status_before
 
 
 def test_unrelated_process_allows_fast_forward_and_real_user_preserves_checkout(

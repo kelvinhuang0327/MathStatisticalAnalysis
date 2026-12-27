@@ -470,7 +470,7 @@ def test_openapi_exposes_exact_local_runtime_operation_set() -> None:
         ("get", "/api/v1/research/backtests/identity-crosswalk"),
         ("get", "/api/v1/replay-strategy-inventory"),
     }
-    assert len(operations) == 103
+    assert len(operations) == 104
 
 
 def test_replay_ranking_openapi_requires_exact_persisted_scoring_sha() -> None:

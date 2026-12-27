@@ -9,7 +9,8 @@ from typing import cast
 import pytest
 import tools.backend_test_durations as shard_durations
 import tools.backend_test_shards as shard_planner
-from tools.backend_test_shards import SHARD_IDS, build_assignment_plan
+from tools.backend_shard_config import SHARD_COUNT, SHARD_IDS
+from tools.backend_test_shards import build_assignment_plan
 
 import lottolab.research.bounded_coverage_optimizer as slow_optimizer
 
@@ -38,6 +39,29 @@ def _write_ci_run_records(
                         "pytest_exit_code": 0,
                         "complete": True,
                         "files": files,
+                    },
+                }
+            )
+        )
+    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_ci_shard_totals(destination: Path, run_id: int, slowest_seconds: float) -> None:
+    lines: list[str] = []
+    for shard in SHARD_IDS:
+        seconds = slowest_seconds if shard == "shard-1" else 1.0
+        lines.append(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "run_attempt": 1,
+                    "shard": shard,
+                    "record": {
+                        "schema_version": 1,
+                        "shard": shard,
+                        "pytest_exit_code": 0,
+                        "complete": True,
+                        "observed_total_seconds": seconds,
                     },
                 }
             )
@@ -101,7 +125,7 @@ def test_untimed_test_file_is_assigned_with_median_weight(
     output = capsys.readouterr().out
     payload = json.loads(timings_path.read_text(encoding="utf-8"))
     assert "TIMING_CI_RUNS=701:1,702:1,703:1" in output
-    assert "TIMING_CI_SHARD_RECORDS=15" in output
+    assert f"TIMING_CI_SHARD_RECORDS={3 * SHARD_COUNT}" in output
     assert "NO_RECORD_DURATION_FILES=1" in output
     assert payload["timings_seconds"] == {first: 12.0, missing: 9.0, second: 6.0}
     assert payload["defaulted_seconds"] == {missing: 9.0}
@@ -134,6 +158,54 @@ def test_untimed_test_file_is_assigned_with_median_weight(
     incomplete_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="incomplete or unsuccessful"):
         shard_planner.read_ci_duration_records([incomplete_path])
+
+
+@pytest.mark.parametrize(
+    ("slowest_runs", "recommendation"),
+    [
+        ((12.9, 12.9, 12.9), "NO_CHANGE"),
+        ((12.9, 14.0, 12.9), "NO_CHANGE"),
+        ((14.0, 14.0, 14.0), "REBUILD_TIMINGS"),
+    ],
+    ids=("no-deviation", "one-deviation", "three-consecutive-deviations"),
+)
+def test_drift_reports_only_three_latest_deviations_and_is_read_only(
+    slowest_runs: tuple[float, float, float],
+    recommendation: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    timing_path = tmp_path / "backend_test_timings.json"
+    timing_path.write_text(
+        json.dumps({"timings_seconds": {"tests/unit/test_known.py": 10.0}}),
+        encoding="utf-8",
+    )
+    original_timing = timing_path.read_bytes()
+    run_paths = [tmp_path / f"run-{run_id}.jsonl" for run_id in (801, 802, 803)]
+    for run_path, run_id, slowest_seconds in zip(
+        run_paths, (801, 802, 803), slowest_runs, strict=True
+    ):
+        _write_ci_shard_totals(run_path, run_id, slowest_seconds)
+
+    monkeypatch.setattr(shard_planner, "TIMINGS_PATH", timing_path)
+    monkeypatch.setattr(
+        shard_planner,
+        "_collect_node_ids",
+        lambda: pytest.fail("drift must not collect or write test data"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["backend_test_shards.py", "--drift", *(str(path) for path in run_paths)],
+    )
+
+    assert shard_planner.main() == 0
+
+    output = capsys.readouterr().out
+    assert f"DRIFT_RECOMMENDATION={recommendation}" in output
+    assert timing_path.read_bytes() == original_timing
+    assert output.count("DRIFT_RUN=") == len(run_paths)
 
 
 def test_deleted_timing_path_is_only_a_successful_integrity_reminder(
@@ -176,6 +248,7 @@ def test_identical_inputs_produce_identical_file_assignments() -> None:
 
     assert first == second
     assert tuple(first.assignments) == SHARD_IDS
+    assert len(first.assignments) == SHARD_COUNT
     assert first.untimed_files == (
         "tests/unit/test_untimed_a.py",
         "tests/unit/test_untimed_z.py",
@@ -183,9 +256,11 @@ def test_identical_inputs_produce_identical_file_assignments() -> None:
 
     defaulted = {f"tests/unit/test_missing_{index:02d}.py" for index in range(10)}
     balanced = build_assignment_plan({path: 0.0 for path in defaulted}, defaulted, defaulted)
-    assert {shard: len(paths) for shard, paths in balanced.assignments.items()} == {
-        shard: 2 for shard in SHARD_IDS
-    }
+    expected_sizes = sorted(
+        len(defaulted) // SHARD_COUNT + (index < len(defaulted) % SHARD_COUNT)
+        for index in range(SHARD_COUNT)
+    )
+    assert sorted(len(paths) for paths in balanced.assignments.values()) == expected_sizes
 
     calls = 0
     original = slow_optimizer.exact_portfolio_coverage
@@ -293,7 +368,7 @@ def test_ci_duration_reader_accepts_new_complete_file_totals_and_old_records(
     observed, run_ids, record_count = shard_planner.read_ci_duration_records(runs)
 
     assert run_ids == [(901, 1), (902, 1), (903, 1)]
-    assert record_count == 15
+    assert record_count == 3 * SHARD_COUNT
     assert observed[path] == [10.0, 11.0, 12.0]
     assert observed[old_path] == [1.0, 2.0, 3.0]
 
@@ -332,7 +407,7 @@ def test_ci_duration_reader_counts_rerun_attempts_as_separate_successful_runs(
     observed, run_refs, record_count = shard_planner.read_ci_duration_records([record_path])
 
     assert run_refs == [(910, 1), (910, 2), (910, 3)]
-    assert record_count == 15
+    assert record_count == 3 * SHARD_COUNT
     assert observed[path] == [1.0, 2.0, 3.0]
 
 

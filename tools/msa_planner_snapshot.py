@@ -38,6 +38,25 @@ def git(*args: str) -> str:
 
 
 def main_commit() -> str:
+    # Fetch writes loose refs atomically. Read that ref directly on the hot path
+    # so a cache hit does not have to start another process under memory pressure.
+    git_dir = MAIN / ".git"
+    ref_name = "refs/remotes/origin/main"
+    try:
+        value = (git_dir / ref_name).read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        value = ""
+        try:
+            for line in (git_dir / "packed-refs").read_text(encoding="ascii").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref_name:
+                    value = parts[0]
+                    break
+        except FileNotFoundError:
+            pass
+    if len(value) in (40, 64) and all(char in "0123456789abcdef" for char in value):
+        return value
+    # Symbolic refs, reftable and malformed or absent refs are resolved by Git.
     return git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
 
 
@@ -114,15 +133,32 @@ def collect_processes() -> dict[str, Any]:
         )
     if not started or not rows:
         raise ValueError("top did not return process memory rows")
-    state_output = run("ps", "-axo", "pid=,stat=,command=", timeout=8)
+    state_output = run("ps", "-axo", "pid=,ppid=,stat=,command=", timeout=8)
     paused: list[dict[str, Any]] = []
     by_pid = {row["pid"]: row for row in rows}
+    states: list[list[str]] = []
+    parents: dict[int, int] = {}
     for line in state_output.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and "T" in parts[1]:
+        parts = line.strip().split(None, 3)
+        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
+            states.append(parts)
+            parents[int(parts[0])] = int(parts[1])
+    for parts in states:
+        if "T" in parts[2]:
             pid = int(parts[0])
+            ancestors: list[int] = []
+            parent = parents.get(pid, 0)
+            while parent > 1 and parent not in ancestors:
+                ancestors.append(parent)
+                parent = parents.get(parent, 0)
             paused.append(
-                {"pid": pid, "state": parts[1], "command": parts[2], "memory": by_pid.get(pid)}
+                {
+                    "pid": pid,
+                    "state": parts[2],
+                    "command": parts[3],
+                    "memory": by_pid.get(pid),
+                    "ancestors": ancestors,
+                }
             )
     rows.sort(key=lambda row: row["memory_mib"], reverse=True)
     return {
@@ -195,10 +231,70 @@ def collect_tasks() -> dict[str, Any]:
     return {"active": active, "finished_24h": finished}
 
 
-def collect_slots() -> Any:
-    raise RuntimeError(
-        "msa_heavy_slot.py status writes or removes lock records; no read-only output available"
-    )
+def lock_owner(descriptor: int) -> int | None:
+    """Query a POSIX record lock without acquiring, releasing or changing it."""
+    import struct
+
+    if sys.platform == "darwin":
+        layout = struct.Struct("@qqihh")
+        query = layout.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        _, _, pid, kind, _ = layout.unpack(fcntl.fcntl(descriptor, fcntl.F_GETLK, query))
+    elif sys.platform.startswith("linux"):
+        layout = struct.Struct("@hhqqi")
+        query = layout.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        kind, _, _, _, pid = layout.unpack(fcntl.fcntl(descriptor, fcntl.F_GETLK, query))
+    else:
+        raise OSError("read-only lock inspection is unsupported on this platform")
+    return None if kind == fcntl.F_UNLCK else pid
+
+
+def read_locked_record(path: Path) -> dict[str, Any] | None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        owner = lock_owner(descriptor)
+        if owner is None:
+            return None
+        with os.fdopen(os.dup(descriptor), "r", encoding="utf-8") as stream:
+            value: Any = json.load(stream)
+        if not isinstance(value, dict):
+            raise ValueError(f"{path}: locked record is not an object")
+        record = cast(dict[str, Any], value)
+        if record.get("pid") != owner:
+            raise ValueError(f"{path}: locked record does not match its owner")
+        if lock_owner(descriptor) != owner:
+            raise RuntimeError(f"{path}: lock changed while reading")
+        return record
+    finally:
+        os.close(descriptor)
+
+
+def collect_slots() -> dict[str, Any]:
+    directory = Path(os.environ.get("MSA_HEAVY_SLOT_DIR", "/tmp/msa-heavy-slots-v1"))
+    if not directory.is_dir():
+        raise FileNotFoundError(directory)
+    capacity = 3
+    if "MSA_HEAVY_SLOT_DIR" in os.environ:
+        try:
+            configured = int(os.environ.get("MSA_HEAVY_SLOT_COUNT", "3"))
+            if configured > 0:
+                capacity = configured
+        except ValueError:
+            pass
+    active: list[dict[str, Any]] = []
+    for number in range(1, capacity + 1):
+        path = directory / f"slot-{number}.lock"
+        try:
+            record = read_locked_record(path)
+        except FileNotFoundError:
+            continue
+        if record is not None:
+            active.append({"slot": number, **record})
+    waiting: list[dict[str, Any]] = []
+    for path in sorted(directory.glob("wait-*.lock")):
+        record = read_locked_record(path)
+        if record is not None:
+            waiting.append(record)
+    return {"capacity": capacity, "active": active, "waiting": waiting}
 
 
 SOURCES = {
@@ -257,7 +353,12 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
 
     context = mp.get_context("fork")
     jobs: dict[str, tuple[Any, Any]] = {}
-    result: dict[str, Any] = {"created_at": stamp(), "main_commit": commit, "fields": {}}
+    result: dict[str, Any] = {
+        "schema_version": 2,
+        "created_at": stamp(),
+        "main_commit": commit,
+        "fields": {},
+    }
     end = time.monotonic() + budget
     for name in SOURCES:
         receive = send = None
@@ -325,7 +426,8 @@ def valid(snapshot: Any, commit: str, max_age: float) -> bool:
 
 def read_cache() -> Any:
     try:
-        return load_object(CACHE / "snapshot.json")
+        value = load_object(CACHE / "snapshot.json")
+        return value if value.get("schema_version") == 2 else None
     except (OSError, ValueError):
         return None
 
@@ -395,7 +497,19 @@ def render(result: dict[str, Any]) -> str:
     if isinstance(processes, dict):
         for row in cast(list[Any], processes["over_2_gib"]):
             lines.append(f"程序超過 2 GiB: {row}")
-        if processes["paused"]:
+        slots = fields["heavy_slots"]["value"]
+        if isinstance(slots, dict):
+            owners: set[int] = {
+                entry["pid"] for entry in cast(list[dict[str, Any]], slots["active"])
+            }
+            blocked = [
+                row
+                for row in cast(list[dict[str, Any]], processes["paused"])
+                if row["pid"] in owners or owners.intersection(cast(list[int], row["ancestors"]))
+            ]
+            if blocked:
+                lines.append("暫停程序占用名額: " + json.dumps(blocked, ensure_ascii=False))
+        elif processes["paused"]:
             lines.append(
                 "暫停程序 (名額關聯未知): " + json.dumps(processes["paused"], ensure_ascii=False)
             )

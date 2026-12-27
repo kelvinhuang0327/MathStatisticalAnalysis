@@ -84,7 +84,12 @@ def test_concurrent_refresh_single_calculation(
         with counter.open("a", encoding="utf-8") as f:
             f.write("one\n")
         time.sleep(1)
-        return {"created_at": tool.stamp(), "main_commit": commit, "fields": {}}
+        return {
+            "schema_version": 2,
+            "created_at": tool.stamp(),
+            "main_commit": commit,
+            "fields": {},
+        }
 
     monkeypatch.setattr(tool, "compute", calculate)
     ctx = mp.get_context("fork")
@@ -127,7 +132,12 @@ def test_stopped_calculator_releases_lock(tmp_path: Path, monkeypatch: pytest.Mo
         if first:
             entered.set()
             time.sleep(20)
-        return {"created_at": tool.stamp(), "main_commit": commit, "fields": {}}
+        return {
+            "schema_version": 2,
+            "created_at": tool.stamp(),
+            "main_commit": commit,
+            "fields": {},
+        }
 
     monkeypatch.setattr(tool, "compute", calculate)
     first = ctx.Process(target=tool.snapshot, args=(600, True))
@@ -216,7 +226,12 @@ def _exercise_invalidation(tool: ModuleType, root: Path) -> None:
 
     def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
         generations.append(commit)
-        return {"created_at": tool.stamp(), "main_commit": commit, "generation": len(generations)}
+        return {
+            "schema_version": 2,
+            "created_at": tool.stamp(),
+            "main_commit": commit,
+            "generation": len(generations),
+        }
 
     tool.__dict__["compute"] = calculate
     assert tool.snapshot(600, False)["generation"] == 1
@@ -316,3 +331,104 @@ def test_main_failure_preserves_other_fields_without_reusing_cache(
     assert result["main_commit_reason"]
     assert result["fields"]["space"]["value"] == 123
     assert cache_file.read_bytes() == before
+
+
+def test_main_ref_hot_path_and_packed_ref(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = load_tool()
+    monkeypatch.setattr(tool, "MAIN", tmp_path)
+    gitdir = tmp_path / ".git"
+    loose = gitdir / "refs" / "remotes" / "origin" / "main"
+    loose.parent.mkdir(parents=True)
+    first, second = "a" * 40, "b" * 40
+    loose.write_text(first + "\n", encoding="ascii")
+    (gitdir / "packed-refs").write_text(second + " refs/remotes/origin/main\n", encoding="ascii")
+    assert tool.main_commit() == first
+    loose.write_text(second + "\n", encoding="ascii")
+    assert tool.main_commit() == second
+    loose.unlink()
+    assert tool.main_commit() == second
+
+
+def test_read_only_slot_records_and_paused_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    import os
+
+    tool = load_tool()
+    monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path))
+    monkeypatch.setenv("MSA_HEAVY_SLOT_COUNT", "2")
+    slot = tmp_path / "slot-1.lock"
+    stale = tmp_path / "slot-2.lock"
+    stale.write_text('{"pid": 1}', encoding="utf-8")
+    ctx = mp.get_context("fork")
+    entered = ctx.Event()
+    release = ctx.Event()
+
+    def hold() -> None:
+        with slot.open("w+", encoding="utf-8") as stream:
+            fcntl.lockf(stream, fcntl.LOCK_EX)
+            json.dump({"pid": os.getpid(), "label": "test", "ticket": 1}, stream)
+            stream.flush()
+            entered.set()
+            release.wait(10)
+
+    child = ctx.Process(target=hold)
+    child.start()
+    try:
+        assert entered.wait(5)
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+        result = tool.collect_slots()
+        after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+        assert before == after
+        assert result["capacity"] == 2
+        assert result["active"] == [{"slot": 1, "pid": child.pid, "label": "test", "ticket": 1}]
+        assert result["waiting"] == []
+        fields: dict[str, Any] = {
+            "claims": {"value": []},
+            "space": {"value": {"available_bytes": 6 * 1024**3}},
+            "processes": {
+                "value": {
+                    "over_2_gib": [],
+                    "paused": [{"pid": 123, "ancestors": [child.pid], "state": "T"}],
+                }
+            },
+            "heavy_slots": {"value": result},
+        }
+        assert "暫停程序占用名額" in tool.render({"fields": fields})
+    finally:
+        release.set()
+        child.join(timeout=5)
+        if child.is_alive():
+            child.terminate()
+            child.join()
+    assert tool.collect_slots()["active"] == []
+
+
+def test_old_snapshot_schema_is_not_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = load_tool()
+    monkeypatch.setattr(tool, "CACHE", tmp_path)
+    (tmp_path / "snapshot.json").write_text('{"schema_version": 1}', encoding="utf-8")
+    assert tool.read_cache() is None
+
+
+def test_real_ref_change_invalidates_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = load_tool()
+    monkeypatch.setattr(tool, "MAIN", tmp_path)
+    monkeypatch.setattr(tool, "CACHE", tmp_path / "cache")
+    ref = tmp_path / ".git" / "refs" / "remotes" / "origin" / "main"
+    ref.parent.mkdir(parents=True)
+    first, second = "a" * 40, "b" * 40
+    ref.write_text(first + "\n", encoding="ascii")
+    calls: list[str] = []
+
+    def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
+        calls.append(commit)
+        return {"schema_version": 2, "created_at": tool.stamp(), "main_commit": commit}
+
+    monkeypatch.setattr(tool, "compute", calculate)
+    assert tool.snapshot(600, False)["main_commit"] == first
+    assert tool.snapshot(600, False)["main_commit"] == first
+    ref.write_text(second + "\n", encoding="ascii")
+    assert tool.snapshot(600, False)["main_commit"] == second
+    assert calls == [first, second]

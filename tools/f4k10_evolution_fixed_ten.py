@@ -12,9 +12,16 @@ from pathlib import Path
 from typing import cast
 
 MAIN = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
-WORKTREE = Path("/Users/kelvin/VibeCoding-WorkSpace/.task-worktrees/F4K10")
-SCRATCH = MAIN / ".task-data" / "_scratch" / "F4K10"
-sys.path[:0] = [str(WORKTREE / "src"), str(MAIN / "src")]
+ROOT = Path(__file__).resolve().parents[1]
+SCRATCH = MAIN / ".task-data" / "_scratch"
+EXPECTED_SELECTION_PERIODS = 1542
+FROZEN_SAMPLE_UPPER_BOUND = "101000096"
+FROZEN_STAGE_VISIBLE_ROWS = 618
+FROZEN_STAGE_WARMUP_ROWS = 551
+FROZEN_EXCLUDED_TARGET_IDS = ("101000030",)
+FROZEN_SOURCE_TICKET_DIGEST = "ec961a7da0b0ca62a96eb1a96c4bc98892054302d2dc75418a80b1d9c260cf9e"
+FROZEN_TICKET_DIGEST = "389678a8395a41a9f2fd7ff021a42f5acafe689187cb3340f0215730bd34433e"
+sys.path.insert(0, str(ROOT / "src"))
 
 from lottolab.application import replay_official_ranking as ranking  # noqa: E402
 from lottolab.application.geometry_class_probability import (  # noqa: E402
@@ -44,8 +51,10 @@ def _load_json_lines(path: Path) -> list[dict[str, object]]:
     for line in lines:
         try:
             value: object = json.loads(line)
-        except (json.JSONDecodeError, RecursionError):
-            continue  # msa_bounded_read writes a human-readable summary after its JSON rows.
+        except (json.JSONDecodeError, RecursionError) as exc:
+            if line.lstrip().startswith(("{", "[")):
+                raise FixedTenCompletionError("bounded input contains malformed JSON") from exc
+            continue  # msa_bounded_read writes one human-readable summary after its JSON rows.
         if not isinstance(value, dict):
             raise FixedTenCompletionError("bounded input contains a non-object JSON row")
         raw_mapping = cast(dict[object, object], value)
@@ -55,10 +64,81 @@ def _load_json_lines(path: Path) -> list[dict[str, object]]:
     return rows
 
 
+def _canonical_json(value: object) -> str:
+    try:
+        round_tripped: object = json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True))
+        return json.dumps(round_tripped, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise FixedTenCompletionError("experiment evidence is not JSON serializable") from exc
+
+
+def validate_frozen_source(
+    bounded_records: list[dict[str, object]], frozen: dict[str, object]
+) -> None:
+    """Rebuild frozen tickets from outcome-blind source before reading any outcome."""
+    if frozen.get("experiment_id") != EXPERIMENT_ID:
+        raise FixedTenCompletionError("frozen portfolio experiment identity changed")
+    if frozen.get("source_strategy_id") != "legacy_biglotto__evolution_engine__3df019c31ce4":
+        raise FixedTenCompletionError("frozen source strategy identity changed")
+    if frozen.get("source_strategy_version") != "v0.5":
+        raise FixedTenCompletionError("frozen source strategy version changed")
+    seed = frozen.get("seed")
+    if not isinstance(seed, str) or seed != DEFAULT_SEED:
+        raise FixedTenCompletionError("frozen experiment seed changed")
+    cap = frozen.get("sample_upper_bound")
+    visible = frozen.get("source_stage_visible_rows")
+    warmup = frozen.get("source_stage_warmup_rows")
+    excluded = frozen.get("pre_freeze_excluded_target_ids")
+    if not isinstance(cap, str):
+        raise FixedTenCompletionError("frozen selection cap is invalid")
+    if cap != FROZEN_SAMPLE_UPPER_BOUND:
+        raise FixedTenCompletionError("frozen selection cap changed")
+    if type(visible) is not int or type(warmup) is not int or not 0 <= warmup <= visible:
+        raise FixedTenCompletionError("frozen stage roster counts are invalid")
+    if visible != FROZEN_STAGE_VISIBLE_ROWS or warmup != FROZEN_STAGE_WARMUP_ROWS:
+        raise FixedTenCompletionError("frozen stage roster boundary changed")
+    if not isinstance(excluded, list):
+        raise FixedTenCompletionError("frozen exposed-period roster is invalid")
+    excluded_values = cast(list[object], excluded)
+    if any(not isinstance(item, str) for item in excluded_values):
+        raise FixedTenCompletionError("frozen exposed-period roster is invalid")
+    excluded_ids = cast(list[str], excluded_values)
+    if excluded_ids != sorted(set(excluded_ids)):
+        raise FixedTenCompletionError("frozen exposed-period roster is duplicated or unordered")
+    if tuple(excluded_ids) != FROZEN_EXCLUDED_TARGET_IDS:
+        raise FixedTenCompletionError("frozen exposed-period roster changed")
+    if frozen.get("source_ticket_digest") != FROZEN_SOURCE_TICKET_DIGEST:
+        raise FixedTenCompletionError("frozen source-ticket digest changed")
+    if frozen.get("frozen_ticket_digest") != FROZEN_TICKET_DIGEST:
+        raise FixedTenCompletionError("frozen ticket digest changed")
+    expected = freeze_prefix_portfolios(
+        bounded_records,
+        sample_upper_bound=cap,
+        source_stage_visible_rows=visible,
+        source_stage_warmup_rows=warmup,
+        excluded_target_ids=excluded_ids,
+        seed=seed,
+    )
+    if _canonical_json(expected) != _canonical_json(frozen):
+        raise FixedTenCompletionError("frozen source digest, ticket roster, or parameters changed")
+    raw_periods = frozen.get("periods")
+    if not isinstance(raw_periods, list):
+        raise FixedTenCompletionError("frozen period roster is invalid")
+    periods = cast(list[object], raw_periods)
+    if visible - warmup - len(excluded_ids) != len(periods):
+        raise FixedTenCompletionError("frozen period count does not match stage roster")
+
+
+def validate_selection_period_denominator(periods: int) -> None:
+    """Keep the frozen experiment's selection-period denominator pinned."""
+    if periods != EXPECTED_SELECTION_PERIODS:
+        raise FixedTenCompletionError("fixed-ten selection-period denominator changed")
+
+
 def _write_json(path: Path, value: object) -> None:
     resolved = path.resolve()
     if SCRATCH.resolve() not in resolved.parents:
-        raise FixedTenCompletionError("experiment outputs must stay in the F4K10 scratch directory")
+        raise FixedTenCompletionError("experiment outputs must stay under project scratch")
     resolved.parent.mkdir(parents=True, exist_ok=True)
     canonical: object = json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True))
     resolved.write_text(json.dumps(canonical, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
@@ -143,8 +223,8 @@ def _score_frozen(
     exact_cache: Path | None,
     expected_selection_periods: int,
 ) -> dict[str, object]:
-    if frozen.get("experiment_id") != EXPERIMENT_ID:
-        raise FixedTenCompletionError("frozen portfolio experiment identity changed")
+    validate_frozen_source(bounded_records, frozen)
+    validate_selection_period_denominator(expected_selection_periods)
     raw_periods = frozen.get("periods")
     if not isinstance(raw_periods, list) or not raw_periods:
         raise FixedTenCompletionError("frozen experiment has no periods")
@@ -153,6 +233,8 @@ def _score_frozen(
     for record in bounded_records:
         cell = record.get("cell_identity")
         if isinstance(cell, str):
+            if cell in source_by_cell:
+                raise FixedTenCompletionError("bounded source contains a duplicate cell identity")
             source_by_cell[cell] = record
     cache_connection = (
         ranking.open_exact_expectation_cache_read_only(exact_cache)
@@ -319,7 +401,11 @@ def _score_frozen(
     if not isinstance(exposed_ids, list):
         raise FixedTenCompletionError("pre-freeze exclusion list is invalid")
     exposed_target_ids = cast(list[object], exposed_ids)
-    missing = max(0, expected_selection_periods - evaluated)
+    expected_frozen_periods = stage_visible - stage_warmup - len(exposed_target_ids)
+    missing_frozen = expected_frozen_periods - evaluated
+    missing = expected_selection_periods - evaluated
+    if missing_frozen < 0 or missing < 0:
+        raise FixedTenCompletionError("scored period count exceeds its frozen denominator")
     result: dict[str, object] = {
         "experiment_id": EXPERIMENT_ID,
         "status": "PREFIX_EXPERIMENT_ONLY",
@@ -340,7 +426,7 @@ def _score_frozen(
         "expected_selection_periods": expected_selection_periods,
         "evaluated_periods": evaluated,
         "missing_periods_from_full_selection": missing,
-        "missing_periods_in_frozen_scored_prefix": 0,
+        "missing_periods_in_frozen_scored_prefix": missing_frozen,
         "success_definition": (
             "any official Big Lotto prize on any paid ticket under the target draw era"
         ),

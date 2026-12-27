@@ -192,6 +192,11 @@ _DIRECT_CODE_BINDING_IDENTITIES = frozenset(
             "research_biglotto__k3_nonoverlap_ecp_candidate_20261116",
             "v1.0.0",
         ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_k5_switch_r9_orthogonal_quick_251",
+            "K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1",
+        ),
     }
 )
 
@@ -1063,6 +1068,13 @@ def _add_code_sources(
             _DIRECT_CODE_BINDING_IDENTITIES
         ):
             direct_binding, binding_error = _direct_code_binding(identity)
+        direct_native_ticket_count = (
+            direct_binding.strategy.native_ticket_count
+            if direct_binding is not None
+            and lottery_type is LotteryType.BIG_LOTTO
+            and identity.strategy_id == "research_k5_switch_r9_orthogonal_quick_251"
+            else None
+        )
         implementation_locator = (
             f"{identity.source_path.removesuffix('.py').replace('/', '.')}.{identity.class_name}"
         )
@@ -1086,6 +1098,10 @@ def _add_code_sources(
                 existing.execution_capability = ReplayExecutionCapability.EXECUTABLE
                 existing.replay_data_status = ReplayDataStatus.REBUILDABLE
                 existing.reconstruction_reason = _direct_binding_reason(identity)
+            if direct_native_ticket_count is not None:
+                if existing.native_ticket_count not in (None, direct_native_ticket_count):
+                    raise ValueError("native ticket count conflicts with the R9 identity")
+                existing.native_ticket_count = direct_native_ticket_count
             continue
 
         data_status = (
@@ -1134,11 +1150,18 @@ def _add_code_sources(
             ),
             adapter_mapping=mapping,
             source_statuses=(status,),
+            native_ticket_count=direct_native_ticket_count,
         )
     return unresolved
 
 
 def _direct_binding_reason(identity: _CodeIdentity) -> str:
+    if identity.strategy_id == "research_k5_switch_r9_orthogonal_quick_251":
+        return (
+            "This identity is executable through the historical Replay Backfill adapter only. "
+            "Live prediction is intentionally unsupported, and the identity is not registered "
+            "in the production catalog."
+        )
     if identity.strategy_id == "research_biglotto__quick_ml_corrected_successor_v1":
         return (
             "A deterministic Replay adapter wraps the checked-in successor implementation. "

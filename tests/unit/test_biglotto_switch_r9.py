@@ -173,6 +173,7 @@ def test_switch_r9_is_historical_backfill_only_and_fails_closed_for_live_predict
         and candidate.strategy_version == adapter.strategy_version
     )
     assert item.execution_capability is ReplayExecutionCapability.EXECUTABLE
+    assert item.native_ticket_count == adapter.native_ticket_count == 5
     assert item.reconstructable is True
     assert item.wrapper_callable is True
     assert item.backfill_native_binding is True

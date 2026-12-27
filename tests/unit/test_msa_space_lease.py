@@ -1646,6 +1646,7 @@ raise SystemExit(m.main(["status", "--measure-untracked"]))
     env["MSA_GUARD_ROOT"] = str(tmp_path.parent / f"{tmp_path.name}-guard-scratch")
     env["MSA_SCAN_STARTED"] = str(started_path)
     env["MSA_SCAN_RELEASE"] = str(release_path)
+    status_started = time.monotonic()
     status_process = subprocess.Popen(
         [sys.executable, "-B", "-c", status_code],
         env=env,
@@ -1654,6 +1655,7 @@ raise SystemExit(m.main(["status", "--measure-untracked"]))
         stderr=subprocess.PIPE,
     )
     operations_process: subprocess.Popen[str] | None = None
+    status_elapsed: float | None = None
     try:
         deadline = time.monotonic() + 15
         while not started_path.exists() and time.monotonic() < deadline:
@@ -1677,16 +1679,22 @@ assert m.main(["release", "--code", "fast"]) == 0
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        operations_started = time.monotonic()
         operations_out, operations_err = operations_process.communicate(timeout=3)
+        operations_elapsed = time.monotonic() - operations_started
         assert operations_process.returncode == 0, operations_out + operations_err
+        assert operations_elapsed < 3
+        status_out, status_err = status_process.communicate(timeout=35)
+        status_elapsed = time.monotonic() - status_started
+        assert status_process.returncode == 0, status_out + status_err
     finally:
         release_path.touch()
         if operations_process is not None and operations_process.poll() is None:
             operations_process.wait(timeout=5)
         if status_process.poll() is None:
             status_process.wait(timeout=5)
-    status_out, status_err = status_process.communicate(timeout=1)
     assert status_process.returncode == 0, status_out + status_err
+    assert status_elapsed is not None and status_elapsed >= 29
 
 
 def test_acquire_rechecks_roster_after_usage_scan_changes_it(

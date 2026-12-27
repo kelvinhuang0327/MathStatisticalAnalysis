@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 from tools.msa_claim_status import status_for_code, status_for_codes
@@ -296,6 +297,62 @@ def test_batch_status_reconciles_markers_and_progress_without_inference(tmp_path
     assert by_code["missing-marker"]["status"] == "CLAIMED_NO_DONE"
     assert by_code["conflict"]["status"] == "CONFLICTING_OWNER_RECORDS"
     assert by_code["unknown"]["status"] == "UNKNOWN"
+
+
+def test_batch_reads_each_daily_attempt_log_once_and_matches_single_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import msa_claim_status
+
+    today = date(2026, 12, 25)
+    active_owner = _write_owner(tmp_path, today, "active")
+    done_owner = _write_owner(tmp_path, today, "finished")
+    (done_owner.parent / "DONE").write_text("{}\n", encoding="utf-8")
+    _write_owner(tmp_path, date(2026, 12, 24), "missing")
+
+    today_log = _append_attempt(
+        tmp_path,
+        today,
+        code="active",
+        mode="claim",
+        exit=0,
+        reason="CLAIMED",
+        matched_path=str(active_owner.parent),
+        ts="2026-12-25T08:01:00+08:00",
+    )
+    yesterday_log = _append_attempt(
+        tmp_path,
+        date(2026, 12, 24),
+        code="missing",
+        mode="claim",
+        exit=0,
+        reason="CLAIMED",
+        matched_path=str(_guard_root(tmp_path, date(2026, 12, 24), "missing")),
+        ts="2026-12-24T08:01:00+08:00",
+    )
+    with yesterday_log.open("a", encoding="utf-8") as stream:
+        stream.write("not-json\n")
+    older_log = tmp_path / "msa-guard-attempts" / "20261223.jsonl"
+    older_log.write_text("", encoding="utf-8")
+
+    read_paths: list[Path] = []
+    original_open = msa_claim_status.os.open
+
+    def counting_open(path: Any, flags: Any, *args: Any, **kwargs: Any) -> int:
+        candidate = Path(path)
+        if candidate.parent.name == "msa-guard-attempts" and candidate.suffix == ".jsonl":
+            read_paths.append(candidate)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(msa_claim_status.os, "open", counting_open)
+    codes = ["active", "finished", "missing", "unknown"]
+    batch = status_for_codes(tmp_path, codes, as_of=today, days=3)
+
+    assert read_paths == [today_log, yesterday_log, older_log]
+    batch_by_code = {item["code"]: item for item in batch["results"]}
+    assert batch_by_code["unknown"]["status"] == "UNKNOWN"
+    for code in codes:
+        assert batch_by_code[code] == status_for_code(tmp_path, code, as_of=today, days=3)
 
 
 def test_batch_status_rejects_duplicate_and_oversized_code_lists(tmp_path: Path) -> None:

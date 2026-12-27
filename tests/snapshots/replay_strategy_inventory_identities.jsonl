@@ -1746,6 +1746,8 @@
 {"fingerprint":"0833d79d09854dfa30f2ab9d193849975a46d3344493dc798fcb738be1a49f7d","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_exchange_k5_r3","strategy_version":"CWMC_POOL_V2+SINGLE_EXCHANGE_V1"}
 {"fingerprint":"be787257af5008feaf2324aa5614e636ca8d1d736412ddf79fad7636577038d6","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_k5_r2","strategy_version":"CWMC_POOL_V2"}
 {"fingerprint":"9e1ce7a052d56ecfe176136c4c3c14789048059936bb3fc9434289ca85211641","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_k5_r2_layout","strategy_version":"CWMC_POOL_V2+layout_v1"}
+{"fingerprint":"c343dd2e9b863ae11e0bb8ce3ea01af21bc0dfe64abf752ba7f6a431d75ff10c","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_switch_r9_orthogonal_quick_251","strategy_version":"K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1"}
+{"fingerprint":"bdc49a5f4160b0cd56c399a0f33915ab66626afb5ea507bc7ae0a04759eeffd4","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_switch_r9_orthogonal_quick_251_layout","strategy_version":"K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1+layout_v1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"tasklocal_evolution_h1_duplicate_completion_20261105","strategy_version":"h1-prefix-isolated-r1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"tasklocal_evolution_h1_duplicate_completion_20261105","strategy_version":"h1-r1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"tasklocal_evolution_h2_uniform_cover_20261105","strategy_version":"h2-prefix-isolated-r1"}

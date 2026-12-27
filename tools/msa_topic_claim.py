@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import re
+import stat
 import sys
 import unicodedata
 from datetime import UTC, datetime, timedelta
@@ -193,27 +194,169 @@ def release(args: argparse.Namespace) -> int:
         return DUPLICATE if failed else 0
 
 
-def execution_statuses(root: Path, codes: set[str]) -> dict[str, str]:
-    statuses: dict[str, str] = {}
-    for code in codes:
-        slug = re.sub(r"\s+", "-", norm(code))
+def normalize_goal(value: str) -> str:
+    """Match the run guard's NFKC, casefold, and non-alphanumeric normalization."""
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+
+
+def _dated_execution_prefix(value: str) -> str | None:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    match = re.fullmatch(r"(?P<prefix>[a-z0-9]+)_(?P<date>(?:19|20)\d{6})_r\d+", normalized)
+    if match is None:
+        return None
+    try:
+        datetime.strptime(match.group("date"), "%Y%m%d")
+    except ValueError:
+        return None
+    return match.group("prefix")
+
+
+def _code_relation(topic_code: str, directory_code: str) -> str | None:
+    if norm(topic_code) == norm(directory_code):
+        return "exact"
+    topic_short = re.fullmatch(
+        r"[a-z0-9]+", unicodedata.normalize("NFKC", topic_code).casefold()
+    )
+    directory_short = re.fullmatch(
+        r"[a-z0-9]+", unicodedata.normalize("NFKC", directory_code).casefold()
+    )
+    directory_prefix = _dated_execution_prefix(directory_code)
+    if topic_short is not None and directory_prefix == topic_short.group(0):
+        return "dated-alias"
+    topic_prefix = _dated_execution_prefix(topic_code)
+    if directory_short is not None and topic_prefix == directory_short.group(0):
+        return "dated-alias"
+    return None
+
+
+def _guard_roots(root: Path) -> tuple[list[Path], bool]:
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return [], True
         if root.name.startswith("run-guard-"):
-            candidates = root.glob(f"{slug}*/owner.json")
-        else:
-            candidates = root.glob(f"run-guard-*/{slug}*/owner.json")
-        for owner_path in candidates:
-            try:
-                owner: Any = json.loads(owner_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            return [root], False
+        found: list[Path] = []
+        uncertain = False
+        for path in root.iterdir():
+            if not path.name.startswith("run-guard-"):
                 continue
-            if isinstance(owner, dict):
-                owner_record = cast(dict[str, Any], owner)
-                if norm(str(owner_record.get("code", ""))) == norm(code):
-                    statuses[norm(code)] = (
-                        "finished" if owner_path.with_name("DONE").is_file() else "registered"
-                    )
-                    break
-    return statuses
+            if path.is_symlink() or not path.is_dir():
+                uncertain = True
+            else:
+                found.append(path)
+        return found, uncertain
+    except OSError:
+        return [], True
+
+
+def _candidate_directories(
+    root: Path, code: str
+) -> tuple[list[tuple[Path, str]], bool]:
+    guard_roots, uncertain = _guard_roots(root)
+    candidates: list[tuple[Path, str]] = []
+    for guard_root in guard_roots:
+        try:
+            entries = list(guard_root.iterdir())
+        except OSError:
+            uncertain = True
+            continue
+        for path in entries:
+            relation = _code_relation(code, path.name)
+            if relation is not None:
+                candidates.append((path, relation))
+    return candidates, uncertain
+
+
+def _owner_goal(owner: dict[str, Any]) -> str | None:
+    goals: list[str] = []
+    for key in ("goal_normalized", "goal", "goal_raw"):
+        if key not in owner or (key == "goal_raw" and owner[key] is None):
+            continue
+        value = owner[key]
+        if not isinstance(value, str) or not normalize_goal(value):
+            return None
+        goals.append(normalize_goal(value))
+    if not goals or len(set(goals)) != 1:
+        return None
+    return goals[0]
+
+
+def _read_execution_owner(directory: Path) -> dict[str, Any] | None:
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+        owner_path = directory / "owner.json"
+        if owner_path.is_symlink() or not stat.S_ISREG(owner_path.lstat().st_mode):
+            return None
+        loaded: Any = json.loads(owner_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return cast(dict[str, Any], loaded) if isinstance(loaded, dict) else None
+
+
+def _done_status(directory: Path, owner_code: str) -> str:
+    marker = directory / "DONE"
+    try:
+        metadata = marker.lstat()
+    except FileNotFoundError:
+        return "registered"
+    except OSError:
+        return "unknown"
+    if not stat.S_ISREG(metadata.st_mode):
+        return "unknown"
+    try:
+        loaded: Any = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "unknown"
+    if not isinstance(loaded, dict):
+        return "unknown"
+    done_record = cast(dict[str, Any], loaded)
+    if norm(str(done_record.get("code", ""))) != norm(owner_code):
+        return "unknown"
+    outcome = done_record.get("outcome")
+    outcomes = {
+        "COMPLETED": "finished",
+        "PARTIAL": "partial",
+        "BLOCKED": "blocked",
+        "FAILED": "failed",
+        "ABORTED": "aborted",
+    }
+    return outcomes.get(outcome, "unknown") if isinstance(outcome, str) else "unknown"
+
+
+def _execution_status(root: Path, code: str, goal: str) -> str:
+    candidates, uncertain = _candidate_directories(root, code)
+    exact = [path for path, relation in candidates if relation == "exact"]
+    selected = exact if exact else [path for path, _ in candidates]
+    if uncertain or len(selected) > 1:
+        return "unknown"
+    if not selected:
+        return "not-registered"
+    directory = selected[0]
+    owner = _read_execution_owner(directory)
+    if owner is None:
+        return "unknown"
+    owner_code = owner.get("code")
+    if (
+        not isinstance(owner_code, str)
+        or norm(owner_code) != norm(directory.name)
+        or _code_relation(code, owner_code) is None
+    ):
+        return "unknown"
+    owner_goal = _owner_goal(owner)
+    if owner_goal is None or owner_goal != normalize_goal(goal):
+        return "unknown"
+    return _done_status(directory, owner_code)
+
+
+def execution_statuses(
+    root: Path, topics: list[tuple[str, str]]
+) -> dict[tuple[str, str], str]:
+    return {
+        (norm(code), normalize_goal(goal)): _execution_status(root, code, goal)
+        for code, goal in topics
+    }
 
 
 def listing(args: argparse.Namespace) -> int:
@@ -228,10 +371,15 @@ def listing(args: argparse.Namespace) -> int:
         if args.filter and not all(norm(q) in norm(searchable) for q in args.filter):
             continue
         rows.append(event)
-    statuses = execution_statuses(args.run_guard_root, {str(row["code"]) for row in rows})
+    statuses = execution_statuses(
+        args.run_guard_root,
+        [(str(row["code"]), str(row.get("goal", ""))) for row in rows],
+    )
     for e in sorted(rows, key=lambda x: (x["time"], x["code"])):
         draft = e.get("draft")
         has_draft = bool(draft and args.draft_root and (args.draft_root / draft).is_file())
+        topic_key = (norm(str(e["code"])), normalize_goal(str(e.get("goal", ""))))
+        run_status = statuses.get(topic_key, "unknown")
         print(
             " | ".join(
                 (
@@ -241,7 +389,7 @@ def listing(args: argparse.Namespace) -> int:
                     str(e["recipient"]),
                     str(e["goal"]),
                     f"draft={'yes' if has_draft else 'no'}",
-                    f"run={statuses.get(norm(str(e['code'])), 'not-registered')}",
+                    f"run={run_status}",
                 )
             )
         )

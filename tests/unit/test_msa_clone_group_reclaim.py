@@ -85,8 +85,8 @@ def test_held_clone_reports_only_its_marginal_reclaim() -> None:
             "additional_reclaim_if_released_bytes": 60,
             "reclaim_if_this_is_the_only_blocker_bytes": 40,
             "release_command": (
-                "cd /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis && "
-                "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python "
+                f"cd {reclaim.PROJECT_ROOT} && "
+                f"{reclaim.PROJECT_ROOT}/.venv/bin/python "
                 "-B tools/msa_scratch_clone_guard.py release --clone held-clone --holder L8B1"
             ),
             "candidate_paths": ["held-clone", "held-clone.holder.json"],

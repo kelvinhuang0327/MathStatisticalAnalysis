@@ -2102,6 +2102,32 @@ def test_merge_commit_infers_done_and_zero_commit_branch_does_not(
     )
 
 
+def test_merged_branch_key_does_not_block_continuation(tmp_path: Path) -> None:
+    code = "merged-reusable-branch"
+    repo, claimed, not_finished = _merged_registered_task(
+        tmp_path, code=code, finish_task=False
+    )
+    assert claimed.returncode == 0
+    assert not_finished is None
+
+    parent = _run_guard_from_stdin(
+        repo, "continuation-source", "--goal", "continuation source target"
+    )
+    continuation = _run_guard_from_stdin(
+        repo,
+        "continued-after-merge",
+        "--continue-of",
+        "continuation-source",
+        "--branch",
+        f"codex/{code}",
+        "--goal",
+        "continued target after merged branch",
+    )
+
+    assert parent.returncode == continuation.returncode == 0, continuation.stderr
+    assert "WARN=PARENT_DONE" not in continuation.stdout
+
+
 @pytest.mark.parametrize("mode", ["check-only", "claim"])
 def test_recent_output_activity_blocks_continue_of(
     isolate_guard_root: Path,

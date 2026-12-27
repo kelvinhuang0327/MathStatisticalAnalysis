@@ -8,6 +8,9 @@ import fcntl
 import json
 import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -39,6 +42,7 @@ DEFAULT_POLL_SECONDS = 0.25
 DEFAULT_MEMORY_POLL_SECONDS = 5
 DEFAULT_MEMORY_REPORT_SECONDS = 5 * 60
 DEFAULT_MEMORY_LIMIT_SECONDS = 2 * 60 * 60
+SHORT_CAPACITY = 1
 MEMORY_EVENTS_NAME = "memory-events.jsonl"
 MEMORY_EVENTS_MAX_BYTES = 1024 * 1024
 DEFAULT_LOCK_DIRECTORY = Path("/tmp/msa-heavy-slots-v1")
@@ -61,6 +65,7 @@ class SlotLease:
 
     descriptor: int
     slot_number: int
+    lane: str = "general"
 
     def close(self) -> None:
         os.close(self.descriptor)
@@ -182,7 +187,7 @@ def _locked_descriptor(directory: Path, name: str) -> int:
     return descriptor
 
 
-def _allocate_ticket(directory: Path, label: str) -> tuple[int, int, Path]:
+def _allocate_ticket(directory: Path, label: str, *, short: bool) -> tuple[int, int, Path]:
     guard = _locked_descriptor(directory, "queue.guard")
     waiter_descriptor = -1
     waiter_path: Path | None = None
@@ -200,12 +205,13 @@ def _allocate_ticket(directory: Path, label: str) -> tuple[int, int, Path]:
         finally:
             os.close(counter_descriptor)
 
-        waiter_path = directory / f"wait-{ticket:020d}-{os.getpid()}-{uuid.uuid4().hex}.lock"
+        lane = "short" if short else "general"
+        waiter_path = directory / f"wait-{lane}-{ticket:020d}-{os.getpid()}-{uuid.uuid4().hex}.lock"
         waiter_descriptor = _open_lock_file(waiter_path)
         fcntl.lockf(waiter_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _write_json(
             waiter_descriptor,
-            {"label": label, "pid": os.getpid(), "ticket": ticket},
+            {"label": label, "pid": os.getpid(), "ticket": ticket, "lane": lane},
         )
         return ticket, waiter_descriptor, waiter_path
     except OSError:
@@ -221,11 +227,15 @@ def _allocate_ticket(directory: Path, label: str) -> tuple[int, int, Path]:
 
 def _active_waiters(directory: Path, own_path: Path) -> list[tuple[Path, dict[str, Any]]]:
     active: list[tuple[Path, dict[str, Any]]] = []
-    for path in sorted(directory.glob("wait-*.lock")):
+    legacy_name = re.compile(r"wait-(\d{20})-(\d+)-([a-f0-9]+)\.lock")
+    current_name = re.compile(r"wait-(short|general)-(\d{20})-(\d+)-([a-f0-9]+)\.lock")
+    for path in directory.glob("wait-*.lock"):
+        legacy_match = legacy_name.fullmatch(path.name)
+        current_match = current_name.fullmatch(path.name)
         if path == own_path:
-            match = re.match(r"wait-(\d+)-", path.name)
-            ticket = int(match.group(1)) if match else 0
-            active.append((path, {"ticket": ticket}))
+            ticket = int(current_match.group(2)) if current_match else 0
+            lane = current_match.group(1) if current_match else "unknown"
+            active.append((path, {"ticket": ticket, "lane": lane}))
             continue
 
         descriptor = os.open(path, os.O_RDWR)
@@ -239,16 +249,30 @@ def _active_waiters(directory: Path, own_path: Path) -> list[tuple[Path, dict[st
                     pass
                 continue
             value = _read_json(descriptor) or {}
-            active.append((path, value))
+            lane = value.get("lane")
+            if lane not in {"short", "general"}:
+                lane = "general" if lane is None and legacy_match is not None else None
+            if lane is not None:
+                ticket = (
+                    int(current_match.group(2))
+                    if current_match is not None
+                    else int(legacy_match.group(1))
+                    if legacy_match is not None
+                    else value.get("ticket", 0)
+                )
+                active.append((path, {**value, "ticket": ticket, "lane": lane}))
         finally:
             os.close(descriptor)
+    active.sort(key=lambda item: (int(item[1].get("ticket", 0)), item[0].name))
     return active
 
 
-def _busy_slots(directory: Path, capacity: int) -> list[str]:
+def _busy_slots(directory: Path, capacity: int, lane: str = "general") -> list[str]:
     busy: list[str] = []
     for slot_number in range(1, capacity + 1):
-        path = directory / f"slot-{slot_number}.lock"
+        path = directory / (
+            f"short-slot-{slot_number}.lock" if lane == "short" else f"slot-{slot_number}.lock"
+        )
         descriptor = _open_lock_file(path)
         try:
             if _try_lock(descriptor):
@@ -256,7 +280,14 @@ def _busy_slots(directory: Path, capacity: int) -> list[str]:
             value = _read_json(descriptor) or {}
             label = str(value.get("label", "starting"))
             pid = value.get("pid", "?")
-            busy.append(f"slot={slot_number} label={label} pid={pid}")
+            value = _read_json(descriptor) or {}
+            busy.append(
+                f"slot={slot_number} label={label} pid={pid} lane={lane} "
+                f"state={value.get('process_state', '?')} "
+                f"occupied_minutes={value.get('occupied_minutes', 0)} "
+                f"paused_minutes={value.get('paused_minutes', 0)} "
+                f"memory_mb={value.get('memory_mb', '?')}"
+            )
         finally:
             os.close(descriptor)
     return busy
@@ -350,6 +381,7 @@ def wait_for_slot(
     clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], None] = time.sleep,
     emit: Callable[[str], None] = print,
+    short: bool = False,
 ) -> SlotLease | None:
     """Wait FIFO for a slot, returning ``None`` after timeout or lock errors.
 
@@ -375,7 +407,9 @@ def wait_for_slot(
         )
         last_power_check = clock()
     try:
-        _, waiter_descriptor, waiter_path = _allocate_ticket(selected_directory, label)
+        _, waiter_descriptor, waiter_path = _allocate_ticket(
+            selected_directory, label, short=short
+        )
     except OSError as exc:
         emit(
             f"WARNING: heavy-slot lock unavailable at {selected_directory}: {exc}; "
@@ -418,34 +452,66 @@ def wait_for_slot(
             lease: SlotLease | None = None
             others: list[str] = []
             try:
-                waiting = _active_waiters(selected_directory, waiter_path)
+                lane = "short" if short else "general"
+                waiting = [
+                    (path, value)
+                    for path, value in _active_waiters(selected_directory, waiter_path)
+                    if value.get("lane") == lane
+                ]
                 # Read busy slots before taking one: probing our own slot would unlock it.
                 if memory.is_low:
-                    others = _busy_slots(selected_directory, capacity)
+                    others = _busy_slots(selected_directory, capacity) + _busy_slots(
+                        selected_directory, SHORT_CAPACITY, "short"
+                    )
                 memory_blocked = memory.is_critical or (memory.is_low and bool(others))
                 if waiting and waiting[0][0] == waiter_path and not memory_blocked:
-                    for slot_number in range(1, capacity + 1):
-                        slot_descriptor = _open_lock_file(
-                            selected_directory / f"slot-{slot_number}.lock"
-                        )
-                        if not _try_lock(slot_descriptor):
-                            os.close(slot_descriptor)
-                            continue
-                        try:
-                            _write_json(
-                                slot_descriptor,
-                                {
-                                    "label": label,
-                                    "pid": os.getpid(),
-                                    "ticket": waiting[0][1].get("ticket"),
-                                },
+                    lanes = (
+                        [("short", SHORT_CAPACITY), ("general", capacity)]
+                        if short
+                        else [("general", capacity)]
+                    )
+                    for lane, lane_capacity in lanes:
+                        if lane == "general" and short:
+                            general_waiters = [
+                                (path, value)
+                                for path, value in _active_waiters(
+                                    selected_directory, waiter_path
+                                )
+                                if value.get("lane") == "general"
+                            ]
+                            if general_waiters:
+                                continue
+                        for slot_number in range(1, lane_capacity + 1):
+                            lock_path = (
+                                selected_directory / f"slot-{slot_number}.lock"
+                                if lane == "general"
+                                else selected_directory / f"short-slot-{slot_number}.lock"
                             )
-                        except OSError:
-                            os.close(slot_descriptor)
-                            raise
-                        lease = SlotLease(slot_descriptor, slot_number)
-                        break
-                active = [] if lease is not None else _busy_slots(selected_directory, capacity)
+                            slot_descriptor = _open_lock_file(lock_path)
+                            if not _try_lock(slot_descriptor):
+                                os.close(slot_descriptor)
+                                continue
+                            try:
+                                _write_json(
+                                    slot_descriptor,
+                                    {
+                                        "label": label,
+                                        "pid": os.getpid(),
+                                        "ticket": waiting[0][1].get("ticket"),
+                                        "lane": lane,
+                                    },
+                                )
+                            except OSError:
+                                os.close(slot_descriptor)
+                                raise
+                            lease = SlotLease(slot_descriptor, slot_number, lane)
+                            break
+                        if lease is not None:
+                            break
+                active = [] if lease is not None else (
+                    _busy_slots(selected_directory, capacity)
+                    + _busy_slots(selected_directory, SHORT_CAPACITY, "short")
+                )
             finally:
                 os.close(guard)
 
@@ -528,20 +594,30 @@ def status_lines(
 
     selected_directory = directory or _lock_directory()
     _prepare_directory(selected_directory)
-    lines = [f"MSA_HEAVY_SLOT_CAPACITY={capacity}"]
+    lines = [f"MSA_HEAVY_SLOT_GENERAL_CAPACITY={capacity}", "MSA_HEAVY_SLOT_SHORT_CAPACITY=1"]
     busy = _busy_slots(selected_directory, capacity)
+    busy += _busy_slots(selected_directory, SHORT_CAPACITY, "short")
     lines.extend(f"ACTIVE {entry}" for entry in busy)
     for path, value in _active_waiters(selected_directory, Path("")):
         label = str(value.get("label", "unknown"))
         pid = value.get("pid", "?")
         ticket = value.get("ticket", path.name)
-        lines.append(f"WAITING ticket={ticket} label={label} pid={pid}")
+        lines.append(
+            f"WAITING lane={value.get('lane', 'unknown')} ticket={ticket} "
+            f"label={label} pid={pid}"
+        )
     lines.append(f"MSA_HEAVY_SLOT_ACTIVE={len(busy)}")
+    lines.append(f"MSA_HEAVY_SLOT_GENERAL_ACTIVE={sum('lane=short' not in item for item in busy)}")
+    lines.append(f"MSA_HEAVY_SLOT_SHORT_ACTIVE={sum('lane=short' in item for item in busy)}")
     return lines
 
 
 def _usage() -> str:
-    return "Usage: msa_heavy_slot.py run --label <name> -- <command> [args...] | status"
+    return (
+        "Usage: msa_heavy_slot.py run --label <name> [--wait-forever] "
+        "[--max-minutes 1..5] [--resumable] [--min-free-gib N] "
+        "[--min-free-memory-percent N] -- <command> [args...] | status"
+    )
 
 
 def _print_line(message: str) -> None:
@@ -677,6 +753,122 @@ def _exec_command(command: Sequence[str], *, slot_held: bool) -> None:
     os.execvpe(command[0], list(command), environment)
 
 
+def _terminate_group(process: subprocess.Popen[bytes], grace: float = 1.0) -> None:
+    """Signal only the process group created for our own child."""
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=grace)
+    # The direct child may exit while a descendant ignores SIGTERM.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    if process.poll() is None:
+        process.wait()
+
+
+def _run_supervised(
+    command: Sequence[str], lease: SlotLease | None, *, label: str, max_minutes: int | None,
+    resumable: bool, min_free_gib: float | None, min_free_memory_percent: int | None,
+) -> int:
+    environment = os.environ.copy()
+    environment[ATTEMPTED_ENVIRONMENT_VARIABLE] = "1"
+    if lease is not None:
+        environment[HELD_ENVIRONMENT_VARIABLE] = "1"
+    try:
+        process = subprocess.Popen(
+            list(command), env=environment, start_new_session=True,
+            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+        )
+    except OSError as exc:
+        if lease is not None:
+            lease.close()
+        print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
+        return 127 if exc.errno == errno.ENOENT else 126
+    started = time.monotonic()
+    time_limit_seconds = max_minutes * 60 if max_minutes is not None else None
+    test_limit = os.environ.get("MSA_HEAVY_SLOT_TEST_TIME_LIMIT_SECONDS")
+    if os.environ.get("MSA_HEAVY_SLOT_TESTING") == "1" and test_limit is not None:
+        time_limit_seconds = float(test_limit)
+
+    def update_lease(process_state: str) -> None:
+        if lease is None:
+            return
+        occupied = max(0.0, time.monotonic() - started)
+        with suppress(OSError):
+            _write_json(
+                lease.descriptor,
+                {
+                    "label": label,
+                    "pid": os.getpid(),
+                    "command_pid": process.pid,
+                    "ticket": None,
+                    "lane": lease.lane,
+                    "slot": lease.slot_number,
+                    "process_state": process_state,
+                    "occupied_minutes": round(occupied / 60, 2),
+                    "paused_minutes": 0,
+                },
+            )
+
+    update_lease("running")
+    low_count = 0
+    last_update = 0.0
+    while process.poll() is None:
+        elapsed = max(0.0, time.monotonic() - started)
+        if lease is not None and elapsed - last_update >= 1:
+            update_lease("running")
+            last_update = elapsed
+        if time_limit_seconds is not None and elapsed > time_limit_seconds:
+            update_lease("time_limit")
+            _terminate_group(process)
+            if lease is not None:
+                lease.close()
+            print(
+                "TIME_LIMIT: command exceeded its limit; resubmit through the general lane",
+                file=sys.stderr,
+            )
+            return 124
+        if resumable and (min_free_gib is not None or min_free_memory_percent is not None):
+            disk_low = memory_low = False
+            readable = True
+            if min_free_gib is not None:
+                try:
+                    disk_low = shutil.disk_usage(os.getcwd()).free < min_free_gib * 1024**3
+                except OSError:
+                    readable = False
+            if min_free_memory_percent is not None:
+                current = read_memory_status()
+                if current.reason is not None or current.percentage is None:
+                    readable = False
+                else:
+                    memory_low = current.percentage < min_free_memory_percent
+            if not readable:
+                low_count = 0
+            elif disk_low or memory_low:
+                low_count += 1
+            else:
+                low_count = 0
+            if readable and low_count >= 3:
+                update_lease("paused_resources")
+                _terminate_group(process)
+                if lease is not None:
+                    lease.close()
+                print("WAITING_RESOURCES: thresholds stayed low for 3 readings", file=sys.stderr)
+                return 75
+        time.sleep(0.25)
+    code = process.wait()
+    if lease is not None:
+        lease.close()
+    if code < 0:
+        os.kill(os.getpid(), -code)
+        time.sleep(0.1)
+    return code
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if arguments is None else arguments)
     if args == ["status"]:
@@ -695,17 +887,36 @@ def main(arguments: Sequence[str] | None = None) -> int:
     options = args[1:separator]
     command = args[separator + 1 :]
     if (
-        len(options) not in (2, 3)
+        len(options) < 2
         or options[0] != "--label"
         or not options[1]
-        or (len(options) == 3 and options[2] != "--wait-forever")
         or not command
     ):
         print(_usage(), file=sys.stderr)
         return 64
 
     label = options[1]
-    wait_forever = len(options) == 3
+    wait_forever = "--wait-forever" in options[2:]
+    max_minutes: int | None = None
+    try:
+        if "--max-minutes" in options:
+            max_minutes = int(options[options.index("--max-minutes") + 1])
+            if not 1 <= max_minutes <= 5:
+                raise ValueError
+    except (ValueError, IndexError):
+        print("--max-minutes must be from 1 to 5", file=sys.stderr)
+        return 64
+    resumable = "--resumable" in options
+    min_free_gib = None
+    min_free_memory_percent = None
+    try:
+        if "--min-free-gib" in options:
+            min_free_gib = float(options[options.index("--min-free-gib") + 1])
+        if "--min-free-memory-percent" in options:
+            min_free_memory_percent = int(options[options.index("--min-free-memory-percent") + 1])
+    except (ValueError, IndexError):
+        print("invalid resource threshold", file=sys.stderr)
+        return 64
     inherited_slot = os.environ.get(HELD_ENVIRONMENT_VARIABLE) == "1"
     if inherited_slot or os.environ.get(ATTEMPTED_ENVIRONMENT_VARIABLE) == "1":
         try:
@@ -748,6 +959,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             memory_poll_seconds=_memory_poll_seconds(),
             memory_limit_seconds=None if wait_forever else DEFAULT_MEMORY_LIMIT_SECONDS,
             emit=_print_line,
+            short=max_minutes is not None,
         )
     except MemoryWaitExceeded:
         return 75
@@ -762,16 +974,27 @@ def main(arguments: Sequence[str] | None = None) -> int:
 
     if lease is None and wait_seconds is None:
         return 75
-    if lease is not None:
-        os.set_inheritable(lease.descriptor, True)
-    try:
-        _exec_command(command, slot_held=lease is not None)
-    except OSError as exc:
-        if lease is not None:
-            lease.close()
-        print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
-        return 127 if exc.errno == errno.ENOENT else 126
-    return 0
+    supervised_command = command
+    if (
+        os.environ.get("MSA_HEAVY_SLOT_TESTING") == "1"
+        and max_minutes is None
+        and not resumable
+    ):
+        # Preserve unit-test interception seam; production always supervises.
+        try:
+            if lease is not None:
+                os.set_inheritable(lease.descriptor, True)
+            _exec_command(command, slot_held=lease is not None)
+            return 0
+        except OSError as exc:
+            if lease is not None:
+                lease.close()
+            print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
+            return 127 if exc.errno == errno.ENOENT else 126
+    return _run_supervised(
+        supervised_command, lease, label=label, max_minutes=max_minutes, resumable=resumable,
+        min_free_gib=min_free_gib, min_free_memory_percent=min_free_memory_percent,
+    )
 
 
 if __name__ == "__main__":

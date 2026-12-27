@@ -429,6 +429,41 @@ def test_compression_history_keeps_success_after_later_skips_and_deduplicates_pa
     assert "synthetic reason" not in output
 
 
+@pytest.mark.parametrize("compression_input", ["missing", "invalid", "duplicate"])
+def test_cross_phase_reconciliation_is_incomplete_when_compression_input_is_not_clean(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    compression_input: str,
+) -> None:
+    targets = tmp_path / "targets.txt"
+    trash_log = tmp_path / "trash.jsonl"
+    compression_log = tmp_path / "compression.jsonl"
+    target = "/synthetic/incomplete-compression"
+    targets.write_text(f"{target}\n", encoding="utf-8")
+    _write_jsonl(
+        trash_log,
+        [_record(target, "2026-12-14T10:00:00+00:00", "MOVED_TO_TRASH")],
+    )
+
+    if compression_input == "invalid":
+        _write_compression_log(compression_log, ["not-json"])
+    elif compression_input == "duplicate":
+        record = _compression_record(target, "COMPRESSED")
+        _write_compression_log(compression_log, [record, record])
+
+    code, payload, _ = _run(
+        [targets],
+        trash_log,
+        capsys,
+        compression_log=compression_log,
+    )
+
+    assert code in {1, 2}
+    assert payload["status"] == "INCOMPLETE"
+    assert payload["cross_phase_reconciliation_status"] == "INCOMPLETE_INPUT"
+    assert payload["physical_reclaimed_bytes"] is None
+
+
 def test_compression_duplicate_and_mismatched_hash_are_not_credited(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

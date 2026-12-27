@@ -502,7 +502,7 @@ def summarize(
         if row["historical_success_count"] and row["verified_compression_success_count"]:
             cross_phase_path_overlaps += 1
 
-    complete = (
+    reconciliation_inputs_complete = (
         bool(targets)
         and not (
             invalid_rows
@@ -513,11 +513,14 @@ def summarize(
             or compression_input_errors
         )
         and not any(row["ambiguous"] for row in target_rows)
-        and not compression_identity_conflicts
-        and not unverified_compression_successes
         and not any(
             row["event_count"] == 0 and row["compression_event_count"] == 0 for row in target_rows
         )
+    )
+    complete = (
+        reconciliation_inputs_complete
+        and not compression_identity_conflicts
+        and not unverified_compression_successes
     )
     summary: dict[str, object] = {
         "status": "COMPLETE" if complete else "INCOMPLETE",
@@ -549,7 +552,9 @@ def summarize(
         "cross_phase_immutable_identity_linked_count": 0,
         "cross_phase_identity_unknown_count": cross_phase_path_overlaps,
         "cross_phase_reconciliation_status": (
-            "UNKNOWN_MULTIPLE_COMPRESSION_IDENTITIES"
+            "INCOMPLETE_INPUT"
+            if not reconciliation_inputs_complete
+            else "UNKNOWN_MULTIPLE_COMPRESSION_IDENTITIES"
             if compression_identity_conflicts
             else "UNKNOWN_PATH_MATCH_WITHOUT_IMMUTABLE_IDENTITY"
             if cross_phase_path_overlaps

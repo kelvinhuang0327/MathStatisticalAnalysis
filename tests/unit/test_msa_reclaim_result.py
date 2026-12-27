@@ -44,14 +44,52 @@ def _run(
     *,
     start: str = START,
     until: str = UNTIL,
+    compression_log: Path | None = None,
 ) -> tuple[int, dict[str, object], str]:
     argv: list[str] = []
     for target_path in targets:
         argv.extend(["--targets", str(target_path)])
     argv.extend(["--log", str(log), "--from", start, "--until", until, "--json"])
+    if compression_log is not None:
+        argv.extend(["--compression-log", str(compression_log)])
     code = report.main(argv)
     captured = capsys.readouterr()
     return code, cast(dict[str, object], json.loads(captured.out)), captured.out
+
+
+def _compression_record(
+    target: str,
+    status: str,
+    *,
+    timestamp: str = "2026-12-14T08:00:00+00:00",
+    before_sha256: str | None = "a" * 64,
+    after_sha256: str | None = "a" * 64,
+    private: int | None = 40,
+) -> dict[str, object]:
+    return {
+        "event": "execution_summary",
+        "time_utc": timestamp,
+        "results": [
+            {
+                "path": target,
+                "status": status,
+                "before_sha256": before_sha256,
+                "after_sha256": after_sha256,
+                "before_private_bytes": private,
+                "reason": "synthetic reason must not appear in output",
+            }
+        ],
+    }
+
+
+def _write_compression_log(path: Path, records: Sequence[dict[str, object] | str]) -> None:
+    path.write_text(
+        "".join(
+            f"{json.dumps(item)}\n" if not isinstance(item, str) else f"{item}\n"
+            for item in records
+        ),
+        encoding="utf-8",
+    )
 
 
 def _target_row(payload: dict[str, object], index: int = 0) -> dict[str, object]:
@@ -327,6 +365,168 @@ def test_empty_target_list_is_not_reported_complete(
     assert code == 1
     assert payload["status"] == "INCOMPLETE"
     assert payload["unique_target_count"] == 0
+
+
+def test_compression_history_keeps_success_after_later_skips_and_deduplicates_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    compressed_targets = [f"/synthetic/compressed/{index}" for index in range(491)]
+    trash_targets = [compressed_targets[0], compressed_targets[1]] + [
+        f"/synthetic/trash/{index}" for index in range(5)
+    ]
+    compressed_list = tmp_path / "compressed-targets.txt"
+    trash_list = tmp_path / "trash-targets.txt"
+    compression_log = tmp_path / "compression.jsonl"
+    trash_log = tmp_path / "trash.jsonl"
+    compressed_list.write_text("".join(f"{target}\n" for target in compressed_targets))
+    trash_list.write_text("".join(f"{target}\n" for target in trash_targets))
+
+    compression_rows: list[dict[str, object]] = []
+    for index, target in enumerate(compressed_targets):
+        compression_rows.append(
+            _compression_record(target, "COMPRESSED" if index < 482 else "SKIP")
+        )
+    compression_rows.extend(
+        _compression_record(
+            target,
+            "SKIP",
+            timestamp="2026-12-14T09:00:00+00:00",
+        )
+        for target in compressed_targets[:87]
+    )
+    _write_compression_log(compression_log, compression_rows)
+    _write_jsonl(
+        trash_log,
+        [
+            _record(target, "2026-12-14T10:00:00+00:00", "MOVED_TO_TRASH")
+            for target in trash_targets
+        ],
+    )
+
+    code, payload, output = _run(
+        [compressed_list, trash_list],
+        trash_log,
+        capsys,
+        compression_log=compression_log,
+    )
+
+    assert code == 0
+    assert payload["unique_target_count"] == 496
+    assert payload["duplicate_target_rows"] == 2
+    assert payload["compression_status_counts"] == {"COMPRESSED": 482, "SKIP": 96}
+    assert payload["compression_verified_success_target_count"] == 482
+    assert payload["compression_success_targets_with_later_skip_count"] == 87
+    assert payload["compression_success_private_size_bytes_known_sum"] == 482 * 40
+    assert payload["cross_phase_path_overlap_count"] == 2
+    assert payload["cross_phase_immutable_identity_linked_count"] == 0
+    assert payload["cross_phase_identity_unknown_count"] == 2
+    assert payload["cross_phase_reconciliation_status"] == (
+        "UNKNOWN_PATH_MATCH_WITHOUT_IMMUTABLE_IDENTITY"
+    )
+    assert payload["physical_reclaimed_bytes"] is None
+    assert payload["estimated_compression_private_bytes_is_reclaimed"] is False
+    assert "/synthetic/" not in output
+    assert "synthetic reason" not in output
+
+
+def test_compression_duplicate_and_mismatched_hash_are_not_credited(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    compression_log = tmp_path / "compression.jsonl"
+    trash_log = tmp_path / "trash.jsonl"
+    target = "/synthetic/mismatched"
+    targets.write_text(f"{target}\n")
+    record = _compression_record(target, "COMPRESSED", after_sha256="b" * 64)
+    _write_compression_log(compression_log, [record, record])
+    trash_log.write_text("", encoding="utf-8")
+
+    code, payload, _ = _run([targets], trash_log, capsys, compression_log=compression_log)
+
+    assert code == 2
+    assert payload["compression_duplicate_rows"] == 1
+    assert payload["compression_status_counts"] == {"COMPRESSED": 1}
+    assert payload["compression_verified_success_target_count"] == 0
+    assert payload["compression_success_private_size_bytes_known_sum"] == 0
+    assert payload["physical_reclaimed_status"] == "UNKNOWN"
+
+
+def test_distinct_compression_hashes_for_same_path_are_not_linked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    compression_log = tmp_path / "compression.jsonl"
+    trash_log = tmp_path / "trash.jsonl"
+    target = "/synthetic/replaced"
+    targets.write_text(f"{target}\n")
+    _write_compression_log(
+        compression_log,
+        [
+            _compression_record(
+                target,
+                "COMPRESSED",
+                before_sha256="a" * 64,
+                after_sha256="a" * 64,
+            ),
+            _compression_record(
+                target,
+                "COMPRESSED",
+                timestamp="2026-12-14T09:00:00+00:00",
+                before_sha256="b" * 64,
+                after_sha256="b" * 64,
+            ),
+        ],
+    )
+    trash_log.write_text("", encoding="utf-8")
+
+    code, payload, _ = _run([targets], trash_log, capsys, compression_log=compression_log)
+
+    assert code == 1
+    assert payload["compression_verified_success_target_count"] == 1
+    assert payload["compression_immutable_identity_conflict_target_count"] == 1
+    assert payload["compression_success_private_size_bytes_known_sum"] == 40
+    assert payload["cross_phase_reconciliation_status"] == "UNKNOWN_MULTIPLE_COMPRESSION_IDENTITIES"
+    assert payload["physical_reclaimed_status"] == "UNKNOWN"
+
+
+def test_compression_success_with_mismatched_hash_is_unverified(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    compression_log = tmp_path / "compression.jsonl"
+    trash_log = tmp_path / "trash.jsonl"
+    target = "/synthetic/hash-mismatch"
+    targets.write_text(f"{target}\n")
+    _write_compression_log(
+        compression_log,
+        [_compression_record(target, "COMPRESSED", after_sha256="b" * 64)],
+    )
+    trash_log.write_text("", encoding="utf-8")
+
+    code, payload, _ = _run([targets], trash_log, capsys, compression_log=compression_log)
+
+    assert code == 1
+    assert payload["status"] == "INCOMPLETE"
+    assert payload["unverified_compression_success_event_count"] == 1
+    assert payload["compression_verified_success_target_count"] == 0
+
+
+def test_deletion_only_cli_keeps_legacy_summary_shape(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    targets = tmp_path / "targets.txt"
+    log = tmp_path / "trash.jsonl"
+    targets.write_text("/synthetic/legacy\n", encoding="utf-8")
+    _write_jsonl(
+        log,
+        [_record("/synthetic/legacy", "2026-12-14T08:00:00+00:00", "MOVED_TO_TRASH")],
+    )
+
+    code, payload, _ = _run([targets], log, capsys)
+
+    assert code == 0
+    assert payload["disposition_counts"] == {"MOVED_TO_TRASH": 1}
+    assert payload["cross_phase_reconciliation_status"] == "NOT_RUN"
 
 
 def test_successes_followed_by_missing_target_events_keep_history_but_no_release_credit(

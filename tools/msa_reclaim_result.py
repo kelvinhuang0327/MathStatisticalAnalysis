@@ -38,6 +38,18 @@ class Event:
     line_number: int
 
 
+@dataclass(frozen=True)
+class CompressionEvent:
+    timestamp: datetime
+    target: str
+    status: str
+    before_sha256: str | None
+    after_sha256: str | None
+    size_bytes: int | None
+    private_size_bytes: int | None
+    line_number: int
+
+
 def _timestamp(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -173,6 +185,155 @@ def _read_events(
     return events, invalid_rows, duplicate_rows, errors
 
 
+def _read_compression_events(
+    log_path: Path | None,
+    targets: set[str],
+    start: datetime,
+    until: datetime,
+) -> tuple[dict[str, list[CompressionEvent]], int, int, list[str]]:
+    events: dict[str, list[CompressionEvent]] = {target: [] for target in targets}
+    if log_path is None:
+        return events, 0, 0, []
+
+    invalid_rows = 0
+    duplicate_rows = 0
+    errors: list[str] = []
+    seen: set[tuple[object, ...]] = set()
+    try:
+        source = log_path.open("r", encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return events, 0, 0, [f"compression log: {type(exc).__name__}"]
+
+    try:
+        with source:
+            for line_number, raw_line in enumerate(source, start=1):
+                if not raw_line.strip():
+                    continue
+                try:
+                    payload: Any = json.loads(raw_line, object_pairs_hook=_unique_json_object)
+                except (json.JSONDecodeError, ValueError):
+                    invalid_rows += 1
+                    continue
+                if not isinstance(payload, dict):
+                    invalid_rows += 1
+                    continue
+                payload = cast(dict[str, object], payload)
+                if payload.get("event") != "execution_summary":
+                    continue
+                timestamp = _timestamp(payload.get("time_utc"))
+                rows = payload.get("results")
+                if timestamp is None or not isinstance(rows, list):
+                    invalid_rows += 1
+                    continue
+                if timestamp < start or timestamp >= until:
+                    continue
+                rows_typed = cast(list[object], rows)
+                for row in rows_typed:
+                    if not isinstance(row, dict):
+                        invalid_rows += 1
+                        continue
+                    row = cast(dict[str, object], row)
+                    target = row.get("path")
+                    if not isinstance(target, str) or not target:
+                        invalid_rows += 1
+                        continue
+                    if target not in targets:
+                        continue
+                    status = row.get("status")
+                    before_sha256 = row.get("before_sha256")
+                    after_sha256 = row.get("after_sha256")
+                    size_bytes = _size(row.get("before_size_bytes"), optional=True)
+                    private_size_bytes = _size(row.get("before_private_bytes"), optional=True)
+                    valid_hashes = all(
+                        value is None
+                        or (
+                            isinstance(value, str)
+                            and len(value) == 64
+                            and all(character in "0123456789abcdefABCDEF" for character in value)
+                        )
+                        for value in (before_sha256, after_sha256)
+                    )
+                    if (
+                        not isinstance(status, str)
+                        or status not in {"COMPRESSED", "SKIP"}
+                        or (row.get("before_size_bytes") is not None and size_bytes is None)
+                        or (
+                            row.get("before_private_bytes") is not None
+                            and private_size_bytes is None
+                        )
+                        or not valid_hashes
+                    ):
+                        invalid_rows += 1
+                        continue
+                    event = CompressionEvent(
+                        timestamp=timestamp,
+                        target=target,
+                        status=status,
+                        before_sha256=cast(str | None, before_sha256),
+                        after_sha256=cast(str | None, after_sha256),
+                        size_bytes=size_bytes,
+                        private_size_bytes=private_size_bytes,
+                        line_number=line_number,
+                    )
+                    identity = (
+                        event.timestamp,
+                        event.target,
+                        event.status,
+                        event.before_sha256,
+                        event.after_sha256,
+                        event.size_bytes,
+                        event.private_size_bytes,
+                    )
+                    if identity in seen:
+                        duplicate_rows += 1
+                        continue
+                    seen.add(identity)
+                    events[target].append(event)
+    except UnicodeError:
+        errors.append("compression log: UnicodeDecodeError")
+    return events, invalid_rows, duplicate_rows, errors
+
+
+def _compression_target_summary(target_events: list[CompressionEvent]) -> dict[str, object]:
+    ordered = sorted(target_events, key=lambda item: (item.timestamp, item.line_number))
+    counts = Counter(event.status for event in ordered)
+    verified = [
+        event
+        for event in ordered
+        if event.status == "COMPRESSED"
+        and event.before_sha256 is not None
+        and event.before_sha256 == event.after_sha256
+    ]
+    unverified_successes = [
+        event for event in ordered if event.status == "COMPRESSED" and event not in verified
+    ]
+    first_verified = verified[0] if verified else None
+    verified_identities = {event.after_sha256 for event in verified}
+    first_compression = next((event for event in ordered if event.status == "COMPRESSED"), None)
+    last = ordered[-1] if ordered else None
+    return {
+        "compression_event_count": len(ordered),
+        "compression_status_counts": dict(sorted(counts.items())),
+        "verified_compression_success_count": len(verified),
+        "unverified_compression_success_count": len(unverified_successes),
+        "compression_immutable_identity_count": len(verified_identities),
+        "compression_immutable_identity_conflict": len(verified_identities) > 1,
+        "first_compression_success_verified": first_compression in verified,
+        "first_verified_compression_private_bytes": (
+            first_verified.private_size_bytes if first_verified else None
+        ),
+        "compression_last_event_status": last.status if last else None,
+        "compression_skip_after_success_count": sum(
+            1
+            for event in ordered
+            if event.status == "SKIP"
+            and first_verified is not None
+            and (event.timestamp, event.line_number)
+            > (first_verified.timestamp, first_verified.line_number)
+        ),
+    }
+
+
 def _target_summary(
     index: int, target_events: list[Event], memberships: list[int]
 ) -> dict[str, object]:
@@ -254,11 +415,22 @@ def summarize(
     input_errors: list[str],
     duplicate_target_rows: int,
     input_target_rows: int,
+    compression_events: dict[str, list[CompressionEvent]] | None = None,
+    compression_invalid_rows: int = 0,
+    compression_duplicate_rows: int = 0,
+    compression_input_errors: list[str] | None = None,
+    compression_log_provided: bool = False,
 ) -> dict[str, object]:
     target_rows = [
         _target_summary(index, events[target], memberships[target])
         for index, target in enumerate(targets, start=1)
     ]
+    compression_events = compression_events or {target: [] for target in targets}
+    compression_input_errors = compression_input_errors or []
+    for target, row in zip(targets, target_rows, strict=True):
+        row.update(_compression_target_summary(compression_events[target]))
+        if row["event_count"] == 0 and row["compression_event_count"]:
+            row["disposition"] = "COMPRESSION_ONLY"
     dispositions = Counter(str(row["disposition"]) for row in target_rows)
 
     logical_values: list[int] = []
@@ -266,6 +438,13 @@ def summarize(
     successful_logical_values: list[int] = []
     successful_private_values: list[int] = []
     successful_dispositions: Counter[str] = Counter()
+    compression_statuses: Counter[str] = Counter()
+    compression_success_private_values: list[int] = []
+    compression_success_targets = 0
+    compression_success_skip_targets = 0
+    cross_phase_path_overlaps = 0
+    compression_identity_conflicts = 0
+    unverified_compression_successes = 0
     event_count = 0
     historical_success_event_count = 0
     historical_success_target_count = 0
@@ -306,12 +485,39 @@ def summarize(
                 successful_logical_values.append(logical_size)
             if isinstance(private_size, int) and not isinstance(private_size, bool):
                 successful_private_values.append(private_size)
+        compression_status_counts = cast(dict[str, int], row["compression_status_counts"])
+        compression_statuses.update(compression_status_counts)
+        if row["compression_immutable_identity_conflict"]:
+            compression_identity_conflicts += 1
+        unverified_compression_successes += cast(
+            int, row["unverified_compression_success_count"]
+        )
+        if row["first_compression_success_verified"]:
+            compression_success_targets += 1
+            private_size = row["first_verified_compression_private_bytes"]
+            if isinstance(private_size, int) and not isinstance(private_size, bool):
+                compression_success_private_values.append(private_size)
+            if row["compression_skip_after_success_count"]:
+                compression_success_skip_targets += 1
+        if row["historical_success_count"] and row["verified_compression_success_count"]:
+            cross_phase_path_overlaps += 1
 
     complete = (
         bool(targets)
-        and not (invalid_rows or duplicate_rows or input_errors)
+        and not (
+            invalid_rows
+            or duplicate_rows
+            or input_errors
+            or compression_invalid_rows
+            or compression_duplicate_rows
+            or compression_input_errors
+        )
         and not any(row["ambiguous"] for row in target_rows)
-        and not any(row["disposition"] == "NOT_OBSERVED" for row in target_rows)
+        and not compression_identity_conflicts
+        and not unverified_compression_successes
+        and not any(
+            row["event_count"] == 0 and row["compression_event_count"] == 0 for row in target_rows
+        )
     )
     summary: dict[str, object] = {
         "status": "COMPLETE" if complete else "INCOMPLETE",
@@ -320,9 +526,37 @@ def summarize(
         "input_target_rows": input_target_rows,
         "duplicate_target_rows": duplicate_target_rows,
         "observed_action_count": event_count,
+        "observed_target_count": sum(
+            1 for row in target_rows if row["event_count"] or row["compression_event_count"]
+        ),
         "invalid_log_rows": invalid_rows,
         "duplicate_log_rows": duplicate_rows,
         "input_errors": input_errors,
+        "compression_input_errors": compression_input_errors,
+        "compression_invalid_rows": compression_invalid_rows,
+        "compression_duplicate_rows": compression_duplicate_rows,
+        "compression_event_count": sum(compression_statuses.values()),
+        "compression_status_counts": dict(sorted(compression_statuses.items())),
+        "compression_verified_success_target_count": compression_success_targets,
+        "compression_success_targets_with_later_skip_count": compression_success_skip_targets,
+        "compression_immutable_identity_conflict_target_count": compression_identity_conflicts,
+        "unverified_compression_success_event_count": unverified_compression_successes,
+        "compression_success_private_size_bytes_known_sum": sum(compression_success_private_values),
+        "compression_success_private_size_known_target_count": len(
+            compression_success_private_values
+        ),
+        "cross_phase_path_overlap_count": cross_phase_path_overlaps,
+        "cross_phase_immutable_identity_linked_count": 0,
+        "cross_phase_identity_unknown_count": cross_phase_path_overlaps,
+        "cross_phase_reconciliation_status": (
+            "UNKNOWN_MULTIPLE_COMPRESSION_IDENTITIES"
+            if compression_identity_conflicts
+            else "UNKNOWN_PATH_MATCH_WITHOUT_IMMUTABLE_IDENTITY"
+            if cross_phase_path_overlaps
+            else "COMPLETE"
+            if compression_log_provided
+            else "NOT_RUN"
+        ),
         "disposition_counts": dict(sorted(dispositions.items())),
         "logical_size_bytes_known_sum": sum(logical_values),
         "logical_size_known_target_count": len(logical_values),
@@ -348,6 +582,7 @@ def summarize(
         ),
         "physical_reclaimed_bytes": None,
         "physical_reclaimed_status": "UNKNOWN",
+        "estimated_compression_private_bytes_is_reclaimed": False,
         "targets": target_rows,
     }
     return json.loads(json.dumps(summary, sort_keys=True))
@@ -357,6 +592,9 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--targets", action="append", required=True, type=Path)
     parser.add_argument("--log", required=True, type=Path)
+    parser.add_argument(
+        "--compression-log", type=Path, help="optional append-only compression event log"
+    )
     parser.add_argument("--from", dest="start", required=True)
     parser.add_argument("--until", required=True)
     parser.add_argument("--json", action="store_true", help="emit sanitized JSON")
@@ -390,6 +628,9 @@ def main(argv: list[str] | None = None) -> int:
     events, invalid_rows, duplicate_rows, log_errors = _read_events(
         args.log, set(target_list), start, until
     )
+    compression_events, compression_invalid_rows, compression_duplicate_rows, compression_errors = (
+        _read_compression_events(args.compression_log, set(target_list), start, until)
+    )
     input_errors = [*target_errors, *log_errors]
     summary = summarize(
         target_list,
@@ -400,6 +641,11 @@ def main(argv: list[str] | None = None) -> int:
         input_errors=input_errors,
         duplicate_target_rows=duplicate_target_rows,
         input_target_rows=input_rows,
+        compression_events=compression_events,
+        compression_invalid_rows=compression_invalid_rows,
+        compression_duplicate_rows=compression_duplicate_rows,
+        compression_input_errors=compression_errors,
+        compression_log_provided=args.compression_log is not None,
     )
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
@@ -410,6 +656,15 @@ def main(argv: list[str] | None = None) -> int:
             f"{summary['duplicate_target_rows']} 重複列"
         )
         print(f"觀察動作數: {summary['observed_action_count']}")
+        print(f"壓縮事件數 {summary['compression_event_count']}")
+        print(f"歷史壓縮成功目標 {summary['compression_verified_success_target_count']}")
+        print(f"成功後再跳過目標 {summary['compression_success_targets_with_later_skip_count']}")
+        print(
+            "壓縮歷史私有大小並非實際回收量: "
+            f"{summary['compression_success_private_size_bytes_known_sum']} B"
+        )
+        print(f"壓縮與移至垃圾桶路徑重疊 {summary['cross_phase_path_overlap_count']}")
+        print(f"檔案身分連結 UNKNOWN {summary['cross_phase_identity_unknown_count']}")
         print(f"結果分類: {summary['disposition_counts']}")
         print(
             "邏輯量已知分母: "
@@ -461,7 +716,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if summary["status"] == "COMPLETE":
         return 0
-    if invalid_rows or duplicate_rows or input_errors:
+    if (
+        invalid_rows
+        or duplicate_rows
+        or input_errors
+        or compression_invalid_rows
+        or compression_duplicate_rows
+        or compression_errors
+    ):
         return 2
     return 1
 

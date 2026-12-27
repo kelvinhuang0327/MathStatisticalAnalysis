@@ -7,6 +7,7 @@ import io
 import json
 import sqlite3
 from pathlib import Path
+from typing import Literal
 
 import pytest
 import tools.msa_merge as merge_module
@@ -15,6 +16,18 @@ from tools.msa_merge_lineage_decisions import (
     _observed_execution_versions,
     plan_single_version_activations,
 )
+from tools.msa_merge_lineage_extend import (
+    ExtensionCandidate,
+    ExtensionDecision,
+    ExtensionPlan,
+)
+from tools.msa_merge_lineage_takeover import (
+    TakeoverBatchPlan,
+    TakeoverCohort,
+    TakeoverPlan,
+)
+
+from lottolab.application.strategy_source_parity import load_strategy_source_parity
 
 BOUND = 115000102
 
@@ -195,6 +208,35 @@ def _expected_decisions(target: Path) -> dict[str, tuple[str, str]]:
     }
 
 
+def _install_source_parity_registry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entries: list[dict[str, object]]
+) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    path.write_text(
+        json.dumps({"schema_version": 1, "entries": entries}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        merge_module, "load_strategy_source_parity", lambda: load_strategy_source_parity(path)
+    )
+
+
+def _parity_entry(
+    strategy_id: str, conclusion: str, *, different_periods: int
+) -> dict[str, object]:
+    return {
+        "lottery_type": "DAILY_539",
+        "strategy_id": strategy_id,
+        "strategy_version": "v1",
+        "conclusion": conclusion,
+        "compared_periods": 10,
+        "different_periods": different_periods,
+        "reason": "對票顯示來源行為不同",
+        "evidence_path": ".task-data/_scratch/parity/report.csv",
+        "repaired_strategy_id": f"{strategy_id}__source_v1",
+    }
+
+
 def test_preview_lists_chosen_and_excluded_names_without_writing(
     clone: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -209,6 +251,274 @@ def test_preview_lists_chosen_and_excluded_names_without_writing(
     assert "ACTIVATE DAILY_539|beta|v1|" not in output
     assert "Excluded by selection (not activated): 1\nEXCLUDED DAILY_539|beta|v1\n" in output
     assert clone.read_bytes() == before
+
+
+def test_batch_preview_skips_different_strategy_and_shows_repair(
+    clone: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_source_parity_registry(
+        monkeypatch,
+        tmp_path,
+        [
+            _parity_entry("alpha", "DIFFERENT", different_periods=2),
+            _parity_entry("beta", "SAME", different_periods=0),
+        ],
+    )
+    before = clone.read_bytes()
+
+    assert _activate(clone) == 0
+
+    output = capsys.readouterr().out
+    assert "Single-version ACTIVATE candidates: 2" in output
+    assert "ACTIVATE DAILY_539|alpha|v1|exec|" not in output
+    assert "ACTIVATE DAILY_539|beta|v1|exec|" in output
+    assert (
+        "SKIPPED_SOURCE_PARITY DAILY_539|alpha|v1|DIFFERENT|"
+        "對票顯示來源行為不同|repair=alpha__source_v1"
+    ) in output
+    assert clone.read_bytes() == before
+
+
+def test_explicit_mismatch_rejects_without_allow_and_records_allow_list(
+    clone: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_source_parity_registry(
+        monkeypatch, tmp_path, [_parity_entry("alpha", "DIFFERENT", different_periods=2)]
+    )
+    before = clone.read_bytes()
+
+    assert _activate(clone, "--execute", "--only-strategy", "alpha") == 1
+    assert clone.read_bytes() == before
+    assert "source parity blocks explicit activation" in capsys.readouterr().err
+
+    assert (
+        _activate(
+            clone,
+            "--execute",
+            "--only-strategy",
+            "alpha",
+            "--allow-source-mismatch",
+            "alpha",
+        )
+        == 0
+    )
+    log = json.loads((clone.parent / "clone-merge-changelog.jsonl").read_text().splitlines()[-1])
+    assert log["source_parity_allowed"] == ["DAILY_539|alpha|v1"]
+    assert log["source_parity_skipped"] == []
+
+
+def test_explicit_run_mismatch_requires_allow_and_records_it(
+    clone: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_source_parity_registry(
+        monkeypatch, tmp_path, [_parity_entry("alpha", "DIFFERENT", different_periods=2)]
+    )
+    before = clone.read_bytes()
+    selection = [
+        "--activate-run",
+        "run-alpha",
+        "--lottery-type",
+        "DAILY_539",
+        "--execute",
+        "--clone-target",
+        str(clone),
+    ]
+
+    assert merge_module.main(selection) == 1
+    assert "source parity blocks explicit activation" in capsys.readouterr().err
+    assert clone.read_bytes() == before
+
+    assert merge_module.main([*selection, "--allow-source-mismatch", "alpha"]) == 0
+    record = json.loads((clone.parent / "clone-merge-changelog.jsonl").read_text().splitlines()[-1])
+    assert record["source_parity_allowed"] == ["DAILY_539|alpha|v1"]
+
+
+def test_already_activated_different_strategy_keeps_status_and_cell_count(
+    clone: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_source_parity_registry(
+        monkeypatch, tmp_path, [_parity_entry("alpha", "DIFFERENT", different_periods=2)]
+    )
+    assert (
+        _activate(
+            clone,
+            "--execute",
+            "--only-strategy",
+            "alpha",
+            "--allow-source-mismatch",
+            "alpha",
+        )
+        == 0
+    )
+    with sqlite3.connect(clone) as connection:
+        before = connection.execute(
+            "SELECT l.decision_type,l.execution_version,COUNT(c.cell_identity) "
+            "FROM replay_backfill_execution_lineage l "
+            "JOIN replay_backfill_cells c ON c.lottery_type=l.lottery_type "
+            "AND c.strategy_id=l.strategy_id AND c.strategy_version=l.strategy_version "
+            "WHERE l.strategy_id='alpha' GROUP BY 1,2"
+        ).fetchall()
+
+    assert _activate(clone, "--execute") == 0
+
+    with sqlite3.connect(clone) as connection:
+        after = connection.execute(
+            "SELECT l.decision_type,l.execution_version,COUNT(c.cell_identity) "
+            "FROM replay_backfill_execution_lineage l "
+            "JOIN replay_backfill_cells c ON c.lottery_type=l.lottery_type "
+            "AND c.strategy_id=l.strategy_id AND c.strategy_version=l.strategy_version "
+            "WHERE l.strategy_id='alpha' GROUP BY 1,2"
+        ).fetchall()
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    ("payload", "missing"),
+    [
+        (None, True),
+        ("{broken", False),
+        (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "entries": [_parity_entry("alpha", "UNKNOWN", different_periods=1)],
+                }
+            ),
+            False,
+        ),
+        (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "entries": [
+                        _parity_entry("alpha", "DIFFERENT", different_periods=1)
+                    ]
+                    * 2,
+                }
+            ),
+            False,
+        ),
+    ],
+)
+def test_invalid_parity_registry_refuses_before_database_write(
+    clone: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    payload: str | None,
+    missing: bool,
+) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    if not missing:
+        path.write_text(payload or "", encoding="utf-8")
+    monkeypatch.setattr(
+        merge_module, "load_strategy_source_parity", lambda: load_strategy_source_parity(path)
+    )
+    before = clone.read_bytes()
+
+    assert _activate(clone, "--execute") == 1
+
+    assert "strategy source parity registry" in capsys.readouterr().err
+    assert clone.read_bytes() == before
+
+
+def _registry_for_test(tmp_path: Path, entries: list[dict[str, object]]):
+    path = tmp_path / "strategy_source_parity.json"
+    path.write_text(
+        json.dumps({"schema_version": 1, "entries": entries}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return load_strategy_source_parity(path)
+
+
+def _extension_candidate(
+    tmp_path: Path, strategy_id: str, action: Literal["SUPERSEDE", "RETIRE"]
+) -> ExtensionCandidate:
+    key = ("DAILY_539", strategy_id, "v1")
+    decision = ExtensionDecision(
+        cohort_key=key,
+        chain_tip="old",
+        execution_version="new",
+        action=action,
+        replacement_execution_version="new",
+        reason="test extension",
+        source_bytes=b"{}",
+        source_path=tmp_path / f"{strategy_id}.json",
+        source_sha256="a" * 64,
+        manifest_run_id="run-new",
+        latest_complete_run=("run-new", "new"),
+    )
+    return ExtensionCandidate(key, "old", (decision,))
+
+
+def test_existing_chain_extension_skips_source_mismatch_only_when_advancing(
+    tmp_path: Path,
+) -> None:
+    registry = _registry_for_test(
+        tmp_path, [_parity_entry("alpha", "DIFFERENT", different_periods=2)]
+    )
+    plan = ExtensionPlan(
+        candidates=(
+            _extension_candidate(tmp_path, "alpha", "SUPERSEDE"),
+            _extension_candidate(tmp_path, "beta", "SUPERSEDE"),
+            _extension_candidate(tmp_path, "gamma", "RETIRE"),
+        ),
+        skipped=(),
+    )
+
+    guarded, result = merge_module._guard_source_parity_plan(
+        plan,
+        registry,
+        allow_names=(),
+        batch=True,
+        should_guard=lambda candidate: any(
+            decision.action == "SUPERSEDE" for decision in candidate.decisions
+        ),
+    )
+
+    assert [item.cohort_key[1] for item in guarded.candidates] == ["beta", "gamma"]
+    assert result.skipped_keys == ["DAILY_539|alpha|v1"]
+
+
+def test_lineage_takeover_requires_exact_allow_for_source_mismatch(tmp_path: Path) -> None:
+    registry = _registry_for_test(
+        tmp_path, [_parity_entry("alpha", "DIFFERENT", different_periods=2)]
+    )
+    cohort = TakeoverCohort(("DAILY_539", "alpha", "v1"), "old", 40, 0, 40)
+    run = TakeoverPlan(
+        run_id="run-new",
+        execution_version="new",
+        manifest_bytes=b"{}",
+        source_path=tmp_path / "manifest.json",
+        source_sha256="b" * 64,
+        first_target="115000001",
+        last_target="115000040",
+        target_count=40,
+        cohorts=(cohort,),
+    )
+    plan = TakeoverBatchPlan((run,))
+
+    with pytest.raises(ValueError, match="source parity blocks explicit activation"):
+        merge_module._guard_takeover_source_parity_plan(
+            plan, registry, allow_names=()
+        )
+
+    allowed = merge_module._guard_takeover_source_parity_plan(
+        plan, registry, allow_names=("alpha",)
+    )
+    assert allowed.allowed_keys == ["DAILY_539|alpha|v1"]
+    assert allowed.skipped_keys == []
 
 
 @pytest.mark.parametrize(

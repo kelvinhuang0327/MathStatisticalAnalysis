@@ -41,38 +41,40 @@ def _ci_head_oid(pr: dict[str, Any] | None, *, stale: bool) -> str | None:
     return head
 
 
-def _ci_state(pr: dict[str, Any] | None, *, stale: bool) -> str:
-    if stale or pr is None:
-        return "UNKNOWN"
+def _ci_assessment(pr: dict[str, Any] | None, *, stale: bool, linked: bool) -> tuple[str, str]:
+    if stale:
+        return "UNKNOWN", "STALE_EVIDENCE"
+    if pr is None:
+        return "UNKNOWN", "PR_NOT_RESOLVED" if linked else "NO_LINKED_PR"
     if pr.get("prDetailsStatus") == "SUMMARY":
-        return "UNKNOWN"
+        return "UNKNOWN", "SUMMARY_ONLY"
     head = _ci_head_oid(pr, stale=False)
     if head is None:
-        return "UNKNOWN"
+        return "UNKNOWN", "HEAD_MISMATCH" if pr.get("checksHeadOid") else "HEAD_MISSING"
     checks = pr.get("statusCheckRollup")
     if not isinstance(checks, list) or not checks:
-        return "MISSING"
+        return "MISSING", "NO_CHECKS"
     typed_checks: list[dict[str, Any]] = []
     for check in cast(list[object], checks):
         if not isinstance(check, dict):
-            return "UNKNOWN"
+            return "UNKNOWN", "MALFORMED_EVIDENCE"
         typed_checks.append(cast(dict[str, Any], check))
     for check in typed_checks:
         check_head = check.get("headRefOid", check.get("headSha"))
         if isinstance(check_head, str) and check_head != head:
-            return "UNKNOWN"
+            return "UNKNOWN", "HEAD_MISMATCH"
     conclusions = {check.get("conclusion") for check in typed_checks}
+    if "FAILURE" in conclusions or "TIMED_OUT" in conclusions:
+        return "FAIL", "CHECK_FAILURE"
     if "CANCELLED" in conclusions or "CANCELED" in conclusions:
-        return "CANCELLED"
+        return "CANCELLED", "CHECK_CANCELLED"
     if "SKIPPED" in conclusions:
-        return "SKIPPED"
+        return "SKIPPED", "CHECK_SKIPPED"
     if any(check.get("status") != "COMPLETED" for check in typed_checks):
-        return "PENDING"
-    if any(check.get("conclusion") in ("FAILURE", "TIMED_OUT") for check in typed_checks):
-        return "FAIL"
-    return (
-        "PASS" if all(check.get("conclusion") == "SUCCESS" for check in typed_checks) else "UNKNOWN"
-    )
+        return "PENDING", "CHECK_PENDING"
+    if all(check.get("conclusion") == "SUCCESS" for check in typed_checks):
+        return "PASS", "CHECKS_SUCCESS"
+    return "UNKNOWN", "UNKNOWN_CONCLUSION"
 
 
 def _closure_status(task_status: str) -> str:
@@ -400,7 +402,11 @@ def build_digest(
         delivery_status = _delivery_status(
             effective_pr, stale=pr_stale or lineage_conflict, linked=linked
         )
-        pr_ci = _ci_state(effective_pr, stale=pr_stale or lineage_conflict)
+        pr_ci, pr_ci_reason = _ci_assessment(
+            effective_pr,
+            stale=pr_stale or lineage_conflict,
+            linked=linked or lineage_conflict,
+        )
         next_by = _text(chain.get("next_by"))
         next_step = _text(chain.get("next_step"), "UNKNOWN")
         row = {
@@ -425,6 +431,7 @@ def build_digest(
             "local_evidence": "RECORDED" if result else "UNKNOWN",
             "result": result or None,
             "pr_ci": pr_ci,
+            "pr_ci_reason": pr_ci_reason,
             "pr_ci_head_oid": _ci_head_oid(effective_pr, stale=pr_stale or lineage_conflict),
             "delivery_hint": _delivery_hint(
                 next_step=next_step,
@@ -463,11 +470,26 @@ def build_digest(
             if isinstance(status_value, str) and status_value in valid_resource_statuses
             else "HOLD"
         )
+        reason_code = _text(
+            resource.get("reason_code"),
+            "UNCLASSIFIED_HOLD_REASON" if status == "HOLD" else "UNCLASSIFIED_RESOURCE_REASON",
+        )
+        evidence_value = resource.get("required_release_evidence")
+        required_release_evidence = (
+            [value.strip() for value in cast(list[str], evidence_value) if value.strip()]
+            if isinstance(evidence_value, list)
+            and all(isinstance(value, str) for value in cast(list[object], evidence_value))
+            else []
+        )
+        if status == "HOLD" and not required_release_evidence:
+            required_release_evidence = ["原始盤點列、精確路徑、任務身份與可追溯的解鎖證據"]
         item = {
             "code": _text(resource.get("code"), "UNKNOWN"),
             "path": _full_text(resource.get("path"), "UNKNOWN"),
             "status": status,
             "reason": _text(resource.get("reason"), "原因未知"),
+            "reason_code": reason_code,
+            "required_release_evidence": required_release_evidence,
             "category": _text(resource.get("category"), "UNKNOWN"),
             "logical_bytes": resource.get("logical_bytes")
             if isinstance(resource.get("logical_bytes"), int)
@@ -520,6 +542,40 @@ def build_digest(
         if resource["status"] == "HOLD"
     ]
     hold_reason_counts = dict(sorted(Counter(hold_reason_values).items()))
+    hold_reason_rows = [resource for resource in resource_rows if resource["status"] == "HOLD"]
+    hold_reason_codes: dict[str, dict[str, Any]] = {}
+    for resource in hold_reason_rows:
+        code = cast(str, resource["reason_code"])
+        entry = hold_reason_codes.setdefault(
+            code,
+            {"count": 0, "required_release_evidence": set()},
+        )
+        entry["count"] += 1
+        evidence = entry["required_release_evidence"]
+        if isinstance(evidence, set):
+            cast(set[str], evidence).update(cast(list[str], resource["required_release_evidence"]))
+    hold_reason_denominator = len(hold_reason_rows)
+    hold_reason_breakdown = {
+        "denominator": hold_reason_denominator,
+        "unclassified_count": cast(
+            int,
+            hold_reason_codes.get("UNCLASSIFIED_HOLD_REASON", {}).get("count", 0),
+        ),
+        "by_reason_code": {
+            code: {
+                "count": cast(int, entry["count"]),
+                "ratio": (
+                    cast(int, entry["count"]) / hold_reason_denominator
+                    if hold_reason_denominator
+                    else None
+                ),
+                "required_release_evidence": sorted(
+                    cast(set[str], entry["required_release_evidence"])
+                ),
+            }
+            for code, entry in sorted(hold_reason_codes.items())
+        },
+    }
     blocker_ownership = {
         state: {
             owner: sum(
@@ -564,6 +620,11 @@ def build_digest(
             for status in sorted(valid_resource_statuses)
         },
         "hold_reason_counts": hold_reason_counts,
+        "hold_reason_breakdown": hold_reason_breakdown,
+        "pr_ci_counts": dict(sorted(Counter(str(row["pr_ci"]) for row in recent).items())),
+        "pr_ci_reason_counts": dict(
+            sorted(Counter(str(row["pr_ci_reason"]) for row in recent).items())
+        ),
     }
     return {
         "generated_at": current.isoformat(),

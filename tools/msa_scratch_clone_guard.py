@@ -702,14 +702,15 @@ def _pid_alive(pid: int) -> bool | None:
 
 
 def _lsof_clear(path: Path) -> tuple[bool, str | None]:
+    options = ["-nP", "+D", str(path)] if path.is_dir() else ["-nPw", "--", str(path)]
+    return _lsof_clear_args(options)
+
+
+def _lsof_clear_args(options: list[str]) -> tuple[bool, str | None]:
     executable = shutil.which("lsof")
     if executable is None:
         return False, "lsof is unavailable"
-    args = (
-        [executable, "-nP", "+D", str(path)]
-        if path.is_dir()
-        else [executable, "-nPw", "--", str(path)]
-    )
+    args = [executable, *options]
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1847,7 +1848,6 @@ def scan_holders(
         raise ValueError("report-only mode cannot be combined with a delete list")
     root = _validate_holders_root(root_path)
     check_pid = pid_checker or _pid_alive
-    check_lsof = lsof_checker or _lsof_clear
     check_lsof_status = lsof_status_checker or lsof_status
     project_root = _canonical_project_root()
     guard_root = (
@@ -1992,16 +1992,18 @@ def scan_holders(
                 sidecar_error = _extra_sqlite_sidecar_error(clone_path)
                 if sidecar_error is not None:
                     open_reasons.append(sidecar_error)
-                if not open_reasons:
+                if not open_reasons and lsof_checker is not None:
                     for asset in assets:
-                        is_closed, reason = check_lsof(asset)
+                        is_closed, reason = lsof_checker(asset)
                         if is_closed and reason is None:
                             delete_assets.append(asset)
                         else:
                             open_reasons.append(reason or f"lsof did not verify {asset}")
             else:
                 open_reasons.append("clone and holder record are not both safe existing files")
-        low_level_clear = eligible and not open_reasons and len(delete_assets) == 2
+        ready_for_observation = (
+            eligible and not open_reasons and (lsof_checker is None or len(delete_assets) == 2)
+        )
         item: dict[str, Any] = {
             "path": str(clone_path),
             "holder_path": str(sidecar),
@@ -2026,7 +2028,7 @@ def scan_holders(
         }
         items.append(item)
         if (
-            low_level_clear
+            ready_for_observation
             and record is not None
             and clone_snapshot is not None
             and holder_snapshot is not None
@@ -2044,6 +2046,31 @@ def scan_holders(
                     clone_version=_header_version_or_none(clone_path),
                 )
             )
+
+    if lsof_checker is None and observation_candidates:
+        # Each member has already passed the regular-file, device and sidecar
+        # checks. Query disjunctive file names together, never reuse results
+        # between scans. An ambiguous or busy batch is retained in full.
+        verified: list[_HolderObservationCandidate] = []
+        for start in range(0, len(observation_candidates), 32):
+            batch = observation_candidates[start : start + 32]
+            names = [
+                str(asset)
+                for candidate in batch
+                for asset in (candidate.clone_path, candidate.holder_path)
+            ]
+            if len(batch) == 1:
+                clear, detail = _lsof_clear(batch[0].clone_path)
+                if clear and detail is None:
+                    clear, detail = _lsof_clear(batch[0].holder_path)
+            else:
+                clear, detail = _lsof_clear_args(["-nPw", "--", *names])
+            if clear and detail is None:
+                verified.extend(batch)
+            else:
+                for candidate in batch:
+                    candidate.item["errors"].append(detail or "lsof batch not verified")
+        observation_candidates = verified
 
     if observation_candidates:
         observation_paths = [

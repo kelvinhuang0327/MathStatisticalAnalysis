@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
@@ -16,6 +17,12 @@ from lottolab.application.biglotto_layout_catalog import (
 )
 from lottolab.application.biglotto_searched_layouts_r3 import (
     BIG_LOTTO_LAYOUTS_R3,
+)
+from lottolab.application.biglotto_searched_layouts_r3 import (
+    current_best_big_lotto as current_best_big_lotto_r3,
+)
+from lottolab.application.biglotto_searched_layouts_r4 import (
+    BIG_LOTTO_LAYOUTS_R4,
     current_best_big_lotto,
 )
 from lottolab.application.layout_decision_table import (
@@ -120,11 +127,11 @@ def test_pinned_big_lotto_values_match_the_catalog(ticket_count: int) -> None:
 
 def test_big_lotto_extended_rows_use_current_best_layouts() -> None:
     rows = {row.ticket_count: row for row in layout_decision_table("BIG_LOTTO")}
-    comparisons = _report("../certificates/biglotto-k21-k54-anneal-layouts.json")["comparisons"]
+    comparisons = _report("../certificates/biglotto-k21-k54-exact-search-r4.json")["comparisons"]
     assert set(BIG_LOTTO_BEST_OUTCOMES) == set(range(1, 55))
     assert set(comparisons) == {str(k) for k in range(21, 55)}
     for ticket_count in range(21, 55):
-        baseline = best_known_layout(ticket_count, OFFICIAL_ANY_PRIZE)
+        baseline = current_best_big_lotto_r3(ticket_count)
         comparison = comparisons[str(ticket_count)]
         assert baseline is not None
         assert baseline.probability == Fraction(comparison["baseline_probability"])
@@ -140,6 +147,54 @@ def test_big_lotto_extended_rows_use_current_best_layouts() -> None:
         assert row.source == current.source
         assert tuple(ticket.main_numbers for ticket in row.tickets) == current.tickets
         assert row.ceiling is None or row.best_known <= row.ceiling
+
+
+def test_big_lotto_r4_layouts_match_exact_search_certificate() -> None:
+    report = _report("../certificates/biglotto-k21-k54-exact-search-r4.json")
+    comparisons = report["comparisons"]
+    layouts = report["layouts"]
+    assert set(comparisons) == {str(ticket_count) for ticket_count in range(21, 55)}
+    assert set(layouts) == {str(ticket_count) for ticket_count in BIG_LOTTO_LAYOUTS_R4}
+    previous_probability = Fraction(0)
+    trial_minimum_percent = {
+        22: Decimal("55.9590"),
+        23: Decimal("57.8477"),
+        26: Decimal("63.0135"),
+        33: Decimal("73.2301"),
+        35: Decimal("75.5657"),
+        38: Decimal("78.9709"),
+        40: Decimal("81.1150"),
+        44: Decimal("84.7428"),
+        48: Decimal("87.9972"),
+        54: Decimal("91.8762"),
+    }
+    for ticket_count in range(21, 55):
+        comparison = comparisons[str(ticket_count)]
+        baseline = current_best_big_lotto_r3(ticket_count)
+        current = current_best_big_lotto(ticket_count)
+        assert baseline is not None and current is not None
+        new_probability = Fraction(comparison["new_probability"])
+        assert new_probability == current.probability
+        assert new_probability >= baseline.probability
+        assert new_probability >= previous_probability
+        previous_probability = new_probability
+        assert comparison["repo_exact_losing_sets"] == comparison["new_losing_sets"]
+        assert comparison["c_exact_losing_sets"] == comparison["new_losing_sets"]
+        if ticket_count in trial_minimum_percent:
+            displayed_percent = (
+                Decimal(new_probability.numerator * 100) / Decimal(new_probability.denominator)
+            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            assert displayed_percent >= trial_minimum_percent[ticket_count]
+        candidate = BIG_LOTTO_LAYOUTS_R4.get(ticket_count)
+        if new_probability > baseline.probability:
+            assert candidate is not None
+            tickets, probability = candidate
+            record = layouts[str(ticket_count)]
+            assert tickets == tuple(tuple(ticket) for ticket in record["tickets"])
+            assert probability == Fraction(record["probability"]) == new_probability
+            assert exact_win_probability(tickets, OFFICIAL_ANY_PRIZE) == new_probability
+        else:
+            assert candidate is None
 
 
 def test_big_lotto_r3_layouts_match_their_exact_certificates() -> None:
@@ -231,3 +286,15 @@ def test_new_ceilings_match_the_certificates_and_their_derivations() -> None:
 def test_unknown_lottery_is_rejected() -> None:
     with pytest.raises(ValueError, match="unsupported lottery"):
         layout_decision_table("KENO")  # type: ignore[arg-type]
+
+
+def test_big_lotto_table_does_not_enumerate_best_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lottolab.application import layout_win_probability as probability_module
+
+    def fail_if_enumerated(ticket_count: int) -> object:
+        raise AssertionError(f"unexpected best-layout enumeration for {ticket_count} tickets")
+
+    monkeypatch.setattr(probability_module, "current_best_big_lotto", fail_if_enumerated)
+    assert len(layout_decision_table("BIG_LOTTO")) == 54

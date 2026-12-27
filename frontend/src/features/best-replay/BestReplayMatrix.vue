@@ -33,7 +33,10 @@ function getCellTitle(row: BestReplayMatrixRow, count: TicketCount): string {
       : cell.sourceAsOfDate
         ? ` · as of ${cell.sourceAsOfDate}`
         : ''
-    return `${row.strategyLabel} · ${row.game} · ${dimension} ${count} · ${cell.horizon} · ${source} · ${sourceIdentity}${sourceTime} · same-count rank ${cell.rank ?? 'unavailable'} · rate ${rateStatus} (Delta: ${cell.baselineDeltaFormatted})`
+    const selectionCutoff = cell.sourceSelectionEndDrawId
+      ? ` · selection cutoff draw ${cell.sourceSelectionEndDrawId}`
+      : ''
+    return `${row.strategyLabel} · ${row.game} · ${dimension} ${count} · ${cell.horizon} · ${source} · ${sourceIdentity}${sourceTime}${selectionCutoff} · same-count rank ${cell.rank ?? 'unavailable'} · rate ${rateStatus} (Delta: ${cell.baselineDeltaFormatted})`
   }
   return `${row.strategyLabel} · ${row.game} · ${dimension} ${count}: no source record`
 }

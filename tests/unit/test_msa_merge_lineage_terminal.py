@@ -25,6 +25,7 @@ from tools.msa_merge_lineage_terminal import (
 )
 
 from lottolab.application.holdout import promotion
+from lottolab.application.strategy_source_parity import load_strategy_source_parity
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageDecision,
     ExecutionLineageResolution,
@@ -182,6 +183,7 @@ def _seed_ticket_faces(
 def _seed_undecided_ticket_versions(
     connection: sqlite3.Connection,
     *,
+    strategy_id: str = "multi",
     new_targets: tuple[str, ...] = ("114999999", "115000001", "115000002"),
     new_statuses: tuple[str, ...] = ("NOT_ELIGIBLE", "COMPLETE", "COMPLETE"),
     changed_new_ticket: bool = False,
@@ -219,6 +221,7 @@ def _seed_undecided_ticket_versions(
         run_id="ticket-old-run",
         created_at="2026-01-01T00:00:00Z",
         execution_version="exec-old",
+        strategy_id=strategy_id,
         targets=old_targets,
         statuses=("COMPLETE", "COMPLETE"),
     )
@@ -227,6 +230,7 @@ def _seed_undecided_ticket_versions(
         run_id="ticket-new-run",
         created_at="2026-02-01T00:00:00Z",
         execution_version="exec-new",
+        strategy_id=strategy_id,
         targets=new_targets,
         statuses=new_statuses,
     )
@@ -1014,6 +1018,91 @@ def test_cli_preview_is_read_only_and_flag_requires_chain_mode(
 
     with pytest.raises(SystemExit):
         merge_module.main(["--terminal-evidence-only"])
+
+
+def test_leading_warmup_named_different_strategy_is_refused_before_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / ".task-data" / "_scratch" / "terminal-source-different.sqlite3"
+    target.parent.mkdir(parents=True)
+    connection = _connection()
+    try:
+        _seed_undecided_ticket_versions(connection, strategy_id="source-different")
+        connection.commit()
+        destination = sqlite3.connect(target)
+        try:
+            connection.backup(destination)
+        finally:
+            destination.close()
+    finally:
+        connection.close()
+    registry_path = tmp_path / "strategy_source_parity.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "DAILY_539",
+                        "strategy_id": "source-different",
+                        "strategy_version": "v1",
+                        "conclusion": "DIFFERENT",
+                        "compared_periods": 40,
+                        "different_periods": 2,
+                        "reason": "source parity differs",
+                        "evidence_path": ".task-data/_scratch/parity/report.csv",
+                        "repaired_strategy_id": "source-different__source_v1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        merge_module,
+        "load_strategy_source_parity",
+        lambda: load_strategy_source_parity(registry_path),
+    )
+    def freshness_pass(
+        _name: str,
+        _argv: Sequence[str] | None = None,
+        *,
+        repo_path: Path | None = None,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> int:
+        del _name, _argv, repo_path, stdout, stderr
+        return 0
+
+    def is_scratch(_path: Path, _root: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(merge_module, "check_main_freshness", freshness_pass)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(merge_module, "is_project_scratch_database_boundary", is_scratch)
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+    before = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    result = merge_module.main(
+        [
+            "--chain-multi-version-cohorts",
+            "--terminal-evidence-only",
+            "--allow-leading-warmup",
+            "--only-strategy",
+            "source-different",
+            "--execute",
+            "--clone-target",
+            str(target),
+        ]
+    )
+
+    after = hashlib.sha256(target.read_bytes()).hexdigest()
+    assert result == 1
+    assert "source parity blocks explicit activation" in capsys.readouterr().err
+    assert after == before
 
 
 def test_cli_preview_displays_superseded_terminal_transition(

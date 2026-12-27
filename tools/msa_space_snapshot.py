@@ -534,8 +534,8 @@ def parse_apfs_volume_snapshot(
         else:
             volumes: list[dict[str, object]] = []
             seen_devices: set[str] = set()
-            found_data = 0
-            found_vm = 0
+            data_role_devices: list[str] = []
+            vm_role_devices: list[str] = []
             raw_volume_items: list[object] = cast(list[object], raw_volumes)
             for candidate in raw_volume_items:
                 if not isinstance(candidate, dict):
@@ -567,19 +567,25 @@ def parse_apfs_volume_snapshot(
                 volumes.append(
                     {"device": device, "roles": normalized_roles, "used_bytes": used_bytes}
                 )
-                if "Data" in roles and device == data_device:
-                    found_data += 1
-                if "VM" in roles:
-                    found_vm += 1
-            if found_data != 1:
+                if "Data" in normalized_roles:
+                    data_role_devices.append(device)
+                if "VM" in normalized_roles:
+                    vm_role_devices.append(device)
+            if len(data_role_devices) != 1 or data_role_devices[0] != data_device:
                 errors.append("listed container lacks one identified Data volume")
-            if found_vm != 1:
+            if len(vm_role_devices) != 1:
                 errors.append("listed container must contain exactly one VM volume")
+            if (
+                len(data_role_devices) == 1
+                and len(vm_role_devices) == 1
+                and data_role_devices[0] == vm_role_devices[0]
+            ):
+                errors.append("Data and VM roles must identify distinct volumes")
             if not errors:
                 result["container_id"] = container_id
                 result["data_volume_device"] = data_device
                 result["volumes"] = sorted(volumes, key=lambda volume: str(volume["device"]))
-                result["swap_vm_volume_included"] = found_vm == 1
+                result["swap_vm_volume_included"] = len(vm_role_devices) == 1
     if swap_text is None:
         errors.append("vm.swapusage is unavailable")
     else:
@@ -721,6 +727,8 @@ def _complete_volume_snapshot(
             errors.append("Data volume identity does not match exactly one Data role")
         if len(vm_matches) != 1:
             errors.append("snapshot does not identify exactly one VM volume")
+        if len(data_matches) == 1 and len(vm_matches) == 1 and data_matches[0] == vm_matches[0]:
+            errors.append("Data and VM roles must identify distinct volumes")
     swap = value.get("swap")
     if not isinstance(swap, dict):
         errors.append("swap counters are missing")

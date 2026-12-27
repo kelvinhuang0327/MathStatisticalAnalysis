@@ -1461,6 +1461,70 @@ def test_parse_apfs_volume_snapshot_requires_matching_data_container() -> None:
     assert result["swap"] == {"total_bytes": 1024**3, "used_bytes": 512 * 1024**2}
 
 
+def test_data_and_vm_roles_must_have_distinct_volume_identity() -> None:
+    parsed = parse_apfs_volume_snapshot(
+        {
+            "FilesystemType": "apfs",
+            "APFSContainerReference": "disk3",
+            "DeviceIdentifier": "disk3s5",
+        },
+        {
+            "Containers": [
+                {
+                    "ContainerReference": "disk3",
+                    "CapacityFree": 100,
+                    "Volumes": [
+                        {
+                            "DeviceIdentifier": "disk3s5",
+                            "Roles": ["Data", "VM"],
+                            "CapacityInUse": 300,
+                        }
+                    ],
+                }
+            ]
+        },
+        data_available_bytes=100,
+        swap_text="total = 1G used = 512M",
+        captured_at="2026-12-27T00:00:00+08:00",
+    )
+
+    assert parsed["status"] == "UNKNOWN"
+    assert any(
+        "distinct volumes" in error for error in cast(list[str], parsed["errors"])
+    )
+
+    def overlapping_snapshot(
+        free_bytes: int, used_bytes: int, captured_at: str
+    ) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "captured_at": captured_at,
+            "status": "COMPLETE",
+            "container_id": "disk3",
+            "container_free_bytes": free_bytes,
+            "data_volume_device": "disk3s5",
+            "data_volume_available_bytes": free_bytes,
+            "volumes": [
+                {"device": "disk3s5", "roles": ["Data", "VM"], "used_bytes": used_bytes}
+            ],
+            "swap": {"total_bytes": 1024, "used_bytes": 512},
+            "swap_vm_volume_included": True,
+            "errors": [],
+        }
+
+    comparison = compare_volume_snapshots(
+        overlapping_snapshot(100, 300, "2026-12-27T00:00:00+08:00"),
+        overlapping_snapshot(200, 200, "2026-12-27T00:01:00+08:00"),
+    )
+
+    assert comparison["status"] == "UNKNOWN"
+    assert comparison["data_used_release_bytes"] is None
+    assert comparison["vm_used_release_bytes"] is None
+    assert comparison["other_volume_used_release_bytes"] is None
+    assert comparison["unattributed_residual_bytes"] is None
+    assert any("distinct volumes" in error for error in cast(list[str], comparison["errors"]))
+
+
 def test_parse_apfs_volume_snapshot_rejects_non_apfs_filesystem() -> None:
     result = parse_apfs_volume_snapshot(
         {

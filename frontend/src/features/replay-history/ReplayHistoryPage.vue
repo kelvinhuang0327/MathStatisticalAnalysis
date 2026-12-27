@@ -87,7 +87,7 @@ interface AppliedStrategyRunIdentity {
 }
 const TICKET_COUNTS: readonly TicketCountFilter[] = [10, 15, 20]
 
-const activeTab = ref<Tab>('overview')
+const activeTab = ref<Tab>('backfill')
 
 // --- Strategy-by-strategy historical replay (GET-only replay-backfill API) ---
 
@@ -1192,7 +1192,7 @@ function resolveExactReplayHistoryLink(link: ExactReplayHistoryIdentity): void {
     queryBackfillPredictions()
   } catch (error) {
     resetBackfillToDefault()
-    activeTab.value = 'overview'
+    activeTab.value = 'backfill'
     replayLinkMessage.value =
       `找不到這個版本：無法確認 Run ${link.runId}、策略 ${link.strategyId}、版本 ${link.strategyVersion}（${requestErrorMessage(error, '查詢失敗')}）。`
   }
@@ -1408,13 +1408,12 @@ function activateBackfill(): void {
 }
 
 onMounted(() => {
+  activateBackfill()
   if (initialReplayLink.kind === 'exact') {
-    activateBackfill()
     void resolveExactReplayHistoryLink(initialReplayLink)
     return
   }
   if (!backfillRunId.value) return
-  activateBackfill()
   if (backfillStrategyId.value) queryBackfillPredictions()
 })
 
@@ -1681,7 +1680,7 @@ function portfolioAnyPrizeLabel(
 
 // --- Overview replay (req #4): all strategies for one run + ticket count -----
 
-const runsState = ref<LoadState>('loading')
+const runsState = ref<LoadState>('idle')
 const runsError = ref('')
 const runs = ref<HistoricalImportRunPage['items']>([])
 const selectedRunId = ref('')
@@ -1702,6 +1701,11 @@ const REPLAY_PAGE_SIZE = 20
 let runsController: AbortController | undefined
 let strategiesController: AbortController | undefined
 let replayController: AbortController | undefined
+
+function activateOverview(): void {
+  activeTab.value = 'overview'
+  if (runsState.value === 'idle') void loadRuns()
+}
 
 async function loadRuns(): Promise<void> {
   runsController?.abort()
@@ -1803,8 +1807,6 @@ function previousReplayPage(): void {
   replayOffset.value = Math.max(0, replayOffset.value - REPLAY_PAGE_SIZE)
   void loadReplay()
 }
-
-void loadRuns()
 
 // --- Optimal replay (req #3): rank-1 portfolios for one scoring artifact -----
 
@@ -2080,7 +2082,7 @@ function predictedNumbers(value: number[] | null | undefined): string {
         class="button"
         type="button"
         :aria-pressed="activeTab === 'overview'"
-        @click="activeTab = 'overview'"
+        @click="activateOverview"
       >
         Overview Replay
       </button>

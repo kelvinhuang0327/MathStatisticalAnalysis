@@ -12,7 +12,7 @@ export type P638ReplayPage = paths['/api/v1/p638-historical/runs/{run_id}/replay
 export type P638Metrics = components['schemas']['P638MetricsResponse']
 export type P638Ranking = components['schemas']['P638RankingView']
 export type P638RankingPage =
-  paths['/api/v1/p638-historical/runs/{run_id}/rankings']['get']['responses'][200]['content']['application/json']
+  paths['/api/v1/p638-historical/current-runs/{run_id}/rankings']['get']['responses'][200]['content']['application/json']
 export type P638Status = 'COMPLETE' | 'EXCLUDED_INSUFFICIENT_HISTORY' | 'FAILED'
 export type P638RequestErrorKind =
   | 'NOT_CONFIGURED'
@@ -48,6 +48,7 @@ export class P638HistoricalRequestError extends Error {
 }
 
 const RUNS_ENDPOINT = '/api/v1/p638-historical/runs'
+const CURRENT_RANKINGS_ENDPOINT = '/api/v1/p638-historical/current-runs'
 
 export async function listP638Runs(
   query: P638RunQuery,
@@ -165,9 +166,21 @@ export async function getP638StrategyTarget(
   return payload
 }
 
-export async function getP638Rankings(runId: string, signal?: AbortSignal): Promise<P638RankingPage> {
-  const payload = await requestJson(`${RUNS_ENDPOINT}/${encodeURIComponent(runId)}/rankings`, signal)
-  if (!isP638RankingPage(payload)) throw malformedResponse()
+export async function getP638CurrentRankings(
+  runId: string = 'latest',
+  signal?: AbortSignal,
+): Promise<P638RankingPage> {
+  const payload = await requestJson(
+    `${CURRENT_RANKINGS_ENDPOINT}/${encodeURIComponent(runId)}/rankings`,
+    signal,
+  )
+  if (
+    !isP638CurrentRankingPage(payload) ||
+    (runId !== 'latest' && payload.run_id !== runId) ||
+    payload.items.some((item) => item.run_id !== payload.run_id)
+  ) {
+    throw malformedResponse()
+  }
   return payload
 }
 
@@ -296,23 +309,75 @@ function isP638Metrics(value: unknown): value is P638Metrics {
   )
 }
 
-function isP638RankingPage(value: unknown): value is P638RankingPage {
+function isP638CurrentRankingPage(value: unknown): value is P638RankingPage {
   return (
     isRecord(value) &&
-    typeof value.run_id === 'string' &&
+    isNonEmptyString(value.run_id) &&
+    isSha256(value.strategy_set_fingerprint) &&
     Array.isArray(value.items) &&
-    value.items.every(isP638Ranking)
+    value.items.every(isP638Ranking) &&
+    isDrawNumber(value.selection_end_draw_id) &&
+    isNonNegativeSafeInteger(value.hidden_draw_count) &&
+    (value.disclaimer === undefined || typeof value.disclaimer === 'string')
   )
 }
 
 function isP638Ranking(value: unknown): value is P638Ranking {
   return (
     isRecord(value) &&
-    typeof value.strategy_id === 'string' &&
-    typeof value.rank === 'number' &&
-    typeof value.winning_target_rate === 'number' &&
-    Array.isArray(value.prize_tier_counts)
+    isNonEmptyString(value.run_id) &&
+    isPositiveSafeInteger(value.rank) &&
+    isNonEmptyString(value.strategy_id) &&
+    isNonEmptyString(value.strategy_version) &&
+    isPositiveSafeInteger(value.native_ticket_count) &&
+    isNonNegativeSafeInteger(value.eligible_target_count) &&
+    isNonNegativeSafeInteger(value.winning_target_count) &&
+    value.winning_target_count <= value.eligible_target_count &&
+    isRate(value.winning_target_rate) &&
+    isNonNegativeSafeInteger(value.total_complete_ticket_count) &&
+    isNonNegativeSafeInteger(value.winning_ticket_count) &&
+    value.winning_ticket_count <= value.total_complete_ticket_count &&
+    isRate(value.ticket_winning_rate) &&
+    Array.isArray(value.prize_tier_counts) &&
+    value.prize_tier_counts.every(
+      (item: unknown) =>
+        isRecord(item) && isNonEmptyString(item.prize_tier) && isNonNegativeSafeInteger(item.count),
+    ) &&
+    isNullableString(value.highest_prize_tier_achieved) &&
+    isNullableString(value.first_eligible_draw) &&
+    isNullableString(value.last_eligible_draw) &&
+    isNonEmptyString(value.prize_rule_version) &&
+    isNonEmptyString(value.prize_rule_provenance) &&
+    isNonEmptyString(value.provenance)
   )
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+}
+
+function isRate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
+
+function isSha256(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value)
+}
+
+function isDrawNumber(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{9}$/.test(value)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

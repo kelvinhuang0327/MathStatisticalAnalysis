@@ -16,6 +16,8 @@ import { buildReplayHistoryHref } from '../replay-history/replayHistoryLink'
 import {
   calculateLayoutUpgrade,
   calculateLuckLine,
+  expectedExpectationLossByPredictiveLeader,
+  sortByExactExpectation,
   withinGroupOnlyWarningRows,
   type LuckLine,
 } from './rankingComparison'
@@ -30,7 +32,7 @@ const initialTicketFilter = params.get('tickets') ?? 'ALL'
 const ticketFilter = ref(initialTicketFilter === 'ALL' || /^[1-9]\d*$/.test(initialTicketFilter) ? initialTicketFilter : 'ALL')
 const parameterSourceFilter = ref<'ALL' | 'CONFIRMED_NO_FUTURE'>('ALL')
 const search = ref('')
-const sortBy = ref<'default' | 'rate' | 'predictive_gain' | 'evaluated'>('default')
+const sortBy = ref<'default' | 'rate' | 'predictive_gain' | 'exact_expectation' | 'evaluated'>('default')
 const showReplacedOriginals = ref(true)
 const showRepresentedRuns = ref(false)
 const rows = ref<OfficialRankingRow[]>([])
@@ -178,6 +180,7 @@ const defaultSortedRows = computed(() => matchedRows.value.slice().sort((a, b) =
   || a.strategy_id.localeCompare(b.strategy_id)))
 const visibleRows = computed(() => {
   if (sortBy.value === 'default') return defaultSortedRows.value
+  if (sortBy.value === 'exact_expectation') return sortByExactExpectation(matchedRows.value)
   const value = (row: OfficialRankingRow): number | null => sortBy.value === 'rate'
     ? row.rate : sortBy.value === 'predictive_gain' ? row.predictive_gain : row.evaluated
   return defaultSortedRows.value.slice().sort((a, b) => {
@@ -187,6 +190,17 @@ const visibleRows = computed(() => {
     if (bv === null) return -1
     return bv - av
   })
+})
+const predictiveGainPassed = computed(() => {
+  return (familyVerdict.value?.holm_significant ?? 0) > 0
+})
+const predictiveGainWarning = computed(() => {
+  if (sortBy.value !== 'predictive_gain' || loading.value || error.value) return ''
+  const loss = expectedExpectationLossByPredictiveLeader(matchedRows.value)
+  const status = predictiveGainPassed.value ? '有策略通過檢定' : '目前沒有策略通過預測力檢定'
+  if (loss.maximumLoss === null) return `${status}；目前畫面沒有足夠的完整資料計算各組最大差距。`
+  const incomplete = loss.incompleteGroupCount > 0 ? `，另有 ${loss.incompleteGroupCount} 組資料不完整` : ''
+  return `${status}；照預測增益挑選時，畫面上各比較組第一名比同組最高精確期望最多少 ${(loss.maximumLoss * 100).toFixed(2)} 個百分點${incomplete}。`
 })
 const fullWindowMax = computed(() => rows.value.reduce((max, row) => Math.max(max, row.evaluated), 0))
 const shortHistoryRows = computed(() => windowSize.value === 'FULL'
@@ -303,12 +317,14 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <label>注數 <select v-model="ticketFilter"><option value="ALL">全部</option><option v-for="count in ticketCounts" :key="count" :value="String(count)">{{ count }}</option></select></label>
     <label>參數稽核 <select v-model="parameterSourceFilter" data-testid="parameter-source-filter"><option value="ALL">全部</option><option value="CONFIRMED_NO_FUTURE">只看確認沒用到未來資料</option></select></label>
     <label>搜尋 <input v-model="search" data-testid="ranking-search" type="search" placeholder="策略名稱或識別碼"></label>
-    <label>排序 <select v-model="sortBy" data-testid="ranking-sort"><option value="default">預設</option><option value="rate">成功率</option><option value="predictive_gain">預測增益</option><option value="evaluated">可評估期數</option></select></label>
+    <label>排序 <select v-model="sortBy" data-testid="ranking-sort"><option value="default">預設</option><option value="rate">成功率</option><option value="predictive_gain">預測增益</option><option value="exact_expectation">精確期望成功率（建議）</option><option value="evaluated">可評估期數</option></select></label>
     <button type="button" data-testid="ranking-refresh" @click="refreshRanking">重新整理</button>
     <small v-if="loadedAt" data-testid="ranking-loaded-at">取得時間：{{ loadedAt }}</small>
     <label v-if="replacedOriginalCount"><input v-model="showReplacedOriginals" type="checkbox" data-testid="show-replaced-originals"> 也顯示有結構版的原版（{{ replacedOriginalCount }} 列）</label>
     <label v-if="representedRunCount"><input v-model="showRepresentedRuns" type="checkbox" data-testid="show-represented-runs"> 顯示已由較長紀錄代表的 {{ representedRunCount }} 列</label>
     <p v-if="exclusionWarning" data-testid="ranking-exclusion-warning" role="status">排除紀錄沒有存到，排行不受影響（{{ exclusionWarning }}）</p>
+    <p v-if="predictiveGainWarning" data-testid="predictive-gain-warning" role="note">{{ predictiveGainWarning }}</p>
+    <p v-if="sortBy === 'rate' && windowSize === 'RECENT_50'" data-testid="short-rate-warning" role="note">期數少，成功率受運氣影響大。</p>
     <p v-if="windowSize === 'FULL' && !loading && !error" data-testid="short-history-summary" role="note">全期中歷史較短：全部 {{ allShortHistoryCount }} 列；目前顯示 {{ shortHistoryRows.length }} 列（低於最長可評估期數的 {{ Math.round(SHORT_HISTORY_THRESHOLD * 100) }}%）。</p>
     <p v-if="!loading && !error && rowsWithoutExact" data-testid="gain-fallback" role="note">{{ rowsWithoutExact }} 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。</p>
     <p v-if="loading">載入中…<template v-if="elapsedSeconds >= 5"> 已等 {{ elapsedSeconds }} 秒；第一次計算可能需要數分鐘。</template></p><p v-else-if="error" role="alert">{{ error }}</p>

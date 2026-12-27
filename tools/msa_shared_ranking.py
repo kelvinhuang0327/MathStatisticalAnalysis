@@ -339,12 +339,15 @@ def bounded_inputs(
     root: Path, lotteries: tuple[str, ...], windows: tuple[str, ...]
 ) -> tuple[dict[str, Any], Path, Path, Path]:
     """Resolve registered inputs and selection-only bounds for one request."""
+    import lottolab
     from lottolab.application.holdout.promotion import selection_upper_bound
     from lottolab.infrastructure.persistence.project_database_paths import (
         canonical_project_root,
         project_database_environment,
     )
 
+    if not Path(lottolab.__file__).resolve().is_relative_to((root / "src").resolve()):
+        raise ValueError("lottolab is not loaded from the requested worktree")
     main_root = canonical_project_root()
     registered = project_database_environment({})
     database = Path(registered["LOTTOLAB_REPLAY_BACKFILL_DB"])
@@ -384,6 +387,41 @@ def observe_sources(
     return result
 
 
+def shared_usage_bytes(shared: Path) -> int:
+    """Count shared records and snapshots; guarded SQLite clones are temporary inputs."""
+    total = 0
+    for item in shared.iterdir():
+        if item.is_symlink() or not item.is_file():
+            raise ValueError(f"unexpected shared ranking entry: {item}")
+        clone_suffixes = (".sqlite3", ".sqlite3.holder.json", ".sqlite3.writer.lock")
+        if not item.name.endswith(clone_suffixes):
+            total += item.stat().st_size
+    return total
+
+
+def snapshot_launcher() -> str:
+    """Load the official driver while guarding its final snapshot write."""
+    return "\n".join(
+        (
+            "import importlib.util, shutil, sys",
+            "from pathlib import Path",
+            "main = Path(sys.argv.pop(1)); budget = int(sys.argv.pop(1))",
+            "p = sys.argv.pop(1); w = sys.argv.pop(1)",
+            "spec = importlib.util.spec_from_file_location('msa_ranking_acceptance', p)",
+            "module = importlib.util.module_from_spec(spec)",
+            "sys.modules[spec.name] = module; spec.loader.exec_module(module); module.__file__ = w",
+            "class CheckedPath(type(Path())):",
+            "    def write_text(self, data, *args, **kwargs):",
+            "        size = len(data.encode(kwargs.get('encoding') or 'utf-8'))",
+            "        if size > budget or shutil.disk_usage(main).free - size < 3 * 1024**3:",
+            "            raise OSError('snapshot write exceeds shared or disk reserve limit')",
+            "        return super().write_text(data, *args, **kwargs)",
+            "module.Path = CheckedPath",
+            "sys.exit(module.main())",
+        )
+    )
+
+
 def calculate_snapshot(
     root: Path,
     lotteries: tuple[str, ...],
@@ -415,9 +453,16 @@ def calculate_snapshot(
     shared = main_root / ".task-data/_scratch/shared-ranking"
     if shutil.disk_usage(main_root).free < 3 * 1024**3:
         raise OSError("less than 3 GiB of free disk space")
+    if shared.is_symlink():
+        raise ValueError("shared ranking directory is a symlink")
     shared.mkdir(parents=True, exist_ok=True)
     clone = shared / f"{work_name}.sqlite3"
     output = shared / f"{work_name}.snapshot.json"
+    if output.exists() or output.is_symlink():
+        raise ValueError("snapshot output already exists")
+    budget = 500 * 1024**2 - shared_usage_bytes(shared) - 2 * 1024**2
+    if budget <= 0:
+        raise ValueError("shared ranking capacity is exhausted")
     status = subprocess.run(
         [sys.executable, "-B", str(main_root / "tools/msa_merge.py"), "--status"],
         cwd=main_root,
@@ -447,18 +492,14 @@ def calculate_snapshot(
         check=True,
     )
     try:
-        launcher = (
-            "import importlib.util,sys; "
-            "p=sys.argv.pop(1); w=sys.argv.pop(1); "
-            "s=importlib.util.spec_from_file_location('msa_ranking_acceptance',p); "
-            "m=importlib.util.module_from_spec(s); sys.modules[s.name]=m; "
-            "s.loader.exec_module(m); m.__file__=w; sys.exit(m.main())"
-        )
+        launcher = snapshot_launcher()
         command = [
             sys.executable,
             "-B",
             "-c",
             launcher,
+            str(main_root),
+            str(budget),
             str(main_driver),
             str(worktree_driver),
             "snapshot",
@@ -543,6 +584,10 @@ def publish_snapshot(shared: Path, output: Path, evidence: dict[str, Any], revis
     }
     if not verify_snapshot(output, proof, evidence):
         raise ValueError("snapshot failed validation before publication")
+    import shutil
+
+    if shutil.disk_usage(shared).free < 3 * 1024**3 + 2 * 1024**2:
+        raise OSError("less than 3 GiB of free disk space")
     with (shared / ".publish.lock").open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         key_path = shared / ".authentication-key"
@@ -578,7 +623,8 @@ def publish_snapshot(shared: Path, output: Path, evidence: dict[str, Any], revis
                 raise ValueError(f"invalid shared snapshot: {item}")
             total += item.stat().st_size
         database_versions.add(canonical_json(evidence["database"]))
-        if len(database_versions) > 2 or total > 500 * 1024**2:
+        total = max(total, shared_usage_bytes(shared))
+        if len(database_versions) > 2 or total + 2 * 1024**2 > 500 * 1024**2:
             raise ValueError(
                 "shared ranking capacity exceeded; existing files require owner review"
             )
@@ -590,6 +636,98 @@ def publish_snapshot(shared: Path, output: Path, evidence: dict[str, Any], revis
             stream.flush()
             os.fsync(stream.fileno())
     return output
+
+
+def worktree_sources_clean(root: Path) -> bool:
+    """Fail closed on worktree changes, ignored inputs and Git index shortcuts."""
+    import subprocess
+
+    paths = [
+        "src/lottolab",
+        "config",
+        "tests/fixtures/legacy/p600b/strategy_catalog.json",
+        "tools/msa_ranking_acceptance.py",
+    ]
+    status = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            *paths,
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+    if status:
+        return False
+    ignored = subprocess.run(
+        [
+            "git",
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+            "src/lottolab",
+            "config",
+        ],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+    if ignored:
+        return False
+    indexed = subprocess.run(
+        ["git", "ls-files", "-v", "-z", "--", *paths],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout.split(b"\0")
+    return bool(indexed) and all(item.startswith(b"H ") for item in indexed if item)
+
+
+def find_cached_snapshot(
+    root: Path,
+    shared_root: Path,
+    database: Path,
+    cache: Path,
+    registry: Path,
+    lotteries: tuple[str, ...],
+    windows: tuple[str, ...],
+) -> Path | None:
+    """Reuse only a signed snapshot matching a clean checkout and exact scope."""
+    if not shared_root.is_dir() or not worktree_sources_clean(root):
+        return None
+    target = resolved_commit(root, "HEAD")
+    for proof_path in sorted(shared_root.glob("*.snapshot.json.proof.json")):
+        try:
+            proof: Any = json.loads(proof_path.read_bytes())
+            if not isinstance(proof, dict):
+                continue
+            proof = cast(dict[str, Any], proof)
+            evidence: Any = proof.get("evidence")
+            if not isinstance(evidence, dict):
+                continue
+            evidence = cast(dict[str, Any], evidence)
+            if evidence.get("lotteries") != sorted(lotteries) or evidence.get("windows") != sorted(
+                windows
+            ):
+                continue
+            snapshot = Path(str(proof_path).removesuffix(".proof.json"))
+            code, _ = check_snapshot(root, snapshot, shared_root, target, database, cache, registry)
+            if code == 0 and worktree_sources_clean(root):
+                return snapshot
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
 
 
 def resolved_commit(root: Path, name: str) -> str:
@@ -606,8 +744,215 @@ def resolved_commit(root: Path, name: str) -> str:
     ).stdout.strip()
 
 
+def _write_control(path: Path, value: dict[str, Any]) -> None:
+    """Replace a control record atomically; callers hold the shared lock."""
+    import uuid
+
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(canonical_json(value) + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def _job_status(main_root: Path, task_id: str, name: str) -> dict[str, Any] | None:
+    import subprocess
+    import sys
+
+    command = [
+        sys.executable,
+        "-B",
+        str(main_root / "tools/msa_heavy_submit.py"),
+        "status",
+        "--task-id",
+        task_id,
+        "--name",
+        name,
+    ]
+    result = subprocess.run(command, cwd=main_root, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return {"state": "not_found"} if result.stderr.strip() == "job not found" else None
+    try:
+        value: Any = json.loads(result.stdout)
+    except ValueError:
+        return None
+    return cast(dict[str, Any], value) if isinstance(value, dict) else None
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def get_snapshot(
+    root: Path,
+    lotteries: tuple[str, ...],
+    windows: tuple[str, ...],
+    task_id: str,
+) -> Path:
+    """Join one globally scheduled worker without consuming a heavy slot while waiting."""
+    import fcntl
+    import re
+    import shutil
+    import subprocess
+    import sys
+    import time
+    import uuid
+
+    import lottolab
+    from lottolab.infrastructure.persistence.project_database_paths import (
+        canonical_project_root,
+        project_database_environment,
+    )
+
+    if not Path(lottolab.__file__).resolve().is_relative_to((root / "src").resolve()):
+        raise ValueError("lottolab is not loaded from the requested worktree")
+    os.environ["PYTHONPATH"] = str(root / "src")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+        raise ValueError("invalid task identifier")
+    if any(
+        name.startswith("LOTTOLAB_") and name != "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
+        for name in os.environ
+    ):
+        raise ValueError("unverified LOTTOLAB environment variables")
+    main_root = canonical_project_root()
+    registered = project_database_environment({})
+    database = Path(registered["LOTTOLAB_REPLAY_BACKFILL_DB"])
+    cache = Path(
+        os.environ.get("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB")
+        or registered["LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"]
+    )
+    os.environ["LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"] = str(cache)
+    registry = main_root / "data/databases/database-locations.json"
+    shared = main_root / ".task-data/_scratch/shared-ranking"
+    cached = find_cached_snapshot(root, shared, database, cache, registry, lotteries, windows)
+    if cached is not None:
+        return cached
+    if shutil.disk_usage(main_root).free < 3 * 1024**3:
+        raise OSError("less than 3 GiB of free disk space")
+    shared.mkdir(parents=True, exist_ok=True)
+    control = shared / ".active.json"
+    lock_path = shared / ".get.lock"
+    while True:
+        cached = find_cached_snapshot(root, shared, database, cache, registry, lotteries, windows)
+        if cached is not None:
+            return cached
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            cached = find_cached_snapshot(
+                root, shared, database, cache, registry, lotteries, windows
+            )
+            if cached is not None:
+                return cached
+            if control.is_symlink():
+                raise ValueError("active job record is a symlink")
+            active: Any = json.loads(control.read_bytes()) if control.exists() else {}
+            if not isinstance(active, dict):
+                raise ValueError("invalid active job record")
+            active = cast(dict[str, Any], active)
+            active_task, active_name = active.get("task_id"), active.get("name")
+            wait = False
+            state: dict[str, Any] | None = None
+            if isinstance(active_task, str) and isinstance(active_name, str):
+                state = _job_status(main_root, active_task, active_name)
+                if state is None:
+                    raise ValueError("cannot determine active job status; refusing duplicate")
+                if state.get("state") == "not_found":
+                    submitter = active.get("submitter_pid")
+                    if type(submitter) is int and submitter > 0 and _alive(submitter):
+                        wait = True
+                    else:
+                        label = f"gui/{os.getuid()}/com.msa.heavyjob.{active_task}.{active_name}"
+                        query = subprocess.run(
+                            ["/bin/launchctl", "print", label], capture_output=True, check=False
+                        )
+                        if query.returncode == 0:
+                            wait = True
+                        elif query.returncode != 113:
+                            raise ValueError("cannot determine launchd job status")
+                elif state.get("state") not in {"succeeded", "failed", "stopped", "disappeared"}:
+                    wait = True
+            if not wait:
+                if shutil.disk_usage(main_root).free < 3 * 1024**3 + 2 * 1024**2:
+                    raise OSError("less than 3 GiB of free disk space")
+                evidence, _, _, _ = bounded_inputs(root, lotteries, windows)
+                revision = resolved_commit(root, "HEAD")
+                own_script = root / "tools/msa_shared_ranking.py"
+                own_hash = stable_file_digest(own_script)
+                if not committed_program(root, {"tools/msa_shared_ranking.py": own_hash}, revision):
+                    raise ValueError("commit the shared ranking tool before submitting work")
+                key = evidence_key(evidence)
+                if (
+                    isinstance(active_task, str)
+                    and isinstance(active_name, str)
+                    and state is not None
+                    and active.get("key") == key
+                    and state.get("state") in {"succeeded", "failed"}
+                ):
+                    raise ValueError(
+                        "shared calculation did not yield a valid result: "
+                        f"{active_task}/{active_name}"
+                    )
+                name = f"ranking-{key[:16]}-{uuid.uuid4().hex[:8]}"
+                request_path = shared / f"{name}.request.json"
+                _write_control(request_path, evidence)
+                record = {
+                    "task_id": task_id,
+                    "name": name,
+                    "submitter_pid": os.getpid(),
+                    "key": key,
+                }
+                _write_control(control, record)
+                launcher = (
+                    "import subprocess,sys; from pathlib import Path; "
+                    "r=Path(sys.argv.pop(1)); v=sys.argv.pop(1); "
+                    "f=str(r/'tools/msa_shared_ranking.py'); "
+                    "s=subprocess.check_output(['git','show',"
+                    "v+':tools/msa_shared_ranking.py'],cwd=r); "
+                    "n={'__name__':'__main__','__file__':f}; exec(compile(s,f,'exec'),n)"
+                )
+                command = [
+                    sys.executable,
+                    "-B",
+                    str(main_root / "tools/msa_heavy_submit.py"),
+                    "submit",
+                    "--task-id",
+                    task_id,
+                    "--name",
+                    name,
+                    "--min-free-gib",
+                    "3",
+                    "--env",
+                    "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB",
+                    "--",
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    launcher,
+                    str(root),
+                    revision,
+                    "_worker",
+                    "--request",
+                    str(request_path),
+                    "--task-id",
+                    task_id,
+                    "--work-name",
+                    name,
+                ]
+                subprocess.run(command, cwd=root, check=True, stdout=subprocess.DEVNULL)
+        time.sleep(2)
+
+
 def main() -> int:
     import argparse
+    import re
     import subprocess
     import sys
 
@@ -621,11 +966,50 @@ def main() -> int:
     check = commands.add_parser("check", help="check an existing shared ranking snapshot")
     check.add_argument("snapshot", type=Path)
     check.add_argument("--commit", default="origin/main")
+    get = commands.add_parser("get", help="reuse or schedule a strict ranking snapshot")
+    get.add_argument(
+        "--lottery", action="append", choices=("BIG_LOTTO", "POWER_LOTTO", "DAILY_539")
+    )
+    get.add_argument(
+        "--window", action="append", choices=("FULL", "RECENT_750", "RECENT_300", "RECENT_50")
+    )
+    get.add_argument("--task-id", required=True)
+    worker = commands.add_parser("_worker", help=argparse.SUPPRESS)
+    worker.add_argument("--request", type=Path, required=True)
+    worker.add_argument("--task-id", required=True)
+    worker.add_argument("--work-name", required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     try:
         main_root = canonical_project_root()
         registered = project_database_environment({})
+        if args.command == "get":
+            lotteries = tuple(args.lottery or ("BIG_LOTTO", "POWER_LOTTO", "DAILY_539"))
+            windows = tuple(args.window or ("FULL",))
+            if len(set(lotteries)) != len(lotteries) or len(set(windows)) != len(windows):
+                raise ValueError("duplicate lottery or window")
+            print(get_snapshot(root, lotteries, windows, args.task_id))
+            return 0
+        if args.command == "_worker":
+            if os.environ.get("MSA_HEAVY_SLOT_HELD") != "1":
+                raise ValueError("worker requires an allocated heavy slot")
+            shared = main_root / ".task-data/_scratch/shared-ranking"
+            if (
+                args.request.is_symlink()
+                or not args.request.resolve(strict=True).is_relative_to(shared.resolve(strict=True))
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", args.work_name)
+            ):
+                raise ValueError("invalid worker request")
+            request: Any = json.loads(args.request.read_bytes())
+            if not isinstance(request, dict):
+                raise ValueError("invalid worker evidence")
+            request = cast(dict[str, Any], request)
+            lotteries = tuple(cast(list[str], request["lotteries"]))
+            windows = tuple(cast(list[str], request["windows"]))
+            print(
+                calculate_snapshot(root, lotteries, windows, args.task_id, request, args.work_name)
+            )
+            return 0
         database = Path(registered["LOTTOLAB_REPLAY_BACKFILL_DB"])
         cache = Path(
             os.environ.get("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB")

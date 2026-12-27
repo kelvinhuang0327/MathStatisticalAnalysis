@@ -220,3 +220,38 @@ def test_committed_program_compares_blob_contents_without_global_git_config(
     assert shared.committed_program(tmp_path, {"source.py": shared.stable_file_digest(source)})
     source.write_text("two\n", encoding="utf-8")
     assert not shared.committed_program(tmp_path, {"source.py": shared.stable_file_digest(source)})
+
+
+def test_snapshot_launcher_refuses_oversized_output(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import argparse\n"
+        "from pathlib import Path\n"
+        "def main():\n"
+        "    p=argparse.ArgumentParser(); p.add_argument('out',type=Path)\n"
+        "    p.parse_args().out.write_text('12345')\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "output.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            shared.snapshot_launcher(),
+            str(tmp_path),
+            "4",
+            str(driver),
+            str(driver),
+            str(output),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert not output.exists()
+    assert b"snapshot write exceeds" in result.stderr

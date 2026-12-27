@@ -626,6 +626,90 @@ def test_active_waiters_sorts_legacy_and_lane_tickets_numerically(tmp_path: Path
                 holder.wait(timeout=5)
 
 
+def test_new_general_waiter_queues_behind_legacy_general_waiter(tmp_path: Path) -> None:
+    lock_directory = tmp_path / "locks"
+    lock_directory.mkdir()
+    (lock_directory / "queue.counter").write_text("1", encoding="ascii")
+    legacy_path = lock_directory / "wait-00000000000000000001-99999-aaaaaaaaaaaa.lock"
+    legacy_holder = _hold_waiter_record(
+        legacy_path,
+        {"label": "legacy-general", "pid": 99999, "ticket": 1},
+    )
+    state_path = tmp_path / "state.json"
+    current: subprocess.Popen[str] | None = None
+    try:
+        assert _read_line(legacy_holder) == "HELD"
+        current = _spawn_worker(
+            lock_directory,
+            state_path,
+            "current-general",
+            capacity=1,
+            wait_forever=True,
+        )
+        assert _read_stderr_line(current).startswith("WAITING elapsed=")
+
+        status = subprocess.run(
+            [sys.executable, "-B", str(TOOL), "status"],
+            env=_environment(lock_directory, capacity=1),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        waiter_lines = [
+            line for line in status.stdout.splitlines() if line.startswith("WAITING lane=general ")
+        ]
+        assert status.returncode == 0, status.stderr
+        assert len(waiter_lines) == 2
+        assert "ticket=1 label=legacy-general" in waiter_lines[0]
+        assert "ticket=2 label=current-general" in waiter_lines[1]
+
+        assert legacy_holder.stdin is not None
+        legacy_holder.stdin.write("release\n")
+        legacy_holder.stdin.flush()
+        assert legacy_holder.wait(timeout=5) == 0
+        assert _read_until(current, "READY ") == "READY current-general"
+        _write_line(current)
+        assert current.wait(timeout=5) == 0
+    finally:
+        if legacy_holder.poll() is None:
+            assert legacy_holder.stdin is not None
+            legacy_holder.stdin.write("release\n")
+            legacy_holder.stdin.flush()
+            legacy_holder.wait(timeout=5)
+        if current is not None and current.poll() is None:
+            current.kill()
+            current.wait()
+
+
+def test_active_waiters_ignores_dequeue_between_scan_and_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_directory = tmp_path / "locks"
+    lock_directory.mkdir()
+    waiter_path = lock_directory / "wait-general-00000000000000000001-99999-abcdef123456.lock"
+    waiter_path.write_text("{}", encoding="utf-8")
+    module = _load_module()
+    original_open = os.open
+
+    def dequeue_before_open(
+        path: str | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if Path(path) == waiter_path:
+            waiter_path.unlink()
+        if dir_fd is None:
+            return original_open(path, flags, mode)
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(module.os, "open", dequeue_before_open)
+
+    assert module._active_waiters(lock_directory, Path()) == []
+
+
 def test_declared_time_limit_kills_the_owned_process_group(tmp_path: Path) -> None:
     heartbeat = tmp_path / "child-heartbeat"
     child_code = (
@@ -983,6 +1067,51 @@ def test_read_only_lock_directory_falls_back_to_command_execution(
     assert command.returncode == 0
     assert "running without a slot" in command.stderr
     assert command.stdout.endswith("FALLBACK_RAN\n")
+
+
+def test_slot_polling_does_not_acquire_queue_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_module()
+    lock_directory = tmp_path / "locks"
+    lock_directory.mkdir()
+    waiter_path = lock_directory / "wait-general-00000000000000000001-12345-abcdef123456.lock"
+    waiter_path.touch()
+    waiter_descriptor = os.open(waiter_path, os.O_RDWR)
+    lease: Any | None = None
+
+    def allocate_ticket(
+        _directory: Path, _label: str, *, short: bool
+    ) -> tuple[int, int, Path]:
+        assert not short
+        return 1, waiter_descriptor, waiter_path
+
+    def reject_guard(_directory: Path, _name: str) -> int:
+        raise AssertionError("slot polling must not wait for queue.guard")
+
+    def remove_waiter(_directory: Path, path: Path, descriptor: int) -> None:
+        os.close(descriptor)
+        path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(module, "_allocate_ticket", allocate_ticket)
+    monkeypatch.setattr(module, "_locked_descriptor", reject_guard)
+    monkeypatch.setattr(module, "_remove_waiter", remove_waiter)
+    try:
+        lease = module.wait_for_slot(
+            "poll-without-queue-guard",
+            directory=lock_directory,
+            capacity=1,
+            respect_power=False,
+            respect_memory=False,
+        )
+        assert lease is not None
+        assert lease.lane == "general"
+    finally:
+        if lease is not None:
+            lease.close()
+        with suppress(OSError):
+            os.close(waiter_descriptor)
+        waiter_path.unlink(missing_ok=True)
 
 
 def test_injected_clock_times_out_with_wait_reports_and_runs_unqueued(

@@ -238,7 +238,11 @@ def _active_waiters(directory: Path, own_path: Path) -> list[tuple[Path, dict[st
             active.append((path, {"ticket": ticket, "lane": lane}))
             continue
 
-        descriptor = os.open(path, os.O_RDWR)
+        try:
+            descriptor = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            # Another poller can reap this stale waiter after our directory scan.
+            continue
         try:
             if _try_lock(descriptor):
                 # Dead waiters leave an unlocked record. Reap it when its owner permits.
@@ -448,72 +452,71 @@ def wait_for_slot(
                 memory_read_at is None or clock() - memory_read_at >= memory_poll_seconds
             ):
                 read_memory()
-            guard = _locked_descriptor(selected_directory, "queue.guard")
             lease: SlotLease | None = None
             others: list[str] = []
-            try:
-                lane = "short" if short else "general"
-                waiting = [
-                    (path, value)
-                    for path, value in _active_waiters(selected_directory, waiter_path)
-                    if value.get("lane") == lane
-                ]
-                # Read busy slots before taking one: probing our own slot would unlock it.
-                if memory.is_low:
-                    others = _busy_slots(selected_directory, capacity) + _busy_slots(
-                        selected_directory, SHORT_CAPACITY, "short"
-                    )
-                memory_blocked = memory.is_critical or (memory.is_low and bool(others))
-                if waiting and waiting[0][0] == waiter_path and not memory_blocked:
-                    lanes = (
-                        [("short", SHORT_CAPACITY), ("general", capacity)]
-                        if short
-                        else [("general", capacity)]
-                    )
-                    for lane, lane_capacity in lanes:
-                        if lane == "general" and short:
-                            general_waiters = [
-                                (path, value)
-                                for path, value in _active_waiters(
-                                    selected_directory, waiter_path
-                                )
-                                if value.get("lane") == "general"
-                            ]
-                            if general_waiters:
-                                continue
-                        for slot_number in range(1, lane_capacity + 1):
-                            lock_path = (
-                                selected_directory / f"slot-{slot_number}.lock"
-                                if lane == "general"
-                                else selected_directory / f"short-slot-{slot_number}.lock"
-                            )
-                            slot_descriptor = _open_lock_file(lock_path)
-                            if not _try_lock(slot_descriptor):
-                                os.close(slot_descriptor)
-                                continue
-                            try:
-                                _write_json(
-                                    slot_descriptor,
-                                    {
-                                        "label": label,
-                                        "pid": os.getpid(),
-                                        "ticket": waiting[0][1].get("ticket"),
-                                        "lane": lane,
-                                    },
-                                )
-                            except OSError:
-                                os.close(slot_descriptor)
-                                raise
-                            lease = SlotLease(slot_descriptor, slot_number, lane)
-                            break
-                        if lease is not None:
-                            break
-                active = [] if lease is not None else (
-                    _busy_slots(selected_directory, capacity)
-                    + _busy_slots(selected_directory, SHORT_CAPACITY, "short")
+            # Ticket creation and removal remain serialized. Polling only reads
+            # waiter records and probes slot locks nonblocking, so a large queue
+            # cannot hold queue.guard for an O(n) scan every poll.
+            lane = "short" if short else "general"
+            waiting = [
+                (path, value)
+                for path, value in _active_waiters(selected_directory, waiter_path)
+                if value.get("lane") == lane
+            ]
+            # Read busy slots before taking one: probing our own slot would unlock it.
+            if memory.is_low:
+                others = _busy_slots(selected_directory, capacity) + _busy_slots(
+                    selected_directory, SHORT_CAPACITY, "short"
                 )
-            finally:
-                os.close(guard)
+            memory_blocked = memory.is_critical or (memory.is_low and bool(others))
+            if waiting and waiting[0][0] == waiter_path and not memory_blocked:
+                lanes = (
+                    [("short", SHORT_CAPACITY), ("general", capacity)]
+                    if short
+                    else [("general", capacity)]
+                )
+                for lane, lane_capacity in lanes:
+                    if lane == "general" and short:
+                        general_waiters = [
+                            (path, value)
+                            for path, value in _active_waiters(
+                                selected_directory, waiter_path
+                            )
+                            if value.get("lane") == "general"
+                        ]
+                        if general_waiters:
+                            continue
+                    for slot_number in range(1, lane_capacity + 1):
+                        lock_path = (
+                            selected_directory / f"slot-{slot_number}.lock"
+                            if lane == "general"
+                            else selected_directory / f"short-slot-{slot_number}.lock"
+                        )
+                        slot_descriptor = _open_lock_file(lock_path)
+                        if not _try_lock(slot_descriptor):
+                            os.close(slot_descriptor)
+                            continue
+                        try:
+                            _write_json(
+                                slot_descriptor,
+                                {
+                                    "label": label,
+                                    "pid": os.getpid(),
+                                    "ticket": waiting[0][1].get("ticket"),
+                                    "lane": lane,
+                                },
+                            )
+                        except OSError:
+                            os.close(slot_descriptor)
+                            raise
+                        lease = SlotLease(slot_descriptor, slot_number, lane)
+                        break
+                    if lease is not None:
+                        break
+            active = [] if lease is not None else (
+                _busy_slots(selected_directory, capacity)
+                + _busy_slots(selected_directory, SHORT_CAPACITY, "short")
+            )
 
             if lease is not None:
                 _remove_waiter(selected_directory, waiter_path, waiter_descriptor)

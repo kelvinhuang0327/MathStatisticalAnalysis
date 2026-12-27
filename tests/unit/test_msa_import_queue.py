@@ -1,0 +1,491 @@
+"""Exercise one-confirmation imports against small, isolated SQLite databases."""
+
+# pyright: reportPrivateUsage=false
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import pty
+import select
+import sqlite3
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.unit.test_msa_merge_atomic_activate import _seed_target_run, _stage, _world
+from tools import msa_import_queue as queue
+from tools import msa_merge as merge
+from tools import msa_merge_lineage_decisions as decisions
+from tools import msa_merge_lineage_takeover as takeover
+from tools import msa_space_lease
+
+from lottolab.application.holdout.promotion import DrawReadMode
+from lottolab.infrastructure.persistence import replay_backfill_store
+from lottolab.infrastructure.persistence.replay_stage_manifest import build_stage_merge_manifest
+
+power_guard = queue._low_battery
+
+
+@pytest.fixture(autouse=True)
+def synthetic_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def selection_end(_lottery: str, _mode: DrawReadMode) -> int:
+        return 115000102
+
+    def synthetic_database_directory() -> Path:
+        return tmp_path / "data" / "databases"
+
+    def connected_power() -> bool:
+        return False
+
+    def synthetic_available() -> int:
+        return 100 * 1024**3
+
+    class SyntheticDisk:
+        total = 200 * 1024**3
+        used = 100 * 1024**3
+        free = 100 * 1024**3
+
+    def synthetic_disk(_path: object) -> SyntheticDisk:
+        return SyntheticDisk()
+
+    def no_floor(_size: int) -> int:
+        return 0
+
+    def no_wake(_now: object) -> None:
+        return None
+
+    monkeypatch.setattr(queue, "draw_upper_bound", selection_end)
+    monkeypatch.setattr(takeover, "draw_upper_bound", selection_end)
+    monkeypatch.setattr(queue, "_low_battery", connected_power)
+    monkeypatch.setattr(queue, "clone_space_requirement", no_floor)
+    monkeypatch.setattr(queue.shutil, "disk_usage", synthetic_disk)
+    monkeypatch.setattr(
+        msa_space_lease, "DEFAULT_ROOT", tmp_path / ".task-data" / "_scratch" / "space-leases"
+    )
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", synthetic_available)
+    monkeypatch.setattr(msa_space_lease.msa_run_guard, "_recent_wake_time", no_wake)
+    monkeypatch.setattr(
+        replay_backfill_store, "project_database_directory", synthetic_database_directory
+    )
+
+
+def _sources(tmp_path: Path) -> list[Path]:
+    sources: list[Path] = []
+    for index in range(3):
+        source = _stage(tmp_path / f"stage-{index}" / "stage.sqlite3")
+        with sqlite3.connect(source) as connection:
+            tables = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            for (table,) in tables:
+                columns = connection.execute(f'PRAGMA table_info("{table}")').fetchall()
+                for column in columns:
+                    if str(column[2]).upper() == "TEXT":
+                        name = str(column[1])
+                        connection.execute(
+                            f'UPDATE "{table}" SET "{name}" = replace("{name}", ?, ?)',
+                            ("atomic", f"atomic{index}"),
+                        )
+            connection.execute(
+                "INSERT INTO replay_backfill_tickets "
+                "SELECT cell_identity,1,'[1,2,3,4,5]','[]',5,0,NULL "
+                "FROM replay_backfill_cells"
+            )
+        with sqlite3.connect(source) as connection:
+            manifest = build_stage_merge_manifest(
+                connection, task_id=f"test-{index}", db_path=str(source),
+                db_sha256=merge.source_database_hash(source), store_commit="a" * 40,
+                created_at="2026-01-01T00:00:00Z", code_inventory=set(),
+            )
+        (source.parent / "MERGE_PENDING.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        sources.append(source)
+    return sources
+
+
+def _hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _rows(path: Path) -> dict[str, list[tuple[object, ...]]]:
+    with sqlite3.connect(path) as connection:
+        tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        return {
+            str(table): sorted(connection.execute(f'SELECT * FROM "{table}"').fetchall(), key=repr)
+            for (table,) in tables
+        }
+
+
+def _prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, list[Path], list[queue.Item]]:
+    target, _ = _world(tmp_path, monkeypatch)
+    sources = _sources(tmp_path)
+
+    def no_sleep(_pid: int) -> bool:
+        return True
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    def no_reclaim(_root: Path) -> None:
+        return None
+
+    monkeypatch.setattr(queue, "prevent_idle_sleep", no_sleep)
+    monkeypatch.setattr(queue, "send_macos_notification", no_notification)
+    monkeypatch.setattr(merge, "_post_merge_reclaim_hint", no_reclaim)
+    items, errors = queue._plan(sources, target)
+    assert not errors
+    return target, sources, items
+
+
+def _run_with_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    target: Path,
+    items: list[queue.Item],
+    answer: bytes,
+    *,
+    use_cli: bool = False,
+) -> int:
+    master, slave = pty.openpty()
+    stopped = threading.Event()
+
+    def drain() -> None:
+        output = b""
+        answered = False
+        rejected_extra_prompt = False
+        prompt = b"Import the listed files? [y/N] "
+        while not stopped.is_set():
+            try:
+                if select.select([master], [], [], 0.05)[0]:
+                    output += os.read(master, 8192)
+                    if not answered and prompt in output:
+                        os.write(master, answer)
+                        answered = True
+                    elif answered and not rejected_extra_prompt and (
+                        output.count(prompt) > 1 or b"Continue? [y/N] " in output
+                    ):
+                        os.write(master, b"n\n")
+                        rejected_extra_prompt = True
+            except OSError:
+                return
+
+    worker = threading.Thread(target=drain, daemon=True)
+    worker.start()
+    try:
+        with (
+            os.fdopen(slave, "r", encoding="utf-8") as terminal,
+            os.fdopen(os.dup(slave), "w", encoding="utf-8", buffering=1) as output,
+            monkeypatch.context() as patch,
+        ):
+            patch.setattr("sys.stdin", terminal)
+            patch.setattr("sys.stdout", output)
+            if use_cli:
+                arguments = ["run", "--clone-target", str(target)]
+                for item in items:
+                    arguments.extend(["--source", str(item.source)])
+                return queue.main(arguments)
+            return queue._run(items, target, target)
+    finally:
+        stopped.set()
+        worker.join(timeout=1)
+        os.close(master)
+
+
+def test_three_imports_match_single_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, sources, items = _prepare(tmp_path, monkeypatch)
+    initial = target.read_bytes()
+    # Use a fixed timestamp so every stored lineage row can be compared exactly.
+    real_datetime = decisions.datetime
+
+    class FixedDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> FixedDateTime:
+            del tz
+            return cls(2026, 1, 1, tzinfo=decisions.UTC)
+
+    monkeypatch.setattr(decisions, "datetime", FixedDateTime)
+    real_connect = sqlite3.connect
+
+    def fixed_sql_time(*_args: object) -> str:
+        return "2026-01-01T00:00:00.000Z"
+
+    def fixed_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = real_connect(*args, **kwargs)
+        connection.create_function("strftime", -1, fixed_sql_time)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", fixed_connect)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n", use_cli=True) == 0
+    queued = _rows(target)
+    target.write_bytes(initial)
+    for source in sources:
+        master, slave = pty.openpty()
+        os.write(master, b"y\n")
+        try:
+            with os.fdopen(slave, "r", encoding="utf-8") as terminal:
+                monkeypatch.setattr("sys.stdin", terminal)
+                assert merge.main([
+                    "--source", str(source), "--clone-target", str(target),
+                    "--and-activate-single-version-cohorts", "--execute",
+                ]) == 0
+        finally:
+            os.close(master)
+    assert _rows(target) == queued
+
+
+def test_modified_second_source_stops_after_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    original = merge._merge_and_activate_single_version_cohorts
+    first_hash = ""
+    calls = 0
+    third_hash = _hash(items[2].source)
+
+    def intercept(*args: object, **kwargs: object) -> int:
+        nonlocal calls, first_hash
+        result = original(*args, **kwargs)  # type: ignore[arg-type]
+        calls += 1
+        if calls == 1:
+            first_hash = _hash(target)
+            with items[1].source.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                byte = stream.read(1)
+                stream.seek(-1, os.SEEK_END)
+                stream.write(bytes([byte[0] ^ 1]))
+        return result
+
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", intercept)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert calls == 1
+    assert _hash(target) == first_hash
+    assert _hash(items[2].source) == third_hash
+
+
+def test_write_failure_rolls_back_second_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    original = decisions.record_single_version_activations
+    first_hash = ""
+    calls = 0
+
+    def inject(*args: object, **kwargs: object) -> object:
+        nonlocal calls, first_hash
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("injected write failure")
+        result = original(*args, **kwargs)  # type: ignore[arg-type]
+        return result
+
+    real_merge = merge._merge_and_activate_single_version_cohorts
+
+    def capture(*args: object, **kwargs: object) -> int:
+        nonlocal first_hash
+        result = real_merge(*args, **kwargs)  # type: ignore[arg-type]
+        first_hash = _hash(target)
+        return result
+
+    monkeypatch.setattr(merge, "record_single_version_activations", inject)
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert calls == 2
+    assert _hash(target) == first_hash
+
+
+@pytest.mark.parametrize("answer", [b"n\n", b"\n"])
+def test_other_terminal_answers_do_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: bytes
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+    assert _run_with_answer(monkeypatch, target, items, answer) == 1
+    assert _hash(target) == before
+
+
+@pytest.mark.parametrize("piped", [False, True])
+def test_nonterminal_and_pipe_do_not_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, piped: bool
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+    if piped:
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, b"y\n")
+        os.close(write_fd)
+        stream = os.fdopen(read_fd, "r", encoding="utf-8")
+    else:
+        stream = io.StringIO("y\n")
+    master, slave = pty.openpty()
+    try:
+        with (
+            stream,
+            os.fdopen(slave, "w", encoding="utf-8") as output,
+            monkeypatch.context() as patch,
+        ):
+            patch.setattr("sys.stdin", stream)
+            patch.setattr("sys.stdout", output)
+            arguments = ["run", "--clone-target", str(target)]
+            for item in items:
+                arguments.extend(["--source", str(item.source)])
+            assert queue.main(arguments) == 1
+    finally:
+        os.close(master)
+    assert _hash(target) == before
+
+
+def test_overlapping_sources_are_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    second = _stage(tmp_path / "other" / "stage.sqlite3")
+    before = _hash(target)
+    with pytest.raises(ValueError, match="overlapping strategies"):
+        queue._inventory([source, second], target)
+    assert _hash(target) == before
+
+
+def test_projection_matches_preview_with_existing_other_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _ = _world(tmp_path, monkeypatch)
+    sources = _sources(tmp_path)
+    _seed_target_run(
+        target, run_id="existing-run", strategy_id="atomic0-strategy", execution_version="other"
+    )
+    items, errors = queue._plan(sources, target)
+    assert not errors
+    counts = {item.source: len(item.approval["activation"]) for item in items if item.approval}
+    assert counts[sources[0]] == 0
+    assert counts[sources[1]] == counts[sources[2]] == 1
+    for item in items:
+        observed: list[dict[str, Any]] = []
+        assert merge._merge_and_activate_single_version_cohorts(
+            item.source,
+            execute=False,
+            clone_target=target,
+            allow_identical_overlap=False,
+            accept_activated_holds=False,
+            preview_observer=observed.append,
+        ) == 0
+        assert observed == [item.approval]
+
+
+def test_low_battery_stops_before_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+
+    def low_power() -> bool:
+        return True
+
+    monkeypatch.setattr(queue, "_low_battery", low_power)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert _hash(target) == before
+
+
+def test_space_shortage_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+
+    class Usage:
+        free = 0
+
+    def empty_disk(_path: object) -> Usage:
+        return Usage()
+
+    monkeypatch.setattr(queue.shutil, "disk_usage", empty_disk)
+    errors = queue._space(items, target)
+    assert errors and "insufficient space" in errors[0]
+    assert _hash(target) == before
+
+
+def test_low_battery_between_imports_preserves_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    original = merge._merge_and_activate_single_version_cohorts
+    first_hash = ""
+    calls = 0
+
+    def low_power() -> bool:
+        return calls >= 1
+
+    def capture(*args: object, **kwargs: object) -> int:
+        nonlocal calls, first_hash
+        result = original(*args, **kwargs)  # type: ignore[arg-type]
+        calls += 1
+        first_hash = _hash(target)
+        return result
+
+    monkeypatch.setattr(queue, "_low_battery", low_power)
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert calls == 1
+    assert _hash(target) == first_hash
+
+
+def test_space_shortage_between_imports_preserves_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    original = merge._merge_and_activate_single_version_cohorts
+    remaining_hashes = [_hash(item.source) for item in items[1:]]
+    first_hash = ""
+    calls = 0
+
+    class Usage:
+        free = 0
+
+    def empty_disk(_path: object) -> Usage:
+        return Usage()
+
+    def capture(*args: object, **kwargs: object) -> int:
+        nonlocal calls, first_hash
+        result = original(*args, **kwargs)  # type: ignore[arg-type]
+        calls += 1
+        first_hash = _hash(target)
+        monkeypatch.setattr(queue.shutil, "disk_usage", empty_disk)
+        return result
+
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert calls == 1
+    assert _hash(target) == first_hash
+    assert [_hash(item.source) for item in items[1:]] == remaining_hashes
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("Now drawing from 'AC Power'\n", False),
+        ("Now drawing from 'Battery Power'\n -InternalBattery-0 39%; discharging", True),
+        ("Now drawing from 'Battery Power'\n -InternalBattery-0 40%; discharging", False),
+    ],
+)
+def test_power_reader_checks_actual_source(
+    monkeypatch: pytest.MonkeyPatch, output: str, expected: bool
+) -> None:
+    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, output, "")
+
+    monkeypatch.setattr(queue.sys, "platform", "darwin")
+    monkeypatch.setattr(queue.subprocess, "run", run)
+    assert power_guard() is expected
+
+
+def test_unknown_power_source_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 1, "", "error")
+
+    monkeypatch.setattr(queue.sys, "platform", "darwin")
+    monkeypatch.setattr(queue.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="power state"):
+        power_guard()

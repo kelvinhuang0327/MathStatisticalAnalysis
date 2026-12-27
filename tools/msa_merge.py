@@ -3433,6 +3433,8 @@ def _merge_and_activate_single_version_cohorts(
     clone_target: Path | None,
     allow_identical_overlap: bool,
     accept_activated_holds: bool,
+    preview_observer: Callable[[dict[str, Any]], None] | None = None,
+    confirmation: Callable[[dict[str, Any]], bool] | None = None,
 ) -> int:
     """Merge one stage and activate its eligible single-version cohorts atomically."""
     root = canonical_project_root()
@@ -3543,11 +3545,22 @@ def _merge_and_activate_single_version_cohorts(
         )
         + "; APFS clonefile is required"
     )
-    print(
-        "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
-        file=sys.stderr,
-        flush=True,
-    )
+    approval = json.loads(json.dumps({
+        "source": str(source),
+        "stage_sha256": stage_hash,
+        "manifest_sha256": manifest_hash,
+        "cells": estimate.cells,
+        "tickets": estimate.tickets,
+        "activation": _activation_plan_identity(predicted_plan)[0],
+    }, sort_keys=True))
+    if preview_observer is not None:
+        preview_observer(approval)
+    if preview_observer is None and confirmation is None:
+        print(
+            "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+            file=sys.stderr,
+            flush=True,
+        )
     if not execute:
         print("Preview only; no database or evidence files were written.")
         return 0
@@ -3562,13 +3575,18 @@ def _merge_and_activate_single_version_cohorts(
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
     print(f"Backup: {backup}")
-    if confirm_owner_write(
-        "Continue? [y/N] ",
-        notification_message=notification_text(
-            len(manifest.get("strategies", [])),
-            manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
-        ),
-    ) != "y":
+    confirmed = (
+        confirmation(approval)
+        if confirmation is not None
+        else confirm_owner_write(
+            "Continue? [y/N] ",
+            notification_message=notification_text(
+                len(manifest.get("strategies", [])),
+                manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+            ),
+        ) == "y"
+    )
+    if not confirmed:
         print("Cancelled")
         return 1
 

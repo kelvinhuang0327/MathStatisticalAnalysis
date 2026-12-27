@@ -136,11 +136,16 @@ def test_check_rejects_mutated_result_and_changed_database(
 
     with sqlite3.connect(cache) as connection:
         connection.execute("CREATE TABLE example (value INTEGER)")
+    registry = tmp_path / "database-locations.json"
+    registry.write_text("{}", encoding="utf-8")
     shared_dir = tmp_path / "shared"
     shared_dir.mkdir()
     snapshot = shared_dir / "job.snapshot.json"
     evidence: dict[str, Any] = {
+        "program": {"source.py": "hash"},
         "database": shared.source_file_identity(database),
+        "database_registry_identity": shared.source_file_identity(registry),
+        "database_registry_sha256": shared.stable_file_digest(registry),
         "exact_expectation_identity": shared.source_file_identity(cache),
         "exact_expectation_path": str(cache),
         "exact_expectation_sha256": shared.cache_database_digest(cache),
@@ -165,12 +170,53 @@ def test_check_rejects_mutated_result_and_changed_database(
     )
     shared.publish_snapshot(shared_dir, snapshot, evidence, "abc")
 
-    def unchanged(_root: Path, _source: str, _target: str) -> list[str]:
+    def unchanged(_root: Path, _source: str, _target: str, _program: dict[str, str]) -> list[str]:
         return []
 
     monkeypatch.setattr(shared, "compare_git_inputs", unchanged)
-    assert shared.check_snapshot(tmp_path, snapshot, shared_dir, "def", database, cache)[0] == 0
+    assert (
+        shared.check_snapshot(tmp_path, snapshot, shared_dir, "def", database, cache, registry)[0]
+        == 0
+    )
     database.write_bytes(b"changed!")
-    assert shared.check_snapshot(tmp_path, snapshot, shared_dir, "def", database, cache)[0] == 3
+    assert (
+        shared.check_snapshot(tmp_path, snapshot, shared_dir, "def", database, cache, registry)[0]
+        == 3
+    )
     snapshot.write_text("{}", encoding="utf-8")
-    assert shared.check_snapshot(tmp_path, snapshot, shared_dir, "def", database, cache)[0] == 2
+    assert (
+        shared.check_snapshot(tmp_path, snapshot, shared_dir, "def", database, cache, registry)[0]
+        == 2
+    )
+
+
+def test_committed_program_compares_blob_contents_without_global_git_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    env = os.environ.copy()
+    subprocess.run(["git", "init", "-q", str(tmp_path)], env=env, check=True)
+    source = tmp_path / "source.py"
+    source.write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "add", "source.py"], cwd=tmp_path, env=env, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+    )
+    assert shared.committed_program(tmp_path, {"source.py": shared.stable_file_digest(source)})
+    source.write_text("two\n", encoding="utf-8")
+    assert not shared.committed_program(tmp_path, {"source.py": shared.stable_file_digest(source)})

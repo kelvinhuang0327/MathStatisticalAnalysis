@@ -44,6 +44,7 @@ def ranking_sources(root: Path) -> dict[str, str]:
     root = root.resolve(strict=True)
     selected = set(ranking_program_files(root))
     selected.add(root / "tools" / "msa_ranking_acceptance.py")
+    selected.add(root / "tests/fixtures/legacy/p600b/strategy_catalog.json")
     result: dict[str, str] = {}
     for item in sorted(selected):
         relative = item.relative_to(root).as_posix()
@@ -190,23 +191,46 @@ def verify_snapshot(snapshot_path: Path, proof: dict[str, Any], expected: dict[s
         return False
 
 
-def compare_git_inputs(root: Path, source_revision: str, target_revision: str) -> list[str]:
-    """Conservatively treat source, configuration and tracked data edits as relevant."""
+def compare_git_inputs(
+    root: Path, source_revision: str, target_revision: str, program: dict[str, str]
+) -> list[str]:
+    """Report changed ranking inputs, including new configuration and strategy data."""
     import subprocess
 
-    output = subprocess.run(
-        ["git", "diff", "--name-only", "-z", source_revision, target_revision, "--"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    ).stdout
-    paths = output.decode("utf-8").split("\0")
-    return sorted(
-        name
-        for name in paths
-        if name.startswith(("src/", "config/", "data/"))
-        or name == "tools/msa_ranking_acceptance.py"
+    output = (
+        subprocess.run(
+            [
+                "git",
+                "diff",
+                "--name-status",
+                "-z",
+                "--no-renames",
+                source_revision,
+                target_revision,
+                "--",
+            ],
+            cwd=root,
+            check=True,
+            capture_output=True,
+        )
+        .stdout.decode("utf-8")
+        .split("\0")
     )
+    if output[-1] == "":
+        output.pop()
+    if len(output) % 2:
+        raise ValueError("cannot parse changed paths")
+    changes: list[str] = []
+    for state, name in zip(output[::2], output[1::2], strict=True):
+        if (
+            name in program
+            or name.startswith(("config/", "src/lottolab/strategies/", "data/"))
+            or (state in {"A", "D"} and name.startswith("src/lottolab/"))
+        ):
+            changes.append(name)
+    if not committed_program(root, program, target_revision) and not changes:
+        raise ValueError("target revision cannot verify all ranking inputs")
+    return sorted(changes)
 
 
 def proof_authentic(proof: dict[str, Any], key: bytes) -> bool:
@@ -228,6 +252,7 @@ def check_snapshot(
     target_revision: str,
     database: Path,
     expectation_cache: Path,
+    registry: Path,
 ) -> tuple[int, list[str]]:
     """Check an authenticated snapshot, without reading the formal database."""
     import subprocess
@@ -253,7 +278,11 @@ def check_snapshot(
         revision = proof.get("revision")
         if not isinstance(revision, str) or proof.get("committed_inputs") is not True:
             return 2, ["無法判斷: 缺少可核對的程式版本"]
-        changes = compare_git_inputs(root, revision, target_revision)
+        source_program: Any = evidence.get("program")
+        if not isinstance(source_program, dict) or not source_program:
+            return 2, ["無法判斷: 缺少排行程式來源"]
+        source_program = cast(dict[str, str], source_program)
+        changes = compare_git_inputs(root, revision, target_revision, source_program)
         if source_file_identity(database) != evidence.get("database"):
             changes.append("正式庫身分或 SQLite 側檔")
         cache_path = str(expectation_cache.resolve(strict=True))
@@ -263,6 +292,10 @@ def check_snapshot(
             changes.append("精確期望快取身分")
         if cache_database_digest(expectation_cache) != evidence.get("exact_expectation_sha256"):
             changes.append("精確期望快取內容")
+        if source_file_identity(registry) != evidence.get(
+            "database_registry_identity"
+        ) or stable_file_digest(registry) != evidence.get("database_registry_sha256"):
+            changes.append("資料庫登記設定")
         if changes:
             return 3, ["已失效", *sorted(set(changes))]
         return 0, ["仍有效"]
@@ -270,26 +303,36 @@ def check_snapshot(
         return 2, [f"無法判斷: {exc}"]
 
 
-def committed_program(root: Path, sources: dict[str, str]) -> bool:
-    """Prove that every recorded source is tracked and unchanged from HEAD."""
+def committed_program(root: Path, sources: dict[str, str], revision: str = "HEAD") -> bool:
+    """Compare each current source digest with bytes in the specified Git tree."""
     import subprocess
+    import tarfile
 
-    paths = sorted(sources)
-    tracked = (
-        subprocess.run(
-            ["git", "ls-files", "-z", "--", *paths], cwd=root, check=True, capture_output=True
-        )
-        .stdout.decode("utf-8")
-        .split("\0")
-    )
-    if set(filter(None, tracked)) != set(paths):
+    if not sources:
         return False
-    return (
-        subprocess.run(
-            ["git", "diff", "--quiet", "HEAD", "--", *paths], cwd=root, check=False
-        ).returncode
-        == 0
-    )
+    found: dict[str, str] = {}
+    command = ["git", "archive", "--format=tar", revision, "--", *sorted(sources)]
+    try:
+        with subprocess.Popen(
+            command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as proc:
+            if proc.stdout is None:
+                return False
+            with tarfile.open(fileobj=proc.stdout, mode="r|*") as archive:
+                for member in archive:
+                    if member.isdir():
+                        continue
+                    stream = archive.extractfile(member) if member.isfile() else None
+                    if stream is None or member.name not in sources or member.name in found:
+                        return False
+                    digest = hashlib.sha256()
+                    with stream:
+                        while chunk := stream.read(1024 * 1024):
+                            digest.update(chunk)
+                    found[member.name] = digest.hexdigest()
+            return proc.wait() == 0 and found == sources
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError):
+        return False
 
 
 def bounded_inputs(
@@ -309,16 +352,22 @@ def bounded_inputs(
     if not cache_name:
         raise ValueError("LOTTOLAB_EXACT_EXPECTATION_CACHE_DB must be explicitly configured")
     cache = Path(cache_name)
+    unsupported = sorted(
+        name
+        for name in os.environ
+        if name.startswith("LOTTOLAB_") and name != "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
+    )
+    if unsupported:
+        raise ValueError(f"unverified LOTTOLAB environment variables: {unsupported}")
     bounds = {
         lottery: selection_upper_bound(lottery, path=root / "config/holdout_boundaries.json")
         for lottery in lotteries
     }
-    return (
-        request_evidence(root, database, cache, lotteries, windows, bounds),
-        database,
-        cache,
-        main_root,
-    )
+    evidence = request_evidence(root, database, cache, lotteries, windows, bounds)
+    registry = main_root / "data/databases/database-locations.json"
+    evidence["database_registry_sha256"] = stable_file_digest(registry)
+    evidence["database_registry_identity"] = source_file_identity(registry)
+    return evidence, database, cache, main_root
 
 
 def observe_sources(
@@ -353,11 +402,11 @@ def calculate_snapshot(
         raise ValueError("ranking inputs changed before calculation")
     sources = cast(dict[str, str], current["program"])
     observed = observe_sources(root, sources)
-    if not committed_program(root, sources):
-        raise ValueError("ranking program inputs are not committed")
     revision = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
     ).stdout.strip()
+    if not committed_program(root, sources, revision):
+        raise ValueError("ranking program inputs do not match the committed tree")
     main_driver = main_root / "tools/msa_ranking_acceptance.py"
     worktree_driver = root / "tools/msa_ranking_acceptance.py"
     main_driver_identity = source_file_identity(main_driver)
@@ -439,12 +488,14 @@ def calculate_snapshot(
                 changed.append("formal database")
             if current.get("exact_expectation_sha256") != after.get("exact_expectation_sha256"):
                 changed.append("exact expectation cache")
+            if current.get("database_registry_identity") != after.get("database_registry_identity"):
+                changed.append("database registry")
             raise ValueError(f"inputs changed during calculation: {sorted(set(changed))}")
         if source_file_identity(main_driver) != main_driver_identity or stable_file_digest(
             main_driver
         ) != stable_file_digest(worktree_driver):
             raise ValueError("main ranking acceptance tool changed during calculation")
-        if not committed_program(root, cast(dict[str, str], after["program"])):
+        if not committed_program(root, cast(dict[str, str], after["program"]), revision):
             raise ValueError("ranking program inputs changed during calculation")
         proof: dict[str, Any] = {
             "version": 1,
@@ -588,6 +639,7 @@ def main() -> int:
             target,
             database,
             cache,
+            main_root / "data/databases/database-locations.json",
         )
         for line in lines:
             print(line)

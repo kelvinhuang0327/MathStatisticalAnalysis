@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import quote
 
-from lottolab.application.holdout.promotion import selection_upper_bound
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.infrastructure.persistence.project_database_paths import (
     project_database_environment,
 )
@@ -43,6 +43,11 @@ EXPECTED_LINEAGE_HOLD = (
     "would get execution versions outside their explicit chain, and the official ranking "
     "would hold them"
 )
+
+MAX_TARGET_ROWS = 2500
+MAX_STRATEGIES = 32
+MAX_EXPECTED_CELLS = 10_000
+MAX_TICKETS_PER_CELL = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +85,7 @@ class StageProgress:
     out_of_bound_targets: int
     has_wal_sidecar: bool
     database_error: str | None = None
+    inspection_limit_exceeded: bool = False
 
     @property
     def complete(self) -> bool:
@@ -89,6 +95,7 @@ class StageProgress:
             and self.target_count > 0
             and self.invalid_target_ids == 0
             and self.out_of_bound_targets == 0
+            and not self.inspection_limit_exceeded
             and not self.has_wal_sidecar
             and bool(self.strategies)
             and all(item.complete_for_ranking for item in self.strategies)
@@ -109,6 +116,8 @@ class StageProgress:
             result.append("INVALID_TARGET_IDS")
         if self.out_of_bound_targets:
             result.append("TARGETS_OUTSIDE_SELECTION_END")
+        if self.inspection_limit_exceeded:
+            result.append("INSPECTION_LIMIT_EXCEEDED")
         if not self.strategies:
             result.append("NO_STRATEGIES")
         for strategy in self.strategies:
@@ -246,8 +255,13 @@ def inspect_stage(
 ) -> StageProgress:
     """Summarize only selection-window statuses and ticket counts, never outcomes."""
     path = database.resolve(strict=True)
-    end = selection_upper_bound(lottery_type)
     before = _sha256(path)
+    end = draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
+    if type(end) is not int:
+        return StageProgress(
+            str(path), before, lottery_type, 0, 0, 0, 0, (), 0, 0, False,
+            "SELECTION_BOUND_MISSING",
+        )
     has_sidecar = any(
         Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")
     )
@@ -273,89 +287,112 @@ def inspect_stage(
             if required - tables:
                 raise ValueError("REPLAY_TABLES_MISSING")
 
-            invalid_targets = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM replay_backfill_targets "
-                    "WHERE lottery_type=? AND (target_draw_id='' "
-                    "OR target_draw_id GLOB '*[^0-9]*' "
-                    "OR CAST(target_draw_id AS INTEGER)<=0)",
-                    (lottery_type,),
-                ).fetchone()[0]
-            )
-            outside_targets = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM replay_backfill_targets "
-                    "WHERE lottery_type=? AND target_draw_id<>'' "
-                    "AND target_draw_id NOT GLOB '*[^0-9]*' "
-                    "AND CAST(target_draw_id AS INTEGER)>?",
-                    (lottery_type, end),
-                ).fetchone()[0]
-            )
             run_rows = connection.execute(
                 "SELECT DISTINCT r.run_id FROM replay_backfill_runs r "
                 "JOIN replay_backfill_strategy_inventory i ON i.run_id=r.run_id "
-                "WHERE i.lottery_type=? ORDER BY r.run_id",
+                "WHERE i.lottery_type=? ORDER BY r.run_id LIMIT 2",
                 (lottery_type,),
             ).fetchall()
             run_ids = [str(row[0]) for row in run_rows]
             if len(run_ids) != 1:
                 return StageProgress(
                     str(path), before, lottery_type, end, len(run_ids), 0, 0, (),
-                    invalid_targets, outside_targets, False,
+                    0, 0, False,
                 )
             run_id = run_ids[0]
             expected_cells = _expected_cells(connection, run_id)
-            targets = connection.execute(
-                "SELECT target_draw_id,target_draw_date FROM replay_backfill_targets "
-                "WHERE run_id=? AND lottery_type=? AND target_draw_id<>'' "
-                "AND target_draw_id NOT GLOB '*[^0-9]*' "
-                "AND CAST(target_draw_id AS INTEGER)<=? "
-                "ORDER BY target_draw_date,CAST(target_draw_id AS INTEGER)",
-                (run_id, lottery_type, end),
-            ).fetchall()
-            ordered_targets = [str(row[0]) for row in targets]
-            duplicate_manifest_targets = len(ordered_targets) - len(set(ordered_targets))
             inventory = connection.execute(
                 "SELECT strategy_id,strategy_version FROM replay_backfill_strategy_inventory "
-                "WHERE run_id=? AND lottery_type=? ORDER BY strategy_id,strategy_version",
-                (run_id, lottery_type),
+                "WHERE run_id=? AND lottery_type=? ORDER BY strategy_id,strategy_version LIMIT ?",
+                (run_id, lottery_type, MAX_STRATEGIES + 1),
             ).fetchall()
+            if len(inventory) > MAX_STRATEGIES or expected_cells > MAX_EXPECTED_CELLS:
+                return StageProgress(
+                    str(path), before, lottery_type, end, 1, 0, expected_cells, (),
+                    0, 0, False, inspection_limit_exceeded=True,
+                )
             identities = [(str(row[0]), str(row[1])) for row in inventory]
+            targets = connection.execute(
+                "SELECT target_draw_id,target_draw_date FROM replay_backfill_targets "
+                "WHERE run_id=? AND lottery_type=? "
+                "AND CAST(target_draw_id AS INTEGER)<=? "
+                "ORDER BY target_draw_date,CAST(target_draw_id AS INTEGER) LIMIT ?",
+                (run_id, lottery_type, end, MAX_TARGET_ROWS + 1),
+            ).fetchall()
+            if len(targets) > MAX_TARGET_ROWS:
+                return StageProgress(
+                    str(path), before, lottery_type, end, 1, len(targets),
+                    expected_cells, (), 0, 0, False,
+                    inspection_limit_exceeded=True,
+                )
+            invalid_targets = 0
+            valid_targets: list[tuple[str, str]] = []
+            for raw_id, raw_date in targets:
+                target_id = str(raw_id) if raw_id is not None else ""
+                if not target_id.isascii() or not target_id.isdigit() or int(target_id) < 1:
+                    invalid_targets += 1
+                    continue
+                if int(target_id) > end:
+                    continue
+                valid_targets.append((target_id, str(raw_date)))
+            ordered_targets = [row[0] for row in valid_targets]
+            duplicate_manifest_targets = len(ordered_targets) - len(set(ordered_targets))
             strategy_progress: list[StrategyProgress] = []
-            unlinked = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM replay_backfill_run_cells rc "
-                    "JOIN replay_backfill_cells c USING(cell_identity) "
-                    "WHERE rc.run_id=? AND c.lottery_type=? "
-                    "AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
-                    "AND CAST(c.target_draw_id AS INTEGER)<=? AND NOT EXISTS "
-                    "(SELECT 1 FROM replay_backfill_strategy_inventory i "
-                    "WHERE i.run_id=? AND i.lottery_type=c.lottery_type "
-                    "AND i.strategy_id=c.strategy_id AND i.strategy_version=c.strategy_version)",
-                    (run_id, lottery_type, end, run_id),
-                ).fetchone()[0]
-            )
+            unlinked_rows = connection.execute(
+                "SELECT c.cell_identity FROM replay_backfill_run_cells rc "
+                "JOIN replay_backfill_cells c USING(cell_identity) "
+                "WHERE rc.run_id=? AND c.lottery_type=? "
+                "AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+                "AND CAST(c.target_draw_id AS INTEGER)<=? AND NOT EXISTS "
+                "(SELECT 1 FROM replay_backfill_strategy_inventory i "
+                "WHERE i.run_id=? AND i.lottery_type=c.lottery_type "
+                "AND i.strategy_id=c.strategy_id AND i.strategy_version=c.strategy_version) "
+                "LIMIT ?",
+                (run_id, lottery_type, end, run_id, MAX_EXPECTED_CELLS + 1),
+            ).fetchall()
+            if len(unlinked_rows) > MAX_EXPECTED_CELLS:
+                return StageProgress(
+                    str(path), before, lottery_type, end, 1, len(ordered_targets),
+                    expected_cells, (), invalid_targets, 0, False,
+                    inspection_limit_exceeded=True,
+                )
+            unlinked = len(unlinked_rows)
 
             for strategy_id, strategy_version in identities:
                 rows = connection.execute(
                     "SELECT c.target_draw_id,c.execution_status,"
                     "CASE WHEN c.execution_status='NOT_ELIGIBLE' THEN c.payload_json ELSE NULL END,"
-                    "COUNT(t.ticket_position) "
+                    "(SELECT COUNT(*) FROM (SELECT t.ticket_position "
+                    "FROM replay_backfill_tickets t "
+                    "WHERE t.cell_identity=c.cell_identity LIMIT ?)) "
                     "FROM replay_backfill_run_cells rc "
                     "JOIN replay_backfill_cells c USING(cell_identity) "
-                    "LEFT JOIN replay_backfill_tickets t "
-                    "ON t.cell_identity=c.cell_identity "
                     "WHERE rc.run_id=? AND c.lottery_type=? AND c.strategy_id=? "
                     "AND c.strategy_version=? "
                     "AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
                     "AND CAST(c.target_draw_id AS INTEGER)<=? "
                     "GROUP BY c.cell_identity,c.target_draw_id,c.execution_status "
-                    "ORDER BY CAST(c.target_draw_id AS INTEGER)",
-                    (run_id, lottery_type, strategy_id, strategy_version, end),
+                    "ORDER BY CAST(c.target_draw_id AS INTEGER) LIMIT ?",
+                    (
+                        MAX_TICKETS_PER_CELL + 1, run_id, lottery_type, strategy_id,
+                        strategy_version, end, MAX_TARGET_ROWS + 1,
+                    ),
                 ).fetchall()
+                if len(rows) > MAX_TARGET_ROWS:
+                    return StageProgress(
+                        str(path), before, lottery_type, end, 1,
+                        len(ordered_targets), expected_cells, (), invalid_targets,
+                        0, False, inspection_limit_exceeded=True,
+                    )
                 by_target: dict[str, tuple[str, int, bool]] = {}
                 duplicate_cells = 0
                 for raw_id, raw_status, payload_json, raw_ticket_count in rows:
+                    if int(raw_ticket_count) > MAX_TICKETS_PER_CELL:
+                        return StageProgress(
+                            str(path), before, lottery_type, end, 1,
+                            len(ordered_targets), expected_cells, (), invalid_targets,
+                            0, False, inspection_limit_exceeded=True,
+                        )
                     draw_id = str(raw_id)
                     status = str(raw_status)
                     trusted = (
@@ -455,7 +492,7 @@ def inspect_stage(
                 raise ValueError("STAGE_CHANGED_DURING_READ")
             return StageProgress(
                 str(path), before, lottery_type, end, len(run_ids), len(ordered_targets),
-                expected_cells, tuple(strategy_progress), invalid_targets, outside_targets,
+                expected_cells, tuple(strategy_progress), invalid_targets, 0,
                 any(
                     Path(f"{path}{suffix}").exists()
                     for suffix in ("-wal", "-shm", "-journal")
@@ -683,6 +720,11 @@ def evaluate_stage(
 ) -> AcceptanceResult:
     progress = inspect_stage(database, lottery_type=lottery_type)
     reasons = list(progress.reasons)
+    if progress.inspection_limit_exceeded:
+        return AcceptanceResult(
+            "BLOCKED", tuple(dict.fromkeys(reasons)), progress,
+            work_exit_code=work_exit_code,
+        )
     if progress.database_error:
         return AcceptanceResult(
             "BLOCKED", tuple(dict.fromkeys(reasons)), progress,

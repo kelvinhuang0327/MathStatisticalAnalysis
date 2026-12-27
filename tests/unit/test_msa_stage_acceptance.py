@@ -27,6 +27,7 @@ STRATEGIES = (("strategy-a", "v1"),)
 def _write_stage(
     path: Path,
     *,
+    target_ids: tuple[str, ...] | None = None,
     statuses: dict[tuple[str, str], str] | None = None,
     ticket_counts: dict[tuple[str, str], int] | None = None,
     strategies: tuple[tuple[str, str], ...] = STRATEGIES,
@@ -36,7 +37,8 @@ def _write_stage(
 ) -> None:
     statuses = statuses or {}
     ticket_counts = ticket_counts or {}
-    targets = (*TARGETS, *((extra_target,) if extra_target else ()))
+    base_targets = TARGETS if target_ids is None else target_ids
+    targets = (*base_targets, *((extra_target,) if extra_target else ()))
     with sqlite3.connect(path) as connection:
         connection.executescript(SCHEMA_SQL)
         connection.execute(
@@ -236,6 +238,7 @@ def _runner(
 def _accept(
     tmp_path: Path,
     *,
+    target_ids: tuple[str, ...] | None = None,
     statuses: dict[tuple[str, str], str] | None = None,
     ticket_counts: dict[tuple[str, str], int] | None = None,
     strategies: tuple[tuple[str, str], ...] = STRATEGIES,
@@ -254,6 +257,7 @@ def _accept(
     stage = tmp_path / "stage.sqlite3"
     _write_stage(
         stage,
+        target_ids=target_ids,
         statuses=statuses,
         ticket_counts=ticket_counts,
         strategies=strategies,
@@ -342,6 +346,49 @@ def test_progress_separates_leading_warmup_complete_and_ticket_counts(tmp_path: 
     assert result.strategies[0].warmup == 2
     assert result.strategies[0].complete == 2
     assert result.strategies[0].ticket_counts == {5: 2}
+
+
+def test_inspection_accepts_normal_2093_target_stage(tmp_path: Path) -> None:
+    target_ids = tuple(str(96_000_001 + index) for index in range(2093))
+    stage = tmp_path / "stage.sqlite3"
+    _write_stage(stage, target_ids=target_ids)
+
+    progress = acceptance.inspect_stage(stage)
+
+    assert progress.complete
+    assert progress.target_count == 2093
+    assert progress.expected_cells == 2093
+
+
+def test_inspection_limit_rejects_oversized_stage_without_truncated_pass(
+    tmp_path: Path,
+) -> None:
+    target_ids = tuple(
+        str(96_000_001 + index)
+        for index in range(acceptance.MAX_TARGET_ROWS + 1)
+    )
+    result, commands, _manifest_path = _accept(tmp_path, target_ids=target_ids)
+
+    assert result.status == "BLOCKED"
+    assert "INSPECTION_LIMIT_EXCEEDED" in result.reasons
+    assert result.owner_command is None
+    assert not commands
+
+
+def test_inspection_limit_rejects_uniformly_oversized_ticket_cells(
+    tmp_path: Path,
+) -> None:
+    ticket_counts = {
+        ("strategy-a", draw_id): acceptance.MAX_TICKETS_PER_CELL + 1
+        for draw_id in TARGETS
+    }
+
+    result, commands, _manifest_path = _accept(tmp_path, ticket_counts=ticket_counts)
+
+    assert result.status == "BLOCKED"
+    assert "INSPECTION_LIMIT_EXCEEDED" in result.reasons
+    assert result.owner_command is None
+    assert not commands
 
 
 def test_warmup_only_is_progress_not_ready(tmp_path: Path) -> None:
@@ -496,7 +543,9 @@ def test_out_of_selection_target_blocks(tmp_path: Path) -> None:
     result, commands, _manifest_path = _accept(tmp_path, extra_target=outside)
 
     assert result.status == "IN_PROGRESS"
-    assert "TARGETS_OUTSIDE_SELECTION_END" in result.reasons
+    assert any(
+        "MANIFEST_MATRIX_SIZE_MISMATCH" in reason for reason in result.reasons
+    )
     assert not commands
 
 

@@ -2728,6 +2728,15 @@ def _merge_pending_guard(
             return f"含待合併暫存庫：{marker}", None
         stage_records[marker] = (stage_db, stage_sha256)
 
+    if _merge_pending_allows_unrelated_managed_clone(
+        target,
+        scratch_root,
+        markers,
+        scan_error,
+        stage_records,
+    ):
+        return None, None
+
     main_checkout = (
         runtime.main_checkout if runtime and runtime.main_checkout else scratch_root.parent.parent
     )
@@ -2774,6 +2783,78 @@ def _merge_pending_guard(
                 continue
             return f"含待合併暫存庫：{marker}", None
     return None, scan_error
+
+
+def _merge_pending_allows_unrelated_managed_clone(
+    target: Path,
+    scratch_root: Path,
+    markers: list[Path],
+    scan_error: str | None,
+    stage_records: dict[Path, tuple[Path, str]],
+) -> bool:
+    """Allow only an unchanged managed clone beside one valid, unrelated marker."""
+    if scan_error is not None or len(markers) != 1:
+        return False
+    marker = markers[0]
+    if (
+        marker.name != _MERGE_PENDING_NAME
+        or marker.parent != target.parent
+        or target.name == _MERGE_PENDING_NAME
+    ):
+        return False
+
+    try:
+        scratch = _lexical_absolute(scratch_root)
+        candidate = _lexical_absolute(target)
+        if not _is_ancestor_or_same(scratch, candidate):
+            return False
+
+        target_snapshot = _files_only_target_snapshot(target)
+        holder_path = Path(f"{target}{_HOLDER_JSON_SUFFIX}")
+        holder_snapshot = _files_only_target_snapshot(holder_path)
+        record, record_error = msa_scratch_clone_guard._record_from_sidecar(  # pyright: ignore[reportPrivateUsage]
+            holder_path
+        )
+        if record is None or record_error is not None:
+            return False
+        if msa_scratch_clone_guard._clone_shape_issue(target) is not None:  # pyright: ignore[reportPrivateUsage]
+            return False
+
+        recorded_version = (
+            record["source_change_counter"],
+            record["source_page_count"],
+            record["source_size_bytes"],
+        )
+        if msa_scratch_clone_guard._sqlite_header_version(target) != recorded_version:  # pyright: ignore[reportPrivateUsage]
+            return False
+        created_at = msa_scratch_clone_guard._aware_datetime(  # pyright: ignore[reportPrivateUsage]
+            record.get("created_at")
+        )
+        if (
+            created_at is None
+            or target_snapshot.mtime_ns
+            >= int((created_at.timestamp() + 1) * 1_000_000_000)
+        ):
+            return False
+
+        stage_record = stage_records.get(marker)
+        if stage_record is None:
+            return False
+        stage_db, _stage_sha256 = stage_record
+        if os.path.samefile(stage_db, target):
+            return False
+
+        source_path = Path(str(record["source_path"]))
+        if source_path == target or (
+            source_path.exists() and os.path.samefile(source_path, target)
+        ):
+            return False
+        return (
+            _files_only_target_snapshot(target) == target_snapshot
+            and _files_only_target_snapshot(holder_path) == holder_snapshot
+        )
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def _merge_pending_guard_for_file(

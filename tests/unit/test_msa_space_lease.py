@@ -539,7 +539,7 @@ def test_wait_admission_uses_remaining_usage_and_restores_full_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tracked = allowed_scratch(tmp_path) / "import-preview.sqlite3"
-    tracked.parent.mkdir(parents=True)
+    tracked.parent.mkdir(parents=True, exist_ok=True)
     tracked.write_bytes(b"preview")
     path = write_lease(tmp_path, "importing", 4)
     attach_paths(path, [tracked])
@@ -1298,11 +1298,7 @@ def test_preview_path_argument_is_repeatable_and_rejects_invalid_scope(
 def test_database_usage_paths_are_limited_to_formal_merge_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(
-        lease,
-        "DEFAULT_ROOT",
-        tmp_path / ".task-data" / "_scratch" / "space-leases",
-    )
+    monkeypatch.setattr(lease, "_PROJECT_ROOT", tmp_path)
     database_root = tmp_path / "data" / "databases"
     journal = database_root / "lottolab.db-journal"
     backup = (

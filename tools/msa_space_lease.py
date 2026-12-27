@@ -47,7 +47,9 @@ else:
 DEFAULT_ROOT = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/space-leases"
 )
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _ALLOWED_PATH_ROOTS = (
+    _PROJECT_ROOT / ".task-data" / "_scratch",
     DEFAULT_ROOT.parent,
     DEFAULT_ROOT.parents[3] / ".task-worktrees",
 )
@@ -263,18 +265,19 @@ def _validated_path(value: str) -> Path:
     # msa_merge leases may account for only its own lottolab rollback journal
     # and backup. The database itself is intentionally not accepted as a usage
     # path because its pre-existing allocation would be counted twice.
-    database_root = (DEFAULT_ROOT.parents[2] / "data" / "databases").resolve(strict=False)
-    backup_root = (database_root / "backups").resolve(strict=False)
-    formal_database = database_root / "lottolab.db"
-    if (
-        resolved == Path(f"{formal_database}-journal")
-        or (
+    database_roots = (
+        (_PROJECT_ROOT / "data" / "databases").resolve(strict=False),
+        (DEFAULT_ROOT.parents[2] / "data" / "databases").resolve(strict=False),
+    )
+    for database_root in database_roots:
+        backup_root = (database_root / "backups").resolve(strict=False)
+        formal_database = database_root / "lottolab.db"
+        if resolved == Path(f"{formal_database}-journal") or (
             resolved.parent == backup_root
             and resolved.name.startswith(f"{formal_database.name}.")
             and resolved.suffix == ".sqlite3"
-        )
-    ):
-        return resolved
+        ):
+            return resolved
 
     if not any(root in resolved.parents for root in allowed_roots):
         raise ValueError(

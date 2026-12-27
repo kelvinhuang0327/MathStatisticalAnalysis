@@ -1148,15 +1148,136 @@ it('omits the family verdict when an older server sends none', async () => {
 it('keeps identical ticket rows visible and labels the representative', async () => {
   const group = { comparison_group_id: 'g', comparison_group_size: 2, target_ids: ['114000081'] }
   const wrapper = await mountRows([
-    comparisonRow('original', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'layout' }),
-    comparisonRow('layout', { ...group, comparison_rank: 1, ticket_sequence_fingerprint: 'same', same_tickets_as: 'original' }),
-    comparisonRow('other', { ...group, comparison_rank: 2, ticket_sequence_fingerprint: 'other' }),
+    comparisonRow('original', { ...group, comparison_rank: 1, comparison_p_holm: 0.2, ticket_sequence_fingerprint: 'same', same_tickets_as: 'layout' }),
+    comparisonRow('layout', { ...group, comparison_rank: 1, comparison_p_holm: 0.21, ticket_sequence_fingerprint: 'same', same_tickets_as: 'original' }),
+    comparisonRow('other', { ...group, comparison_rank: 2, comparison_p_holm: 0.4, ticket_sequence_fingerprint: 'other' }),
   ])
   expect(rankingRows(wrapper)).toHaveLength(3)
   expect(wrapper.findAll('[data-testid="same-tickets"]').map(node => node.text()))
-    .toEqual(['與 original 同票', '與 layout 同票'])
+    .toEqual(['與 original (original) 同票', '與 layout (layout) 同票'])
   expect(rankTexts(wrapper)).toEqual(['第 1 名／共 2 個', '第 1 名／共 2 個', '第 2 名／共 2 個'])
   expect(wrapper.get('[data-testid="luck-line"]').text()).toContain('（2 個獨立')
+  const numericCells = rankingRows(wrapper).map(row => {
+    const cells = row.findAll('td')
+    return [cells[7].text(), cells[13].text(), cells[21].text()]
+  })
+  expect(numericCells).toEqual([
+    ['10', '10.00%', '0.0400 / 0.2100'],
+    ['10', '10.00%', '0.0400 / 0.2000'],
+    ['10', '10.00%', '0.0400 / 0.4000'],
+  ])
+})
+
+it('expands a full three-row same-ticket group and separates another replay from another strategy', async () => {
+  const group = { comparison_group_id: 'three-member-group', comparison_group_size: 2, ticket_sequence_fingerprint: 'full-response-same-ticket' }
+  const wrapper = await mountRows([
+    comparisonRow('strategy-a', { ...group, strategy_name: 'Shared Name', strategy_version: 'v1', run_id: 'run-a1' }),
+    comparisonRow('strategy-a', { ...group, strategy_name: 'Shared Name', strategy_version: 'v2', execution_version: 'exec-2', dataset_identity: 'dataset-a2', run_id: 'run-a2' }),
+    comparisonRow('strategy-b', { ...group, strategy_name: 'Strategy B', run_id: 'run-b1' }),
+    comparisonRow('strategy-c', { ...group, strategy_name: 'Shared Name', ticket_sequence_fingerprint: 'different-tickets', run_id: 'run-c1' }),
+    comparisonRow('strategy-d', { ...group, strategy_name: 'Strategy D', comparison_group_id: 'other-group', run_id: 'run-d1' }),
+  ])
+
+  expect(rankingRows(wrapper)).toHaveLength(5)
+  expect(wrapper.findAll('[data-testid="same-ticket-group-toggle"]')).toHaveLength(1)
+  expect(wrapper.findAll('[data-testid="same-tickets"]')).toHaveLength(0)
+  expect(wrapper.findAll('[data-testid="same-ticket-unverified"]')).toHaveLength(0)
+
+  const toggle = wrapper.find('[data-testid="same-ticket-group-toggle"]')
+  expect(toggle.attributes('aria-expanded')).toBe('false')
+  await toggle.trigger('click')
+  expect(toggle.attributes('aria-expanded')).toBe('true')
+  const members = wrapper.findAll('[data-testid="same-ticket-group-member"]')
+  expect(members).toHaveLength(3)
+  expect(members.map(member => member.text()).join(' ')).toContain('strategy-a')
+  expect(members.map(member => member.text()).join(' ')).toContain('strategy-b')
+  expect(wrapper.findAll('[data-testid="same-ticket-replay"]')).toHaveLength(1)
+
+  await wrapper.get('[data-testid="ranking-search"]').setValue('strategy-a')
+  expect(rankingRows(wrapper)).toHaveLength(2)
+  expect(wrapper.findAll('[data-testid="same-ticket-group-member"]')).toHaveLength(2)
+  expect(wrapper.findAll('[data-testid="same-ticket-hidden-count"]')).toHaveLength(1)
+  expect(wrapper.findAll('[data-testid="same-ticket-group-member"]').map(member => member.text()).join(' '))
+    .not.toContain('strategy-b')
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('rate')
+  expect(rankingRows(wrapper)).toHaveLength(2)
+})
+
+it('identifies a hidden represented replay without changing the represented-run filter', async () => {
+  const wrapper = await mountRows([
+    comparisonRow('same-strategy', {
+      comparison_group_id: 'replay-group',
+      comparison_group_size: 1,
+      ticket_sequence_fingerprint: 'replay-tickets',
+      run_id: 'long-run',
+      strategy_version: 'v1',
+      same_tickets_as: null,
+    }),
+    comparisonRow('same-strategy', {
+      comparison_group_id: 'replay-group',
+      comparison_group_size: 1,
+      ticket_sequence_fingerprint: 'replay-tickets',
+      run_id: 'short-run',
+      strategy_version: 'v2',
+      represented_by_run_id: 'long-run',
+      same_tickets_as: 'same-strategy',
+    }),
+  ])
+
+  expect(rankingRows(wrapper)).toHaveLength(1)
+  expect(wrapper.get('[data-testid="same-ticket-hidden-count"]').text()).toContain('1 列同票同伴被目前篩選隱藏')
+  await wrapper.get('[data-testid="show-represented-runs"]').setValue(true)
+  expect(rankingRows(wrapper)).toHaveLength(2)
+  expect(wrapper.findAll('[data-testid="same-tickets"]').map(node => node.text()).join(' '))
+    .toContain('Run short-run')
+  expect(wrapper.findAll('[data-testid="represented-by-run"]')).toHaveLength(1)
+})
+
+it('marks a provided same-ticket alias unverified when the complete response lacks its peer', async () => {
+  const wrapper = await mountRows([
+    comparisonRow('orphan', {
+      comparison_group_id: null,
+      ticket_sequence_fingerprint: null,
+      same_tickets_as: 'missing-peer',
+    }),
+  ])
+
+  expect(rankingRows(wrapper)).toHaveLength(1)
+  expect(wrapper.get('[data-testid="same-ticket-unverified"]').text()).toContain('同票資料無法核對')
+  expect(wrapper.find('[data-testid="same-tickets"]').exists()).toBe(false)
+})
+
+it('clears expanded members and old ticket evidence when the selected window changes', async () => {
+  window.history.replaceState(null, '', '/ranking?lottery=BIG_LOTTO&window=FULL')
+  const fullGroup = { comparison_group_id: 'full-group', comparison_group_size: 2, ticket_sequence_fingerprint: 'full-ticket-set' }
+  const recentGroup = { comparison_group_id: 'recent-group', comparison_group_size: 2, ticket_sequence_fingerprint: 'recent-ticket-set' }
+  const fullItems = [
+    comparisonRow('full-a', { ...fullGroup, run_id: 'full-a1' }),
+    comparisonRow('full-a', { ...fullGroup, run_id: 'full-a2', strategy_version: 'v2' }),
+    comparisonRow('full-b', { ...fullGroup, run_id: 'full-b1' }),
+  ]
+  const recentItems = [
+    comparisonRow('recent-a', { ...recentGroup, run_id: 'recent-a1' }),
+    comparisonRow('recent-b', { ...recentGroup, run_id: 'recent-b1' }),
+  ]
+  const fetchMock = vi.fn(async (url: string) => ({
+    ok: true,
+    json: async () => ({ items: url.includes('window=FULL') ? fullItems : recentItems }),
+  } as Response))
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  const toggle = wrapper.get('[data-testid="same-ticket-group-toggle"]')
+  await toggle.trigger('click')
+  expect(wrapper.findAll('[data-testid="same-ticket-group-member"]')).toHaveLength(3)
+
+  await wrapper.get('[data-testid="official-window"]').setValue('RECENT_50')
+  await flushPromises()
+  expect(rankingRows(wrapper)).toHaveLength(2)
+  expect(visibleStrategyIds(wrapper)).toEqual(['recent-a', 'recent-b'])
+  expect(wrapper.findAll('[data-testid="same-ticket-group-member"]')).toHaveLength(0)
+  expect(wrapper.findAll('[data-testid="same-tickets"]')).toHaveLength(2)
 })
 
 it('shows all five parameter-source labels and filters to confirmed no-future rows', async () => {

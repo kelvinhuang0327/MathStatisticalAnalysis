@@ -294,6 +294,19 @@ def _fake_launcher_tree(tmp_path: Path, *, attempt_future_read: bool = False) ->
         "def _persistent_exact_expectation(*args, **kwargs): return None\n",
         encoding="utf-8",
     )
+    holdout = package / "holdout"
+    holdout.mkdir()
+    (holdout / "__init__.py").write_text("", encoding="utf-8")
+    (holdout / "promotion.py").write_text(
+        "def selection_upper_bound(_): return 10\n", encoding="utf-8"
+    )
+    persistence = package.parent / "infrastructure/persistence"
+    persistence.mkdir(parents=True)
+    (persistence.parent / "__init__.py").write_text("", encoding="utf-8")
+    (persistence / "__init__.py").write_text("", encoding="utf-8")
+    (persistence / "replay_backfill_lineage.py").write_text(
+        "def resolve_execution_lineage_groups(_): return ()\n", encoding="utf-8"
+    )
     driver = tmp_path / "tools/driver.py"
     driver.parent.mkdir()
     driver.write_text(
@@ -379,6 +392,44 @@ def test_snapshot_launcher_blocks_future_data_even_if_caught(tmp_path: Path) -> 
     assert result.returncode != 0
     assert not output.exists()
     assert b"selection-isolation blocked packaged evidence" in result.stderr
+
+
+def test_snapshot_launcher_rejects_post_selection_execution_version(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    driver, source = _fake_launcher_tree(tmp_path)
+    lineage = source / "lottolab/infrastructure/persistence/replay_backfill_lineage.py"
+    lineage.write_text(
+        "from types import SimpleNamespace\n"
+        "def resolve_execution_lineage_groups(_):\n"
+        "    return (SimpleNamespace(cohort_key=('BIG_LOTTO','a','v'), "
+        "observed_execution_versions=('before','after')), )\n",
+        encoding="utf-8",
+    )
+    driver.write_text(
+        "from lottolab.infrastructure.persistence import replay_backfill_lineage as lineage\n"
+        "def take_strict_snapshot(): return {}\n"
+        "def main():\n"
+        "    class Connection:\n"
+        "        def execute(self, *args): return [('BIG_LOTTO','a','v','before')]\n"
+        "    lineage.resolve_execution_lineage_groups(Connection())\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / ".task-data/_scratch/output.json"
+    output.parent.mkdir(parents=True)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", shared.snapshot_launcher(), str(tmp_path), "100",
+         str(driver), str(driver), "--db", str(output.parent / "clone.sqlite3"),
+         "--out", str(output), "--lottery", "BIG_LOTTO"],
+        capture_output=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(source),
+             "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB": str(tmp_path / "cache.db")},
+    )
+    assert result.returncode != 0
+    assert b"execution lineage depends on post-selection records" in result.stderr
 
 
 def test_shared_ranking_fails_closed_until_selection_isolation_is_proven(tmp_path: Path) -> None:

@@ -36,6 +36,13 @@ const search = ref('')
 const sortBy = ref<'default' | 'rate' | 'predictive_gain' | 'exact_expectation' | 'evaluated'>('default')
 const showReplacedOriginals = ref(true)
 const showRepresentedRuns = ref(false)
+const NOT_CHECKED_SOURCE_PARITY: OfficialRankingRow['source_parity'] = {
+  conclusion: 'NOT_CHECKED',
+  compared_periods: null,
+  different_periods: null,
+  repaired_strategy_id: null,
+  repaired_strategy_enabled: null,
+}
 const rows = ref<OfficialRankingRow[]>([])
 const runDiagnostics = ref<OfficialRankingRunDiagnostic[]>([])
 const familyVerdict = ref<OfficialRankingFamilyVerdict | null>(null)
@@ -164,11 +171,14 @@ watch(lottery, async (selectedLottery) => {
 const ticketCounts = computed(() => [...new Set([...CANONICAL_TICKET_COUNTS, ...rows.value.flatMap(row => row.ticket_count === null ? [] : [row.ticket_count])])].sort((a, b) => a - b))
 const replacedOriginalCount = computed(() => rows.value.filter(row => row.structural_variant_id).length)
 const representedRunCount = computed(() => rows.value.filter(row => row.represented_by_run_id).length)
+function sourceParityOf(row: OfficialRankingRow): OfficialRankingRow['source_parity'] {
+  return row.source_parity ?? NOT_CHECKED_SOURCE_PARITY
+}
 // Ticket count, then the larger comparison groups, then the server's order inside each group.
 const matchedRows = computed(() => rows.value.filter(row =>
   (ticketFilter.value === 'ALL' || String(row.ticket_count) === ticketFilter.value)
   && (parameterSourceFilter.value === 'ALL' || row.parameter_lookahead_status === 'CONFIRMED_NO_FUTURE')
-  && (!showOnlyNoSourceDifference.value || row.source_parity.conclusion !== 'DIFFERENT')
+  && (!showOnlyNoSourceDifference.value || sourceParityOf(row).conclusion !== 'DIFFERENT')
   && (showReplacedOriginals.value || !row.structural_variant_id)
   && (showRepresentedRuns.value || !row.represented_by_run_id)
   && `${row.strategy_name} ${row.strategy_id}`.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())))
@@ -223,22 +233,23 @@ function rankingCellText(row: OfficialRankingRow): string {
   return row.rank === null || row.rank === undefined ? '未排名' : '無比較資料'
 }
 function replayHistoryHref(row: OfficialRankingRow): string {
+  const parity = sourceParityOf(row)
   return buildReplayHistoryHref(window.location.href, {
     lotteryType: lottery.value,
     strategyId: row.strategy_id,
     strategyVersion: row.strategy_version,
     runId: row.run_id,
     sourceParity: {
-      conclusion: row.source_parity.conclusion,
-      comparedPeriods: row.source_parity.compared_periods,
-      differentPeriods: row.source_parity.different_periods,
-      repairedStrategyId: row.source_parity.repaired_strategy_id,
-      repairedStrategyEnabled: row.source_parity.repaired_strategy_enabled,
+      conclusion: parity.conclusion,
+      comparedPeriods: parity.compared_periods,
+      differentPeriods: parity.different_periods,
+      repairedStrategyId: parity.repaired_strategy_id,
+      repairedStrategyEnabled: parity.repaired_strategy_enabled,
     },
   })
 }
 function sourceParityText(row: OfficialRankingRow): string {
-  const parity = row.source_parity
+  const parity = sourceParityOf(row)
   const periods = parity.compared_periods === null ? '' : `（比較 ${parity.compared_periods} 期）`
   switch (parity.conclusion) {
     case 'DIFFERENT':
@@ -278,7 +289,7 @@ const sourceParitySummary = computed(() => {
   const identities = new Map<string, OfficialRankingRow['source_parity']['conclusion']>()
   for (const row of rows.value) {
     const key = `${row.strategy_id}\u0000${row.strategy_version}`
-    if (!identities.has(key)) identities.set(key, row.source_parity.conclusion)
+    if (!identities.has(key)) identities.set(key, sourceParityOf(row).conclusion)
   }
   const conclusions = [...identities.values()]
   return {
@@ -405,19 +416,19 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
             <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong>
             <strong v-if="!row.registered">未登記</strong>
             <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br>
-            <strong v-if="row.source_parity.conclusion === 'DIFFERENT'" data-testid="source-parity-different">{{ sourceParityText(row) }}</strong>
+            <strong v-if="sourceParityOf(row).conclusion === 'DIFFERENT'" data-testid="source-parity-different">{{ sourceParityText(row) }}</strong>
             <small v-else data-testid="source-parity-status">{{ sourceParityText(row) }}</small>
-            <template v-if="row.source_parity.repaired_strategy_id">
+            <template v-if="sourceParityOf(row).repaired_strategy_id">
               <br>
               <button
-                v-if="row.source_parity.repaired_strategy_enabled && hasRepairedRankingRow(row.source_parity.repaired_strategy_id)"
+                v-if="sourceParityOf(row).repaired_strategy_enabled && hasRepairedRankingRow(sourceParityOf(row).repaired_strategy_id!)"
                 type="button"
                 data-testid="source-parity-repair-link"
-                @click="jumpToRepairedStrategy(row.source_parity.repaired_strategy_id)"
-              >修正版已啟用，移至 {{ row.source_parity.repaired_strategy_id }}</button>
-              <small v-else-if="row.source_parity.repaired_strategy_enabled">修正版已啟用：{{ row.source_parity.repaired_strategy_id }}（此窗口沒有排行列）</small>
-              <small v-else-if="row.source_parity.repaired_strategy_enabled === false">修正版尚未啟用：{{ row.source_parity.repaired_strategy_id }}</small>
-              <small v-else>修正版啟用狀態無法取得：{{ row.source_parity.repaired_strategy_id }}</small>
+                @click="jumpToRepairedStrategy(sourceParityOf(row).repaired_strategy_id!)"
+              >修正版已啟用，移至 {{ sourceParityOf(row).repaired_strategy_id }}</button>
+              <small v-else-if="sourceParityOf(row).repaired_strategy_enabled">修正版已啟用：{{ sourceParityOf(row).repaired_strategy_id }}（此窗口沒有排行列）</small>
+              <small v-else-if="sourceParityOf(row).repaired_strategy_enabled === false">修正版尚未啟用：{{ sourceParityOf(row).repaired_strategy_id }}</small>
+              <small v-else>修正版啟用狀態無法取得：{{ sourceParityOf(row).repaired_strategy_id }}</small>
             </template>
             <br><small data-testid="parameter-source-text">{{ row.parameter_source_text }}</small>
             <br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span>

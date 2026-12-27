@@ -1,6 +1,9 @@
+import gc
 import hashlib
 import json
 import sqlite3
+import time
+import tracemalloc
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -1263,3 +1266,65 @@ def test_ranking_stream_order_and_evidence(ranking_database: Path, bounded_reads
     assert all(int(c["target_draw_id"]) <= _BOUND for c in cells if c.get("target_draw_id"))
     assert "over-bound" not in {c.get("run_id") for c in cells}
     assert any(c.get("scope_status") == "WINDOW_UNDETERMINED" for c in cells)
+
+
+def _build_unlinked_memory_database(path: Path, cell_count: int) -> None:
+    connection = sqlite3.connect(path)
+    connection.executescript(SCHEMA_SQL)
+    connection.executemany(
+        "INSERT INTO replay_backfill_cells "
+        "(cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+        "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+        "payload_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            (
+                f"unlinked-{index:08d}",
+                "BIG_LOTTO",
+                "synthetic",
+                "v1",
+                "e1",
+                "d1",
+                str(100_000_000 + index),
+                "2026-01-01",
+                "COMPLETE",
+                f"result-{index:08d}",
+                '{"source_history_provenance_status":"VERIFIED"}',
+            )
+            for index in range(cell_count)
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+
+def _measure_unlinked_stream(path: Path) -> tuple[int, int, float]:
+    store = cast(SQLiteBackfillStore, _RankingStore(path, DrawReadMode.STANDARD))
+    gc.collect()
+    tracemalloc.start()
+    started = time.perf_counter()
+    try:
+        with ranking_reads.official_ranking_data(store, "BIG_LOTTO") as (_targets, cells):
+            count = sum(1 for _cell in cells)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return count, peak_bytes, time.perf_counter() - started
+
+
+def test_unlinked_ranking_read_peak_memory_is_bounded_as_cells_quadruple(
+    tmp_path: Path, bounded_reads: None
+) -> None:
+    small_count = 2_000
+    small_path = tmp_path / "unlinked-small.sqlite3"
+    large_path = tmp_path / "unlinked-large.sqlite3"
+    _build_unlinked_memory_database(small_path, small_count)
+    _build_unlinked_memory_database(large_path, small_count * 4)
+
+    small_rows, small_peak, small_seconds = _measure_unlinked_stream(small_path)
+    large_rows, large_peak, large_seconds = _measure_unlinked_stream(large_path)
+
+    assert (small_rows, large_rows) == (small_count, small_count * 4)
+    assert large_peak < small_peak * 1.5, (
+        f"4x cells grew traced peak from {small_peak} to {large_peak} bytes; "
+        f"read time {small_seconds:.3f}s to {large_seconds:.3f}s"
+    )

@@ -1082,6 +1082,13 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
             decision = _reservation_decision(
                 active, available, need_gib, MAX_HEAVY_LEASES, usage_by_lease
             )
+            with _locked(root):
+                if (
+                    _lease_roster_signature(root) != roster_signature
+                    or _waiter_roster_signature(root) != waiter_signature
+                ):
+                    consecutive = 0
+                    continue
             eligible = position == 0 and floor_ok and decision.allowed
             consecutive = consecutive + 1 if eligible else 0
             if consecutive >= 2:

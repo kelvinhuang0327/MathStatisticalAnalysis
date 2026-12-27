@@ -17,17 +17,32 @@ from typing import Any
 
 import pytest
 from tests.unit.test_msa_merge_atomic_activate import _seed_target_run, _stage, _world
-from tools import msa_import_queue as queue
-from tools import msa_merge as merge
-from tools import msa_merge_lineage_decisions as decisions
-from tools import msa_merge_lineage_takeover as takeover
-from tools import msa_space_lease
+from tools import (
+    msa_backup_retention,
+    msa_space_lease,
+)
+from tools import (
+    msa_import_queue as queue,
+)
+from tools import (
+    msa_merge as merge,
+)
+from tools import (
+    msa_merge_lineage_decisions as decisions,
+)
+from tools import (
+    msa_merge_lineage_takeover as takeover,
+)
 
 from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.infrastructure.persistence import replay_backfill_store
 from lottolab.infrastructure.persistence.replay_stage_manifest import build_stage_merge_manifest
 
 power_guard = queue._low_battery
+
+
+def _no_check(*_args: object, **_kwargs: object) -> int:
+    return 0
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +81,7 @@ def synthetic_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(
         msa_space_lease, "DEFAULT_ROOT", tmp_path / ".task-data" / "_scratch" / "space-leases"
     )
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
     monkeypatch.setattr(msa_space_lease, "_read_available_bytes", synthetic_available)
     monkeypatch.setattr(msa_space_lease.msa_run_guard, "_recent_wake_time", no_wake)
     monkeypatch.setattr(
@@ -127,6 +143,7 @@ def _prepare(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, list[Path], list[queue.Item]]:
     target, _ = _world(tmp_path, monkeypatch)
+    (target.parent / "clone-merge-changelog.jsonl").touch()
     sources = _sources(tmp_path)
 
     def no_sleep(_pid: int) -> bool:
@@ -141,7 +158,13 @@ def _prepare(
     monkeypatch.setattr(queue, "prevent_idle_sleep", no_sleep)
     monkeypatch.setattr(queue, "send_macos_notification", no_notification)
     monkeypatch.setattr(merge, "_post_merge_reclaim_hint", no_reclaim)
-    items, errors = queue._plan(sources, target)
+    monkeypatch.setattr(queue, "_state_path", lambda: tmp_path / "queue-state" / "latest.json")
+    monkeypatch.setattr(merge, "check_official_tool_version", _no_check)
+    monkeypatch.setattr(merge, "check_main_freshness", _no_check)
+    monkeypatch.setattr(msa_backup_retention, "check_official_tool_version", _no_check)
+    monkeypatch.setattr(msa_backup_retention, "check_main_freshness", _no_check)
+    monkeypatch.setattr(msa_space_lease, "check_official_tool_version", _no_check)
+    items, errors = queue._plan(sources, target, clone_target=target)
     assert not errors
     return target, sources, items
 
@@ -225,8 +248,10 @@ def test_three_imports_match_single_imports(
         return connection
 
     monkeypatch.setattr(sqlite3, "connect", fixed_connect)
-    assert _run_with_answer(monkeypatch, target, items, b"y\n", use_cli=True) == 0
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 0
     queued = _rows(target)
+    backups = list(target.parent.glob(f"{target.name}.*.sqlite3"))
+    assert backups == [items[-1].backup_path]
     target.write_bytes(initial)
     for source in sources:
         master, slave = pty.openpty()
@@ -301,6 +326,7 @@ def test_write_failure_rolls_back_second_import(
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
     assert calls == 2
     assert _hash(target) == first_hash
+    assert items[1].backup_path is not None and items[1].backup_path.is_file()
 
 
 @pytest.mark.parametrize("answer", [b"n\n", b"\n"])
@@ -357,11 +383,12 @@ def test_projection_matches_preview_with_existing_other_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, _ = _world(tmp_path, monkeypatch)
+    (target.parent / "clone-merge-changelog.jsonl").touch()
     sources = _sources(tmp_path)
     _seed_target_run(
         target, run_id="existing-run", strategy_id="atomic0-strategy", execution_version="other"
     )
-    items, errors = queue._plan(sources, target)
+    items, errors = queue._plan(sources, target, clone_target=target)
     assert not errors
     counts = {item.source: len(item.approval["activation"]) for item in items if item.approval}
     assert counts[sources[0]] == 0
@@ -375,6 +402,7 @@ def test_projection_matches_preview_with_existing_other_execution(
             allow_identical_overlap=False,
             accept_activated_holds=False,
             preview_observer=observed.append,
+            backup_path=item.backup_path,
         ) == 0
         assert observed == [item.approval]
 
@@ -460,6 +488,66 @@ def test_space_shortage_between_imports_preserves_first(
     assert calls == 1
     assert _hash(target) == first_hash
     assert [_hash(item.source) for item in items[1:]] == remaining_hashes
+
+
+def test_backup_retention_refusal_stops_between_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    real_merge = merge._merge_and_activate_single_version_cohorts
+    calls = 0
+
+    def capture(*args: object, **kwargs: object) -> int:
+        nonlocal calls
+        calls += 1
+        return real_merge(*args, **kwargs)  # type: ignore[arg-type]
+
+    def refuse(*_args: object, **_kwargs: object) -> int:
+        return 1
+
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
+    monkeypatch.setattr(msa_backup_retention, "execute_approved_cleanup", refuse)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert calls == 1
+    assert items[0].backup_path is not None and items[0].backup_path.is_file()
+
+
+def test_estimated_permanent_growth_matches_small_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    for index, item in enumerate(items):
+        with sqlite3.connect(item.source) as connection:
+            (cell_identity, payload_json) = connection.execute(
+                "SELECT cell_identity,payload_json FROM replay_backfill_cells"
+            ).fetchone()
+            payload = json.loads(payload_json)
+            payload["synthetic_size_probe"] = "x" * (2 * 1024 * 1024)
+            connection.execute(
+                "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+                (json.dumps(payload, separators=(",", ":")), cell_identity),
+            )
+        with sqlite3.connect(item.source) as connection:
+            manifest = build_stage_merge_manifest(
+                connection,
+                task_id=f"growth-{index}",
+                db_path=str(item.source),
+                db_sha256=merge.source_database_hash(item.source),
+                store_commit="a" * 40,
+                created_at="2026-01-01T00:00:00Z",
+                code_inventory=set(),
+            )
+        (item.source.parent / "MERGE_PENDING.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    items, errors = queue._plan([item.source for item in items], target, clone_target=target)
+    assert not errors
+    initial_size = target.stat().st_size
+    estimated_growth = sum(item.estimate.growth_bytes for item in items)
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 0
+    actual_growth = target.stat().st_size - initial_size
+    assert actual_growth > 0
+    assert abs(estimated_growth - actual_growth) / actual_growth <= 0.2
 
 
 @pytest.mark.parametrize(

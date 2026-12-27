@@ -178,6 +178,7 @@ if __package__:
     from .msa_merge_space import (
         SpaceEstimate,
         completion_note,
+    ensure_import_space,
         estimate_space,
         estimate_stage,
         import_space_lease,
@@ -208,6 +209,7 @@ else:
     from tools.msa_merge_space import (
         SpaceEstimate,
         completion_note,
+        ensure_import_space,
         estimate_space,
         estimate_stage,
         import_space_lease,
@@ -218,6 +220,34 @@ else:
 
 def _sha256(path: Path) -> str:
     return sha256_file(path)
+
+
+def _require_import_space(
+    estimate: SpaceEstimate,
+    target: Path,
+    space_root: Path,
+    *,
+    label: str,
+    own_code: str | None,
+    preview_passed: bool,
+    paths: Sequence[Path] = (),
+) -> str:
+    if own_code is None:
+        return require_space(
+            estimate,
+            shutil.disk_usage(target.parent).free,
+            space_root,
+            label=label,
+        )
+    return ensure_import_space(
+        estimate,
+        space_root,
+        label=label,
+        own_code=own_code,
+        available_bytes=lambda: shutil.disk_usage(target.parent).free,
+        preview_passed=preview_passed,
+        paths=paths,
+    )
 
 
 def _readonly(path: Path) -> sqlite3.Connection:
@@ -3630,9 +3660,12 @@ def _preview_atomic_import(
     selection_bounds: dict[str, int],
     stage_run_ids: set[str],
     target_before_rows: dict[str, int] | None = None,
+    preview_path: Path | None = None,
 ) -> tuple[dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]:
     """Simulate the staged import on a temporary APFS clone and plan stage activations."""
-    preview_path = target.parent / _atomic_preview_name(target.name)
+    if preview_path is None:
+        preview_path = target.parent / _atomic_preview_name(target.name)
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         _clonefile(target, preview_path)
         os.chmod(preview_path, 0o600)
@@ -3723,6 +3756,84 @@ def _merge_and_activate_single_version_cohorts(
     preview_observer: Callable[[dict[str, Any]], None] | None = None,
     confirmation: Callable[[dict[str, Any]], bool] | None = None,
     allow_source_mismatch: tuple[str, ...] = (),
+    backup_path: Path | None = None,
+) -> int:
+    """Run an unchanged single import or lease the full batch preflight and write."""
+    batch_mode = preview_observer is not None or confirmation is not None or backup_path is not None
+    if not execute or not batch_mode:
+        return _merge_and_activate_single_version_cohorts_impl(
+            source_arg,
+            execute=execute,
+            clone_target=clone_target,
+            allow_identical_overlap=allow_identical_overlap,
+            accept_activated_holds=accept_activated_holds,
+            preview_observer=preview_observer,
+            confirmation=confirmation,
+            allow_source_mismatch=allow_source_mismatch,
+            backup_path=backup_path,
+        )
+
+    root = canonical_project_root()
+    source = _resolve_stage_source(source_arg)
+    target = (
+        _registered_backfill_database()
+        if clone_target is None
+        else _validated_clone_target(clone_target, root)
+    )
+    require_project_database_write_ready(target)
+    estimate = estimate_stage(
+        source,
+        target,
+        floor_bytes=clone_space_requirement(source.stat().st_size),
+    )
+    backup_directory = (
+        root / "data" / "databases" / "backups" if clone_target is None else target.parent
+    )
+    approved_backup = backup_path or backup_directory / (
+        f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
+    )
+    if (
+        approved_backup.parent != backup_directory
+        or approved_backup.exists()
+        or approved_backup.is_symlink()
+    ):
+        raise ValueError("approved backup path is outside the target backup directory or exists")
+    preview = root / ".task-data" / "_scratch" / _atomic_preview_name(target.name)
+    lease_paths = (preview, approved_backup, Path(f"{target}-journal"))
+    with import_space_lease(
+        estimate,
+        lease_root(root),
+        paths=lease_paths,
+        wait_on_capacity=True,
+    ) as space_code:
+        return _merge_and_activate_single_version_cohorts_impl(
+            source_arg,
+            execute=execute,
+            clone_target=clone_target,
+            allow_identical_overlap=allow_identical_overlap,
+            accept_activated_holds=accept_activated_holds,
+            preview_observer=preview_observer,
+            confirmation=confirmation,
+            allow_source_mismatch=allow_source_mismatch,
+            space_code=space_code,
+            backup_path=approved_backup,
+            preview_path=preview,
+        )
+
+
+def _merge_and_activate_single_version_cohorts_impl(
+    source_arg: Path,
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    allow_identical_overlap: bool,
+    accept_activated_holds: bool,
+    preview_observer: Callable[[dict[str, Any]], None] | None = None,
+    confirmation: Callable[[dict[str, Any]], bool] | None = None,
+    allow_source_mismatch: tuple[str, ...] = (),
+    space_code: str | None = None,
+    backup_path: Path | None = None,
+    preview_path: Path | None = None,
 ) -> int:
     """Merge one stage and activate its eligible single-version cohorts atomically."""
     root = canonical_project_root()
@@ -3761,11 +3872,14 @@ def _merge_and_activate_single_version_cohorts(
     stage_size = source.stat().st_size
     estimate = estimate_stage(source, target, floor_bytes=clone_space_requirement(stage_size))
     space_root = lease_root(root)
-    require_space(
+    _require_import_space(
         estimate,
-        shutil.disk_usage(target.parent).free,
+        target,
         space_root,
         label="APFS clone-backed preview",
+        own_code=space_code,
+        preview_passed=False,
+        paths=tuple(path for path in (preview_path, backup_path) if path is not None),
     )
 
     overlap_summary = _check_target(target, source, allow_identical_overlap=allow_identical_overlap)
@@ -3799,6 +3913,7 @@ def _merge_and_activate_single_version_cohorts(
             selection_bounds=bounds,
             stage_run_ids=stage_run_ids,
             target_before_rows=target_before_rows,
+            preview_path=preview_path,
         )
     predicted_plan, source_parity_guard = _guard_source_parity_plan(
         raw_predicted_plan,
@@ -3841,6 +3956,15 @@ def _merge_and_activate_single_version_cohorts(
         )
         + "; APFS clonefile is required"
     )
+    backup_directory = (
+        root / "data" / "databases" / "backups" if clone_target is None else target.parent
+    )
+    if backup_path is not None and (
+        backup_path.parent != backup_directory
+        or backup_path.exists()
+        or backup_path.is_symlink()
+    ):
+        raise ValueError("approved backup path is outside the target backup directory or exists")
     approval = json.loads(json.dumps({
         "source": str(source),
         "stage_sha256": stage_hash,
@@ -3848,6 +3972,7 @@ def _merge_and_activate_single_version_cohorts(
         "cells": estimate.cells,
         "tickets": estimate.tickets,
         "activation": _activation_plan_identity(predicted_plan)[0],
+        "backup_path": str(backup_path) if backup_path is not None else None,
     }, sort_keys=True))
     if preview_observer is not None:
         preview_observer(approval)
@@ -3864,10 +3989,7 @@ def _merge_and_activate_single_version_cohorts(
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
 
-    backup_directory = (
-        root / "data" / "databases" / "backups" if clone_target is None else target.parent
-    )
-    backup = backup_directory / (
+    backup = backup_path or backup_directory / (
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
     print(f"Backup: {backup}")
@@ -3886,9 +4008,14 @@ def _merge_and_activate_single_version_cohorts(
         print("Cancelled")
         return 1
 
+    write_space_lease = (
+        nullcontext(space_code)
+        if space_code is not None
+        else import_space_lease(estimate, space_root)
+    )
     with (
         _interrupt_to_exception(),
-        import_space_lease(estimate, space_root) as space_code,
+        write_space_lease as active_space_code,
         _lease(lease, str(manifest["task_id"])),
         _acquire_writer_lock(target),
     ):
@@ -3896,12 +4023,14 @@ def _merge_and_activate_single_version_cohorts(
         # creation already rejected a pre-existing lease; passing it here
         # would reject our own lease before any import work can begin.
         _check_recovery_needed(target)
-        require_space(
+        _require_import_space(
             estimate,
-            shutil.disk_usage(target.parent).free,
+            target,
             space_root,
             label="APFS clone-backed import after acquiring the writer lock",
-            own_code=space_code,
+            own_code=active_space_code,
+            preview_passed=True,
+            paths=tuple(path for path in (preview_path, backup) if path is not None),
         )
         verified = verify_registry(root)
         if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
@@ -3940,12 +4069,14 @@ def _merge_and_activate_single_version_cohorts(
             raise ValueError("import or activation plan changed after confirmation")
         if prepared_target_snapshot is None or _sha256(target) != prepared_target_snapshot.sha256:
             raise ValueError("target changed after confirmation")
-        require_space(
+        _require_import_space(
             estimate,
-            shutil.disk_usage(target.parent).free,
+            target,
             space_root,
             label="APFS clone-backed import after the locked preview",
-            own_code=space_code,
+            own_code=active_space_code,
+            preview_passed=True,
+            paths=tuple(path for path in (preview_path, backup) if path is not None),
         )
 
         backup_artifact = _backup(

@@ -23,6 +23,7 @@ SHARD_PATHS = {
     "tools/backend_test_shards.py",
     "tools/backend_shard_config.py",
     "tools/msa_ci_shard_gate.py",
+    "tools/msa_import_dependents.py",
     "tools/msa_shard_evidence.py",
 }
 PROJECT_WIDE_PATHS = {"pyproject.toml", "uv.lock", "pytest.ini", "tox.ini"}

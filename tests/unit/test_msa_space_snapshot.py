@@ -1383,6 +1383,52 @@ def test_volume_delta_fails_closed_for_changed_device_set_or_roles() -> None:
     assert compare_volume_snapshots(before, changed_role)["status"] == "UNKNOWN"
 
 
+def test_volume_delta_rejects_invalid_saved_counters_and_identity() -> None:
+    cases: list[tuple[str, dict[str, object], dict[str, object]]] = []
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    cast(list[dict[str, object]], after["volumes"])[0]["used_bytes"] = -1
+    cases.append(("negative volume use", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    cast(list[dict[str, object]], after["volumes"])[0]["used_bytes"] = True
+    cases.append(("boolean volume use", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after["data_volume_device"] = "disk-test-vm"
+    cases.append(("Data identity names the VM device", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after.pop("captured_at")
+    cases.append(("missing timestamp", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    before["captured_at"] = "2026-12-27T01:00:00+08:00"
+    after["captured_at"] = "2026-12-27T00:59:00+08:00"
+    cases.append(("reverse timestamp", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after.pop("data_volume_available_bytes")
+    cases.append(("missing df counter", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after.pop("swap")
+    cases.append(("missing swap counter", before, after))
+
+    for label, earlier, later in cases:
+        result = compare_volume_snapshots(earlier, later)
+        assert result["status"] != "COMPLETE", label
+        assert result["data_used_release_bytes"] is None, label
+        assert result["unattributed_residual_bytes"] is None, label
+
+
 def test_parse_apfs_volume_snapshot_requires_matching_data_container() -> None:
     info = {
         "FilesystemType": "apfs",
@@ -1406,7 +1452,7 @@ def test_parse_apfs_volume_snapshot_requires_matching_data_container() -> None:
         apfs,
         data_available_bytes=8192,
         swap_text="total = 1G used = 512M",
-        captured_at="now",
+        captured_at="2026-12-27T00:00:00+08:00",
     )
 
     assert result["status"] == "COMPLETE"

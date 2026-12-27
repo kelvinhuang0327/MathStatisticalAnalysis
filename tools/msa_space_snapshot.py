@@ -460,6 +460,18 @@ def parse_swapusage(value: str) -> tuple[int, int]:
     return fields["total"], fields["used"]
 
 
+def _parse_aware_timestamp(value: object) -> dt.datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
 def parse_apfs_volume_snapshot(
     info: Mapping[str, object],
     apfs: Mapping[str, object],
@@ -483,6 +495,8 @@ def parse_apfs_volume_snapshot(
         "errors": [],
     }
     errors: list[str] = []
+    if _parse_aware_timestamp(captured_at) is None:
+        errors.append("snapshot time is missing, invalid, or lacks a timezone")
     if str(info.get("FilesystemType", "")).casefold() != "apfs":
         errors.append("data-volume filesystem is missing or is not APFS")
     container_id = info.get("APFSContainerReference")
@@ -520,8 +534,8 @@ def parse_apfs_volume_snapshot(
         else:
             volumes: list[dict[str, object]] = []
             seen_devices: set[str] = set()
-            found_data = False
-            found_vm = False
+            found_data = 0
+            found_vm = 0
             raw_volume_items: list[object] = cast(list[object], raw_volumes)
             for candidate in raw_volume_items:
                 if not isinstance(candidate, dict):
@@ -547,22 +561,25 @@ def parse_apfs_volume_snapshot(
                     continue
                 seen_devices.add(device)
                 normalized_roles = sorted(cast(list[str], role_items))
+                if len(normalized_roles) != len(set(normalized_roles)):
+                    errors.append("APFS volume roles are duplicated")
+                    continue
                 volumes.append(
                     {"device": device, "roles": normalized_roles, "used_bytes": used_bytes}
                 )
                 if "Data" in roles and device == data_device:
-                    found_data = True
+                    found_data += 1
                 if "VM" in roles:
-                    found_vm = True
-            if not found_data:
-                errors.append("listed container lacks the identified Data volume")
-            if not found_vm:
-                errors.append("listed container lacks a VM volume")
+                    found_vm += 1
+            if found_data != 1:
+                errors.append("listed container lacks one identified Data volume")
+            if found_vm != 1:
+                errors.append("listed container must contain exactly one VM volume")
             if not errors:
                 result["container_id"] = container_id
                 result["data_volume_device"] = data_device
                 result["volumes"] = sorted(volumes, key=lambda volume: str(volume["device"]))
-                result["swap_vm_volume_included"] = found_vm
+                result["swap_vm_volume_included"] = found_vm == 1
     if swap_text is None:
         errors.append("vm.swapusage is unavailable")
     else:
@@ -572,8 +589,10 @@ def parse_apfs_volume_snapshot(
             errors.append(str(exc))
         else:
             result["swap"] = {"total_bytes": total_bytes, "used_bytes": used_bytes}
-    if data_available_bytes is None:
-        errors.append("Data volume df available capacity is unavailable")
+            if used_bytes > total_bytes:
+                errors.append("vm.swapusage used capacity exceeds total capacity")
+    if type(data_available_bytes) is not int or data_available_bytes < 0:
+        errors.append("Data volume df available capacity is missing or invalid")
     result["errors"] = errors
     result["status"] = (
         "COMPLETE" if not errors else "PARTIAL" if result["container_id"] else "UNKNOWN"
@@ -647,12 +666,79 @@ def _volume_records(value: object) -> dict[str, dict[str, object]] | None:
             or not device
             or device in records
             or not isinstance(roles, list)
-            or not all(isinstance(role, str) for role in cast(list[object], roles))
             or type(used) is not int
+            or used < 0
         ):
+            return None
+        role_values = cast(list[object], roles)
+        if not all(isinstance(role, str) for role in role_values):
+            return None
+        role_strings = cast(list[str], role_values)
+        if not role_strings or len(role_strings) != len(set(role_strings)):
             return None
         records[device] = record
     return records
+
+
+def _complete_volume_snapshot(
+    value: Mapping[str, object], label: str
+) -> tuple[list[str], dt.datetime | None]:
+    errors: list[str] = []
+    if type(value.get("schema_version")) is not int or value.get("schema_version") != 1:
+        errors.append("snapshot schema is missing or unsupported")
+    if value.get("status") != "COMPLETE":
+        errors.append("snapshot is not marked COMPLETE")
+    recorded_errors = value.get("errors")
+    if not isinstance(recorded_errors, list) or recorded_errors:
+        errors.append("snapshot contains errors or has no error list")
+    container_id = value.get("container_id")
+    if not isinstance(container_id, str) or not container_id:
+        errors.append("container identity is missing")
+    captured_at = _parse_aware_timestamp(value.get("captured_at"))
+    if captured_at is None:
+        errors.append("snapshot time is missing, invalid, or lacks a timezone")
+    for key, field_label in (
+        ("container_free_bytes", "container free capacity"),
+        ("data_volume_available_bytes", "Data available capacity"),
+    ):
+        counter = value.get(key)
+        if type(counter) is not int or counter < 0:
+            errors.append(f"{field_label} is missing or invalid")
+    data_device = value.get("data_volume_device")
+    if not isinstance(data_device, str) or not data_device:
+        errors.append("Data volume identity is missing")
+    records = _volume_records(value.get("volumes"))
+    if records is None or not records:
+        errors.append("volume records are missing or invalid")
+    else:
+        data_matches = [
+            device for device, row in records.items() if "Data" in cast(list[str], row["roles"])
+        ]
+        vm_matches = [
+            device for device, row in records.items() if "VM" in cast(list[str], row["roles"])
+        ]
+        if len(data_matches) != 1 or data_matches[0] != data_device:
+            errors.append("Data volume identity does not match exactly one Data role")
+        if len(vm_matches) != 1:
+            errors.append("snapshot does not identify exactly one VM volume")
+    swap = value.get("swap")
+    if not isinstance(swap, dict):
+        errors.append("swap counters are missing")
+    else:
+        swap_record = cast(dict[str, object], swap)
+        total = swap_record.get("total_bytes")
+        used = swap_record.get("used_bytes")
+        if (
+            type(total) is not int
+            or total < 0
+            or type(used) is not int
+            or used < 0
+            or (type(total) is int and type(used) is int and used > total)
+        ):
+            errors.append("swap counters are missing or invalid")
+    if value.get("swap_vm_volume_included") is not True:
+        errors.append("VM volume inclusion is not verified")
+    return [f"{label}: {item}" for item in errors], captured_at
 
 
 def compare_volume_snapshots(
@@ -675,8 +761,14 @@ def compare_volume_snapshots(
         "errors": [],
     }
     errors: list[str] = []
+    before_errors, before_time = _complete_volume_snapshot(before, "before")
+    after_errors, after_time = _complete_volume_snapshot(after, "after")
+    errors.extend(before_errors)
+    errors.extend(after_errors)
     if before.get("status") != "COMPLETE" or after.get("status") != "COMPLETE":
         errors.append("one or both volume snapshots are incomplete")
+    if before_time is not None and after_time is not None and after_time < before_time:
+        errors.append("snapshot times are not monotonic")
     if not before.get("container_id") or before.get("container_id") != after.get("container_id"):
         errors.append("container identity is missing or changed")
     old_by_device = _volume_records(before.get("volumes"))

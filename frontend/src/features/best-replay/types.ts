@@ -87,6 +87,7 @@ export interface BestReplayItem {
   sourceRunId?: string | null
   sourceCompletedAt?: string | null
   sourceAsOfDate?: string | null
+  sourceSelectionEndDrawId?: string | null
   methodFamily: string
   game: GameCode
   ticketCount: TicketCount | null

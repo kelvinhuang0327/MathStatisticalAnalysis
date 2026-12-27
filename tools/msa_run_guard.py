@@ -1175,6 +1175,7 @@ def _continuation_lock(parent_code: str, current_root: Path):
 
 def _registration_key_lock(current_root: Path) -> int:
     """Serialize registrations that share PR or branch identities."""
+    current_root.parent.mkdir(parents=True, exist_ok=True)
     lock_path = current_root.parent / ".run-guard-registration-key.lock"
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(lock_path, flags, 0o600)

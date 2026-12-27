@@ -75,6 +75,10 @@ _OTHER_CONTRACTS = (
     "tools/msa_sync_draws.py:_stored_official_draws:draws",
     # Operational scheduling and prospective predictions have their own cutoffs.
     "tools/b649_goalc_local_scheduler.py:_validate_ranking_cutoff:draws",
+    # WKN1 reports settlement status from lottery, issue ID and date only. Its
+    # standard read excludes reserved windows and runs both holdout guards; it
+    # does not feed draw rows into ticket generation.
+    "tools/msa_forecast_due.py:load_draw_inventory:draws",
     "tools/b649_k235_predict.py:_load_causal_draws:draws",
     "tools/b649_operational_prediction_loop.py:_read_ingested_draws:draws",
     "tools/b649_prospective_campaign_seal.py:is_outcome_present:draws",

@@ -1,18 +1,12 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from tools.msa_claim_status import status_for_code, status_for_codes
-
-
-class _FixedDate(date):
-    @classmethod
-    def today(cls) -> _FixedDate:
-        return cls(2026, 12, 25)
 
 
 def _guard_root(root: Path, day: date, code: str) -> Path:
@@ -378,9 +372,15 @@ def test_cli_repeated_codes_emits_bounded_batch_json(
     from tools import msa_claim_status
 
     today = date(2026, 12, 25)
+
+    class FixedClock:
+        @staticmethod
+        def now(tz: Any) -> datetime:
+            return datetime(2026, 12, 25, 8, tzinfo=tz)
+
     _write_owner(tmp_path, today, "active")
     monkeypatch.setattr(msa_claim_status, "_default_scratch_root", lambda: tmp_path)
-    monkeypatch.setattr(msa_claim_status, "date", _FixedDate)
+    monkeypatch.setattr(msa_claim_status, "datetime", FixedClock)
 
     rc = msa_claim_status.main(["--code", "active", "--code", "unknown", "--days", "2"])
 

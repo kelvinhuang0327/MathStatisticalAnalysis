@@ -36,6 +36,7 @@ import {
 } from './types'
 import {
   createUnavailableItem,
+  B649_WITHHELD_REASON_CODE,
   loadB649BestReplayData,
 } from '../../api/bestReplay'
 import { loadP638SourceEvidence, loadT539SourceEvidence } from './sourceEvidence'
@@ -86,10 +87,28 @@ const availableFamilies = computed<string[]>(() => {
   return ['ALL', ...Array.from(families).sort()]
 })
 
+const b649WithheldNotice = computed(
+  () =>
+    allLoadedItems.value.find((item) => item.unavailableReasonCode === B649_WITHHELD_REASON_CODE)
+      ?.notes ?? null,
+)
+
+const nativeCountsOutsideSelector = computed(() => {
+  const selectedGames = selectedGame.value === 'ALL' ? ['P638', 'T539'] : [selectedGame.value]
+  const counts = new Map<string, number>()
+  for (const item of allLoadedItems.value) {
+    if (!selectedGames.includes(item.game) || item.horizon !== selectedHorizon.value) continue
+    if (item.ticketCount === null || ALL_TICKET_COUNTS.includes(item.ticketCount as (typeof ALL_TICKET_COUNTS)[number])) continue
+    const key = `${item.game}:${item.ticketCount}`
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return [...counts.entries()].map(([key, count]) => ({ game: key.split(':')[0], ticketCount: key.split(':')[1], count }))
+})
+
 interface ComparisonScope {
   key: string
   game: GameCode
-  ticketCount: TicketCount
+  ticketCount: TicketCount | null
   horizon: HorizonKey
   dimensionLabel: string
   successDefinition: string
@@ -119,14 +138,14 @@ function getComparisonScope(item: BestReplayItem): ComparisonScope {
     dimensionLabel,
     successDefinition,
     sourceEvidence,
-    label: `${item.game} · ${dimensionLabel} ${item.ticketCount} · ${item.horizon} · ${successDefinition} · ${sourceEvidence}`,
+    label: `${item.game} · ${dimensionLabel} ${item.ticketCount ?? 'Unknown'} · ${item.horizon} · ${successDefinition} · ${sourceEvidence}`,
   }
 }
 
 function compareComparisonScopes(a: ComparisonScope, b: ComparisonScope): number {
   const gameOrder: Record<GameCode, number> = { B649: 0, P638: 1, T539: 2 }
   if (a.game !== b.game) return gameOrder[a.game] - gameOrder[b.game]
-  if (a.ticketCount !== b.ticketCount) return a.ticketCount - b.ticketCount
+  if (a.ticketCount !== b.ticketCount) return (a.ticketCount ?? 0) - (b.ticketCount ?? 0)
   const horizonOrder = CANONICAL_HORIZONS.findIndex((horizon) => horizon.key === a.horizon)
     - CANONICAL_HORIZONS.findIndex((horizon) => horizon.key === b.horizon)
   if (horizonOrder !== 0) return horizonOrder
@@ -242,7 +261,7 @@ async function loadData(): Promise<void> {
     // Filter items for the currently selected ticket counts
     const filteredBySelectedTickets = fetchedItems.filter((item) =>
       item.horizon === selectedHorizon.value &&
-      selectedTicketCounts.value.includes(item.ticketCount) &&
+      (item.ticketCount === null || selectedTicketCounts.value.includes(item.ticketCount)) &&
       (activeGame === 'ALL' || item.game === activeGame),
     )
 
@@ -413,7 +432,7 @@ const filteredGroups = computed<FilteredComparisonGroup[]>(() => {
       return compareNullableNumbers(a.baselineDelta, b.baselineDelta, direction)
     }
     if (sortField.value === 'ticketCount') {
-      return (a.ticketCount - b.ticketCount) * direction
+      return ((a.ticketCount ?? 0) - (b.ticketCount ?? 0)) * direction
     }
     return a.strategyId.localeCompare(b.strategyId) * direction
   }
@@ -616,6 +635,7 @@ function handleSort(field: 'rank' | 'hitRate' | 'baselineDelta' | 'ticketCount' 
 }
 
 function selectStrategyForInspection(item: BestReplayItem): void {
+  if (item.ticketCount === null) return
   activeInspectStrategyId.value = item.strategyId
   activeInspectStrategyVersion.value = item.strategyVersion
   activeInspectGame.value = item.game
@@ -641,12 +661,12 @@ function getComparisonScopeStatus(item: BestReplayItem): string {
   const scopeKey = getComparisonScope(item).key
   const items = filteredGroups.value.find((group) => group.scope.key === scopeKey)?.items ?? []
   if (items.some((groupItem) => groupItem.isAvailable && groupItem.hitRate !== null)) {
-    return 'Source rank and available rates are ordered only within this scope.'
+    return 'Same-count rank and available rates are ordered only within this scope.'
   }
   if (items.some((groupItem) => groupItem.rank !== null)) {
-    return 'Source rank is retained, but no usable rate is available in this scope.'
+    return 'Same-count rank is retained, but no usable rate is available in this scope.'
   }
-  return 'No source rank or rate is available for this scope.'
+  return 'No same-count rank or rate is available for this scope.'
 }
 
 const activeInspectMatrixRowId = computed<string | null>(() => {
@@ -768,7 +788,7 @@ onBeforeUnmount(() => {
       <MetricCard
         label="Best Strategy"
         :value="summary.bestStrategyLabel || 'None'"
-        :subvalue="summary.bestStrategyId ? `Source Rank #1 · ${summary.game} · ${summary.ticketCount} (selected scope)` : 'No cross-group leader; use the scopes below'"
+        :subvalue="summary.bestStrategyId ? `Same-count Rank #1 · ${summary.game} · ${summary.ticketCount} (selected scope)` : 'No cross-group leader; use the scopes below'"
         variant="accent"
       />
       <MetricCard
@@ -804,6 +824,16 @@ onBeforeUnmount(() => {
         Historical hit rates, ranks, and baseline lifts are descriptive quantitative records. All missing ticket counts are explicitly marked as unavailable rather than zero. No future predictive accuracy, monetary ROI, or winning guarantees are claimed.
       </div>
     </div>
+    <div class="research-notice-banner" role="note" data-testid="nonofficial-ranking-notice">
+      This is not the official database ranking. Compare within the same game and native ticket count.
+      <a href="#/ranking-matrix">Open Ranking Matrix</a>
+    </div>
+    <p v-if="nativeCountsOutsideSelector.length" class="source-evidence" data-testid="counts-outside-selector">
+      Also available outside the selector:
+      <span v-for="entry in nativeCountsOutsideSelector" :key="`${entry.game}-${entry.ticketCount}`">
+        {{ entry.count }} {{ entry.game }} strategies with {{ entry.ticketCount }} tickets;
+      </span>
+    </p>
 
     <!-- Each overview remains inside one game's source-defined comparison scopes. -->
     <BestReplayOneToFiveOverview
@@ -931,6 +961,10 @@ onBeforeUnmount(() => {
       </div>
     </FilterBar>
 
+    <p v-if="b649WithheldNotice" role="status" data-testid="b649-withheld-notice">
+      {{ b649WithheldNotice }}
+    </p>
+
     <!-- Error State -->
     <ErrorState
       v-if="state === 'not-configured'"
@@ -979,7 +1013,7 @@ onBeforeUnmount(() => {
         <div class="table-actions-header">
           <div class="table-title-meta">
             <span class="meta-label">Active Ordering:</span>
-          <strong class="meta-val">{{ sortField === 'rank' ? 'Source Rank · within each scope' : `${sortField} ${sortDirection} · within each scope` }}</strong>
+          <strong class="meta-val">{{ sortField === 'rank' ? 'Same-count Rank · within each scope' : `${sortField} ${sortDirection} · within each scope` }}</strong>
           </div>
           <button
             v-if="sortField !== 'rank' || sortDirection !== 'asc'"
@@ -998,7 +1032,7 @@ onBeforeUnmount(() => {
           <template #head>
             <tr>
               <th class="cursor-pointer" @click="handleSort('rank')">
-                Rank {{ sortField === 'rank' ? (sortDirection === 'asc' ? '↑' : '↓') : '' }}
+                Same-count Rank {{ sortField === 'rank' ? (sortDirection === 'asc' ? '↑' : '↓') : '' }}
               </th>
               <th class="cursor-pointer" @click="handleSort('strategyId')">
                 Strategy {{ sortField === 'strategyId' ? (sortDirection === 'asc' ? '↑' : '↓') : '' }}
@@ -1059,7 +1093,7 @@ onBeforeUnmount(() => {
               <span class="game-tag">{{ item.game }}</span>
             </td>
             <td>
-              <span class="ticket-tag">{{ item.game === 'B649' ? `${item.ticketCount} Prefix` : `${item.ticketCount}T` }}</span>
+              <span class="ticket-tag">{{ item.ticketCount === null ? 'Unknown' : item.game === 'B649' ? `${item.ticketCount} Prefix` : `${item.ticketCount}T` }}</span>
             </td>
             <td>
               <span class="horizon-tag">{{ item.horizonLabel }}</span>
@@ -1172,7 +1206,7 @@ onBeforeUnmount(() => {
                 :class="{ 'strategy-chip--active': isActiveInspection(item) }"
                 @click="selectStrategyForInspection(item)"
               >
-                <span class="chip-rank">Source #{{ item.rank ?? '—' }}</span>
+                <span class="chip-rank">Same-count #{{ item.rank ?? '—' }}</span>
                 <span class="chip-title">{{ item.strategyId }} · {{ item.strategyVersion || 'Version not provided' }}</span>
                 <span class="chip-rate">{{ item.hitRateFormatted }}</span>
               </button>

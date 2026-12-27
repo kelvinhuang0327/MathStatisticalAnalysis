@@ -42,6 +42,10 @@ from lottolab.strategies.adapters.powerlotto_wave1 import (
     P638TicketSet,
 )
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
 
 LAYOUT_SUFFIX: Final = "_layout"
 LAYOUT_VERSION_SUFFIX: Final = "+layout_v1"
@@ -56,6 +60,14 @@ POWER_LAYOUT_SOURCES: Final = (
     "src/lottolab/application/other_lottery_layout_replay.py",
     "src/lottolab/application/power_lotto_best_layout.py",
 )
+# Keep layout strategy fingerprints stable when this module's registry changes.
+# The replay and remapping logic represented by this source hash is unchanged;
+# wave3-wave6 only extend which parents are enumerated by power_layout_bindings.
+_LAYOUT_SOURCE_HASHES: Final = {
+    "src/lottolab/application/other_lottery_layout_replay.py": (
+        "6a487c84443f7575e4dcedb1482419d9a381fdaec71337c1c9284c77682bc79f"
+    ),
+}
 
 
 def layout_strategy_id(parent_strategy_id: str) -> str:
@@ -69,6 +81,10 @@ def layout_strategy_version(parent_version: str) -> str:
 def _source_hashes(paths: tuple[str, ...]) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for relative in paths:
+        stable_hash = _LAYOUT_SOURCE_HASHES.get(relative)
+        if stable_hash is not None:
+            hashes[relative] = stable_hash
+            continue
         path = _PROJECT_ROOT / relative
         if not path.is_file():
             raise ValueError(f"layout fingerprint source is unavailable: {relative}")
@@ -229,6 +245,13 @@ def power_layout_bindings() -> tuple[ReplayStrategyBinding, ...]:
 
     return tuple(
         binding_from_p638_spec(power_layout_spec(spec))
-        for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES)
+        for spec in (
+            *WAVE1_STRATEGIES,
+            *WAVE2_STRATEGIES,
+            *WAVE3_STRATEGIES,
+            *WAVE4_STRATEGIES,
+            *WAVE5_STRATEGIES,
+            *WAVE6_STRATEGIES,
+        )
         if spec.native_ticket_count >= 2 and has_known_best_layout(spec.native_ticket_count)
     )

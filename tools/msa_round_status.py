@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -13,9 +14,21 @@ import stat
 import subprocess
 import sys
 import unicodedata
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
+
+
+def _inferred_done(path: Path, owner: dict[str, object]) -> bool:
+    """Use the run guard's single source of truth for merged-branch inference."""
+    module_name = f"{__package__}.msa_run_guard" if __package__ else "msa_run_guard"
+    guard = importlib.import_module(module_name)
+    checker = cast(
+        Callable[[Path, dict[str, object]], bool], guard.inferred_done_for_status
+    )
+    return checker(path, owner)
+
 
 _START = re.compile(r"(?<![\w./-])msa_start[ \t]+")
 _START_OPTIONS = ("--goal", "--branch", "--output-root", "--pr", "--continue-of", "--check-only")
@@ -311,14 +324,42 @@ def _completion_record(scratch_root: Path, code: str) -> dict[str, Any]:
             }
         done_paths.append(marker)
     if not done_paths:
+        inferred = False
+        inferred_owner_path: Path | None = None
+        for guard_dir in guard_dirs:
+            if (
+                not guard_dir.name.startswith("run-guard-")
+                or not _date_folder(guard_dir.name.removeprefix("run-guard-"))
+                or guard_dir.is_symlink()
+                or not guard_dir.is_dir()
+            ):
+                continue
+            task_dir = guard_dir / code
+            if task_dir.is_symlink() or not task_dir.is_dir():
+                continue
+            owner_path = task_dir / "owner.json"
+            if not owner_path.is_file() or owner_path.is_symlink():
+                continue
+            try:
+                owner = json.loads(
+                    owner_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
+                )
+            except (OSError, UnicodeError, ValueError):
+                continue
+            if isinstance(owner, dict) and _inferred_done(
+                task_dir, cast(dict[str, object], owner)
+            ):
+                inferred = True
+                inferred_owner_path = owner_path
+                break
         return {
-            "status": "NOT_FINISHED",
+            "status": "MERGED_NO_DONE" if inferred else "NOT_FINISHED",
             "code": code,
             "finished_at": None,
             "outcome": None,
-            "reason": "尚未結案 找不到 DONE 記錄",
+            "reason": "PR 已合併\uFF0C沒有結案紀錄" if inferred else "尚未結案 找不到 DONE 記錄",
             "result": None,
-            "path": None,
+            "path": str(inferred_owner_path.parent / "DONE") if inferred_owner_path else None,
             "error": None,
         }
     if len(done_paths) != 1:
@@ -1230,6 +1271,10 @@ def _status_for(
     if len(outputs) > 1:
         reasons.append(f"multiple output folders found ({len(outputs)})")
         ambiguous = True
+    completion = invocation.get("completion")
+    completion_record = cast(dict[str, Any], completion) if isinstance(completion, dict) else {}
+    if completion_record.get("status") == "MERGED_NO_DONE":
+        return "PR_MERGED_NO_DONE", ["PR 已合併\uFF0C沒有結案紀錄"]
     prs = gh.get("prs", [])
     if len(prs) > 1:
         completion = invocation.get("completion")

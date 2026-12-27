@@ -1,0 +1,1192 @@
+{
+ "task": "BLS3",
+ "stage_sha256": "0e8eecd6a34fd881eb5f537c9272416c4a9e01051dafaec87a9933d08f497953",
+ "scorer": "tools/msa_m2_paired_scores.py",
+ "main_commit": "438b56ba",
+ "rule_boundary_draw_id": "103000081",
+ "summary": {
+  "K2-10": {
+   "groups": 32,
+   "n": 58776,
+   "o": 5449,
+   "l": 5957,
+   "o_rate": 0.09270790798965564,
+   "l_rate": 0.10135089152034844,
+   "rnd": 0.09696712191896854,
+   "oe": 0.09220944839519198,
+   "le": 0.10102156697165103,
+   "oc": 0.10426024227575881,
+   "lc": 0.11443446304614129
+  },
+  "K1-10": {
+   "groups": 73,
+   "n": 142957,
+   "o": 7615,
+   "l": 8123,
+   "o_rate": 0.053267765831683654,
+   "l_rate": 0.05682128192393517,
+   "rnd": 0.0553143432729614,
+   "oe": 0.053358251447912675,
+   "le": 0.05698130650257916,
+   "oc": 0.06096238729128339,
+   "lc": 0.06514546332113852
+  },
+  "by_actual_k": {
+   "1": {
+    "n": 84181,
+    "o": 2166,
+    "l": 2166,
+    "oc": 2587,
+    "lc": 2587
+   },
+   "2": {
+    "n": 16179,
+    "o": 902,
+    "l": 918,
+    "oc": 1017,
+    "lc": 1034
+   },
+   "3": {
+    "n": 21158,
+    "o": 1576,
+    "l": 1660,
+    "oc": 1779,
+    "lc": 1898
+   },
+   "4": {
+    "n": 5536,
+    "o": 573,
+    "l": 602,
+    "oc": 649,
+    "lc": 683
+   },
+   "5": {
+    "n": 5893,
+    "o": 851,
+    "l": 851,
+    "oc": 900,
+    "lc": 901
+   },
+   "6": {
+    "n": 2098,
+    "o": 283,
+    "l": 342,
+    "oc": 334,
+    "lc": 395
+   },
+   "7": {
+    "n": 6119,
+    "o": 947,
+    "l": 1081,
+    "oc": 1101,
+    "lc": 1249
+   },
+   "10": {
+    "n": 1793,
+    "o": 317,
+    "l": 503,
+    "oc": 348,
+    "lc": 566
+   }
+  },
+  "k2_better_equal_worse": [
+   13,
+   15,
+   4
+  ]
+ },
+ "pairs": [
+  {
+   "pair": "b649_new_horizon_minimax_disagreement_r1",
+   "k": 2,
+   "n": 1893,
+   "my_n": 1893,
+   "o_hist": 127,
+   "my_o": 127,
+   "l_hist": 127,
+   "my_l": 127,
+   "o_cur": 147,
+   "l_cur": 147,
+   "excl": {}
+  },
+  {
+   "pair": "biglotto_deviation_2bet",
+   "k": 1,
+   "n": 1993,
+   "my_n": 1993,
+   "o_hist": 61,
+   "my_o": 61,
+   "l_hist": 61,
+   "my_l": 61,
+   "o_cur": 72,
+   "l_cur": 72,
+   "excl": {}
+  },
+  {
+   "pair": "biglotto_deviation_2bet_bet2",
+   "k": 1,
+   "n": 1993,
+   "my_n": 1993,
+   "o_hist": 63,
+   "my_o": 63,
+   "l_hist": 63,
+   "my_l": 63,
+   "o_cur": 68,
+   "l_cur": 68,
+   "excl": {}
+  },
+  {
+   "pair": "biglotto_wave2_neighbor_ad_cooccurrence_conditional",
+   "k": 1,
+   "n": 2043,
+   "my_n": 2043,
+   "o_hist": 53,
+   "my_o": 53,
+   "l_hist": 53,
+   "my_l": 53,
+   "o_cur": 64,
+   "l_cur": 64,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__attention_replay_predictor__a811e2eb8215",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 45,
+   "my_o": 45,
+   "l_hist": 45,
+   "my_l": 45,
+   "o_cur": 55,
+   "l_cur": 55,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__backtest_big_lotto_orthogonal_5bet__c4dff46c5a5e",
+   "k": 5,
+   "n": 1593,
+   "my_n": 1593,
+   "o_hist": 239,
+   "my_o": 239,
+   "l_hist": 239,
+   "my_l": 239,
+   "o_cur": 261,
+   "l_cur": 261,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__backtest_biglotto_coldpool_15__2a80423e3cf5",
+   "k": 10,
+   "n": 1793,
+   "my_n": 1793,
+   "o_hist": 317,
+   "my_o": 317,
+   "l_hist": 503,
+   "my_l": 503,
+   "o_cur": 348,
+   "l_cur": 566,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__backtest_biglotto_hot_stop_rebound__1794a8c507ae",
+   "k": 1,
+   "n": 1893,
+   "my_n": 1893,
+   "o_hist": 52,
+   "my_o": 52,
+   "l_hist": 52,
+   "my_l": 52,
+   "o_cur": 58,
+   "l_cur": 58,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__backtest_biglotto_markov_4bet__aefb54eb345b",
+   "k": 4,
+   "n": 1943,
+   "my_n": 1943,
+   "o_hist": 217,
+   "my_o": 217,
+   "l_hist": 217,
+   "my_l": 217,
+   "o_cur": 246,
+   "l_cur": 246,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__backtest_must_hit__909c91fd2fd0",
+   "k": 1,
+   "n": 2043,
+   "my_n": 2043,
+   "o_hist": 57,
+   "my_o": 57,
+   "l_hist": 57,
+   "my_l": 57,
+   "o_cur": 66,
+   "l_cur": 66,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__backtest_radical_strategy__e54cc0812bc6",
+   "k": 2,
+   "n": 1935,
+   "my_n": 1935,
+   "o_hist": 101,
+   "my_o": 101,
+   "l_hist": 106,
+   "my_l": 106,
+   "o_cur": 115,
+   "l_cur": 121,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__backtest_sum_constraint__acb3b118300d",
+   "k": 3,
+   "n": 1943,
+   "my_n": 1943,
+   "o_hist": 147,
+   "my_o": 147,
+   "l_hist": 147,
+   "my_l": 147,
+   "o_cur": 170,
+   "l_cur": 170,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__big_lotto_exhaustive_audit__694d353b7ca2",
+   "k": 3,
+   "n": 2043,
+   "my_n": 2043,
+   "o_hist": 164,
+   "my_o": 164,
+   "l_hist": 164,
+   "my_l": 164,
+   "o_cur": 189,
+   "l_cur": 189,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__cold_hunter_predict__9e89f2b41add",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 65,
+   "my_o": 65,
+   "l_hist": 65,
+   "my_l": 65,
+   "o_cur": 71,
+   "l_cur": 71,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__cooccurrence_graph__25fa2e473092",
+   "k": 4,
+   "n": 1993,
+   "my_n": 1993,
+   "o_hist": 175,
+   "my_o": 175,
+   "l_hist": 208,
+   "my_l": 208,
+   "o_cur": 210,
+   "l_cur": 250,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__dynamic_frequency_predictor__36e5bf9998ac",
+   "k": 1,
+   "n": 1893,
+   "my_n": 1893,
+   "o_hist": 50,
+   "my_o": 50,
+   "l_hist": 50,
+   "my_l": 50,
+   "o_cur": 59,
+   "l_cur": 59,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__enhanced_dual_bet_predictor__d5b3de348d01",
+   "k": 2,
+   "n": 1993,
+   "my_n": 1993,
+   "o_hist": 118,
+   "my_o": 118,
+   "l_hist": 120,
+   "my_l": 120,
+   "o_cur": 133,
+   "l_cur": 134,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6",
+   "k": 1,
+   "n": 2063,
+   "my_n": 2063,
+   "o_hist": 48,
+   "my_o": 48,
+   "l_hist": 48,
+   "my_l": 48,
+   "o_cur": 58,
+   "l_cur": 58,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_bayesian_strategy__baa3045817fb",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 50,
+   "my_o": 50,
+   "l_hist": 50,
+   "my_l": 50,
+   "o_cur": 63,
+   "l_cur": 63,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_collaborative_hybrid__97d79db161ba",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 57,
+   "my_o": 57,
+   "l_hist": 57,
+   "my_l": 57,
+   "o_cur": 65,
+   "l_cur": 65,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_deviation_strategy__3c895052122e",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 46,
+   "my_o": 46,
+   "l_hist": 46,
+   "my_l": 46,
+   "o_cur": 58,
+   "l_cur": 58,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_frequency_strategy__2e3e8febb5f1",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 49,
+   "my_o": 49,
+   "l_hist": 49,
+   "my_l": 49,
+   "o_cur": 59,
+   "l_cur": 59,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_hot_cold_mix_strategy__92e0540fac02",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 45,
+   "my_o": 45,
+   "l_hist": 45,
+   "my_l": 45,
+   "o_cur": 58,
+   "l_cur": 58,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_markov_strategy__2fc1cafea55c",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 51,
+   "my_o": 51,
+   "l_hist": 51,
+   "my_l": 51,
+   "o_cur": 59,
+   "l_cur": 59,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_ml_features__3a4324bc2aa9",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 55,
+   "my_o": 55,
+   "l_hist": 55,
+   "my_l": 55,
+   "o_cur": 63,
+   "l_cur": 63,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_ml_forest__3a4324bc2aa9",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 63,
+   "my_o": 63,
+   "l_hist": 63,
+   "my_l": 63,
+   "o_cur": 72,
+   "l_cur": 72,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_ml_genetic__3a4324bc2aa9",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 42,
+   "my_o": 42,
+   "l_hist": 42,
+   "my_l": 42,
+   "o_cur": 51,
+   "l_cur": 51,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_monte_carlo_strategy__9d8fe030546e",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 47,
+   "my_o": 47,
+   "l_hist": 47,
+   "my_l": 47,
+   "o_cur": 60,
+   "l_cur": 60,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_number_pairs_strategy__72ebb17b5a96",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 45,
+   "my_o": 45,
+   "l_hist": 45,
+   "my_l": 45,
+   "o_cur": 51,
+   "l_cur": 51,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_odd_even_balance_strategy__5b7f125437d0",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 47,
+   "my_o": 47,
+   "l_hist": 47,
+   "my_l": 47,
+   "o_cur": 57,
+   "l_cur": 57,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_statistical_analysis_strategy__a9364825de2a",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 59,
+   "my_o": 59,
+   "l_hist": 59,
+   "my_l": 59,
+   "o_cur": 74,
+   "l_cur": 74,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_sum_range_strategy__4941213e6c46",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 51,
+   "my_o": 51,
+   "l_hist": 51,
+   "my_l": 51,
+   "o_cur": 68,
+   "l_cur": 68,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_trend_strategy__a5f4554c80ef",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 52,
+   "my_o": 52,
+   "l_hist": 52,
+   "my_l": 52,
+   "o_cur": 61,
+   "l_cur": 61,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_unified_ensemble_advanced__8f1183a9d8a7",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 58,
+   "my_o": 58,
+   "l_hist": 58,
+   "my_l": 58,
+   "o_cur": 69,
+   "l_cur": 69,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_unified_ensemble_combined__8f1183a9d8a7",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 53,
+   "my_o": 53,
+   "l_hist": 53,
+   "my_l": 53,
+   "o_cur": 68,
+   "l_cur": 68,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_unified_ensemble_weighted__8f1183a9d8a7",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 53,
+   "my_o": 53,
+   "l_hist": 53,
+   "my_l": 53,
+   "o_cur": 58,
+   "l_cur": 58,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_wheeling_strategy__ce978baff05b",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 55,
+   "my_o": 55,
+   "l_hist": 55,
+   "my_l": 55,
+   "o_cur": 65,
+   "l_cur": 65,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__frontend_zone_balance_strategy__6a016aa83b3e",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 59,
+   "my_o": 59,
+   "l_hist": 59,
+   "my_l": 59,
+   "o_cur": 68,
+   "l_cur": 68,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__gap_pressure_scorer__5e862ef27ee6",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 53,
+   "my_o": 53,
+   "l_hist": 53,
+   "my_l": 53,
+   "o_cur": 66,
+   "l_cur": 66,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__graph_predictor__cd70713a5709",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 52,
+   "my_o": 52,
+   "l_hist": 52,
+   "my_l": 52,
+   "o_cur": 69,
+   "l_cur": 69,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__hot_cooccurrence_analyzer__48121f27d7ee",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 58,
+   "my_o": 58,
+   "l_hist": 58,
+   "my_l": 58,
+   "o_cur": 67,
+   "l_cur": 67,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__hpsb_optimizer__cf5cd7d971e8",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 54,
+   "my_o": 54,
+   "l_hist": 54,
+   "my_l": 54,
+   "o_cur": 67,
+   "l_cur": 67,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__moderate_rank_predict__9e89f2b41add",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 57,
+   "my_o": 57,
+   "l_hist": 57,
+   "my_l": 57,
+   "o_cur": 68,
+   "l_cur": 68,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__optimized_ensemble__e05e0fde22d7",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 63,
+   "my_o": 63,
+   "l_hist": 63,
+   "my_l": 63,
+   "o_cur": 72,
+   "l_cur": 72,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__power_fourier_rhythm__cb75e72e4c94",
+   "k": 2,
+   "n": 1593,
+   "my_n": 1593,
+   "o_hist": 91,
+   "my_o": 91,
+   "l_hist": 91,
+   "my_l": 91,
+   "o_cur": 97,
+   "l_cur": 97,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__predict_biglotto_6bets_cluster__1fd9e8a7ae2a",
+   "k": 6,
+   "n": 2090,
+   "my_n": 2090,
+   "o_hist": 282,
+   "my_o": 282,
+   "l_hist": 341,
+   "my_l": 341,
+   "o_cur": 333,
+   "l_cur": 394,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669",
+   "k": 7,
+   "n": 2090,
+   "my_n": 2090,
+   "o_hist": 332,
+   "my_o": 332,
+   "l_hist": 378,
+   "my_l": 378,
+   "o_cur": 385,
+   "l_cur": 437,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2",
+   "k": 7,
+   "n": 2084,
+   "my_n": 2084,
+   "o_hist": 301,
+   "my_o": 301,
+   "l_hist": 373,
+   "my_l": 373,
+   "o_cur": 355,
+   "l_cur": 423,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__predict_biglotto_triple_strike__dad1c50d1504",
+   "k": 3,
+   "n": 1943,
+   "my_n": 1943,
+   "o_hist": 168,
+   "my_o": 168,
+   "l_hist": 168,
+   "my_l": 168,
+   "o_cur": 190,
+   "l_cur": 190,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0",
+   "k": 2,
+   "n": 1943,
+   "my_n": 1943,
+   "o_hist": 100,
+   "my_o": 100,
+   "l_hist": 98,
+   "my_l": 98,
+   "o_cur": 118,
+   "l_cur": 115,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__pure_cold_predict__9e89f2b41add",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 51,
+   "my_o": 51,
+   "l_hist": 51,
+   "my_l": 51,
+   "o_cur": 65,
+   "l_cur": 65,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__rebound_aware_predict__9e89f2b41add",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 46,
+   "my_o": 46,
+   "l_hist": 46,
+   "my_l": 46,
+   "o_cur": 56,
+   "l_cur": 56,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__short_window_deviation_predict__9e89f2b41add",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 65,
+   "my_o": 65,
+   "l_hist": 65,
+   "my_l": 65,
+   "o_cur": 71,
+   "l_cur": 71,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__test_dms__b63442289bd5",
+   "k": 3,
+   "n": 2073,
+   "my_n": 2073,
+   "o_hist": 152,
+   "my_o": 152,
+   "l_hist": 149,
+   "my_l": 149,
+   "o_cur": 174,
+   "l_cur": 178,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__test_dms_biglotto__10e39919c3a1",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 54,
+   "my_o": 54,
+   "l_hist": 54,
+   "my_l": 54,
+   "o_cur": 67,
+   "l_cur": 67,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__test_pce__9c0cf22b4217",
+   "k": 3,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 100,
+   "my_o": 100,
+   "l_hist": 159,
+   "my_l": 159,
+   "o_cur": 113,
+   "l_cur": 177,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__test_pce__9c0cf22b4217__disjoint_repair_v1",
+   "k": 3,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 160,
+   "my_o": 160,
+   "l_hist": 160,
+   "my_l": 160,
+   "o_cur": 178,
+   "l_cur": 178,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__test_tme__f3bb5106dfe3",
+   "k": 3,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 160,
+   "my_o": 160,
+   "l_hist": 171,
+   "my_l": 171,
+   "o_cur": 187,
+   "l_cur": 207,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__test_zdp__e80cc7e95453",
+   "k": 3,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 157,
+   "my_o": 157,
+   "l_hist": 165,
+   "my_l": 165,
+   "o_cur": 179,
+   "l_cur": 205,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__verify_gemini_2bet_claim__d5ca233aa776",
+   "k": 2,
+   "n": 2043,
+   "my_n": 2043,
+   "o_hist": 105,
+   "my_o": 105,
+   "l_hist": 119,
+   "my_l": 119,
+   "o_cur": 125,
+   "l_cur": 137,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__verify_gemini_phase2_claim__6407a8f39519",
+   "k": 7,
+   "n": 1993,
+   "my_n": 1993,
+   "o_hist": 316,
+   "my_o": 316,
+   "l_hist": 333,
+   "my_l": 333,
+   "o_cur": 363,
+   "l_cur": 394,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__verify_markov_vs_triple_2bet__2094ee4bc361",
+   "k": 4,
+   "n": 1593,
+   "my_n": 1593,
+   "o_hist": 181,
+   "my_o": 181,
+   "l_hist": 177,
+   "my_l": 177,
+   "o_cur": 193,
+   "l_cur": 187,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__zone_momentum_predict__9e89f2b41add",
+   "k": 1,
+   "n": 1224,
+   "my_n": 1224,
+   "o_hist": 30,
+   "my_o": 30,
+   "l_hist": 30,
+   "my_l": 30,
+   "o_cur": 37,
+   "l_cur": 37,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_biglotto__zone_split__b6144f9d479f",
+   "k": 3,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 158,
+   "my_o": 158,
+   "l_hist": 167,
+   "my_l": 167,
+   "o_cur": 187,
+   "l_cur": 191,
+   "excl": {}
+  },
+  {
+   "pair": "legacy_composite__quick_predict_5bet_ts3_markov_freqort",
+   "k": 5,
+   "n": 1593,
+   "my_n": 1593,
+   "o_hist": 238,
+   "my_o": 238,
+   "l_hist": 238,
+   "my_l": 238,
+   "o_cur": 260,
+   "l_cur": 260,
+   "excl": {}
+  },
+  {
+   "pair": "research_biglotto__quick_ml_pattern_bounds_v1",
+   "k": 2,
+   "n": 2091,
+   "my_n": 2091,
+   "o_hist": 111,
+   "my_o": 111,
+   "l_hist": 107,
+   "my_l": 107,
+   "o_cur": 132,
+   "l_cur": 132,
+   "excl": {}
+  },
+  {
+   "pair": "research_biglotto__zone_momentum_complete_v1",
+   "k": 1,
+   "n": 2092,
+   "my_n": 2092,
+   "o_hist": 52,
+   "my_o": 52,
+   "l_hist": 52,
+   "my_l": 52,
+   "o_cur": 64,
+   "l_cur": 64,
+   "excl": {}
+  },
+  {
+   "pair": "research_causal_renewal_hazard_k2",
+   "k": 2,
+   "n": 1343,
+   "my_n": 1343,
+   "o_hist": 71,
+   "my_o": 71,
+   "l_hist": 71,
+   "my_l": 71,
+   "o_cur": 72,
+   "l_cur": 72,
+   "excl": {}
+  },
+  {
+   "pair": "research_causal_renewal_hazard_k3",
+   "k": 3,
+   "n": 1343,
+   "my_n": 1343,
+   "o_hist": 103,
+   "my_o": 103,
+   "l_hist": 103,
+   "my_l": 103,
+   "o_cur": 105,
+   "l_cur": 105,
+   "excl": {}
+  },
+  {
+   "pair": "research_causal_renewal_hazard_k5",
+   "k": 5,
+   "n": 1343,
+   "my_n": 1343,
+   "o_hist": 190,
+   "my_o": 190,
+   "l_hist": 190,
+   "my_l": 190,
+   "o_cur": 193,
+   "l_cur": 193,
+   "excl": {}
+  },
+  {
+   "pair": "research_conditional_transfer_entropy_k2",
+   "k": 2,
+   "n": 1343,
+   "my_n": 1343,
+   "o_hist": 78,
+   "my_o": 78,
+   "l_hist": 78,
+   "my_l": 78,
+   "o_cur": 78,
+   "l_cur": 78,
+   "excl": {}
+  },
+  {
+   "pair": "research_conditional_transfer_entropy_k3",
+   "k": 3,
+   "n": 1343,
+   "my_n": 1343,
+   "o_hist": 107,
+   "my_o": 107,
+   "l_hist": 107,
+   "my_l": 107,
+   "o_cur": 107,
+   "l_cur": 107,
+   "excl": {}
+  },
+  {
+   "pair": "research_conditional_transfer_entropy_k5",
+   "k": 5,
+   "n": 1343,
+   "my_n": 1343,
+   "o_hist": 183,
+   "my_o": 183,
+   "l_hist": 183,
+   "my_l": 183,
+   "o_cur": 185,
+   "l_cur": 185,
+   "excl": {}
+  }
+ ],
+ "one_sided_pairs": [
+  {
+   "original": "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669__disjoint_repair_v1",
+   "layout": "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669__disjoint_repair_v1_layout",
+   "reason": "ORIGINAL_NOT_IN_STAGE",
+   "layout_identities": [
+    [
+     "legacy_biglotto__predict_biglotto_7bets_cluster__8f55b5d94669__disjoint_repair_v1_layout",
+     "v1+layout_v1"
+    ]
+   ]
+  },
+  {
+   "original": "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1",
+   "layout": "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1_layout",
+   "reason": "ORIGINAL_NOT_IN_STAGE",
+   "layout_identities": [
+    [
+     "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1_layout",
+     "v1+layout_v1"
+    ]
+   ]
+  },
+  {
+   "original": "research_biglotto__quick_ml_corrected_successor_v2",
+   "layout": "research_biglotto__quick_ml_corrected_successor_v2_layout",
+   "reason": "ORIGINAL_NOT_IN_STAGE",
+   "layout_identities": [
+    [
+     "research_biglotto__quick_ml_corrected_successor_v2_layout",
+     "v2+layout_v1"
+    ]
+   ]
+  }
+ ],
+ "spotchecks": [
+  {
+   "strategy_id": "b649_new_horizon_minimax_disagreement_r1",
+   "side": "original",
+   "target_draw_id": "98000013",
+   "winning_main": [
+    2,
+    3,
+    7,
+    24,
+    42,
+    45
+   ],
+   "winning_special": [
+    10
+   ],
+   "tickets": [
+    {
+     "ticket": [
+      2,
+      7,
+      10,
+      15,
+      23,
+      39
+     ],
+     "main_hits": 2,
+     "special_hit": true
+    },
+    {
+     "ticket": [
+      1,
+      4,
+      14,
+      22,
+      30,
+      40
+     ],
+     "main_hits": 0,
+     "special_hit": false
+    }
+   ]
+  },
+  {
+   "strategy_id": "biglotto_deviation_2bet",
+   "side": "original",
+   "target_draw_id": "97000016",
+   "winning_main": [
+    1,
+    3,
+    7,
+    12,
+    30,
+    43
+   ],
+   "winning_special": [
+    22
+   ],
+   "tickets": [
+    {
+     "ticket": [
+      1,
+      3,
+      8,
+      16,
+      17,
+      22
+     ],
+     "main_hits": 2,
+     "special_hit": true
+    }
+   ]
+  },
+  {
+   "strategy_id": "biglotto_deviation_2bet_bet2",
+   "side": "original",
+   "target_draw_id": "98000027",
+   "winning_main": [
+    6,
+    33,
+    36,
+    42,
+    44,
+    45
+   ],
+   "winning_special": [
+    48
+   ],
+   "tickets": [
+    {
+     "ticket": [
+      12,
+      22,
+      27,
+      42,
+      44,
+      48
+     ],
+     "main_hits": 2,
+     "special_hit": true
+    }
+   ]
+  }
+ ],
+ "reconciliation": {
+  "pairs": 73,
+  "differences_vs_2026_12_15_report": 0
+ }
+}

@@ -5,6 +5,7 @@ import {
   fetchB649CanonicalForecast,
   type B649CanonicalForecast,
 } from '../../api/b649CanonicalForecast'
+import { isB649RecordsWithheld } from '../../api/b649MultiTicketRecords'
 import FullStrategyBacktestArchive from './FullStrategyBacktestArchive.vue'
 import {
   filterStrategyResearchRows,
@@ -25,7 +26,7 @@ import {
 const selectedK = ref<StrategyResearchK>(5)
 const selectedWindow = ref<StrategyResearchWindow>('FULL')
 const historyRows = ref<StrategyResearchRow[]>([])
-const historyState = ref<'loading' | 'ready' | 'empty' | 'error'>('loading')
+const historyState = ref<'loading' | 'ready' | 'empty' | 'error' | 'withheld'>('loading')
 const historyError = ref('')
 const strategyIdSearch = ref('')
 const aboveRandomOnly = ref(false)
@@ -81,6 +82,11 @@ async function loadHistory(): Promise<void> {
     if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return
     if (generation !== historyGeneration) return
     historyRows.value = []
+    if (isB649RecordsWithheld(error)) {
+      historyError.value = error.message
+      historyState.value = 'withheld'
+      return
+    }
     historyError.value = '歷史資料查詢失敗。請稍後重試；目前沒有顯示先前查詢的資料。'
     historyState.value = 'error'
   } finally {
@@ -176,6 +182,9 @@ onBeforeUnmount(() => {
 
       <p v-if="historyState === 'loading'" class="state-message" role="status">
         正在查詢 B649 K{{ selectedK }} / {{ windowLabels[selectedWindow] }} 歷史資料…
+      </p>
+      <p v-else-if="historyState === 'withheld'" class="state-message" role="status" data-testid="b649-withheld-notice">
+        {{ historyError }}
       </p>
       <div v-else-if="historyState === 'error'" class="state-message state-message--error" role="alert">
         {{ historyError }}

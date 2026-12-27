@@ -21,6 +21,8 @@ function k5Page(window: string, records = k5Packaged): B649K5RecordPage {
     items, total: items.length, limit: 100, offset: 0, ticket_count: 5,
     window: window as B649K5RecordPage['window'], criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。',
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     projection_sha256: k5Projection.projection_sha256, provenance: k5Projection.provenance,
     window_boundary: k5Packaged.find((r) => r.window === window)!.window_boundary,
     ties: k5Projection.ties_by_window[window],
@@ -29,7 +31,7 @@ function k5Page(window: string, records = k5Packaged): B649K5RecordPage {
 const k10Packaged = JSON.parse(readFileSync('../src/lottolab/strategies/data/biglotto_exact_native_k10_115000084_records_v1.json', 'utf8')).records as B649K10Record[]
 function k10Page(window: string, records = k10Packaged) {
   const items = records.filter((r) => r.window === window)
-  return { items, total: items.length, limit: 100, offset: 0, ticket_count: 10, window, criterion: 'OFFICIAL_ANY_PRIZE', research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。' }
+  return { items, total: items.length, limit: 100, offset: 0, ticket_count: 10, window, criterion: 'OFFICIAL_ANY_PRIZE', research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。', selection_end_draw_id: '115000084', hidden_record_count: 0 }
 }
 
 function multiTicketPageForQuery(
@@ -50,6 +52,8 @@ function multiTicketPageForQuery(
     window,
     criterion,
     research_disclaimer: B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     items: items.slice(offset, offset + limit).map((item) => ({
       ...item,
       prefix_count: prefixCount,
@@ -75,16 +79,12 @@ function apiResponse(payload: unknown, status = 200): Response {
   } as unknown as Response
 }
 
-function p638Run(runId: string, status: string) {
-  return {
-    run_id: runId,
-    status,
-    draw_count: 90,
-    first_draw_number: 'draw-1',
-    first_draw_date: '2026-01-01',
-    last_draw_number: 'draw-90',
-    last_draw_date: '2026-07-30',
-  }
+function mountLegacyRankingMatrixPage() {
+  const wrapper = mount(RankingMatrixPage, {
+    global: { stubs: { OfficialRankingPanel: true, ExperimentResultsPanel: true } },
+  })
+  wrapper.get('[data-testid="view-table-btn"]').element.click()
+  return wrapper
 }
 
 function t539Run(runId: string, status: string) {
@@ -115,6 +115,11 @@ function p638Ranking(runId: string) {
     ticket_winning_rate: 0.15,
     prize_tier_counts: [],
     highest_prize_tier_achieved: 'sixth',
+    first_eligible_draw: '113000001',
+    last_eligible_draw: '114000065',
+    prize_rule_version: 'P638_TEST_RULE_V1',
+    prize_rule_provenance: 'backend generated current ranking response',
+    provenance: 'backend generated current ranking response',
   }
 }
 
@@ -168,6 +173,8 @@ const mockB649Summary = {
   metrics_unavailable_strategy_count: 86,
   primary_ranking_criterion: 'OFFICIAL_ANY_PRIZE',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
 }
 
 const mockB649Records5_300 = {
@@ -178,6 +185,8 @@ const mockB649Records5_300 = {
   window: 'RECENT_300',
   criterion: 'M3_PLUS',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
   items: [
     {
       strategy_id: 'backtest_biglotto_coldpool_15',
@@ -298,6 +307,8 @@ const mockB649Records20_50 = {
   window: 'RECENT_50',
   criterion: 'M3_PLUS',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
   items: [
     {
       strategy_id: 'backtest_biglotto_coldpool_15',
@@ -382,6 +393,8 @@ const mockB649ExactNativeRecords2_300 = {
   window: 'RECENT_300',
   criterion: 'OFFICIAL_ANY_PRIZE',
   research_disclaimer: B649_RESEARCH_DISCLAIMER,
+  selection_end_draw_id: '115000084',
+  hidden_record_count: 0,
   items: [
     {
       strategy_id: 'backtest_biglotto_coldpool_15',
@@ -579,7 +592,7 @@ describe('Structural and historical evidence separation', () => {
   }
 
   it('renders every K20 structural method separately from Deferred exact-native and labelled legacy history', async () => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get('[data-testid="ticket-btn-20"]').trigger('click')
     await flushPromises(); await flushPromises()
@@ -617,7 +630,7 @@ describe('Structural and historical evidence separation', () => {
       { ...base, row_id: 'deferred', method_id: 'CANDIDATE_LOW_OVERLAP_V1', measurement_status: 'UNAVAILABLE', source_status: 'NOT_RUN', value: null, portfolio_sha256: null, unavailable_reason: 'DEFERRED', local_optimum_status: null },
     ]
     interceptStructural(async () => apiResponse({ ...structuralProjection, cells }))
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     const rows = wrapper.findAll('[data-testid="structural-method-row"]')
     expect(rows).toHaveLength(3)
@@ -635,7 +648,7 @@ describe('Structural and historical evidence separation', () => {
   })
 
   it('uses only lottery and K, labels Power Lotto Zone 1, and ignores historical windows and filters', async () => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     const calls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/strategy-matrix/structural'))
     expect(new URL(String(calls()[0]![0]), 'http://localhost').searchParams.toString()).toBe('lottery=BIG_LOTTO&ticket_count=5')
@@ -663,7 +676,7 @@ describe('Structural and historical evidence separation', () => {
     const original = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => String(input).includes('/strategy-matrix/structural')
       ? original(input, init) : Promise.resolve(apiResponse({ message: 'Historical unavailable' }, 503)))
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get('[data-testid="ticket-btn-20"]').trigger('click')
     await flushPromises()
@@ -683,7 +696,7 @@ describe('Structural and historical evidence separation', () => {
 
   it.each([5, 10])('preserves K%i historical ranks and rates through structural 503 and independent retry', async (ticketCount) => {
     interceptStructural(async () => apiResponse({ message: 'Structural authority unavailable' }, 503))
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get(`[data-testid="ticket-btn-${ticketCount}"]`).trigger('click')
     await flushPromises(); await flushPromises()
@@ -715,7 +728,7 @@ describe('Structural and historical evidence separation', () => {
       }
       return historical(input, init)
     })
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     const historyBefore = wrapper.get('[data-testid="historical-section"]').text()
     const table = wrapper.get('[data-testid="structural-table"]')
@@ -733,7 +746,7 @@ describe('Structural and historical evidence separation', () => {
   it('aborts obsolete structural requests and rejects late success and failure after selection changes', async () => {
     const pending: { url: URL; signal?: AbortSignal | null; resolve: (response: Response) => void; reject: (reason: Error) => void }[] = []
     interceptStructural((url, init) => new Promise((resolve, reject) => pending.push({ url, signal: init?.signal, resolve, reject })))
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     expect(wrapper.find('[data-testid="structural-loading"]').exists()).toBe(true)
     expect(wrapper.findAll('.ranking-row')).toHaveLength(5)
@@ -757,7 +770,7 @@ describe('Structural and historical evidence separation', () => {
 
 describe('RankingMatrixPage component', () => {
   it('mounts properly and executes bounded 8-step smoke check successfully', async () => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await flushPromises()
 
@@ -888,7 +901,7 @@ describe('RankingMatrixPage component', () => {
 
   it('renders loading skeleton and error state properly', async () => {
     fetchMock.mockRejectedValueOnce(new Error('Network disconnected'))
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
 
     expect(wrapper.find('[data-testid="page-error-state"]').exists()).toBe(true)
@@ -913,7 +926,7 @@ describe('K10 canonical Ranking Matrix consumer', () => {
       if (url.pathname.endsWith('b649-exact-native-records') && url.searchParams.get('ticket_count') === '10') return apiResponse(k10Page(url.searchParams.get('window')!))
       return apiResponse({}, 503)
     })
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get('[data-testid="ticket-btn-10"]').trigger('click')
     for (const [label, window] of [['FULL', 'FULL'], ['750', 'RECENT_750'], ['300', 'RECENT_300'], ['50', 'RECENT_50']]) {
@@ -937,7 +950,7 @@ describe('K10 canonical Ranking Matrix consumer', () => {
       if (url.pathname.endsWith('b649-exact-native-records') && url.searchParams.get('ticket_count') === '10') return apiResponse(k10Page(url.searchParams.get('window')!, records))
       return apiResponse({}, 503)
     })
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get('[data-testid="ticket-btn-10"]').trigger('click')
     await flushPromises(); await flushPromises()
@@ -963,7 +976,7 @@ describe('K5 canonical Ranking Matrix consumer', () => {
       if (url.pathname.endsWith('b649-exact-native-records') && url.searchParams.get('ticket_count') === '5') return apiResponse(k5Page(url.searchParams.get('window')!))
       return apiResponse({}, 503)
     })
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('ticket_count=5')
     for (const [label, window] of [['FULL', 'FULL'], ['750', 'RECENT_750'], ['300', 'RECENT_300'], ['50', 'RECENT_50']]) {
@@ -987,7 +1000,7 @@ describe('K5 canonical Ranking Matrix consumer', () => {
     wrapper.unmount()
   })
   it('restores source order after user sorting and retains ties after filtering', async () => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     await wrapper.get('[data-testid="window-btn-50"]').trigger('click')
     await flushPromises(); await flushPromises()
@@ -1027,7 +1040,7 @@ describe('K5 canonical Ranking Matrix consumer', () => {
       if (url.searchParams.get('ticket_count') === '5') return apiResponse(k5Page(url.searchParams.get('window')!, records))
       return apiResponse({}, 503)
     })
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     const rows = wrapper.findAll('.ranking-row')
     expect(rows[0]!.get('.td-rate').text()).toContain('0.00%')
@@ -1045,7 +1058,7 @@ describe('K5 canonical Ranking Matrix consumer', () => {
       if (url.searchParams.get('ticket_count') === '5') return Promise.resolve(apiResponse(k5Page(url.searchParams.get('window')!)))
       return new Promise<Response>(() => {})
     })
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     expect(wrapper.findAll('.ranking-row')).toHaveLength(5)
     expect(wrapper.find('[data-testid="page-loading-skeleton"]').exists()).toBe(false)
@@ -1207,7 +1220,7 @@ describe('Ranking Matrix Summary Lift Truthfulness (Branch 7 R1)', () => {
 
     mockK20Records(records)
 
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get('[data-testid="ticket-btn-20"]').trigger('click')
     await flushPromises(); await flushPromises()
@@ -1313,7 +1326,7 @@ describe('Ranking Matrix Summary Lift Truthfulness (Branch 7 R1)', () => {
 
     mockK20Records(allNullRecords)
 
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get('[data-testid="ticket-btn-20"]').trigger('click')
     await flushPromises(); await flushPromises()
@@ -1406,7 +1419,7 @@ describe('Ranking Matrix Summary Lift Truthfulness (Branch 7 R1)', () => {
 
     mockK20Records(negativeRecords)
 
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises()
     await wrapper.get('[data-testid="ticket-btn-20"]').trigger('click')
     await flushPromises(); await flushPromises()
@@ -1442,7 +1455,7 @@ describe('Ranking Matrix Summary Lift Truthfulness (Branch 7 R1)', () => {
       return apiResponse({}, 503)
     })
 
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
 
     const bestRateCard = wrapper.get('[data-testid="metric-best-rate"]')
@@ -1465,7 +1478,7 @@ describe('Ranking Matrix Summary Lift Truthfulness (Branch 7 R1)', () => {
   })
 
   it('preserves K2/K3 formal-rank unavailable semantics without rank synthesis from maximum lift', async () => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
 
     // Switch to ticket count 2
@@ -1493,7 +1506,7 @@ describe('Ranking Matrix Summary Lift Truthfulness (Branch 7 R1)', () => {
     expect(B649_EXACT_NATIVE_TICKET_COUNTS).toEqual([2, 3, 5, 10])
     expect((B649_EXACT_NATIVE_TICKET_COUNTS as readonly number[]).includes(20)).toBe(false)
 
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
 
     fetchMock.mockClear()
@@ -1516,15 +1529,6 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
     const fallback = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(String(input), 'http://localhost')
-      if (url.pathname === '/api/v1/p638-historical/runs') {
-        const runId = 'p638-complete-run'
-        return Promise.resolve(apiResponse({
-          items: [p638Run('p638-failed-run', 'FAILED'), p638Run(runId, 'COMPLETE')],
-          total_count: 2,
-          limit: 25,
-          offset: 0,
-        }))
-      }
       if (url.pathname === '/api/v1/t539-historical/runs') {
         const runId = 't539-complete-run'
         return Promise.resolve(apiResponse({
@@ -1534,8 +1538,15 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
           offset: 0,
         }))
       }
-      if (url.pathname === '/api/v1/p638-historical/runs/p638-complete-run/rankings') {
-        return Promise.resolve(apiResponse({ run_id: 'p638-complete-run', items: [p638Ranking('p638-complete-run')] }))
+      if (url.pathname === '/api/v1/p638-historical/current-runs/latest/rankings') {
+        const runId = 'p638-current-run'
+        return Promise.resolve(apiResponse({
+          run_id: runId,
+          strategy_set_fingerprint: 'a'.repeat(64),
+          selection_end_draw_id: '114000065',
+          hidden_draw_count: 0,
+          items: [p638Ranking(runId)],
+        }))
       }
       if (url.pathname === '/api/v1/t539-historical/runs/t539-complete-run/rankings') {
         return Promise.resolve(apiResponse({ run_id: 't539-complete-run', items: [t539Ranking('t539-complete-run')] }))
@@ -1548,7 +1559,7 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
     const fallback = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(String(input), 'http://localhost')
-      if (url.pathname === '/api/v1/p638-historical/runs') {
+      if (url.pathname === '/api/v1/p638-historical/current-runs/latest/rankings') {
         if (mode === 'network') return Promise.reject(new Error('offline'))
         if (mode === 'malformed') return Promise.resolve(apiResponse({ malformed: true }))
         return Promise.resolve(apiResponse({
@@ -1561,7 +1572,7 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
   }
 
   it('labels the unverified source window and clears old run data across lottery, K, and window changes', async () => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     installHistoricalFixtures()
 
@@ -1570,8 +1581,9 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
 
     const p638Banner = wrapper.get('[data-testid="historical-run-source-banner"]')
     expect(p638Banner.text()).toContain('所選窗口 300 的來源身份未驗證')
-    expect(p638Banner.text()).toContain('p638-complete-run · Status: COMPLETE')
-    expect(p638Banner.text()).toContain('draw-1 · 2026-01-01')
+    expect(p638Banner.text()).toContain('p638-current-run · Status: REGISTERED CURRENT RANKING')
+    expect(p638Banner.text()).toContain('Ranking selection cutoff: 114000065')
+    expect(p638Banner.text()).toContain('current ranking rows: 1')
     expect(wrapper.get('[data-testid="ranking-row-p638-source-strategy"]').text()).toContain('#2')
     expect(wrapper.get('[data-testid="ranking-row-p638-source-strategy"]').text()).toContain('窗口來源未驗證')
     expect(wrapper.text()).not.toContain('p638-failed-run')
@@ -1605,12 +1617,14 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
     ['POWER_LOTTO', 'P638 歷史資料來源未配置。'],
     ['DAILY_539', 'T539 歷史資料來源未配置。'],
   ] as const)('shows a configured historical error for %s instead of empty data', async (lottery, expectedMessage) => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     const fallback = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(String(input), 'http://localhost')
-      const route = lottery === 'POWER_LOTTO' ? '/api/v1/p638-historical/runs' : '/api/v1/t539-historical/runs'
+      const route = lottery === 'POWER_LOTTO'
+        ? '/api/v1/p638-historical/current-runs/latest/rankings'
+        : '/api/v1/t539-historical/runs'
       const errorCode = lottery === 'POWER_LOTTO' ? 'P638_HISTORICAL_NOT_CONFIGURED' : 'T539_HISTORICAL_NOT_CONFIGURED'
       if (url.pathname === route) return Promise.resolve(apiResponse({ error_code: errorCode, message: 'Historical source is not configured.' }, 503))
       return fallback(input, init)
@@ -1629,7 +1643,7 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
     ['network', 'P638 歷史資料網路連線失敗。'],
     ['malformed', 'P638 Historical Results returned an unexpected response.'],
   ] as const)('renders P638 %s errors without treating them as empty data', async (mode, expectedMessage) => {
-    const wrapper = mount(RankingMatrixPage)
+    const wrapper = mountLegacyRankingMatrixPage()
     await flushPromises(); await flushPromises()
     installP638Failure(mode)
 

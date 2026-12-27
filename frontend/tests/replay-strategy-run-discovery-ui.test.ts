@@ -79,6 +79,17 @@ function installDefaultApi(overrides: {
     if (url.pathname === '/api/v1/replay-backfill/coverage') {
       return Promise.resolve(apiResponse(coverage(overrides.coverageRunId?.(url) ?? null)))
     }
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      return Promise.resolve(apiResponse({
+        lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+        expected_strategy_count: url.searchParams.has('strategy_id') ? 1 : 12,
+        expected_target_count: 50,
+        expected_cell_count: url.searchParams.has('strategy_id') ? 50 : 600,
+        run_id: url.searchParams.get('run_id') ?? 'latest-run',
+        selection_end_draw_id: 115000011,
+        hidden_after_selection_count: 0,
+      }))
+    }
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
       return Promise.resolve(apiResponse({
         run_id: overrides.predictionsRunId?.(url) ?? null,

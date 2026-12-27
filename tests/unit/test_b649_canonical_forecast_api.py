@@ -16,7 +16,16 @@ from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
 import lottolab.interfaces.api.b649_canonical_forecast as api_module
-from lottolab.application.b649_sealed_geometry_portfolio import SEALED_GEOMETRY_PORTFOLIOS
+from lottolab.application.b649_sealed_geometry_portfolio import (
+    SEALED_GEOMETRY_PORTFOLIOS,
+    canonical_portfolio_sha256,
+)
+from lottolab.application.b649_sealed_geometry_portfolio_v5 import (
+    PORTFOLIO_METHOD_VERSION_V5,
+    PORTFOLIO_V5_K20_ANY_PRIZE_PROBABILITY,
+    PORTFOLIO_V5_K20_SHA256,
+    PORTFOLIO_V5_K20_TICKETS,
+)
 from lottolab.evidence.canonical_json import canonical_file_bytes
 from lottolab.infrastructure.b649_operational_portfolio_materializer import (
     PersistedPortfolioCandidate,
@@ -217,6 +226,11 @@ def test_success_projects_scheduler_artifacts_and_ignores_caller_paths(
     assert len(payload["k10_tickets"]) == 10
     assert len(payload["k20_tickets"]) == 20
     assert payload["portfolio_method_version"] == PORTFOLIO_METHOD_VERSION == "8.0.0"
+    assert payload["k5_official_any_prize_probability"] == "547495/3579191"
+    assert payload["k10_official_any_prize_probability"] == "536005/1827672"
+    assert payload["k20_official_any_prize_probability"] == str(
+        SEALED_GEOMETRY_PORTFOLIOS[20].official_any_prize_probability
+    )
     for size in (5, 10, 20):
         served = [
             tuple(row["predicted_numbers"])
@@ -232,6 +246,105 @@ def test_success_projects_scheduler_artifacts_and_ignores_caller_paths(
     assert str(health_path) not in response.text
     assert str(forecast_path) not in response.text
     assert str(portfolio_path) not in response.text
+
+
+def test_v5_portfolio_version_projects_its_frozen_k20_and_exact_probabilities(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    portfolio = _portfolio()
+    portfolio["portfolio_method_version"] = PORTFOLIO_METHOD_VERSION_V5
+    portfolio["k20"] = [
+        {"ticket_position": position, "predicted_numbers": list(ticket)}
+        for position, ticket in enumerate(PORTFOLIO_V5_K20_TICKETS, start=1)
+    ]
+    health_path, _, portfolio_path = _write_bundle(
+        tmp_path,
+        portfolio=portfolio,
+        portfolio_health={"method_version": PORTFOLIO_METHOD_VERSION_V5},
+    )
+
+    response = _client(monkeypatch, health_path).get(PATH)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["portfolio_method_version"] == PORTFOLIO_METHOD_VERSION_V5
+    assert [tuple(row["predicted_numbers"]) for row in payload["k20_tickets"]] == list(
+        PORTFOLIO_V5_K20_TICKETS
+    )
+    assert payload["k5_official_any_prize_probability"] == "547495/3579191"
+    assert payload["k10_official_any_prize_probability"] == "536005/1827672"
+    assert payload["k20_official_any_prize_probability"] == (
+        PORTFOLIO_V5_K20_ANY_PRIZE_PROBABILITY
+    )
+    assert canonical_portfolio_sha256(PORTFOLIO_V5_K20_TICKETS) == (
+        PORTFOLIO_V5_K20_SHA256
+    )
+    assert payload["portfolio_actual_sha256"] == hashlib.sha256(
+        portfolio_path.read_bytes()
+    ).hexdigest()
+
+
+def test_health_and_portfolio_artifact_versions_must_match(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    portfolio = _portfolio()
+    portfolio["portfolio_method_version"] = PORTFOLIO_METHOD_VERSION_V5
+    portfolio["k20"] = [
+        {"ticket_position": position, "predicted_numbers": list(ticket)}
+        for position, ticket in enumerate(PORTFOLIO_V5_K20_TICKETS, start=1)
+    ]
+    health_path, _, _ = _write_bundle(tmp_path, portfolio=portfolio)
+
+    response = _client(monkeypatch, health_path).get(PATH)
+
+    _assert_sanitized_unavailable(response)
+
+
+def test_unsupported_portfolio_version_fails_closed(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    portfolio = _portfolio()
+    portfolio["portfolio_method_version"] = "3.0.0"
+    health_path, _, _ = _write_bundle(
+        tmp_path,
+        portfolio=portfolio,
+        portfolio_health={"method_version": "3.0.0"},
+    )
+
+    response = _client(monkeypatch, health_path).get(PATH)
+
+    _assert_sanitized_unavailable(response)
+
+
+def test_v5_portfolio_version_rejects_v8_k20_tickets(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    portfolio = _portfolio()
+    portfolio["portfolio_method_version"] = PORTFOLIO_METHOD_VERSION_V5
+    health_path, _, _ = _write_bundle(
+        tmp_path,
+        portfolio=portfolio,
+        portfolio_health={"method_version": PORTFOLIO_METHOD_VERSION_V5},
+    )
+
+    response = _client(monkeypatch, health_path).get(PATH)
+
+    _assert_sanitized_unavailable(response)
+
+
+def test_v8_portfolio_version_rejects_v5_k20_tickets(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    portfolio = _portfolio()
+    portfolio["k20"] = [
+        {"ticket_position": position, "predicted_numbers": list(ticket)}
+        for position, ticket in enumerate(PORTFOLIO_V5_K20_TICKETS, start=1)
+    ]
+    health_path, _, _ = _write_bundle(tmp_path, portfolio=portfolio)
+
+    response = _client(monkeypatch, health_path).get(PATH)
+
+    _assert_sanitized_unavailable(response)
 
 
 def test_missing_server_health_configuration_is_sanitized_503(monkeypatch: MonkeyPatch) -> None:

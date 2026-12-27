@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import io
+import os
+import pty
+import select
 import shutil
 import subprocess
+import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import TextIO
 
@@ -11,6 +17,7 @@ from tools import msa_update_main
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_MAIN_SOURCE = ROOT / "tools" / "msa_update_main.py"
+MERGE_RUNTIME_SOURCE = ROOT / "tools" / "msa_merge_runtime.py"
 PROCESS_LINE = "pid=123 type=python cwd=/synthetic/main command=python worker.py"
 SOURCE_UNCHANGED = "src/ 未改動：列出的程序不會載入新的 lottolab 程式碼"  # noqa: RUF001
 SOURCE_CHANGED = "src/ 有 1 個檔案改動：背景程序之後若載入新模組，可能混用新舊程式碼"  # noqa: RUF001
@@ -45,6 +52,10 @@ def init_repo(tmp_path: Path) -> tuple[Path, Path]:
     git("init", "-b", "main", str(seed), cwd=tmp_path)
     (seed / "tools").mkdir()
     shutil.copyfile(UPDATE_MAIN_SOURCE, seed / "tools" / "msa_update_main.py")
+    shutil.copyfile(MERGE_RUNTIME_SOURCE, seed / "tools" / "msa_merge_runtime.py")
+    (seed / "tools" / "blocked_worker.py").write_text(
+        "import time\ntime.sleep(60)\n", encoding="utf-8"
+    )
     (seed / "tools" / "protected_paths.txt").write_text("", encoding="utf-8")
     (seed / "tracked.txt").write_text("base\n", encoding="utf-8")
     git("config", "user.name", "synthetic", cwd=seed)
@@ -68,10 +79,19 @@ def advance_origin(seed: Path, files: dict[str, str], *, message: str) -> None:
 
 
 def install_process_detector(monkeypatch: pytest.MonkeyPatch) -> None:
-    def processes(_main_checkout: Path) -> list[str]:
-        return [PROCESS_LINE]
+    def processes(_main_checkout: Path) -> list[msa_update_main.ProcessAssessment]:
+        return [
+            msa_update_main.ProcessAssessment(
+                123, "python", "在用主 checkout 的程式", "synthetic main checkout script"
+            )
+        ]
 
-    monkeypatch.setattr(msa_update_main, "list_relevant_processes", processes)
+    monkeypatch.setattr(msa_update_main, "inspect_processes", processes)
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(msa_update_main, "send_macos_notification", no_notification)
 
 
 def run_update(
@@ -86,6 +106,87 @@ def run_update(
         stdin=stdin,
         stdout=stdout,
     )
+
+
+def _worktree_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(root).parts
+    }
+
+
+def _clean_checkout(root: Path) -> bool:
+    return msa_update_main._clean_checkout(root)  # pyright: ignore[reportPrivateUsage]
+
+
+def _dirty_checkout_with_committed_content(
+    tmp_path: Path,
+) -> Path:
+    primary, seed = init_repo(tmp_path)
+    advance_origin(seed, {"tracked.txt": "known content\n"}, message="known content")
+    git("fetch", "origin", cwd=primary)
+    (primary / "tracked.txt").write_text("known content\n", encoding="utf-8")
+    return primary
+
+
+def test_dirty_checkout_lists_committed_content_and_safe_restore_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary = _dirty_checkout_with_committed_content(tmp_path)
+    before = _worktree_bytes(primary)
+
+    assert not _clean_checkout(primary)
+
+    output = capsys.readouterr().err
+    assert "tracked.txt: 狀態  M; 內容已在提交" in output
+    assert "(分支 " in output
+    assert "git restore --source=" in output
+    assert _worktree_bytes(primary) == before
+
+
+def test_partial_content_match_prints_no_restore_commands_and_does_not_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary = _dirty_checkout_with_committed_content(tmp_path)
+    (primary / "only-here.txt").write_text("private local bytes\n", encoding="utf-8")
+    before = _worktree_bytes(primary)
+
+    assert not _clean_checkout(primary)
+
+    output = capsys.readouterr().err
+    assert "tracked.txt: 狀態  M; 內容已在提交" in output
+    assert "only-here.txt: 狀態 ??; 內容只在這裡" in output
+    assert "git restore" not in output
+    assert "No restore or deletion commands printed" in output
+    assert _worktree_bytes(primary) == before
+
+
+def test_untracked_content_is_reported_as_only_here_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, _seed = init_repo(tmp_path)
+    (primary / "new-file.txt").write_bytes(b"untracked bytes\x00\xff")
+    before = _worktree_bytes(primary)
+
+    assert not _clean_checkout(primary)
+
+    output = capsys.readouterr().err
+    assert "new-file.txt: 狀態 ??; 內容只在這裡" in output
+    assert "git restore" not in output
+    assert _worktree_bytes(primary) == before
+
+
+def test_clean_checkout_has_no_new_output_and_does_not_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, _seed = init_repo(tmp_path)
+    before = _worktree_bytes(primary)
+
+    assert _clean_checkout(primary)
+
+    assert capsys.readouterr().err == ""
+    assert _worktree_bytes(primary) == before
 
 
 def make_recent_merge(primary: Path, seed: Path, tmp_path: Path) -> Path:
@@ -150,20 +251,218 @@ def test_src_update_lists_files_and_warns_about_mixed_code(
     assert SOURCE_CHANGED in output.getvalue()
 
 
-def test_zero_behind_commits_keeps_confirmation_without_summary(
+def test_no_pending_update_does_not_ask_even_with_blocking_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     primary, _seed = init_repo(tmp_path)
     install_process_detector(monkeypatch)
+    head_before = git("rev-parse", "HEAD", cwd=primary)
+    output = InteractiveStringIO()
+
+    result = run_update(primary, InteractiveStringIO(), output)
+
+    assert result == 0
+    assert "已是最新" in output.getvalue()
+    assert "Continue with fast-forward? [y/N]" not in output.getvalue()
+    assert "Pending origin/main updates:" not in output.getvalue()
+    assert "src/ 未改動" not in output.getvalue()
+    assert git("rev-parse", "HEAD", cwd=primary) == head_before
+
+
+def test_help_shows_confirmation_timeout_default(tmp_path: Path) -> None:
+    primary, _seed = init_repo(tmp_path)
+    output = InteractiveStringIO()
+
+    result = run_update(primary, InteractiveStringIO(), output, argv=("--help",))
+
+    assert result == 0
+    assert "--confirmation-timeout-seconds SECONDS" in output.getvalue()
+    assert "default: 600 seconds / 10 minutes" in output.getvalue()
+
+
+def test_confirmation_timeout_notifies_once_and_preserves_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    advance_origin(seed, {"tools/change.py": "new helper\n"}, message="tools update")
+    install_process_detector(monkeypatch)
+    notifications: list[str] = []
+    monkeypatch.setattr(msa_update_main, "send_macos_notification", notifications.append)
+
+    def timed_out(_stdin: TextIO, _timeout: int) -> str | None:
+        return None
+
+    monkeypatch.setattr(msa_update_main, "_read_confirmation_line", timed_out)
+    head_before = git("rev-parse", "HEAD", cwd=primary)
+    worktree_before = _worktree_bytes(primary)
+    output = InteractiveStringIO()
+
+    result = run_update(
+        primary,
+        InteractiveStringIO(),
+        output,
+        argv=("--confirmation-timeout-seconds", "15"),
+    )
+
+    assert result == 1
+    assert len(notifications) == 1
+    assert "最多等待 15 秒" in notifications[0]
+    assert "最多等待 15 秒" in output.getvalue()
+    assert "逾時拒絕" in output.getvalue()
+    assert "timed out after 15 秒" in capsys.readouterr().err
+    assert git("rev-parse", "HEAD", cwd=primary) == head_before
+    assert _worktree_bytes(primary) == worktree_before
+
+
+@pytest.mark.parametrize("answer", ("N\n", "\n", ""), ids=("no", "blank", "eof"))
+def test_non_yes_answers_refuse_without_changing_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    advance_origin(seed, {"tools/change.py": "new helper\n"}, message="tools update")
+    install_process_detector(monkeypatch)
+    head_before = git("rev-parse", "HEAD", cwd=primary)
+    worktree_before = _worktree_bytes(primary)
+
+    result = run_update(primary, InteractiveStringIO(answer), InteractiveStringIO())
+
+    assert result == 1
+    assert git("rev-parse", "HEAD", cwd=primary) == head_before
+    assert _worktree_bytes(primary) == worktree_before
+
+
+def test_notification_failure_does_not_prevent_explicit_yes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    advance_origin(seed, {"tools/change.py": "new helper\n"}, message="tools update")
+    install_process_detector(monkeypatch)
+
+    def fail_notification(_message: str) -> None:
+        raise OSError("synthetic notification failure")
+
+    monkeypatch.setattr(msa_update_main, "send_macos_notification", fail_notification)
     output = InteractiveStringIO()
 
     result = run_update(primary, InteractiveStringIO("y\n"), output)
 
     assert result == 0
-    assert "Processes using the main checkout:" in output.getvalue()
-    assert "Continue with fast-forward? [y/N]" in output.getvalue()
-    assert "Pending origin/main updates:" not in output.getvalue()
-    assert "src/ 未改動" not in output.getvalue()
+    assert "Fast-forward complete:" in output.getvalue()
+    assert "synthetic notification failure" in capsys.readouterr().err
+
+
+def test_real_pty_confirmation_timeout_returns_without_mutation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    advance_origin(
+        seed,
+        {"tools/blocked_worker.py": "import time\ntime.sleep(61)\n"},
+        message="tools update to active blocker",
+    )
+    blocker = subprocess.Popen(
+        [sys.executable, str(primary / "tools" / "blocked_worker.py")],
+        cwd=primary,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    blocker_deadline = time.monotonic() + 5
+    while time.monotonic() < blocker_deadline:
+        process_listing = subprocess.run(
+            ["ps", "-p", str(blocker.pid), "-o", "args="],
+            cwd=primary,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if process_listing.returncode == 0 and "blocked_worker.py" in process_listing.stdout:
+            break
+        time.sleep(0.02)
+    else:
+        blocker.terminate()
+        blocker.wait(timeout=2)
+        pytest.fail("the blocker process did not start")
+    head_before = git("rev-parse", "HEAD", cwd=primary)
+    worktree_before = _worktree_bytes(primary)
+    master_fd, slave_fd = pty.openpty()
+    command = [
+        sys.executable,
+        str(primary / "tools" / "msa_update_main.py"),
+        "--confirmation-timeout-seconds",
+        "1",
+    ]
+    started = time.monotonic()
+    process: subprocess.Popen[bytes] | None = None
+    output = bytearray()
+    prompt_started: float | None = None
+    try:
+        assert any(
+            item.pid == blocker.pid and item.category == "在用主 checkout 的程式"
+            for item in msa_update_main.inspect_processes(primary)
+        )
+        process = subprocess.Popen(
+            command,
+            cwd=primary,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        deadline = started + 20
+        while process.poll() is None:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "the PTY command did not return before its safety deadline"
+            readable, _, _ = select.select([master_fd], [], [], min(0.2, remaining))
+            if readable:
+                try:
+                    chunk = os.read(master_fd, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if b"Continue with fast-forward? [y/N]" in output and prompt_started is None:
+                    prompt_started = time.monotonic()
+        while select.select([master_fd], [], [], 0)[0]:
+            try:
+                chunk = os.read(master_fd, 8192)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+        exit_code = process.wait(timeout=2)
+        elapsed = time.monotonic() - started
+        wait_elapsed = time.monotonic() - prompt_started if prompt_started is not None else elapsed
+        rendered = output.decode(errors="replace")
+        assert exit_code == 1, rendered
+        assert prompt_started is not None, rendered
+        assert "Continue with fast-forward? [y/N]" in rendered
+        assert "最多等待 1 秒" in rendered
+        assert "timed out after 1 秒" in rendered
+        assert wait_elapsed < 3
+        assert git("rev-parse", "HEAD", cwd=primary) == head_before
+        assert _worktree_bytes(primary) == worktree_before
+        with capsys.disabled():
+            print(f"K4_PTY_COMMAND={command!r}")
+            print(f"K4_PTY_ELAPSED_SECONDS={elapsed:.3f}")
+            print(f"K4_PTY_WAIT_SECONDS={wait_elapsed:.3f}")
+            print(f"K4_PTY_EXIT_CODE={exit_code}")
+    finally:
+        os.close(master_fd)
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=2)
+        blocker.terminate()
+        blocker.wait(timeout=2)
+        with suppress(OSError):
+            os.close(slave_fd)
 
 
 def test_process_with_non_tty_still_refuses(
@@ -181,12 +480,13 @@ def test_process_with_non_tty_still_refuses(
 
     captured = capsys.readouterr()
     assert result == 1
-    assert PROCESS_LINE in output.getvalue()
+    assert "pid=123 type=python" in output.getvalue()
+    assert "類別=不明" in output.getvalue()
     assert SOURCE_UNCHANGED in output.getvalue()
     assert "interactive terminal is required" in captured.err
 
 
-def test_fetch_advance_reprints_summary_and_asks_again(
+def test_fetch_observes_all_updates_before_single_confirmation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     primary, seed = init_repo(tmp_path)
@@ -198,19 +498,20 @@ def test_fetch_advance_reprints_summary_and_asks_again(
         message="fetched source update",
     )
     install_process_detector(monkeypatch)
+    notifications: list[str] = []
+    monkeypatch.setattr(msa_update_main, "send_macos_notification", notifications.append)
     output = InteractiveStringIO()
 
-    result = run_update(primary, InteractiveStringIO("y\ny\n"), output)
+    result = run_update(primary, InteractiveStringIO("y\n"), output)
 
     rendered = output.getvalue()
     assert result == 0
-    assert rendered.count("Continue with fast-forward? [y/N]") == 2
-    assert rendered.count("Pending origin/main updates:") == 2
-    assert "commits=1 changed_files=1" in rendered
+    assert rendered.count("Continue with fast-forward? [y/N]") == 1
+    assert rendered.count("Pending origin/main updates:") == 1
     assert "commits=2 changed_files=2" in rendered
-    assert SOURCE_UNCHANGED in rendered
     assert SOURCE_CHANGED in rendered
     assert "    src/lottolab/fetched.py" in rendered
+    assert len(notifications) == 1
 
 
 def test_reclaim_hint_lists_clean_merged_worktree_and_prints_safe_owner_command(
@@ -309,10 +610,10 @@ def test_reclaim_hint_errors_warn_without_changing_exit_code(
 
     monkeypatch.setattr(msa_update_main, "_print_reclaim_hint", fail_hint)
 
-    def no_processes(_path: Path) -> list[str]:
+    def no_processes(_path: Path) -> list[msa_update_main.ProcessAssessment]:
         return []
 
-    monkeypatch.setattr(msa_update_main, "list_relevant_processes", no_processes)
+    monkeypatch.setattr(msa_update_main, "inspect_processes", no_processes)
     hint_only_result = run_update(
         primary, io.StringIO(), io.StringIO(), argv=("--reclaim-hint-only",)
     )
@@ -321,7 +622,7 @@ def test_reclaim_hint_errors_warn_without_changing_exit_code(
 
     assert hint_only_result == 0
     assert normal_result == 0
-    assert "Fast-forward complete:" in normal_output.getvalue()
+    assert "已是最新" in normal_output.getvalue()
     assert capsys.readouterr().err.count("WARN: reclaim hint failed: synthetic hint failure") == 2
 
 
@@ -388,3 +689,127 @@ def test_zero_reclaim_candidates_print_one_line_without_creating_directory(
         "Reclaim hint: candidates=0; no clean merged worktrees are eligible."
     ]
     assert not (primary / ".task-data/_scratch/post-merge-reclaim").exists()
+
+
+def test_process_classifier_blocks_main_scripts_and_relative_paths(tmp_path: Path) -> None:
+    main = tmp_path / "main"
+    (main / "tools").mkdir(parents=True)
+    script = main / "tools" / "worker.py"
+    script.write_text("pass\n", encoding="utf-8")
+
+    absolute = msa_update_main.classify_process(1, "python", f"python {script}", main, tmp_path, "")
+    relative = msa_update_main.classify_process(
+        2, "python", "python tools/worker.py", main, main, ""
+    )
+
+    assert absolute.category == "在用主 checkout 的程式"
+    assert str(script) in absolute.reason
+    assert relative.category == "在用主 checkout 的程式"
+    assert str(script) in relative.files
+
+
+def test_process_classifier_blocks_main_module_and_pth_fallback(tmp_path: Path) -> None:
+    main = tmp_path / "main"
+    module = main / "tools" / "worker.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("pass\n", encoding="utf-8")
+    module_use = msa_update_main.classify_process(
+        3, "python", "python -m tools.worker", main, tmp_path, str(main)
+    )
+    assert module_use.category == "在用主 checkout 的程式"
+    assert str(module) in module_use.files
+
+    site_packages = main / ".venv/lib/python3.13/site-packages"
+    site_packages.mkdir(parents=True)
+    (site_packages / "lottolab.pth").write_text(str(main / "src") + "\n", encoding="utf-8")
+    source = main / "src/lottolab"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("pass\n", encoding="utf-8")
+    fallback = msa_update_main.classify_process(
+        4,
+        "python",
+        f"{main}/.venv/bin/python -m lottolab",
+        main,
+        tmp_path,
+        "",
+    )
+    assert fallback.category == "在用主 checkout 的程式"
+    assert "lottolab.pth" in fallback.reason
+
+
+def test_process_classifier_blocks_uvicorn_and_fails_closed_on_missing_inputs(
+    tmp_path: Path,
+) -> None:
+    main = tmp_path / "main"
+    main.mkdir()
+    service = msa_update_main.classify_process(
+        5,
+        "uvicorn",
+        f"uvicorn --app-dir {main} app:app",
+        main,
+        tmp_path,
+        "",
+    )
+    no_cwd = msa_update_main.classify_process(6, "python", "python worker.py", main, None, "")
+    no_env = msa_update_main.classify_process(7, "python", "python worker.py", main, tmp_path, None)
+
+    assert service.category == "不明"
+    assert "uvicorn --app-dir" in service.reason
+    assert no_cwd.category == "不明"
+    assert "工作目錄" in no_cwd.reason
+    assert no_env.category == "不明"
+    assert "PYTHONPATH" in no_env.reason
+
+
+def test_process_classifier_allows_other_worktree_data_args_and_stdlib(tmp_path: Path) -> None:
+    main = tmp_path / "main"
+    worktree = tmp_path / "worktree"
+    (worktree / "tools").mkdir(parents=True)
+    script = worktree / "tools" / "worker.py"
+    script.write_text("pass\n", encoding="utf-8")
+    other_tree = msa_update_main.classify_process(
+        8,
+        "python",
+        f"python {script} {main}/.task-data/input.db",
+        main,
+        worktree,
+        str(worktree / "src"),
+    )
+    stdlib = msa_update_main.classify_process(
+        9,
+        "python",
+        f"{main}/.venv/bin/python -c 'import json; print(json.dumps({{}}))'",
+        main,
+        main,
+        "",
+    )
+
+    assert other_tree.category == "只用到虛擬環境或資料夾路徑"
+    assert str(main / ".task-data/input.db") not in other_tree.files
+    assert stdlib.category == "只用到虛擬環境或資料夾路徑"
+
+
+def test_process_files_are_compared_with_pending_update(tmp_path: Path) -> None:
+    main = tmp_path / "main"
+    tools = main / "tools"
+    tools.mkdir(parents=True)
+    unchanged = tools / "unchanged.py"
+    changed = tools / "changed.py"
+    unchanged.write_text("pass\n", encoding="utf-8")
+    changed.write_text("pass\n", encoding="utf-8")
+    assessments = [
+        msa_update_main.ProcessAssessment(
+            1, "python", "在用主 checkout 的程式", "known script", (str(unchanged),)
+        ),
+        msa_update_main.ProcessAssessment(
+            2, "python", "在用主 checkout 的程式", "known script", (str(changed),)
+        ),
+    ]
+
+    compared = msa_update_main.compare_process_files(assessments, main, ["tools/changed.py"])
+
+    assert compared[0].category == "只用到虛擬環境或資料夾路徑"
+    assert "tools/unchanged.py" in compared[0].reason
+    assert "本次更新未改動" in compared[0].reason
+    assert compared[1].category == "在用主 checkout 的程式"
+    assert "tools/changed.py" in compared[1].reason

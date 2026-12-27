@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_merge
 
 from lottolab.application.historical_replay_adapters import (
@@ -31,6 +32,11 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 )
 from lottolab.interfaces.cli.replay_backfill import write_stage_merge_manifest
 from lottolab.strategies.adapters.base import CausalDrawRow
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, msa_merge)
 
 
 class _Producer:

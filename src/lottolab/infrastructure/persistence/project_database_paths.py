@@ -7,11 +7,16 @@ import stat
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
+from threading import Lock
 from typing import cast
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 DATABASE_CONFIG_ENV = "LOTTOLAB_DATABASE_CONFIG"
 DATABASE_CONFIG_FILENAME = "database-locations.json"
+_SCRATCH_IGNORE_CACHE: dict[
+    tuple[Path, Path], tuple[tuple[int, int] | None, ...]
+] = {}
+_SCRATCH_IGNORE_CACHE_LOCK = Lock()
 
 
 def _json_object(value: object) -> dict[str, object] | None:
@@ -175,6 +180,40 @@ def is_project_database_boundary(path: Path, git_ancestor: Path) -> bool:
     )
 
 
+def _scratch_ignore_inputs(root: Path) -> tuple[tuple[int, int] | None, ...] | None:
+    """Return ignore-file metadata, or None when it cannot be checked safely."""
+    paths = (
+        root / ".gitignore",
+        root / ".git" / "info" / "exclude",
+        root / ".git" / "index",
+    )
+    metadata: list[tuple[int, int] | None] = []
+    for path in paths:
+        try:
+            current = path.stat()
+        except FileNotFoundError:
+            metadata.append(None)
+        except OSError:
+            return None
+        else:
+            metadata.append((current.st_size, current.st_mtime_ns))
+    return tuple(metadata)
+
+
+def _git_reports_path_ignored(root: Path, path: Path) -> bool:
+    try:
+        ignored = subprocess.run(
+            ("git", "check-ignore", "-q", "--", str(path)),
+            cwd=root,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    return ignored.returncode == 0
+
+
 def is_project_scratch_database_boundary(path: Path, git_ancestor: Path) -> bool:
     """Permit an ignored, symlink-free test store under the canonical scratch root."""
     if not path.is_absolute() or ".." in path.parts:
@@ -205,17 +244,18 @@ def is_project_scratch_database_boundary(path: Path, git_ancestor: Path) -> bool
         if stat.S_ISLNK(metadata.st_mode):
             return False
 
-    try:
-        ignored = subprocess.run(
-            ("git", "check-ignore", "-q", "--", str(path)),
-            cwd=root,
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError:
-        return False
-    return ignored.returncode == 0
+    cache_key = (root, path)
+    with _SCRATCH_IGNORE_CACHE_LOCK:
+        ignore_inputs = _scratch_ignore_inputs(root)
+        if ignore_inputs is not None and _SCRATCH_IGNORE_CACHE.get(cache_key) == ignore_inputs:
+            return True
+        _SCRATCH_IGNORE_CACHE.pop(cache_key, None)
+
+        if not _git_reports_path_ignored(root, path):
+            return False
+        if ignore_inputs is not None:
+            _SCRATCH_IGNORE_CACHE[cache_key] = ignore_inputs
+        return True
 
 
 def _configuration(environment: Mapping[str, str]) -> dict[str, object]:

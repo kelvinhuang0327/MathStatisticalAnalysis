@@ -15,6 +15,8 @@ const page = ref(1)
 const pageSize = 50
 const pageCount = computed(() => Math.max(1, Math.ceil((result.value?.rows.length ?? 0) / pageSize)))
 const visibleRows = computed(() => result.value?.rows.slice((page.value - 1) * pageSize, page.value * pageSize) ?? [])
+const firstTargetDate = computed(() => result.value?.rows[0]?.target_draw_date ?? null)
+const lastTargetDate = computed(() => result.value?.rows.at(-1)?.target_draw_date ?? null)
 let controller: AbortController | undefined
 let generation = 0
 
@@ -70,16 +72,17 @@ onBeforeUnmount(() => { controller?.abort(); generation++ })
     <p v-if="loading" role="status">正在讀取比較資料…</p>
     <p v-else-if="error" role="alert">{{ error }} <button class="button" type="button" @click="load">重試</button></p>
     <template v-else-if="result">
-      <p>歷史範圍：2008-06-10 至 2026-11-13；共 {{ result.target_count }} 期，成功配對 {{ result.paired_count }} 期。
+      <p v-if="result.rows.length">歷史範圍：{{ firstTargetDate }} 至 {{ lastTargetDate }}；共 {{ result.target_count }} 期，成功配對 {{ result.paired_count }} 期。
         <strong v-if="result.unmatched_count">{{ result.unmatched_count }} 期無法可靠配對，不計入中獎率。</strong>
       </p>
+      <p v-else>沒有可比較的期數。</p>
       <div class="summary-grid" aria-label="新舊版比較摘要">
         <div><span>舊版中獎率</span><strong>{{ rate(result.old_wins, result.paired_count) }}</strong><small>{{ result.old_wins }} / {{ result.paired_count }} 期</small></div>
         <div><span>新版中獎率</span><strong>{{ rate(result.new_wins, result.paired_count) }}</strong><small>{{ result.new_wins }} / {{ result.paired_count }} 期</small></div>
         <div><span>淨增中獎期數</span><strong>{{ signed(result.new_wins - result.old_wins, 0) }} 期</strong><small>新版獨中 {{ result.new_only }}；舊版獨中 {{ result.old_only }}</small></div>
         <div><span>扣除公平結構差後</span><strong>{{ signed(result.observed_minus_fair) }} 期</strong><small>公平結構期望差 {{ signed(result.fair_delta) }} 期</small></div>
       </div>
-      <p class="scope-note">僅比較已儲存的固定歷史區間；來源歷史含未驗證資料。逐期配對保留原來源，重複資料不重算。</p>
+      <p class="scope-note">挑選期終點 {{ result.selection_end_draw_id ?? '未提供' }}；另有 {{ result.hidden_after_selection_count }} 期不顯示。來源歷史含未驗證資料。逐期配對保留原來源，重複資料不重算。</p>
       <nav class="pagination" aria-label="比較結果分頁（上方）">
         <button class="button" type="button" :disabled="page <= 1" @click="page = 1">最早一頁</button>
         <button class="button" type="button" :disabled="page <= 1" @click="page--">上一頁</button>

@@ -1,5 +1,10 @@
 # pyright: reportPrivateUsage=false
-"""Extend already-resolved execution lineage chains over newly observed versions."""
+"""Extend already-resolved execution lineage chains over newly observed versions.
+
+The chain advances only when the new version evaluates every selection draw the
+current one evaluates; otherwise the cohort is skipped whole with
+``SHORTER_EVALUATION_WINDOW`` and both counts, and nothing is written for it.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,7 @@ import json
 import os
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +40,7 @@ from tools.msa_merge_lineage_decisions import (
 
 DecisionAction = Literal["SUPERSEDE", "RETIRE"]
 IDENTITY_SCHEMA = "msa-existing-chain-extension-retirement/1"
+SHORTER_EVALUATION_WINDOW = "SHORTER_EVALUATION_WINDOW"
 
 
 @dataclass(frozen=True)
@@ -208,6 +215,22 @@ def _plan_in_snapshot(
         selected_latest: tuple[str, str] | None = None
         if qualified:
             selected_latest, selected_version, selected_evidence = max(qualified)
+        if selected_version is not None:
+            # A cohort that is blocked keeps every row: nothing is advanced or retired.
+            blocked = (
+                "NO_EXPERIMENT_BOUNDARY"
+                if selection_end is None
+                else _shorter_window_reason(
+                    connection,
+                    key,
+                    current=chain_tip,
+                    replacement=selected_version,
+                    selection_end=selection_end,
+                )
+            )
+            if blocked is not None:
+                skipped.append(SkippedCohort(key, blocked))
+                continue
 
         cohort_decisions: list[ExtensionDecision] = []
         for version in sorted(outside):
@@ -270,6 +293,43 @@ def _plan_in_snapshot(
         candidates.append(ExtensionCandidate(key, chain_tip, tuple(cohort_decisions)))
     skipped.sort(key=lambda item: (item.cohort_key, item.reason))
     return ExtensionPlan(tuple(candidates), tuple(skipped))
+
+
+def _evaluated_draws(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+    execution_version: str,
+    selection_end: int,
+) -> set[str]:
+    """Draw identities one version evaluates inside the selection; no results are read."""
+    rows = connection.execute(
+        "SELECT target_draw_id FROM replay_backfill_cells WHERE lottery_type=? "
+        "AND strategy_id=? AND strategy_version=? AND execution_version=? "
+        "AND execution_status='COMPLETE' AND target_draw_id<>'' "
+        "AND target_draw_id NOT GLOB '*[^0-9]*' AND CAST(target_draw_id AS INTEGER)<=?",
+        (*key, execution_version, selection_end),
+    )
+    return {cast(str, row[0]) for row in rows}
+
+
+def _shorter_window_reason(
+    connection: sqlite3.Connection,
+    key: ExecutionCohortKey,
+    *,
+    current: str,
+    replacement: str,
+    selection_end: int,
+) -> str | None:
+    """Why ``replacement`` must not take over: it drops a draw ``current`` evaluates."""
+    before = _evaluated_draws(connection, key, current, selection_end)
+    after = _evaluated_draws(connection, key, replacement, selection_end)
+    missing = before - after
+    if not missing:
+        return None
+    return (
+        f"{SHORTER_EVALUATION_WINDOW}"
+        f"(current={len(before)},new={len(after)},missing={len(missing)})"
+    )
 
 
 def _retirement_reason(
@@ -594,6 +654,7 @@ def record_existing_chain_extensions(
     *,
     decision_actor: str = "msa_merge",
     allow_leading_warmup: bool = False,
+    select: Callable[[ExtensionPlan], ExtensionPlan] | None = None,
 ) -> ExtensionPlan:
     """Materialise source evidence and append extension/retirement edges in caller's tx."""
     if not connection.in_transaction:
@@ -605,6 +666,8 @@ def record_existing_chain_extensions(
         evidence_directory,
         allow_leading_warmup=allow_leading_warmup,
     )
+    if select is not None:
+        plan = select(plan)
     decisions = tuple(row for cohort in plan.candidates for row in cohort.decisions)
     if decisions:
         _prepare_evidence_directory(evidence_directory)

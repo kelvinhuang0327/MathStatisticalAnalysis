@@ -1,4 +1,4 @@
-# pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false, reportPrivateUsage=false
+# pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false, reportPrivateUsage=false, reportUnusedFunction=false
 import hashlib
 import json
 import os
@@ -27,6 +27,9 @@ from lottolab.application.replay_official_ranking import (
     aggregate_ranking,
 )
 from lottolab.domain.draws import LotteryType
+from lottolab.infrastructure.persistence.official_ranking_result_cache import (
+    OfficialRankingResultCache,
+)
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageDecision,
     install_cell_lineage_schema,
@@ -39,6 +42,20 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_VERSION,
     SQLiteBackfillStore,
 )
+
+
+@pytest.fixture(autouse=True)
+def _use_synthetic_official_ranking_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        api_module,
+        "_official_ranking_cache",
+        OfficialRankingResultCache(
+            tmp_path / "official-ranking-cache",
+            program_digest=lambda: "synthetic-api-test-program",
+        ),
+    )
 
 
 def _normalized_rows(rows: list[dict[str, Any]]) -> list[str]:
@@ -1270,6 +1287,15 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     monkeypatch.setattr(
         api_module, "load_replay_strategy_inventory", lambda: SimpleNamespace(items=[])
     )
+    sorter_revision = [0]
+    monkeypatch.setattr(
+        api_module,
+        "_official_ranking_cache",
+        OfficialRankingResultCache(
+            tmp_path / "ranking-cache",
+            program_digest=lambda: f"synthetic-sorter-{sorter_revision[0]}",
+        ),
+    )
     store = SQLiteBackfillStore(database, read_only=True)
     app = FastAPI()
     app.include_router(api_module.create_replay_backfill_router(store))
@@ -1283,7 +1309,8 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     for lottery in ("BIG_LOTTO", "POWER_LOTTO", "DAILY_539"):
         for window in ("FULL", "RECENT_750", "RECENT_300", "RECENT_50"):
             variants = []
-            for key in (lambda d, i: (d, i), numeric_key):
+            for sorter_revision_value, key in enumerate((lambda d, i: (d, i), numeric_key)):
+                sorter_revision[0] = sorter_revision_value
                 monkeypatch.setattr(ranking, "ranking_target_sort_key", key)
                 monkeypatch.setattr(ranking_reads_module, "ranking_target_sort_key", key)
                 with store.official_ranking_data(lottery, window) as (targets, cells):
@@ -1304,7 +1331,15 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     *(response.json().get("excluded_items") or []),
                 ]
                 api_row = api_rows[0]
-                assert api_row == row
+                api_row_without_source = {
+                    field: value
+                    for field, value in api_row.items()
+                    if not field.startswith("parameter_source_")
+                    and field != "parameter_lookahead_status"
+                }
+                assert api_row_without_source == row
+                assert api_row["parameter_source_category"] == "PENDING_AUDIT"
+                assert api_row["parameter_lookahead_status"] == "NOT_AUDITED"
                 if lottery == "BIG_LOTTO":
                     rate = Fraction(api_row["successes"], api_row["evaluated"])
                     expected_api_values = {
@@ -1333,8 +1368,10 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     new["successes"],
                     new["evaluated"],
                 ) == (0, 50, 1, 50)
+                assert old["ticket_sequence_fingerprint"] != new["ticket_sequence_fingerprint"]
                 allowed = {
                     "target_ids",
+                    "ticket_sequence_fingerprint",
                     "successes",
                     "rate",
                     "delta",
@@ -2260,6 +2297,111 @@ def _one_ticket_ranking_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         _insert_ranking_run(connection, "cache-run", [("cache-strategy", "v1")], ["1"])
         _insert_ranking_cell(connection, "cache-run", "cache-strategy", "v1", "1")
     return _ranking_client(database, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected_reason"),
+    [
+        (None, "SOURCE_FILE_MISSING"),
+        ("{", "SOURCE_FILE_INVALID_JSON"),
+        ('{"schema_version":1,"schema_version":1,"entries":[]}', "DUPLICATE_JSON_KEY"),
+        (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "entries": [
+                        {
+                            "lottery_type": "BIG_LOTTO",
+                            "strategy_id": "cache-strategy",
+                            "strategy_version": "v1",
+                            "category": "NOT_A_CATEGORY",
+                            "lookahead_status": "UNDETERMINED",
+                        }
+                    ],
+                }
+            ),
+            "UNKNOWN_CATEGORY",
+        ),
+    ],
+)
+def test_official_ranking_stays_available_when_parameter_registry_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    contents: str | None,
+    expected_reason: str,
+) -> None:
+    from lottolab.application import strategy_parameter_sources
+
+    registry_path = tmp_path / "sources.json"
+    if contents is not None:
+        registry_path.write_text(contents, encoding="utf-8")
+    monkeypatch.setattr(
+        api_module,
+        "load_strategy_parameter_sources",
+        lambda: strategy_parameter_sources.load_strategy_parameter_sources(registry_path),
+    )
+    client = _one_ticket_ranking_client(tmp_path, monkeypatch)
+
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["parameter_source_summary"]["registry_status"] == "FALLBACK"
+    assert payload["parameter_source_summary"]["failure_reason"] == expected_reason
+    assert payload["parameter_source_summary"]["counts_by_category"]["PENDING_AUDIT"] == 1
+    row = payload["items"][0]
+    assert row["parameter_source_category"] == "PENDING_AUDIT"
+    assert row["parameter_lookahead_status"] == "NOT_AUDITED"
+    assert row["parameter_source_reason"] == expected_reason
+
+
+def test_official_ranking_marks_version_mismatch_pending_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lottolab.application import strategy_parameter_sources
+
+    registry_path = tmp_path / "sources.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "BIG_LOTTO",
+                        "strategy_id": "cache-strategy",
+                        "strategy_version": "v2",
+                        "category": "SOURCE_UNKNOWN",
+                        "lookahead_status": "UNDETERMINED",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        api_module,
+        "load_strategy_parameter_sources",
+        lambda: strategy_parameter_sources.load_strategy_parameter_sources(registry_path),
+    )
+    client = _one_ticket_ranking_client(tmp_path, monkeypatch)
+
+    response = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL"},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["parameter_source_summary"]["registry_status"] == "READY"
+    assert payload["parameter_source_summary"]["counts_by_category"]["PENDING_AUDIT"] == 1
+    row = payload["items"][0]
+    assert row["parameter_source_category"] == "PENDING_AUDIT"
+    assert row["parameter_lookahead_status"] == "NOT_AUDITED"
+    assert row["parameter_source_text"] == "參數：尚未稽核"  # noqa: RUF001
+    assert row["parameter_source_reason"] == "VERSION_NOT_IN_SOURCE_FILE"
 
 
 def test_default_official_ranking_excludes_unverifiable_versions_and_reports_reasons(

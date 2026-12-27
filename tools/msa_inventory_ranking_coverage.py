@@ -772,6 +772,14 @@ def _lottery_report(
         str(account.get("status", "MISSING")) for account in accounts.values()
     )
     denominator = len(bound_identities)
+    ranked_rows: list[Mapping[str, object]] = []
+    for raw_row in rows:
+        if isinstance(raw_row, dict):
+            ranked_row = cast(dict[str, object], raw_row)
+            if ranked_row.get("rank") is not None:
+                ranked_rows.append(ranked_row)
+    fingerprints = [row.get("ticket_sequence_fingerprint") for row in ranked_rows]
+    missing_fingerprints = sum(not isinstance(value, str) or not value for value in fingerprints)
     report: dict[str, object] = {
         "lottery_type": lottery,
         "window": "FULL",
@@ -791,6 +799,13 @@ def _lottery_report(
         "already_non_executable_account_count": already_not_executable_count,
         "policy_denominator": policy_denominator,
         "valid_covered_identities": valid_identities,
+        "ticket_sequence_count_scope": "RANKED_SNAPSHOT_ROWS",
+        "distinct_ticket_sequences": (
+            len({value for value in fingerprints if isinstance(value, str) and value})
+            if not missing_fingerprints and not missing_snapshot_scope
+            else None
+        ),
+        "ranked_rows_without_ticket_fingerprint": missing_fingerprints,
         "coverage_rate": valid_identities / policy_denominator if policy_denominator else None,
         "coverage_status": "NO_EXECUTABLE_BINDINGS"
         if denominator == 0

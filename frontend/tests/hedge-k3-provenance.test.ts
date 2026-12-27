@@ -285,7 +285,7 @@ describe('Hedge K3 Provenance Presentation (AC1 - AC7)', () => {
     expect(rows[0].target_draw_id).toBe('1')
   })
 
-  it('requests the selected run and follows result pagination through total_count', async () => {
+  it('requests the selected run, lottery, and strategy and follows result pagination through total_count', async () => {
     const totalCount = 401
     const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
       const requestUrl = new URL(String(input), 'http://localhost')
@@ -310,13 +310,15 @@ describe('Hedge K3 Provenance Presentation (AC1 - AC7)', () => {
       return {
         path: requestUrl.pathname,
         runId: requestUrl.searchParams.get('run_id'),
+        lotteryType: requestUrl.searchParams.get('lottery_type'),
+        strategyId: requestUrl.searchParams.get('strategy_id'),
         limit: requestUrl.searchParams.get('limit'),
         offset: requestUrl.searchParams.get('offset'),
       }
     })).toEqual([
-      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', limit: '200', offset: '0' },
-      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', limit: '200', offset: '200' },
-      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', limit: '200', offset: '400' },
+      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', lotteryType: 'BIG_LOTTO', strategyId: HEDGE_K3_STRATEGY_ID, limit: '200', offset: '0' },
+      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', lotteryType: 'BIG_LOTTO', strategyId: HEDGE_K3_STRATEGY_ID, limit: '200', offset: '200' },
+      { path: '/api/v1/replay-backfill/results', runId: 'run-paginated', lotteryType: 'BIG_LOTTO', strategyId: HEDGE_K3_STRATEGY_ID, limit: '200', offset: '400' },
     ])
     expect(wrapper.get('[data-testid="k3-all-reference_any_prize-raw"]').text()).toBe('401/401')
 
@@ -344,6 +346,24 @@ describe('Hedge K3 Provenance Presentation (AC1 - AC7)', () => {
 
     await expect(getHedgeK3StoredResults('run-inc', 'v1', new AbortController().signal))
       .rejects.toThrow('K3 Hedge 有重複期號或未完成紀錄，無法確認成功期數。')
+  })
+
+  it('keeps the incomplete-page error when a filtered results page is short', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(apiResponse(resultsPage([
+      hedgeRow('101'),
+    ], 201)))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getHedgeK3StoredResults('run-short-page', 'v1', new AbortController().signal))
+      .rejects.toThrow('Replay API 的 Run 分頁不完整，請重新查詢。')
+  })
+
+  it('keeps the missing-record error when the filtered results have no rows', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(apiResponse(resultsPage([], 0)))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(getHedgeK3StoredResults('run-no-k3', 'v1', new AbortController().signal))
+      .rejects.toThrow('Replay API 未提供這個 Run 與版本的 K3 Hedge 紀錄。')
   })
 
   it('AC6: aborts previous request on run switch so late responses do not overwrite new queries', async () => {

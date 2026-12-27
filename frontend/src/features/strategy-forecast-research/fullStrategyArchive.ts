@@ -1,4 +1,5 @@
 import {
+  assertB649RecordsShown,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
   type B649MultiTicketRecord,
@@ -58,6 +59,7 @@ export async function fetchFullStrategyBacktestArchive(
   signal?: AbortSignal,
 ): Promise<FullStrategyArchiveSnapshot> {
   const summary = await fetchB649MultiTicketSummary(signal)
+  assertB649RecordsShown(summary)
   if (!summary.records_available) {
     throw new Error('B649 回測紀錄來源目前不可用。')
   }

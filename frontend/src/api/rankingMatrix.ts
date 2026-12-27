@@ -1,9 +1,11 @@
 import type { components } from './generated/openapi'
 import { fetchOfficialRankingReadOnlyPreview, isValidOfficialRankingResponse } from './rankingPreview'
 import {
+  assertB649RecordsShown,
   fetchB649ExactNativeRecords,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
+  isB649RecordsWithheld,
   type B649ExactNativeRecord,
   type B649K5Record,
   type B649K5Tie,
@@ -14,9 +16,7 @@ import {
   type B649PrefixCount,
 } from './b649MultiTicketRecords'
 import {
-  listP638Runs,
-  getP638Rankings,
-  P638HistoricalRequestError,
+  getP638CurrentRankings,
   type P638Ranking,
 } from './p638Historical'
 import {
@@ -63,7 +63,11 @@ function nonNegativeCount(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
 }
 
-export async function fetchOfficialRanking(lottery: LotteryType, window: RankingWindow): Promise<OfficialRankingResponse> {
+export async function fetchOfficialRanking(
+  lottery: LotteryType,
+  window: RankingWindow,
+  onExclusionRecordError?: (message: string) => void,
+): Promise<OfficialRankingResponse> {
   if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') {
     const preview = await fetchOfficialRankingReadOnlyPreview(lottery, window)
     if (!isValidOfficialRankingResponse(preview, lottery, window)) throw new Error('唯讀排行預覽回應欄位無效')
@@ -82,14 +86,18 @@ export async function fetchOfficialRanking(lottery: LotteryType, window: Ranking
       : [{ ...row, lottery_type: lottery, evaluation_window: window, exclusion_reason: reason }]
   })
   if (exclusions.length > 0) {
-    const saved = await fetch('/api/experiment-results/ranking-exclusions', {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 10_000)
+    void fetch('/api/experiment-results/ranking-exclusions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: exclusions }),
-    })
-    if (!saved.ok) {
-      throw new Error(`排行排除紀錄寫入實驗結果區失敗（${saved.status}）`)
-    }
+      signal: controller.signal,
+    }).then((saved) => {
+      if (!saved.ok) onExclusionRecordError?.(`HTTP ${saved.status}`)
+    }).catch((cause: unknown) => {
+      onExclusionRecordError?.(cause instanceof Error ? cause.message : String(cause))
+    }).finally(() => clearTimeout(timeout))
   }
   return {
     ...payload,
@@ -248,7 +256,9 @@ export interface RankingSourceRun {
   firstDrawDate: string | null
   lastDraw: string | null
   lastDrawDate: string | null
-  drawCount: number
+  drawCount: number | null
+  selectionEndDrawId?: string | null
+  strategyCount?: number | null
 }
 
 export interface MatrixCell {
@@ -626,6 +636,7 @@ async function loadB649RankingRows(
     let offset = 0
     while (true) {
       const page = await fetchB649ExactNativeRecords({ ticketCount: 5, window, limit: 100, offset }, signal)
+      assertB649RecordsShown(page)
       if (!('ties' in page) || page.ticket_count !== 5 || page.window !== window) throw new Error('Invalid K5 authority response')
       rows.push(...page.items.map((record) => transformB649K5ToRankingRow(record, page.ties, page.projection_sha256)))
       offset += page.items.length
@@ -640,6 +651,7 @@ async function loadB649RankingRows(
     let offset = 0
     while (true) {
       const page = await fetchB649ExactNativeRecords({ ticketCount: 10, window, limit: 100, offset }, signal)
+      assertB649RecordsShown(page)
       for (const row of page.items) {
         if (!('source_order' in row) || 'metric_unavailable_reason' in row || row.ticket_count !== 10) throw new Error('Invalid K10 authority response')
         records.push(row)
@@ -652,6 +664,7 @@ async function loadB649RankingRows(
   }
 
   const summary = await fetchB649MultiTicketSummary(signal)
+  assertB649RecordsShown(summary)
   if (!summary.records_available) {
     return []
   }
@@ -684,6 +697,7 @@ async function loadB649RankingRows(
         },
         signal,
       )
+      assertB649RecordsShown(page)
       for (const row of page.items) {
         if ('source_order' in row) throw new Error('Unexpected K10 record for K2/K3')
         records.push(row)
@@ -943,33 +957,18 @@ async function loadP638RankingRows(
   window: RankingWindow,
   signal?: AbortSignal,
 ): Promise<RankingRow[]> {
-  const runsPage = await listP638Runs({ limit: 25, offset: 0 }, signal)
-  if (!runsPage.items.length) return []
-  const run = runsPage.items.find((candidate) => candidate.status === 'COMPLETE')
-  if (!run) {
-    throw new P638HistoricalRequestError(
-      'UNAVAILABLE',
-      'P638 Historical Results has no completed run available.',
-      503,
-    )
-  }
-
-  const rankingPage = await getP638Rankings(run.run_id, signal)
-  if (rankingPage.run_id !== run.run_id || rankingPage.items.some((row) => row.run_id !== run.run_id)) {
-    throw new P638HistoricalRequestError(
-      'MALFORMED_RESPONSE',
-      'P638 Historical Results returned an unexpected response.',
-    )
-  }
+  const rankingPage = await getP638CurrentRankings('latest', signal)
 
   const sourceRun: RankingSourceRun = {
-    runId: run.run_id,
-    status: run.status,
-    firstDraw: run.first_draw_number,
-    firstDrawDate: run.first_draw_date,
-    lastDraw: run.last_draw_number,
-    lastDrawDate: run.last_draw_date,
-    drawCount: run.draw_count,
+    runId: rankingPage.run_id,
+    status: 'REGISTERED CURRENT RANKING',
+    firstDraw: null,
+    firstDrawDate: null,
+    lastDraw: rankingPage.selection_end_draw_id,
+    lastDrawDate: null,
+    drawCount: null,
+    selectionEndDrawId: rankingPage.selection_end_draw_id,
+    strategyCount: rankingPage.items.length,
   }
 
   return rankingPage.items.map((r: P638Ranking): RankingRow => {
@@ -1103,7 +1102,11 @@ export async function fetchMultiTicketMatrix(
   const rowsPerCount = await Promise.all(
     ticketCountsToFetch.map(async (tc) => ({
       ticketCount: tc,
-      rows: await fetchRankingData(lotteryType, tc, window, signal),
+      // A withheld ticket count stays an unavailable column; the others still load.
+      rows: await fetchRankingData(lotteryType, tc, window, signal).catch((error: unknown) => {
+        if (isB649RecordsWithheld(error)) return []
+        throw error
+      }),
     })),
   )
 

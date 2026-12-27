@@ -26,10 +26,22 @@ from pathlib import Path
 from typing import cast
 
 if __package__:
-    from . import msa_backup_retention, msa_merge, msa_scratch_clone_guard, msa_space_snapshot
+    from . import (
+        msa_backup_retention,
+        msa_merge,
+        msa_scratch_clone_guard,
+        msa_space_snapshot,
+        msa_task_owner,
+    )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools import msa_backup_retention, msa_merge, msa_scratch_clone_guard, msa_space_snapshot
+    from tools import (
+        msa_backup_retention,
+        msa_merge,
+        msa_scratch_clone_guard,
+        msa_space_snapshot,
+        msa_task_owner,
+    )
 
 PROJECT_ROOT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 SCRATCH_RELATIVE = Path(".task-data/_scratch")
@@ -519,6 +531,10 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
             elif "replay-backfill" in name.casefold() and name.casefold().endswith(".sqlite3"):
                 clone_shaped_paths.add(path)
     scratch_walk_seconds = time.perf_counter() - scratch_walk_started
+    observed_holder_time = dt.datetime.now(dt.UTC)
+    owner_snapshot = msa_task_owner.load_registration_snapshot(
+        msa_task_owner.registration_roots(scratch_root, observed_holder_time, days=None)
+    )
 
     for holder_sidecar in holder_sidecars:
         clone_path = Path(str(holder_sidecar)[: -len(".holder.json")])
@@ -532,7 +548,11 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
             other_source_clone_paths.add(str(clone_path))
             continue
 
-        liveness = msa_scratch_clone_guard.holder_liveness(holder_sidecar)
+        liveness = msa_scratch_clone_guard.holder_liveness(
+            holder_sidecar,
+            now=observed_holder_time,
+            owner_snapshot=owner_snapshot,
+        )
         lifecycle = liveness.status
         can_delete = lifecycle == "RELEASED"
         category = "released_copy" if can_delete else "held_copy"

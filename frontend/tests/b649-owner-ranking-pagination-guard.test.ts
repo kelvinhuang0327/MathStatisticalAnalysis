@@ -67,6 +67,8 @@ function page(
     window: query.window,
     criterion: query.criterion,
     research_disclaimer: recordsApi.B649_RESEARCH_DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     ...overrides,
   } as B649MultiTicketRecordPage
 }

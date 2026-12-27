@@ -93,15 +93,25 @@ onBeforeUnmount(() => {
             </dd>
           </div>
           <div>
+            <dt>票組版本</dt>
+            <dd>{{ forecast.portfolio_method_version }}</dd>
+          </div>
+          <div>
             <dt>資料生成時間</dt>
             <dd>未提供</dd>
           </div>
         </dl>
       </section>
 
+      <p class="b649-current-forecast__probability-note">
+        以下為固定排法的機率，不是預測優勢。
+      </p>
       <section class="b649-current-forecast__tickets" aria-label="目前票券組合">
         <section class="b649-current-forecast__panel" aria-labelledby="b649-current-k5-title">
           <h2 id="b649-current-k5-title">K5</h2>
+          <p class="b649-current-forecast__probability">
+            任一獎精確機率：<code>{{ forecast.k5_official_any_prize_probability }}</code>
+          </p>
           <ol class="b649-current-forecast__ticket-list">
             <li
               v-for="(ticket, index) in forecast.k5_tickets"
@@ -117,6 +127,9 @@ onBeforeUnmount(() => {
 
         <section class="b649-current-forecast__panel" aria-labelledby="b649-current-k10-title">
           <h2 id="b649-current-k10-title">K10</h2>
+          <p class="b649-current-forecast__probability">
+            任一獎精確機率：<code>{{ forecast.k10_official_any_prize_probability }}</code>
+          </p>
           <ol class="b649-current-forecast__ticket-list">
             <li
               v-for="(ticket, index) in forecast.k10_tickets"
@@ -132,6 +145,9 @@ onBeforeUnmount(() => {
 
         <section class="b649-current-forecast__panel" aria-labelledby="b649-current-k20-title">
           <h2 id="b649-current-k20-title">K20</h2>
+          <p class="b649-current-forecast__probability">
+            任一獎精確機率：<code>{{ forecast.k20_official_any_prize_probability }}</code>
+          </p>
           <ol class="b649-current-forecast__ticket-list">
             <li
               v-for="(ticket, index) in forecast.k20_tickets"
@@ -250,6 +266,18 @@ onBeforeUnmount(() => {
 .b649-current-forecast__panel h2 {
   margin-bottom: 16px;
   font-size: 18px;
+}
+
+.b649-current-forecast__probability-note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.b649-current-forecast__probability {
+  margin: -4px 0 14px;
+  color: var(--text-secondary);
+  font-size: 14px;
 }
 
 .b649-current-forecast__target-grid,

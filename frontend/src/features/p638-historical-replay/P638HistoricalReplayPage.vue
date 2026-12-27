@@ -293,6 +293,9 @@ onBeforeUnmount(() => {
         </article>
       </div>
 
+      <p v-if="replayPage?.hidden_draw_count" class="panel__note" data-testid="p638-replay-hidden-draws">
+        另有 {{ replayPage.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ replayPage.selection_end_draw_id }}）。
+      </p>
       <div v-if="dataState === 'loading'" class="state-panel">Loading the selected P638 replay page…</div>
       <div v-else-if="dataState === 'unavailable' || dataState === 'error'" class="state-panel state-panel--error"><p>{{ dataMessage }}</p><button class="button button--quiet" type="button" @click="loadSelectedRun(selectedRunId)">Retry</button></div>
       <p v-else-if="dataState === 'empty'" class="state-panel">No P638 targets match the selected server-side filters.</p>

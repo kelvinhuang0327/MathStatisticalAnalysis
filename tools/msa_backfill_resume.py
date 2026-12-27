@@ -40,6 +40,13 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
 )
 from lottolab.interfaces.cli import replay_backfill as replay_backfill_cli
 
+if __package__:
+    from .msa_biglotto_selection_batches import SCHEDULING_EXCLUSION_REASONS
+    from .msa_main_freshness import check_official_tool_version
+else:
+    from msa_biglotto_selection_batches import SCHEDULING_EXCLUSION_REASONS
+    from msa_main_freshness import check_official_tool_version
+
 
 class ResumeError(ValueError):
     """A fail-closed resume validation or planning error."""
@@ -756,9 +763,22 @@ def main(
     *,
     test_only_external_database_root: Path | None = None,
 ) -> int:
+    version_status = check_official_tool_version(
+        "msa_backfill_resume", argv, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     parser = _parser()
     args = parser.parse_args(argv)
     try:
+        if LotteryType(args.lottery_type) == LotteryType.BIG_LOTTO:
+            excluded = {
+                strategy_id: SCHEDULING_EXCLUSION_REASONS[strategy_id]
+                for strategy_id in args.strategy_id
+                if strategy_id in SCHEDULING_EXCLUSION_REASONS
+            }
+            if excluded:
+                raise ResumeError(f"replay scheduling excluded: {excluded}")
         selection = _selection_from_args(args)
         source_database = args.source_database.expanduser()
         if not source_database.is_absolute():

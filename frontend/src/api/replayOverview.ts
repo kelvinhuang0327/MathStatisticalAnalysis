@@ -1,4 +1,5 @@
 import {
+  b649WithheldNotice,
   fetchB649MultiTicketRecords,
   fetchB649MultiTicketSummary,
   type B649HistoryWindow,
@@ -243,7 +244,9 @@ export async function fetchReplayOverviewData(
         observationCoverageRate: null,
         topStrategy: null,
         isDimensionAvailable: false,
-        unavailableReason: 'B649 multi-ticket record dataset is currently unavailable on server.',
+        unavailableReason:
+          b649WithheldNotice(summaryPayload) ??
+          'B649 multi-ticket record dataset is currently unavailable on server.',
         canonicalSource: getCanonicalSource(game),
         fullUniverseStatus: 'UNRESOLVED',
       },
@@ -341,6 +344,15 @@ export async function fetchReplayOverviewMatrixData(
     fetchReplayOverviewData('B649', 15, window, signal),
     fetchReplayOverviewData('B649', 20, window, signal),
   ])
+
+  const unavailable = [res10, res15, res20].find((res) => !res.summary.isDimensionAvailable)
+  if (unavailable) {
+    return {
+      rows: [],
+      isDimensionAvailable: false,
+      unavailableReason: unavailable.summary.unavailableReason,
+    }
+  }
 
   const map10 = new Map<string, ReplayOverviewStrategyItem>()
   const map15 = new Map<string, ReplayOverviewStrategyItem>()

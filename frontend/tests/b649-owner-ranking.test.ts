@@ -51,6 +51,8 @@ function summary(recordsAvailable = true) {
     metrics_available_strategy_count: recordsAvailable ? 133 : null,
     metrics_unavailable_strategy_count: recordsAvailable ? 2 : null,
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -191,6 +193,8 @@ function rowsFor(url: URL) {
     window,
     criterion: 'M3_PLUS',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 

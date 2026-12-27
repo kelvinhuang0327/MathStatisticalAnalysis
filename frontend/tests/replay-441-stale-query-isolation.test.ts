@@ -92,6 +92,27 @@ function installRecordedFetch(predictionHandler: PredictionHandler) {
       } as Response)
     }
 
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      const lotteryType = query.lottery_type ?? 'BIG_LOTTO'
+      const source = JSON.parse(
+        capturedCatalogResponse(`coverage_${lotteryType}`).raw_body,
+      ) as Record<string, unknown>
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => ({
+          lottery_type: lotteryType,
+          expected_strategy_count: source.expected_strategy_count,
+          expected_target_count: source.expected_target_count,
+          expected_cell_count: source.expected_cell_count,
+          run_id: query.run_id ?? source.run_id,
+          selection_end_draw_id: source.selection_end_draw_id ?? 115000011,
+          hidden_after_selection_count: source.hidden_after_selection_count ?? 0,
+        }),
+      } as Response)
+    }
+
     if (url.pathname === '/api/v1/replay-backfill/predictions') {
       return Promise.resolve(predictionHandler(url, signal))
     }

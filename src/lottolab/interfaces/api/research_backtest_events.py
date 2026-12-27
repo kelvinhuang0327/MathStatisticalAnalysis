@@ -18,6 +18,8 @@ from urllib.parse import parse_qs
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from lottolab.infrastructure.persistence.selection_bound import read_selection_end
+
 API_VERSION = "v1"
 EVENT_SCHEMA_VERSION = "backtest-row-evidence/1.0.0"
 API_PATH = "/api/v1/research/backtests/draw-events"
@@ -602,8 +604,29 @@ def create_research_backtest_events_router(
                     },
                     headers={"Cache-Control": "no-store"},
                 )
+            try:
+                selection_end = read_selection_end("BIG_LOTTO")
+            except (OSError, ValueError, KeyError):
+                return JSONResponse(
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    content={
+                        "api_version": API_VERSION,
+                        "error": "source_unavailable",
+                        "message": "The selection-end boundary is unavailable.",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
             matches = [record for record in index.records if _matches_query(record, query)]
             _check_ambiguous_strategy_query(matches, query)
+            # Draws after the selection end carry tickets and official results.
+            hidden = {
+                record.prediction["target_draw"]
+                for record in matches
+                if int(record.prediction["target_draw"]) > selection_end
+            }
+            matches = [
+                record for record in matches if record.prediction["target_draw"] not in hidden
+            ]
             page = matches[offset : offset + limit]
             return JSONResponse(
                 status_code=HTTPStatus.OK,
@@ -614,6 +637,8 @@ def create_research_backtest_events_router(
                         "offset": offset,
                         "limit": limit,
                     },
+                    "selection_end_draw_id": str(selection_end),
+                    "hidden_draw_count": len(hidden),
                     "count": len(matches),
                     "returned": len(page),
                     "draw_events": [_project_record(record, index.data_version) for record in page],

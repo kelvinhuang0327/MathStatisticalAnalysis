@@ -419,6 +419,9 @@ onBeforeUnmount(() => {
             Refresh
           </button>
         </div>
+        <p v-if="rankingsPage?.hidden_draw_count" class="panel__note" data-testid="t539-ranking-hidden-draws">
+          另有 {{ rankingsPage.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ rankingsPage.selection_end_draw_id }}）。
+        </p>
         <p class="panel__note">
           {{
             rankingsPage?.disclaimer ??
@@ -519,6 +522,9 @@ onBeforeUnmount(() => {
           </div>
           <span class="table-note">All executed strategies combined · no predictive interpretation</span>
         </div>
+        <p v-if="metrics?.hidden_draw_count" class="panel__note" data-testid="t539-metrics-hidden-draws">
+          另有 {{ metrics.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ metrics.selection_end_draw_id }}）。
+        </p>
         <p v-if="metricsState === 'loading'" class="state-panel">Loading aggregate T539 statistics…</p>
         <div v-else-if="metricsState === 'not-configured'" class="state-panel state-panel--warning">
           <p>T539 run metrics are not configured for this local runtime.</p>

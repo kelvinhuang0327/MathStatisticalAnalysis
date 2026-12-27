@@ -7,6 +7,7 @@ from tests.fixtures.biglotto_layout import LAYOUT_IDENTITIES
 
 from lottolab.application.biglotto_ledger_layout_variants import LEDGER_LAYOUT_PARENT_IDS
 from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
+from lottolab.application.fixed_layout_flr5_registration import fixed_layout_flr5_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FIXED_LAYOUT_REFERENCE_SPECS,
     fixed_layout_reference_bindings,
@@ -101,6 +102,26 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         ),
         (
             LotteryType.BIG_LOTTO,
+            "research_cwmc_consensus_borda10_ascending_k5_r6",
+            "CWMC_CONSENSUS_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_consensus_borda10_ranked_k5_r6",
+            "CWMC_CONSENSUS_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_rank30_interleaved_tail_k5_r6",
+            "CWMC_RANK30_INTERLEAVED_TAIL_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_cwmc_borda10_interleaved_tail_k5_r8",
+            "CWMC_BORDA10_INTERLEAVED_TAIL_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
             "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
             "v1.0",
         ),
@@ -187,7 +208,10 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
     }
     fixed_layout_references |= {
         (LotteryType.BIG_LOTTO, binding.strategy.strategy_id, binding.strategy.strategy_version)
-        for binding in fixed_layout_reference_bindings(LotteryType.BIG_LOTTO)
+        for binding in (
+            *fixed_layout_reference_bindings(LotteryType.BIG_LOTTO),
+            *fixed_layout_flr5_bindings(LotteryType.BIG_LOTTO),
+        )
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
     assert exposed == set(engine)

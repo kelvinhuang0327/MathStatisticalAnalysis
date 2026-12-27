@@ -38,6 +38,20 @@ class _TestClient(Protocol):
     def get(self, url: str, *, params: Mapping[str, Any] | None = None) -> _TestResponse: ...
 
 
+@pytest.fixture(autouse=True)
+def selection_end_at_pinned_history_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests cover all 1,317 pinned draws, which end at 115000069.
+
+    The real selection end is earlier, so the route withholds later draws
+    (see tests/unit/test_result_pages_selection_end.py).
+    """
+
+    def history_end(lottery: str) -> int:
+        return 115000069
+
+    monkeypatch.setattr(events_api, "read_selection_end", history_end)
+
+
 @pytest.fixture(scope="module")
 def client() -> Iterator[_TestClient]:
     if not _has_pinned_event_sources():

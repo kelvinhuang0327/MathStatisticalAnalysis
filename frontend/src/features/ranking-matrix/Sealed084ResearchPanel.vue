@@ -87,9 +87,11 @@ async function loadReplay(): Promise<void> {
     const unavailable = errors.some((error) =>
       error instanceof B649Sealed084RequestError && error.kind === 'SOURCE_UNAVAILABLE',
     )
-    errorMessage.value = errors[0] instanceof Error
-      ? errors[0].message
-      : '084 封存研究來源狀態無法讀取。'
+    errorMessage.value = unavailable
+      ? '尚缺 SHA-256 核驗且符合截止期的 084 封存來源；請設定 LOTTOLAB_B649_SEALED084_SOURCE_ROOT。'
+      : errors[0] instanceof Error
+        ? errors[0].message
+        : '084 封存研究來源狀態無法讀取。'
     panelState.value = unavailable ? 'source_unavailable' : 'error'
     return
   }
@@ -174,7 +176,7 @@ onBeforeUnmount(() => {
         <strong>API 來源狀態：</strong>
         <span v-if="panelState === 'loading'">讀取中</span>
         <span v-else-if="panelState === 'ready'">{{ sourceStatus?.status }} · {{ sourceStatus?.game }} · 截止 {{ sourceStatus?.source_cutoff }} · {{ sourceStatus?.source_tier }}</span>
-        <span v-else>SOURCE_UNAVAILABLE · 084 原生指標不會填入 099 正式排名</span>
+        <span v-else>來源未接上；084 原生指標不會填入 099 正式排名</span>
         <span v-if="sourceStatus?.status === 'READY'"> · {{ sourceStatus.strategy_count }} 個策略／{{ sourceStatus.returned_window_rows }} 個窗口結果</span>
       </div>
       <p v-if="errorMessage" class="sealed-084-state-message" role="status">{{ errorMessage }}</p>

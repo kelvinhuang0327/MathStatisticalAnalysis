@@ -29,6 +29,13 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, TypedDict, cast
 
+try:
+    from tools.msa_write_guard import require_safe_write_root
+except ModuleNotFoundError as exc:
+    if exc.name != "tools":
+        raise
+    from msa_write_guard import require_safe_write_root
+
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path("contracts/openapi.json")
 GENERATOR = Path("frontend/scripts/generate-openapi-types.mjs")
@@ -373,10 +380,28 @@ def main(
     find_node: Callable[[], str | None] = lambda: shutil.which("node"),
 ) -> int:
     parser = argparse.ArgumentParser(description="Regenerate or check API contract snapshots")
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=root,
+        help="checkout whose generated snapshots are checked or updated",
+    )
     parser.add_argument("--check", action="store_true", help="only report stale snapshots")
     parser.add_argument("--shards", action="store_true", help="also run the shard check")
+    parser.add_argument(
+        "--allow-main-checkout",
+        action="store_true",
+        help="explicitly allow generated snapshots to be written in the primary checkout",
+    )
     args = parser.parse_args(argv)
+    root = args.root
     check = bool(args.check)
+    if not check:
+        try:
+            require_safe_write_root(root, allow_main_checkout=args.allow_main_checkout)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     shards_ok = True
     identity_records: list[InventoryIdentity] | None = None
 

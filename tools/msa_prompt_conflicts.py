@@ -77,6 +77,16 @@ _CONDITION: Final = re.compile(
     r"\b(?:if|when|unless|only\s+when)\b|若|如果|只有|當|除非|驗收.*(?:未過|未通過|未完成)",
     re.IGNORECASE,
 )
+_STOP_FINISH: Final = re.compile(
+    r"中途停止.{0,100}(?:執行|使用|run|execute).{0,80}msa_start\s+--finish"
+    r"|msa_start\s+--finish.{0,80}(?:含|包括).{0,24}中途停止",
+    re.IGNORECASE | re.DOTALL,
+)
+_RESUME_IS_NOT_STOP: Final = re.compile(
+    r"(?:App\s*重啟|回合中斷|自動續接|自動恢復).{0,60}(?:不算|不是|並非).{0,12}停止"
+    r"|(?:restart|resume).{0,60}(?:does\s+not|is\s+not).{0,12}stop",
+    re.IGNORECASE | re.DOTALL,
+)
 _LEGAL_DRAFT_CONDITION: Final = re.compile(
     r"(?:成功率|排行|ranking|success\s*rate).{0,50}"
     r"(?:真實(?:資料)?驗收|real[- ]data acceptance).{0,32}"
@@ -554,6 +564,23 @@ def scan_text(path: str, text: str) -> ScanResult:
                 )
                 ordered.append((offset, rule_index, finding))
     ordered.extend(_command_conflict_findings(path, text))
+    stop_finish = _STOP_FINISH.search(text)
+    if stop_finish is not None and not _RESUME_IS_NOT_STOP.search(text):
+        offset = stop_finish.start()
+        ordered.append(
+            (
+                offset,
+                5,
+                Finding(
+                    "incomplete_finish_after_stop_without_resume",
+                    path,
+                    _line_for_offset(text, offset),
+                    "ACTIONABLE",
+                    "稿子要求中途停止時結案，卻未說明 App 重啟或回合中斷後的自動續接要接著做",
+                    " ".join(stop_finish.group().split())[:220],
+                ),
+            )
+        )
     ordered.sort(key=lambda item: (item[0], item[1], item[2].rule))
     return ScanResult(path, len(text.splitlines()), tuple(item[2] for item in ordered))
 

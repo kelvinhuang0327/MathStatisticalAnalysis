@@ -10,6 +10,7 @@ from typing import TextIO, cast
 
 import pytest
 import tools.msa_merge as merge_module
+from tests.msa_tool_version_support import stub_official_tool_version
 from tools.msa_merge_lineage_decisions import (
     plan_explicit_run_activations,
     plan_single_version_activations,
@@ -28,6 +29,11 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_SQL,
     SCHEMA_VERSION,
 )
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge_module)
 
 
 def _connection() -> sqlite3.Connection:

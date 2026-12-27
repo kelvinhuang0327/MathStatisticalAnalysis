@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import EmptyState from '../../components/EmptyState.vue'
 import ErrorState from '../../components/ErrorState.vue'
@@ -21,6 +21,7 @@ import {
   type RankingWindow,
   type TicketCount,
 } from '../../api/rankingMatrix'
+import { isB649RecordsWithheld } from '../../api/b649MultiTicketRecords'
 import { P638HistoricalRequestError } from '../../api/p638Historical'
 import { T539HistoricalRequestError } from '../../api/t539Historical'
 import { queryStrategyMatrixStructural, type StructuralMatrixCell, type StructuralLottery } from '../../api/strategyMatrixStructural'
@@ -46,8 +47,9 @@ const selectedLottery = ref<LotteryType>('BIG_LOTTO')
 const selectedTicketCount = ref<TicketCount>(5)
 const selectedWindow = ref<RankingWindow>('RECENT_300')
 const activeViewMode = ref<ViewMode>('table')
-const officialView = ref(false)
+const officialView = ref(true)
 const experimentView = ref(false)
+let legacyDataRequested = false
 
 // Sorting States
 const sortField = ref<SortField>('officialRank')
@@ -322,7 +324,7 @@ async function loadData(): Promise<void> {
     pageState.value = 'ready'
   } catch (err: unknown) {
     if (gen !== fetchGeneration) return
-    pageState.value = 'error'
+    pageState.value = isB649RecordsWithheld(err) ? 'withheld' : 'error'
     errorMessage.value = formatRankingLoadError(err)
   }
 }
@@ -393,15 +395,23 @@ function clearFilters(): void {
 
 // Watch selection changes
 watch([selectedLottery, selectedTicketCount, selectedWindow], () => {
-  loadData()
+  if (!officialView.value && !experimentView.value) void loadData()
 })
 
-watch([selectedLottery, selectedTicketCount], loadStructuralData)
-
-onMounted(() => {
-  loadData()
-  loadStructuralData()
+watch([selectedLottery, selectedTicketCount], () => {
+  if (!officialView.value && !experimentView.value) void loadStructuralData()
 })
+
+function showLegacyView(mode: 'table' | 'matrix'): void {
+  officialView.value = false
+  experimentView.value = false
+  activeViewMode.value = mode
+  if (!legacyDataRequested) {
+    legacyDataRequested = true
+    void loadData()
+    void loadStructuralData()
+  }
+}
 
 onBeforeUnmount(() => {
   ++structuralGeneration
@@ -426,7 +436,7 @@ onBeforeUnmount(() => {
             class="toggle-btn"
             :class="{ 'toggle-btn--active': !officialView && !experimentView && activeViewMode === 'table' }"
             data-testid="view-table-btn"
-            @click="officialView = false; experimentView = false; activeViewMode = 'table'"
+            @click="showLegacyView('table')"
           >
             📋 排名表 (Ranking Table)
           </button>
@@ -435,7 +445,7 @@ onBeforeUnmount(() => {
             class="toggle-btn"
             :class="{ 'toggle-btn--active': !officialView && !experimentView && activeViewMode === 'matrix' }"
             data-testid="view-matrix-btn"
-            @click="officialView = false; experimentView = false; activeViewMode = 'matrix'"
+            @click="showLegacyView('matrix')"
           >
             ⊞ 多注數矩陣 (Multi-Ticket Matrix)
           </button>
@@ -680,6 +690,19 @@ onBeforeUnmount(() => {
       <SkeletonLoader :lines="6" data-testid="page-loading-skeleton" />
     </div>
 
+    <div
+      v-else-if="pageState === 'withheld'"
+      class="unavailable-notice-card"
+      role="status"
+      data-testid="b649-withheld-notice"
+    >
+      <div class="notice-icon">ℹ</div>
+      <div class="notice-body">
+        <h4>挑選期終點之後的成績不顯示</h4>
+        <p>{{ errorMessage }}</p>
+      </div>
+    </div>
+
     <div v-else-if="pageState === 'error'" class="error-state-wrap">
       <ErrorState
         title="無法載入排名資料"
@@ -735,10 +758,14 @@ onBeforeUnmount(() => {
           <strong>所選窗口 {{ activeWindowLabel }} 的來源身份未驗證</strong>
           <p>以下為具名 Run 的描述性結果，保留其 API 排名與原始資料；不代表所選窗口的正式回測或排名。</p>
           <p>Source Run: {{ selectedHistoricalSource.runId }} · Status: {{ selectedHistoricalSource.status }}</p>
-          <p>
+          <p v-if="selectedHistoricalSource.selectionEndDrawId">
+            Ranking selection cutoff: {{ selectedHistoricalSource.selectionEndDrawId }}
+            · current ranking rows: {{ selectedHistoricalSource.strategyCount ?? 'Not reported' }}
+          </p>
+          <p v-else>
             Source range: {{ formatDrawBoundary(selectedHistoricalSource.firstDraw, selectedHistoricalSource.firstDrawDate) }}
             – {{ formatDrawBoundary(selectedHistoricalSource.lastDraw, selectedHistoricalSource.lastDrawDate) }}
-            · {{ selectedHistoricalSource.drawCount }} draws
+            · {{ selectedHistoricalSource.drawCount ?? 'Not reported' }} draws
           </p>
         </div>
       </div>

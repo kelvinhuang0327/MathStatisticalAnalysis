@@ -87,8 +87,8 @@ from lottolab.infrastructure.persistence.p638_historical_repositories import (
     SQLiteP638HistoricalQueryRepository,
 )
 from lottolab.infrastructure.persistence.project_database_paths import project_database_environment
-from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.infrastructure.persistence.replay_history_reader import SQLiteDrawHistoryReader
+from lottolab.infrastructure.persistence.replay_history_selection_end import ReplayHistoryPageStore
 from lottolab.infrastructure.persistence.replay_scoring_projection_repository import (
     SQLiteReplayScoringProjectionRepository,
 )
@@ -456,7 +456,7 @@ def create_local_app(
     replay_scoring_composition = local_replay_scoring_composition(environment)
     replay_backfill_path = environment.get(REPLAY_BACKFILL_DB_ENV)
     replay_backfill_store = (
-        SQLiteBackfillStore(Path(replay_backfill_path), read_only=True)
+        ReplayHistoryPageStore(Path(replay_backfill_path), read_only=True)
         if replay_backfill_path
         else None
     )

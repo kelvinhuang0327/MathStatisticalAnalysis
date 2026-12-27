@@ -23,7 +23,8 @@ const BASELINE_POLICY = 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT'
 const SCOPE_STATUSES = new Set(['MANIFEST', 'OUTSIDE_MANIFEST', 'UNLINKED', 'WINDOW_UNDETERMINED'])
 const EXCLUSION_REASONS = new Set(['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'])
 const COMPARISON_NOTES = new Set([
-  'NOT_RANKED', 'SINGLE_ROW_GROUP', 'DRAW_EVIDENCE_MISMATCH', 'DRAW_EVIDENCE_UNVERIFIED',
+  'NOT_RANKED', 'SINGLE_ROW_GROUP', 'DUPLICATE_STRATEGY', 'DRAW_EVIDENCE_MISMATCH',
+  'DRAW_EVIDENCE_UNVERIFIED', 'TICKET_EVIDENCE_UNVERIFIED',
 ])
 const DERIVED_GAIN_TOLERANCE = 1e-9
 
@@ -53,14 +54,16 @@ function matchesDifference(derived: number | null, minuend: number | null, subtr
   return derived !== null && Math.abs(derived - (minuend - subtrahend)) <= DERIVED_GAIN_TOLERANCE
 }
 
-/** A comparison rank needs a group of at least two that contains it. */
+/** A single unique portfolio can have several identical displayed rows. */
 function hasValidComparison(row: Record<string, unknown>): boolean {
   const { comparison_rank: rank, comparison_group_size: size, comparison_group_id: group,
     comparison_p_holm: pHolm, comparison_note: note } = row
   if (rank !== undefined && !isNullableInteger(rank)) return false
   if (size !== undefined && !isNullableInteger(size)) return false
   if (size === 0) return false
-  if (typeof rank === 'number' && (rank < 1 || typeof size !== 'number' || size < 2 || rank > size)) return false
+  if (typeof rank === 'number' && (rank < 1 || typeof size !== 'number' || rank > size)) return false
+  if (typeof rank === 'number' && size === 1 &&
+      !(typeof group === 'string' && group.length > 0 && typeof row.ticket_sequence_fingerprint === 'string')) return false
   if (group !== undefined && group !== null && typeof group !== 'string') return false
   if (pHolm !== undefined && !isProbability(pHolm)) return false
   return note === undefined || note === null || (typeof note === 'string' && COMPARISON_NOTES.has(note))
@@ -69,6 +72,13 @@ function hasValidComparison(row: Record<string, unknown>): boolean {
 function isOfficialRankingRow(value: unknown): value is RankingRow {
   if (!isRecord(value)) return false
   const row = value
+  if (!['RULES_OR_MATH', 'BACKTEST_SELECTED', 'PORTED_ONLY', 'SOURCE_UNKNOWN', 'PENDING_AUDIT']
+    .includes(String(row.parameter_source_category))) return false
+  if (!['CONFIRMED_NO_FUTURE', 'CONFIRMED_FUTURE', 'UNDETERMINED', 'NOT_AUDITED']
+    .includes(String(row.parameter_lookahead_status))) return false
+  if (typeof row.parameter_source_text !== 'string' || !row.parameter_source_text
+      || !(row.parameter_source_reason === null || typeof row.parameter_source_reason === 'string')
+      || !(row.parameter_source_group_id === null || typeof row.parameter_source_group_id === 'string')) return false
   if (!['strategy_id', 'strategy_name', 'strategy_version', 'execution_version', 'dataset_identity', 'run_id']
     .every(key => typeof row[key] === 'string')) return false
   if (typeof row.registered !== 'boolean' || typeof row.scope_status !== 'string' || !SCOPE_STATUSES.has(row.scope_status)) return false
@@ -189,9 +199,74 @@ export function isValidOfficialRankingResponse(
   const reasonCounts = summary.excluded_by_reason
   if (!isRecord(reasonCounts)
       || !['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'].every(key => isCount(reasonCounts[key]))) return false
+  if (!isRecord(value.parameter_source_summary)) return false
+  const sourceSummary = value.parameter_source_summary
+  if (!isCount(sourceSummary.items_total)
+      || (sourceSummary.registry_status !== 'READY' && sourceSummary.registry_status !== 'FALLBACK')
+      || !(sourceSummary.failure_reason === null || typeof sourceSummary.failure_reason === 'string')) return false
+  const countsByCategory = sourceSummary.counts_by_category
+  if (!isRecord(countsByCategory)
+      || !['RULES_OR_MATH', 'BACKTEST_SELECTED', 'PORTED_ONLY', 'SOURCE_UNKNOWN', 'PENDING_AUDIT']
+        .every(key => isCount(countsByCategory[key]))) return false
+  const countsByLookaheadStatus = sourceSummary.counts_by_lookahead_status
+  if (!isRecord(countsByLookaheadStatus)
+      || !['CONFIRMED_NO_FUTURE', 'CONFIRMED_FUTURE', 'UNDETERMINED', 'NOT_AUDITED']
+        .every(key => isCount(countsByLookaheadStatus[key]))) return false
+  if (sourceSummary.items_total !== value.items.length) return false
   if (value.run_diagnostics !== undefined
       && (!Array.isArray(value.run_diagnostics) || !value.run_diagnostics.every(isRunDiagnostic))) return false
   return value.family_verdict === undefined || isFamilyVerdict(value.family_verdict)
+}
+
+function addPendingParameterSourceFallback(payload: unknown): unknown {
+  if (!isRecord(payload) || !Array.isArray(payload.items)) return payload
+  const everyRowOmitsSource = (rows: unknown[]): boolean => rows.every((row) =>
+    isRecord(row)
+    && !('parameter_source_category' in row)
+    && !('parameter_lookahead_status' in row)
+    && !('parameter_source_text' in row)
+    && !('parameter_source_reason' in row)
+    && !('parameter_source_group_id' in row))
+  const items = payload.items
+  const excluded = Array.isArray(payload.excluded_items) ? payload.excluded_items : []
+  if ('parameter_source_summary' in payload || !everyRowOmitsSource(items) || !everyRowOmitsSource(excluded)) {
+    return payload
+  }
+
+  const pendingFields = {
+    parameter_source_category: 'PENDING_AUDIT',
+    parameter_lookahead_status: 'NOT_AUDITED',
+    parameter_source_text: '參數：尚未稽核',
+    parameter_source_reason: 'SOURCE_FIELDS_NOT_PROVIDED',
+    parameter_source_group_id: null,
+  }
+  const countsByCategory = {
+    RULES_OR_MATH: 0,
+    BACKTEST_SELECTED: 0,
+    PORTED_ONLY: 0,
+    SOURCE_UNKNOWN: 0,
+    PENDING_AUDIT: items.length,
+  }
+  const countsByLookahead = {
+    CONFIRMED_NO_FUTURE: 0,
+    CONFIRMED_FUTURE: 0,
+    UNDETERMINED: 0,
+    NOT_AUDITED: items.length,
+  }
+  return {
+    ...payload,
+    items: items.map((row) => ({ ...row as Record<string, unknown>, ...pendingFields })),
+    ...(Array.isArray(payload.excluded_items)
+      ? { excluded_items: excluded.map((row) => ({ ...row as Record<string, unknown>, ...pendingFields })) }
+      : {}),
+    parameter_source_summary: {
+      items_total: items.length,
+      counts_by_category: countsByCategory,
+      counts_by_lookahead_status: countsByLookahead,
+      registry_status: 'FALLBACK',
+      failure_reason: 'SOURCE_FIELDS_NOT_PROVIDED',
+    },
+  }
 }
 
 export type RankingPreviewErrorKind = 'NETWORK' | 'HTTP_ERROR' | 'MALFORMED_RESPONSE'
@@ -238,6 +313,7 @@ export async function fetchOfficialRankingReadOnlyPreview(
   } catch {
     throw new RankingPreviewError('MALFORMED_RESPONSE', '唯讀排行預覽回應不是有效 JSON')
   }
+  payload = addPendingParameterSourceFallback(payload)
   if (!isValidOfficialRankingResponse(payload, lottery, window)) {
     throw new RankingPreviewError('MALFORMED_RESPONSE', '唯讀排行預覽回應缺少必要資料或與請求不符')
   }
@@ -262,6 +338,7 @@ export async function fetchOfficialRankingWithExclusionRecording(
   lottery: LotteryType,
   window: RankingWindow,
   request: typeof fetch,
+  onExclusionRecordError?: (message: string) => void,
 ): Promise<RankingPreviewResponse> {
   const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, request)
   const exclusions = (result.excluded_items ?? []).flatMap((row) => {
@@ -271,14 +348,18 @@ export async function fetchOfficialRankingWithExclusionRecording(
       : [{ ...row, lottery_type: lottery, evaluation_window: window, exclusion_reason: reason }]
   })
   if (exclusions.length > 0) {
-    const saved = await request('/api/experiment-results/ranking-exclusions', {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 10_000)
+    void request('/api/experiment-results/ranking-exclusions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: exclusions }),
-    })
-    if (!saved.ok) {
-      throw new RankingPreviewError('HTTP_ERROR', `排行排除紀錄寫入實驗結果區失敗（${saved.status}）`, saved.status)
-    }
+      signal: controller.signal,
+    }).then((saved) => {
+      if (!saved.ok) onExclusionRecordError?.(`HTTP ${saved.status}`)
+    }).catch((cause: unknown) => {
+      onExclusionRecordError?.(cause instanceof Error ? cause.message : String(cause))
+    }).finally(() => clearTimeout(timeout))
   }
   return result
 }

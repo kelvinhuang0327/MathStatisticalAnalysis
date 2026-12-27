@@ -152,10 +152,14 @@ class T539DrawPageResponse(BaseModel):
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: T539DrawPage) -> T539DrawPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[T539DrawView.from_record(item) for item in page.items],
             total_count=page.total_count,
@@ -224,10 +228,14 @@ class T539StrategyPageResponse(BaseModel):
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: T539StrategyPage) -> T539StrategyPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[T539StrategyView.from_record(item) for item in page.items],
             total_count=page.total_count,
@@ -312,10 +320,14 @@ class T539ReplayPageResponse(BaseModel):
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: T539ReplayPage) -> T539ReplayPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[T539ReplayView.from_record(item) for item in page.items],
             total_count=page.total_count,
@@ -344,10 +356,14 @@ class T539MetricsResponse(BaseModel):
     prize_tier_counts: list[T539PrizeTierCountView]
     first_target_draw_date: str | None
     last_target_draw_date: str | None
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_metrics(cls, value: T539StrategyMetrics) -> T539MetricsResponse:
         return cls(
+            selection_end_draw_id=value.selection_end_draw_id,
+            hidden_draw_count=value.hidden_draw_count,
             run_id=value.run_id,
             strategy_id=value.strategy_id,
             target_count=value.target_count,
@@ -423,10 +439,14 @@ class T539RankingPageResponse(BaseModel):
         "Historical winning rank describes past replay only and does not "
         "guarantee future winning. There is no universal cross-lottery hit threshold."
     )
+    selection_end_draw_id: str
+    hidden_draw_count: int
 
     @classmethod
     def from_page(cls, page: T539RankingPage) -> T539RankingPageResponse:
         return cls(
+            selection_end_draw_id=page.selection_end_draw_id,
+            hidden_draw_count=page.hidden_draw_count,
             run_id=page.run_id,
             items=[T539RankingView.from_record(item) for item in page.items],
         )

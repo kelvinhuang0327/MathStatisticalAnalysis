@@ -1,0 +1,438 @@
+{
+  "schema": "p638_k10_k15_fast_eval_pwf",
+  "lottery_type": "POWER_LOTTO",
+  "outcomes": 22085448,
+  "event": "main >= 3 or (main >= 1 and zone2 matches) on any ticket",
+  "draw_data_used": false,
+  "helper_source": "src/lottolab/research/p638_fast_exact_eval.c",
+  "helper_source_sha256": "e0d614fd0b3d431e2b0ffe432eb07c9a64f98c38c31c7cedf9bd55ae69a1d276",
+  "search_method": "full-neighbourhood tabu (number moves, zone swaps, zone moves), restart from best with 4-8 random moves after a stall",
+  "starts": {
+    "cur": "stored layout",
+    "ckpt": "best non-current round-1 (GAP1) r3 checkpoint",
+    "rand": "new seeded random layout with the stored zone histogram"
+  },
+  "improved_k": [],
+  "results": [
+    {
+      "K": 10,
+      "status": "NO_IMPROVEMENT",
+      "losing_outcomes": 3347177,
+      "probability": "18738271/22085448",
+      "win_percent": 84.844423,
+      "best_found_losing_outcomes": 3347177,
+      "ceiling_probability": "169545/193732",
+      "ceiling_kind": "UPPER_BOUND",
+      "gap_to_ceiling_pp": 2.670804,
+      "layout_sha256": "dcdd476e7661b77b48cac0d47c76f0b54945d400b2fdefa4d47e7342e79e147c",
+      "search": {
+        "cpu_seconds": 1200.26,
+        "evaluations": 49558873,
+        "evals_per_cpu_s": 41290,
+        "r3_round1_evals_per_cpu_s": 780,
+        "speedup_vs_r3": 53.0,
+        "runs": [
+          {
+            "variant": "ckpt",
+            "seed": 20261225102,
+            "start_loss": 3347177,
+            "best_loss": 3347177,
+            "final_full_loss": 3347177,
+            "evaluations": 14956690,
+            "iterations": 7512,
+            "restarts": 50,
+            "cpu_seconds": 350.08,
+            "evals_per_cpu_s": 42724,
+            "direct_checks": 51,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "cur",
+            "seed": 20261225101,
+            "start_loss": 3347177,
+            "best_loss": 3347177,
+            "final_full_loss": 3347177,
+            "evaluations": 20937794,
+            "iterations": 10516,
+            "restarts": 70,
+            "cpu_seconds": 500.1,
+            "evals_per_cpu_s": 41867,
+            "direct_checks": 71,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "rand",
+            "seed": 20261225103,
+            "start_loss": 4104545,
+            "best_loss": 3352620,
+            "final_full_loss": 3352620,
+            "evaluations": 13664389,
+            "iterations": 6863,
+            "restarts": 27,
+            "cpu_seconds": 350.08,
+            "evals_per_cpu_s": 39033,
+            "direct_checks": 28,
+            "recheck_mismatches": 0
+          }
+        ]
+      },
+      "one_move_neighbourhood": {
+        "neighbours": 1991,
+        "best_delta_losing_outcomes": 0
+      }
+    },
+    {
+      "K": 11,
+      "status": "NO_IMPROVEMENT",
+      "losing_outcomes": 2761779,
+      "probability": "6441223/7361816",
+      "win_percent": 87.495028,
+      "best_found_losing_outcomes": 2761779,
+      "ceiling_probability": "6665117/7361816",
+      "ceiling_kind": "UPPER_BOUND",
+      "gap_to_ceiling_pp": 3.041288,
+      "layout_sha256": "2abc690f947b2f9bbd74f1ad80023a3b01c5c52567324036b289d840baf56de5",
+      "search": {
+        "cpu_seconds": 1200.18,
+        "evaluations": 48007725,
+        "evals_per_cpu_s": 40000,
+        "r3_round1_evals_per_cpu_s": 899,
+        "speedup_vs_r3": 44.5,
+        "runs": [
+          {
+            "variant": "cur",
+            "seed": 20261225111,
+            "start_loss": 2761779,
+            "best_loss": 2761779,
+            "final_full_loss": 2761779,
+            "evaluations": 19635963,
+            "iterations": 8901,
+            "restarts": 59,
+            "cpu_seconds": 500.04,
+            "evals_per_cpu_s": 39269,
+            "direct_checks": 60,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "ckpt",
+            "seed": 20261225112,
+            "start_loss": 2761902,
+            "best_loss": 2761902,
+            "final_full_loss": 2761902,
+            "evaluations": 12938418,
+            "iterations": 5865,
+            "restarts": 39,
+            "cpu_seconds": 350.09,
+            "evals_per_cpu_s": 36957,
+            "direct_checks": 40,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "rand",
+            "seed": 20261225113,
+            "start_loss": 3500793,
+            "best_loss": 2773964,
+            "final_full_loss": 2773964,
+            "evaluations": 15433344,
+            "iterations": 6996,
+            "restarts": 27,
+            "cpu_seconds": 350.05,
+            "evals_per_cpu_s": 44089,
+            "direct_checks": 28,
+            "recheck_mismatches": 0
+          }
+        ]
+      },
+      "one_move_neighbourhood": {
+        "neighbours": 2206,
+        "best_delta_losing_outcomes": 0
+      }
+    },
+    {
+      "K": 12,
+      "status": "NO_IMPROVEMENT",
+      "losing_outcomes": 2209376,
+      "probability": "2484509/2760681",
+      "win_percent": 89.996236,
+      "best_found_losing_outcomes": 2209376,
+      "ceiling_probability": "20599729/22085448",
+      "ceiling_kind": "UPPER_BOUND",
+      "gap_to_ceiling_pp": 3.276624,
+      "layout_sha256": "efb1ded00f551e5b9a1005119e4710e0b6d0d73e04d5bb122c517837d2530df5",
+      "search": {
+        "cpu_seconds": 1200.56,
+        "evaluations": 53514837,
+        "evals_per_cpu_s": 44575,
+        "r3_round1_evals_per_cpu_s": 1028,
+        "speedup_vs_r3": 43.4,
+        "runs": [
+          {
+            "variant": "cur",
+            "seed": 20261225121,
+            "start_loss": 2209376,
+            "best_loss": 2209376,
+            "final_full_loss": 2209376,
+            "evaluations": 22350563,
+            "iterations": 9228,
+            "restarts": 61,
+            "cpu_seconds": 500.09,
+            "evals_per_cpu_s": 44693,
+            "direct_checks": 62,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "ckpt",
+            "seed": 20261225122,
+            "start_loss": 2209376,
+            "best_loss": 2209376,
+            "final_full_loss": 2209376,
+            "evaluations": 15258840,
+            "iterations": 6300,
+            "restarts": 42,
+            "cpu_seconds": 350.36,
+            "evals_per_cpu_s": 43551,
+            "direct_checks": 43,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "rand",
+            "seed": 20261225123,
+            "start_loss": 3063473,
+            "best_loss": 2226293,
+            "final_full_loss": 2226293,
+            "evaluations": 15905434,
+            "iterations": 6567,
+            "restarts": 24,
+            "cpu_seconds": 350.11,
+            "evals_per_cpu_s": 45430,
+            "direct_checks": 25,
+            "recheck_mismatches": 0
+          }
+        ]
+      },
+      "one_move_neighbourhood": {
+        "neighbours": 2422,
+        "best_delta_losing_outcomes": 0
+      }
+    },
+    {
+      "K": 13,
+      "status": "NO_IMPROVEMENT",
+      "losing_outcomes": 1740835,
+      "probability": "20344613/22085448",
+      "win_percent": 92.117728,
+      "best_found_losing_outcomes": 1740835,
+      "ceiling_probability": "3521803/3680908",
+      "ceiling_kind": "UPPER_BOUND",
+      "gap_to_ceiling_pp": 3.559833,
+      "layout_sha256": "666452a2b49644234e26b0be542b786d674947a0fcebb8c8d15e5e395e712a00",
+      "search": {
+        "cpu_seconds": 1200.35,
+        "evaluations": 48827428,
+        "evals_per_cpu_s": 40678,
+        "r3_round1_evals_per_cpu_s": 1035,
+        "speedup_vs_r3": 39.3,
+        "runs": [
+          {
+            "variant": "cur",
+            "seed": 20261225131,
+            "start_loss": 1740835,
+            "best_loss": 1740835,
+            "final_full_loss": 1740835,
+            "evaluations": 20333807,
+            "iterations": 7705,
+            "restarts": 51,
+            "cpu_seconds": 500.11,
+            "evals_per_cpu_s": 40659,
+            "direct_checks": 52,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "ckpt",
+            "seed": 20261225132,
+            "start_loss": 1740835,
+            "best_loss": 1740835,
+            "final_full_loss": 1740835,
+            "evaluations": 14113599,
+            "iterations": 5348,
+            "restarts": 35,
+            "cpu_seconds": 350.08,
+            "evals_per_cpu_s": 40315,
+            "direct_checks": 36,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "rand",
+            "seed": 20261225133,
+            "start_loss": 2557883,
+            "best_loss": 1740835,
+            "final_full_loss": 1740835,
+            "evaluations": 14380022,
+            "iterations": 5449,
+            "restarts": 18,
+            "cpu_seconds": 350.16,
+            "evals_per_cpu_s": 41068,
+            "direct_checks": 19,
+            "recheck_mismatches": 0
+          }
+        ]
+      },
+      "one_move_neighbourhood": {
+        "neighbours": 2639,
+        "best_delta_losing_outcomes": 0
+      }
+    },
+    {
+      "K": 14,
+      "status": "NO_IMPROVEMENT",
+      "losing_outcomes": 1295953,
+      "probability": "20789495/22085448",
+      "win_percent": 94.132095,
+      "best_found_losing_outcomes": 1295953,
+      "ceiling_probability": "2695424/2760681",
+      "ceiling_kind": "UPPER_BOUND",
+      "gap_to_ceiling_pp": 3.504104,
+      "layout_sha256": "9dfd84f223531e9588688e253fe2f9fa3035555d68358c544a8f42ecdf542515",
+      "search": {
+        "cpu_seconds": 1200.31,
+        "evaluations": 44581164,
+        "evals_per_cpu_s": 37141,
+        "r3_round1_evals_per_cpu_s": 1106,
+        "speedup_vs_r3": 33.6,
+        "runs": [
+          {
+            "variant": "cur",
+            "seed": 20261225141,
+            "start_loss": 1295953,
+            "best_loss": 1295953,
+            "final_full_loss": 1295953,
+            "evaluations": 19745006,
+            "iterations": 6911,
+            "restarts": 46,
+            "cpu_seconds": 500.1,
+            "evals_per_cpu_s": 39482,
+            "direct_checks": 47,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "ckpt",
+            "seed": 20261225142,
+            "start_loss": 1304090,
+            "best_loss": 1304090,
+            "final_full_loss": 1304090,
+            "evaluations": 12322407,
+            "iterations": 4313,
+            "restarts": 28,
+            "cpu_seconds": 350.13,
+            "evals_per_cpu_s": 35193,
+            "direct_checks": 29,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "rand",
+            "seed": 20261225143,
+            "start_loss": 1967207,
+            "best_loss": 1300284,
+            "final_full_loss": 1300284,
+            "evaluations": 12513751,
+            "iterations": 4380,
+            "restarts": 14,
+            "cpu_seconds": 350.08,
+            "evals_per_cpu_s": 35745,
+            "direct_checks": 15,
+            "recheck_mismatches": 0
+          }
+        ]
+      },
+      "one_move_neighbourhood": {
+        "neighbours": 2857,
+        "best_delta_losing_outcomes": 0
+      }
+    },
+    {
+      "K": 15,
+      "status": "NO_IMPROVEMENT",
+      "losing_outcomes": 888545,
+      "probability": "3028129/3155064",
+      "win_percent": 95.976785,
+      "best_found_losing_outcomes": 888545,
+      "ceiling_probability": "10957733/11042724",
+      "ceiling_kind": "UPPER_BOUND",
+      "gap_to_ceiling_pp": 3.253559,
+      "layout_sha256": "49ea7017bc8ce3bd34bb8921e942d617dc210a72a4a43248ae467ac4f5f9d641",
+      "search": {
+        "cpu_seconds": 1200.39,
+        "evaluations": 49936335,
+        "evals_per_cpu_s": 41600,
+        "r3_round1_evals_per_cpu_s": 1148,
+        "speedup_vs_r3": 36.2,
+        "runs": [
+          {
+            "variant": "cur",
+            "seed": 20261225151,
+            "start_loss": 888545,
+            "best_loss": 888545,
+            "final_full_loss": 888545,
+            "evaluations": 19548231,
+            "iterations": 6355,
+            "restarts": 42,
+            "cpu_seconds": 500.15,
+            "evals_per_cpu_s": 39085,
+            "direct_checks": 43,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "ckpt",
+            "seed": 20261225152,
+            "start_loss": 890724,
+            "best_loss": 890554,
+            "final_full_loss": 890554,
+            "evaluations": 15146414,
+            "iterations": 4924,
+            "restarts": 32,
+            "cpu_seconds": 350.08,
+            "evals_per_cpu_s": 43266,
+            "direct_checks": 33,
+            "recheck_mismatches": 0
+          },
+          {
+            "variant": "rand",
+            "seed": 20261225153,
+            "start_loss": 1749889,
+            "best_loss": 913645,
+            "final_full_loss": 913645,
+            "evaluations": 15241690,
+            "iterations": 4955,
+            "restarts": 19,
+            "cpu_seconds": 350.16,
+            "evals_per_cpu_s": 43528,
+            "direct_checks": 20,
+            "recheck_mismatches": 0
+          }
+        ]
+      },
+      "one_move_neighbourhood": {
+        "neighbours": 3076,
+        "best_delta_losing_outcomes": 0
+      }
+    }
+  ],
+  "campaign_binary_source_sha256": "bdd17659378b83e7add8951cf35e3d725356805b1db7ec4e555f52789ec9a3cf",
+  "campaign_note": "campaign ran the scratch build of the same algorithm; the committed helper only drops an unused SA mode and adds a portable popcount path; same-seed tabu trajectories are identical",
+  "benchmark_single_move_eval_us": {
+    "pwf": {
+      "10": 23.26,
+      "13": 23.95,
+      "15": 17.16
+    },
+    "r3_mv_eval": {
+      "10": 839.7,
+      "13": 627.0,
+      "15": 580.2
+    }
+  },
+  "selftest": {
+    "K10": "1000 random ops, 0 mismatches",
+    "K15": "1000 random ops, 0 mismatches"
+  }
+}

@@ -52,7 +52,7 @@ const successDefinition = props.game === 'B649'
             <strong class="horizon-card__name">{{ h.label }}</strong>
             <small class="horizon-card__desc">{{ h.description }}</small>
             <small class="horizon-card__source-rank">
-              Source Rank {{ itemsByHorizon[h.key]?.rank !== null && itemsByHorizon[h.key]?.rank !== undefined ? `#${itemsByHorizon[h.key]?.rank}` : 'Unavailable' }}
+              Same-count Rank {{ itemsByHorizon[h.key]?.rank !== null && itemsByHorizon[h.key]?.rank !== undefined ? `#${itemsByHorizon[h.key]?.rank}` : 'Unavailable' }}
               · Rate {{ itemsByHorizon[h.key]?.isAvailable && itemsByHorizon[h.key]?.hitRate !== null ? 'available' : 'Unavailable' }}
             </small>
             <BestReplaySourceMeta

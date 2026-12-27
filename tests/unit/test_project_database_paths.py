@@ -7,7 +7,10 @@ import runpy
 import shutil
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -119,6 +122,186 @@ def test_project_scratch_database_boundary_rejects_unsafe_paths(
         pass
 
     assert not locations.is_project_scratch_database_boundary(path, git_ancestor)
+
+
+def _count_git_ignore_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    real_check = locations._git_reports_path_ignored  # pyright: ignore[reportPrivateUsage]
+    calls = [0]
+
+    def counted_check(root: Path, path: Path) -> bool:
+        calls[0] += 1
+        return real_check(root, path)
+
+    monkeypatch.setattr(locations, "_git_reports_path_ignored", counted_check)
+    return calls
+
+
+def test_project_scratch_database_boundary_checks_git_once_for_unchanged_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    path = repo / ".task-data" / "_scratch" / "once" / "database.sqlite3"
+    calls = _count_git_ignore_calls(monkeypatch)
+
+    for _ in range(100):
+        assert locations.is_project_scratch_database_boundary(path, repo)
+
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("changed_input", ["gitignore", "exclude", "forced_index"])
+def test_project_scratch_database_boundary_rechecks_after_git_inputs_change(
+    changed_input: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    path = repo / ".task-data" / "_scratch" / "changed" / "database.sqlite3"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    calls = _count_git_ignore_calls(monkeypatch)
+
+    assert locations.is_project_scratch_database_boundary(path, repo)
+    assert calls == [1]
+    if changed_input == "gitignore":
+        (repo / ".gitignore").write_text("ignored-elsewhere/\n", encoding="utf-8")
+    elif changed_input == "exclude":
+        (repo / ".git" / "info" / "exclude").write_text(
+            "# changed local excludes\n", encoding="utf-8"
+        )
+    else:
+        subprocess.run(
+            ("git", "add", "-f", "--", str(path)), cwd=repo, check=True
+        )
+
+    result = locations.is_project_scratch_database_boundary(path, repo)
+    assert result is (changed_input == "exclude")
+    if changed_input == "exclude":
+        assert calls == [2]
+    else:
+        assert not locations.is_project_scratch_database_boundary(path, repo)
+        assert calls == [3]
+
+
+def test_project_scratch_database_boundary_cache_is_project_root_specific(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    nested = repo / ".task-data" / "_scratch" / "nested-checkout"
+    path = nested / ".task-data" / "_scratch" / "database.sqlite3"
+    calls = _count_git_ignore_calls(monkeypatch)
+
+    assert locations.is_project_scratch_database_boundary(path, repo)
+    subprocess.run(("git", "init", "--quiet", str(nested)), check=True)
+    (nested / ".gitignore").write_text(".task-data/\n", encoding="utf-8")
+    monkeypatch.setattr(locations, "PROJECT_ROOT", nested)
+
+    assert locations.is_project_scratch_database_boundary(path, nested)
+    assert calls == [2]
+
+
+@pytest.mark.parametrize("symlink_target", ["directory", "file"])
+def test_project_scratch_database_boundary_rechecks_symlinks_each_time(
+    symlink_target: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    path = repo / ".task-data" / "_scratch" / "linked" / "database.sqlite3"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    calls = _count_git_ignore_calls(monkeypatch)
+
+    assert locations.is_project_scratch_database_boundary(path, repo)
+    assert calls == [1]
+    if symlink_target == "directory":
+        replacement = repo / "replacement"
+        replacement.mkdir()
+        path.unlink()
+        path.parent.rmdir()
+        path.parent.symlink_to(replacement, target_is_directory=True)
+    else:
+        replacement = repo / "replacement.sqlite3"
+        replacement.touch()
+        path.unlink()
+        path.symlink_to(replacement)
+
+    assert not locations.is_project_scratch_database_boundary(path, repo)
+    assert calls == [1]
+
+
+def test_project_scratch_database_boundary_cache_is_path_specific(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    first = repo / ".task-data" / "_scratch" / "first.sqlite3"
+    second = repo / ".task-data" / "_scratch" / "second.sqlite3"
+    calls = _count_git_ignore_calls(monkeypatch)
+
+    assert locations.is_project_scratch_database_boundary(first, repo)
+    assert locations.is_project_scratch_database_boundary(second, repo)
+    assert locations.is_project_scratch_database_boundary(second, repo)
+
+    assert calls == [2]
+
+
+def test_project_scratch_database_boundary_does_not_cache_git_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    path = repo / ".task-data" / "_scratch" / "missing-git.sqlite3"
+    real_check = locations._git_reports_path_ignored  # pyright: ignore[reportPrivateUsage]
+    failures = [0]
+
+    def missing_git(*_args: object, **_kwargs: object) -> NoReturn:
+        failures[0] += 1
+        raise FileNotFoundError("git")
+
+    with monkeypatch.context() as failure_patch:
+        failure_patch.setattr(subprocess, "run", missing_git)
+        assert not locations.is_project_scratch_database_boundary(path, repo)
+        assert not locations.is_project_scratch_database_boundary(path, repo)
+    assert failures == [2]
+
+    calls = [0]
+
+    def available_git(root: Path, selected: Path) -> bool:
+        calls[0] += 1
+        return real_check(root, selected)
+
+    monkeypatch.setattr(locations, "_git_reports_path_ignored", available_git)
+    assert locations.is_project_scratch_database_boundary(path, repo)
+    assert locations.is_project_scratch_database_boundary(path, repo)
+    assert calls == [1]
+
+
+def test_project_scratch_database_boundary_serializes_concurrent_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _git_project(tmp_path, monkeypatch)
+    path = repo / ".task-data" / "_scratch" / "parallel.sqlite3"
+    calls = _count_git_ignore_calls(monkeypatch)
+    real_check = locations._git_reports_path_ignored  # pyright: ignore[reportPrivateUsage]
+
+    def delayed_check(root: Path, selected: Path) -> bool:
+        time.sleep(0.02)
+        return real_check(root, selected)
+
+    monkeypatch.setattr(locations, "_git_reports_path_ignored", delayed_check)
+
+    def check_boundary(_index: int) -> bool:
+        return locations.is_project_scratch_database_boundary(path, repo)
+
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        results = list(executor.map(check_boundary, range(24)))
+
+    assert results == [True] * 24
+    assert calls == [1]
 
 
 def test_project_default_ignores_cwd_and_home_without_creating_empty_db(

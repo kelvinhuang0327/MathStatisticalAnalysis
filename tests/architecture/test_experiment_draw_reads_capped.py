@@ -80,6 +80,15 @@ _OTHER_CONTRACTS = (
     "tools/b649_prospective_campaign_seal.py:is_outcome_present:draws",
     "tools/b649_prospective_campaign_seal.py:query_causal_history_rows:draws",
     "tools/b649_prospective_campaign_seal.py:query_causal_history_rows:draws",
+    # This fixed-commit forward tracker reads outcomes for descriptive scoring;
+    # ticket generation still receives only the prefix before each target.
+    "tools/msa_frozen_candidates_forward.py:_read_draws:draws",
+    # FWT1 forward final test: the latest-identity read selects only draw ID and
+    # date to infer the start draw; the forward read is bounded below by the
+    # registered start (refused unless after selection_end and outside both
+    # reserved windows) and re-checks every returned ID.
+    "tools/msa_forward_final_test.py:read_latest_identity:draws",
+    "tools/msa_forward_final_test.py:read_forward_draws:draws",
 )
 
 _TABLE = re.compile(

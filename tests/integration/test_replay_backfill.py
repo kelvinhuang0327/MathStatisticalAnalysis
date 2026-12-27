@@ -1246,6 +1246,29 @@ def test_contract_api_uses_bounded_stable_pages_and_recomputed_coverage(tmp_path
     assert coverage.json()["closed_cell_count"] == 2
     assert coverage.json()["missing_strategy_ids"] == ["two-tickets"]
 
+    summary = client.get(root + "/coverage/summary", params={"lottery_type": "BIG_LOTTO"})
+    assert summary.status_code == 200
+    assert summary.json()["run_id"] == coverage.json()["run_id"]
+    assert summary.json()["expected_cell_count"] == coverage.json()["expected_cell_count"]
+    assert summary.json()["expected_target_count"] == coverage.json()["expected_target_count"]
+    assert "completed_cell_count" not in summary.json()
+
+    one_strategy = client.get(
+        root + "/coverage/summary",
+        params={"lottery_type": "BIG_LOTTO", "strategy_id": "two-tickets", "period": "50"},
+    )
+    assert one_strategy.status_code == 200
+    assert one_strategy.json()["expected_strategy_count"] == 1
+    assert one_strategy.json()["expected_target_count"] == 12
+    assert one_strategy.json()["expected_cell_count"] == 12
+
+    scoped_coverage = client.get(
+        root + "/coverage",
+        params={"lottery_type": "BIG_LOTTO", "strategy_id": "two-tickets", "period": "50"},
+    )
+    assert scoped_coverage.status_code == 200
+    assert scoped_coverage.json()["expected_cell_count"] == 12
+
 
 def test_missing_database_is_not_created_by_api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2384,12 +2407,11 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
         expected_status = "REBUILDABLE" if is_zone_successor else "NO_HISTORY"
         assert item["data_status"] == expected_status
         assert item["inventory_data_status"] == expected_status
-        assert item["history_status"] in {"NO_HISTORY", "NOT_SELECTED_IN_RUN"}
-        assert item["history_counts"]["expected_cell_count"] == 0
-        assert item["history_counts"]["persisted_cell_count"] == 0
-        assert item["history_counts"]["saved_prediction_cell_count"] == 0
-        assert item["history_counts"]["saved_ticket_count"] == 0
-        assert item["history_counts"]["pending_cell_count"] == 0
+        assert item["history_status"] == (
+            "NOT_CALCULATED" if item["default_run_id"] else "NO_HISTORY"
+        )
+        assert item["history_counts"] is None
+        assert item["available_target_count"] is None
         assert item["executable"] is is_zone_successor
         assert item["backfill_native_binding"] is is_zone_successor
         assert item["backfill_runnable"] is is_zone_successor
@@ -2557,19 +2579,45 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
         item = next(row for row in items if row["strategy_id"] == sid)
         if sid == "research_biglotto__zone_momentum_complete_v1":
             layout = next(row for row in items if row["strategy_id"] == sid + "_layout")
-            assert layout["history_counts"]["persisted_cell_count"] == 0
+            assert layout["history_counts"] is None
             assert layout["data_status"] == "REBUILDABLE"
         assert item["strategy_version"] == ver
         assert item["data_status"] == "HAS_HISTORY"
         is_zone_successor = sid == "research_biglotto__zone_momentum_complete_v1"
         expected_inventory_status = "REBUILDABLE" if is_zone_successor else "NO_HISTORY"
         assert item["inventory_data_status"] == expected_inventory_status
-        assert item["history_status"] == "HAS_HISTORY"
-        assert item["history_source_identity_status"] == "UNKNOWN"
-        assert item["available_target_count"] == 1
+        assert item["history_status"] == "NOT_CALCULATED"
+        assert item["default_run_id"] == run_id
+        assert item["history_counts"] is None
+        assert item["available_target_count"] is None
         assert item["executable"] is False
         assert item["backfill_native_binding"] is is_zone_successor
         assert item["backfill_runnable"] is is_zone_successor
+        counts_resp = overlay_client.get(
+            "/api/v1/replay-backfill/strategies",
+            params={
+                "lottery_type": "BIG_LOTTO",
+                "run_id": run_id,
+                "strategy_id": sid,
+                "strategy_version": ver,
+            },
+        )
+        assert counts_resp.status_code == 200
+        counts = counts_resp.json()["strategy_history_counts"]
+        assert counts["evaluated_target_count"] == 1
+        assert counts["persisted_cell_count"] == 1
+        assert counts["saved_ticket_count"] == 1
+        assert counts["execution_status_counts"] == {"COMPLETE": 1}
+        unlisted = overlay_client.get(
+            "/api/v1/replay-backfill/strategies",
+            params={
+                "lottery_type": "BIG_LOTTO",
+                "run_id": run_id,
+                "strategy_id": sid,
+                "strategy_version": "not-in-this-run",
+            },
+        )
+        assert unlisted.status_code == 404
 
     mismatch_resp = overlay_client.get(
         "/api/v1/replay-backfill/strategies",
@@ -2583,8 +2631,8 @@ def test_replay_backfill_strategies_api_includes_k30_geometry_and_random(
     assert mismatch_item["strategy_version"] == "v0.1"
     assert mismatch_item["data_status"] == "NO_HISTORY"
     assert mismatch_item["inventory_data_status"] == "NO_HISTORY"
-    assert mismatch_item["history_status"] == "NOT_SELECTED_IN_RUN"
-    assert mismatch_item["available_target_count"] == 0
+    assert mismatch_item["history_status"] == "NO_HISTORY"
+    assert mismatch_item["available_target_count"] is None
     assert mismatch_item["executable"] is False
     assert mismatch_item["backfill_native_binding"] is False
     assert mismatch_item["backfill_runnable"] is False

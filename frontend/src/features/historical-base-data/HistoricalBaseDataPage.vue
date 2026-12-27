@@ -47,6 +47,8 @@ interface PageWindow<T> {
   total_count: number
   limit: number
   offset: number
+  hidden_draw_count?: number
+  selection_end_draw_id?: string
 }
 
 interface RunRow {
@@ -314,6 +316,8 @@ async function loadDraws(runId: string, offset: number): Promise<void> {
 
     drawsPage.value = {
       items: page.items.map((draw) => normalizeDraw(requestLottery, draw)),
+      hidden_draw_count: page.hidden_draw_count,
+      selection_end_draw_id: page.selection_end_draw_id,
       total_count: page.total_count,
       limit: page.limit,
       offset: page.offset,
@@ -349,6 +353,8 @@ async function loadStrategies(runId: string, offset: number): Promise<void> {
 
     strategiesPage.value = {
       items: page.items.map((strategy) => normalizeStrategy(requestLottery, strategy)),
+      hidden_draw_count: page.hidden_draw_count,
+      selection_end_draw_id: page.selection_end_draw_id,
       total_count: page.total_count,
       limit: page.limit,
       offset: page.offset,
@@ -752,6 +758,9 @@ onBeforeUnmount(() => {
             </div>
             <span class="table-note">{{ drawsPage ? pageRange(drawsPage) : '—' }}</span>
           </div>
+          <p v-if="drawsPage?.hidden_draw_count" class="panel__note" data-testid="historical-draws-hidden">
+            另有 {{ drawsPage.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ drawsPage.selection_end_draw_id }}）。
+          </p>
           <p v-if="drawsState === 'loading'" class="state-panel">Loading official draws…</p>
           <p v-else-if="drawsState === 'empty'" class="state-panel">No official draw is available for this run.</p>
           <div v-else-if="drawsState !== 'ready'" class="state-panel state-panel--error">
@@ -822,6 +831,9 @@ onBeforeUnmount(() => {
             </div>
             <span class="table-note">{{ strategiesPage ? pageRange(strategiesPage) : '—' }}</span>
           </div>
+          <p v-if="strategiesPage?.hidden_draw_count" class="panel__note" data-testid="historical-strategies-hidden">
+            另有 {{ strategiesPage.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ strategiesPage.selection_end_draw_id }}）。
+          </p>
           <p v-if="strategiesState === 'loading'" class="state-panel">Loading strategy records…</p>
           <p v-else-if="strategiesState === 'empty'" class="state-panel">No strategy record is available for this run.</p>
           <div v-else-if="strategiesState !== 'ready'" class="state-panel state-panel--error">

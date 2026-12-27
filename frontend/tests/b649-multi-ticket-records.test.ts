@@ -58,6 +58,8 @@ function summary(recordsAvailable = true) {
     projection_sha256: recordsAvailable ? 'd'.repeat(64) : null,
     source_report_count: recordsAvailable ? 53 : null,
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -117,6 +119,8 @@ function page(items = [record()], total = items.length, offset = 0) {
     window: 'RECENT_300',
     criterion: 'M4_PLUS',
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
   }
 }
 
@@ -168,6 +172,8 @@ function recordPageForQuery(
     window: query.window,
     criterion: query.criterion,
     research_disclaimer: DISCLAIMER,
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     ...overrides,
   }
 }

@@ -132,6 +132,9 @@ class _LegacyNumpyRandomState:
         return [values[index] for index in indices]
 
 
+LegacyNumpyRandomState = _LegacyNumpyRandomState
+
+
 def _ticket(numbers: list[int]) -> tuple[int, ...]:
     values = tuple(sorted(numbers))
     if (

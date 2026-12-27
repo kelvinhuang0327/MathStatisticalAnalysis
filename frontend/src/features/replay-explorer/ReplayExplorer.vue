@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import { isB649RecordsWithheld } from '../../api/b649MultiTicketRecords'
+import EmptyState from '../../components/EmptyState.vue'
 import ErrorState from '../../components/ErrorState.vue'
 import MetricCard from '../../components/MetricCard.vue'
 import SectionHeader from '../../components/SectionHeader.vue'
@@ -162,6 +164,12 @@ async function loadData(): Promise<void> {
   } catch (err: unknown) {
     if (err instanceof DOMException && err.name === 'AbortError') return
     if (generation !== fetchGeneration) return
+    if (isB649RecordsWithheld(err)) {
+      items.value = []
+      state.value = 'unavailable'
+      errorMessage.value = err.message
+      return
+    }
     state.value = 'error'
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load replay data.'
   }
@@ -615,6 +623,14 @@ onBeforeUnmount(() => {
         :message="errorMessage"
         retry-label="Retry Request"
         @retry="retry"
+      />
+
+      <EmptyState
+        v-else-if="state === 'unavailable'"
+        title="挑選期終點之後的成績不顯示"
+        :description="errorMessage"
+        role="status"
+        data-testid="b649-withheld-notice"
       />
 
       <!-- Active View Modes -->

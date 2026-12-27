@@ -50,6 +50,21 @@ def test_incomplete_conditional_is_marked_for_review_not_as_an_event() -> None:
     assert finding.reason == "條件式 Draft 指示需對照目前規則確認"
 
 
+def test_mid_task_stop_finish_without_resume_guidance_is_reported() -> None:
+    text = "結束時（含中途停止）執行 msa_start --finish task --result 123。"
+    findings = scan_text("prompt.txt", text).findings
+    assert len(findings) == 1
+    assert findings[0].rule == "incomplete_finish_after_stop_without_resume"
+
+
+def test_automatic_resume_guidance_makes_incomplete_finish_safe() -> None:
+    text = (
+        "App 重啟或回合中斷後自動續接不算停止，接著做。"
+        "結案時執行 msa_start --finish task --result 123。"
+    )
+    assert scan_text("prompt.txt", text).findings == ()
+
+
 def test_multiple_clauses_report_only_the_actionable_clause() -> None:
     result = scan_text(
         "prompt.txt",

@@ -8,11 +8,16 @@ import hashlib
 import inspect
 import random
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from lottolab.application.biglotto_borda_interleaved_k5 import BordaInterleavedTailK5
+from lottolab.application.biglotto_consensus_k5 import (
+    ConsensusAscendingSupplementK5,
+    ConsensusRankedSupplementK5,
+)
 from lottolab.application.biglotto_cross_k5 import WeightedRankedSupplementK5
 from lottolab.application.biglotto_front12_k5 import FrontTwoPartitionK5
 from lottolab.application.biglotto_layout_replay import (
@@ -27,6 +32,11 @@ from lottolab.application.biglotto_selection_layout import (
     MAX_LAYOUT_TICKETS,
     BigLottoSelectionLayout,
 )
+from lottolab.application.biglotto_source_order_v1 import (
+    SOURCE_ORDER_V1_PARENT_IDS,
+    source_order_v1_adapter,
+    source_order_v1_native_replay,
+)
 from lottolab.application.biglotto_structural_variants import STRUCTURAL_SUFFIX
 from lottolab.application.biglotto_swap_k5 import (
     ExchangeUniformPool14K5,
@@ -34,7 +44,10 @@ from lottolab.application.biglotto_swap_k5 import (
     ExchangeWeightedPool14K5,
     ExchangeWeightedPool15K5,
 )
+from lottolab.application.biglotto_tail_blocks_k5 import InterleavedRank30TailK5
 from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
+from lottolab.application.fixed_layout_flr3_registration import fixed_layout_flr3_bindings
+from lottolab.application.fixed_layout_flr5_registration import fixed_layout_flr5_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FixedLayoutReferenceImplementation,
     fixed_layout_reference_bindings,
@@ -45,6 +58,7 @@ from lottolab.application.fixed_layout_reference_replay import (
 from lottolab.application.historical_replay_adapters import (
     NativeReplayStrategyImplementation,
     ReplayStrategyBinding,
+    ReplayStrategyImplementation,
     binding_from_implementation,
     binding_from_p638_spec,
     t539_replay_bindings,
@@ -52,7 +66,11 @@ from lottolab.application.historical_replay_adapters import (
 from lottolab.application.native_source_replay import NativeSourceReplay, native_source_bindings
 from lottolab.application.other_lottery_layout_replay import (
     power_layout_bindings,
+    power_layout_spec,
     t539_layout_bindings,
+)
+from lottolab.application.powerlotto_source_fft_layout import (
+    powerlotto_source_fft_layout_bindings,
 )
 from lottolab.application.seeded_single_replay import SEED_CONTRACT, SeededSingleTicketReplay
 from lottolab.application.selection_ledger_replay import (
@@ -62,6 +80,10 @@ from lottolab.application.selection_ledger_replay import (
     selection_ledger_bindings,
 )
 from lottolab.application.strategy_descriptors import strategy_descriptors
+from lottolab.application.t539_source_parity_registration import (
+    t539_source_parity_bindings,
+    t539_source_parity_layout_bindings,
+)
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
     instantiate_portfolio_adapter,
@@ -70,7 +92,7 @@ from lottolab.application.use_cases.replay_backfill import JsonObject, identity
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayStrategy
 from lottolab.domain.strategies import ResponseShape
-from lottolab.strategies.adapters.base import CausalDrawRow
+from lottolab.strategies.adapters.base import BetAdapter, CausalDrawRow, PortfolioBetAdapter
 from lottolab.strategies.adapters.biglotto_batch16 import _EvolutionEngine
 from lottolab.strategies.adapters.biglotto_causal_weighted_subset_odds import (
     BigLottoCausalWeightedSubsetOddsK2Adapter,
@@ -100,8 +122,15 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
     BigLottoQuickMlCorrectedSuccessorV2Adapter,
 )
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
+from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave4 import WAVE4_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave5 import WAVE5_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_wave6 import WAVE6_STRATEGIES
 from lottolab.strategies.catalog import production_catalog
 from lottolab.strategies.executable_registry import ExecutableRegistry
 
@@ -121,6 +150,10 @@ SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS = frozenset(
         ExchangeUniformPool14K5,
         ExchangeWeightedPool15K5,
         ExchangeUniformPool15K5,
+        ConsensusAscendingSupplementK5,
+        ConsensusRankedSupplementK5,
+        InterleavedRank30TailK5,
+        BordaInterleavedTailK5,
     )
 )
 
@@ -150,7 +183,16 @@ _LAYOUT_SOURCES = (
     "src/lottolab/application/biglotto_searched_layouts.py",
     "src/lottolab/application/b649_sealed_geometry_portfolio.py",
 )
-_NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES: dict[str, tuple[str, ...]] = {
+    "bhy1": (
+        "src/lottolab/strategies/adapters/biglotto_bocpd_conditional_portfolio.py",
+        "src/lottolab/strategies/adapters/biglotto_causal_hypergeometric_transition.py",
+    ),
+    "ehg4": (
+        "src/lottolab/application/biglotto_eh_k5_gates.py",
+        "src/lottolab/strategies/adapters/biglotto_wave7.py",
+        "src/lottolab/strategies/adapters/biglotto_wave1.py",
+    ),
     "renewal_hazard": ("src/lottolab/strategies/adapters/biglotto_causal_renewal_hazard.py",),
     "conditional_te": ("src/lottolab/strategies/adapters/biglotto_conditional_te.py",),
     "marginal_coverage": (
@@ -212,6 +254,22 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/strategies/adapters/base.py",
         "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
     ),
+    "k5_consensus": (
+        "src/lottolab/application/biglotto_consensus_k5.py",
+        "src/lottolab/application/biglotto_cross_k5.py",
+        "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+        "src/lottolab/application/biglotto_marginal_coverage.py",
+        "src/lottolab/application/biglotto_best_layout.py",
+        "src/lottolab/domain/era_scorer.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        "src/lottolab/strategies/adapters/base.py",
+    ),
+    "rank30_interleaved_tail": (
+        "src/lottolab/application/biglotto_tail_blocks_k5.py",
+        "src/lottolab/application/biglotto_rank30_k5.py",
+        "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        "src/lottolab/strategies/adapters/base.py",
+    ),
     "disjoint_repair": (
         "src/lottolab/strategies/adapters/biglotto_disjoint_repair.py",
         "src/lottolab/strategies/adapters/biglotto_apriori.py",
@@ -223,12 +281,45 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES = {
         "src/lottolab/strategies/adapters/biglotto_wave14.py",
     ),
 }
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_borda_interleaved"] = (
+    "src/lottolab/application/biglotto_borda_interleaved_k5.py",
+    *_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_consensus"],
+    "src/lottolab/application/biglotto_tail_blocks_k5.py",
+    "src/lottolab/application/biglotto_rank30_k5.py",
+)
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_switch_r9"] = (
+    "src/lottolab/strategies/adapters/biglotto_switch_r9.py",
+    "src/lottolab/strategies/adapters/biglotto_orthogonal_5bet.py",
+    "src/lottolab/strategies/adapters/biglotto_composite_quick_predict_5bet.py",
+    "src/lottolab/strategies/adapters/base.py",
+    "src/lottolab/domain/prize_evaluation.py",
+    "src/lottolab/domain/era_scorer.py",
+    "src/lottolab/application/historical_replay_adapters.py",
+)
 
 
 # These aliases preserve fingerprints already stored in replay cells.  A key is
 # the new behavior-only digest (algorithm source plus strategy identity/parameters
 # and runtime dependencies), never a descriptor or registration source.  If any
 # behavior source or parameter changes, the digest misses and the new digest is used.
+# Additive successor classes share legacy adapter modules. Their parent identities
+# retain their pinned pre-successor fingerprints despite the module source hash changing.
+_PRESERVED_ADDITIVE_PARENT_FINGERPRINTS = {
+    "legacy_biglotto__covering_strategy_research__214ecc206fc9": (
+        "01462efe88f6c8f874466ef307f968016b6717610f66ad21ffd82fc66ab3b5fd"
+    ),
+    "legacy_biglotto__backtest_sum_constraint__acb3b118300d": (
+        "ed9464715f8b435fae18643985f6cd9862a70fa07f1ccf092201a17dfaee3ee5"
+    ),
+    "legacy_biglotto__covering_strategy_research__214ecc206fc9_layout": (
+        "852d1667bf9d52ab9cba007ef659fa737bcb105d967a5e7bd86a650409b0c0f9"
+    ),
+    "legacy_biglotto__backtest_sum_constraint__acb3b118300d_layout": (
+        "c671a251ed53efcdb5ea8148af3fd9635b907c7144cc5bd621af5bbb5f180318"
+    ),
+}
+
+
 _NATIVE_LEGACY_FINGERPRINT_ALIASES: dict[tuple[str, str, str], str] = {
     (
         "legacy_biglotto__high_prize_trend_optimizer__0fc72409150e__disjoint_repair_v1",
@@ -327,7 +418,13 @@ def _native_implementation_fingerprint(
         "single_exchange",
         "k5_cross",
         "k5_front12",
+        "k5_consensus",
+        "rank30_interleaved_tail",
+        "k5_borda_interleaved",
         "layout",
+        "bhy1",
+        "ehg4",
+        "k5_switch_r9",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -355,7 +452,14 @@ def _native_implementation_fingerprint(
     runtime_dependencies = (
         {"numpy": distribution_version("numpy")}
         if algorithm
-        in {"conditional_te", "marginal_coverage", "marginal_coverage_wide", "single_exchange"}
+        in {
+            "conditional_te",
+            "marginal_coverage",
+            "marginal_coverage_wide",
+            "single_exchange",
+            "k5_borda_interleaved",
+            "ehg4",
+        }
         else {}
     )
     strategy = {
@@ -386,7 +490,7 @@ def native_strategy_inventory(
 
     Explicit K5 research portfolios are opt-in so legacy layout catalogs keep
     their frozen parent population. Backfill and replay registry callers pass
-    ``include_explicit_k5_research=True`` to expose those eight executable IDs
+    ``include_explicit_k5_research=True`` to expose those executable IDs
     and the selection-only ledger bindings without changing layout parents.
 
     P638's complete replay specs retain genuine second-zone history. A catalog
@@ -523,8 +627,16 @@ def native_strategy_inventory(
             research_implementations: tuple[
                 tuple[
                     type[Any],
-                    Literal["rank30", "single_exchange", "k5_cross", "k5_front12"],
-                ], ...
+                    Literal[
+                        "rank30",
+                        "single_exchange",
+                        "k5_cross",
+                        "k5_front12",
+                        "k5_consensus",
+                        "rank30_interleaved_tail",
+                    ],
+                ],
+                ...,
             ] = (
                 (Rank30K5, "rank30"),
                 (Rank30SerpentineK5, "rank30"),
@@ -534,6 +646,9 @@ def native_strategy_inventory(
                 (ExchangeUniformPool14K5, "single_exchange"),
                 (ExchangeWeightedPool15K5, "single_exchange"),
                 (ExchangeUniformPool15K5, "single_exchange"),
+                (ConsensusAscendingSupplementK5, "k5_consensus"),
+                (ConsensusRankedSupplementK5, "k5_consensus"),
+                (InterleavedRank30TailK5, "rank30_interleaved_tail"),
             )
             for implementation_type, algorithm in research_implementations:
                 research_implementation = cast(
@@ -574,16 +689,49 @@ def native_strategy_inventory(
     elif lottery_type is LotteryType.DAILY_539:
         for binding in t539_replay_bindings():
             bindings[binding.strategy.strategy_id] = binding
-        for binding in t539_layout_bindings():
+        for binding in (
+            *t539_layout_bindings(),
+            *t539_source_parity_bindings(),
+            *t539_source_parity_layout_bindings(),
+        ):
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native DAILY_539 strategy id: {layout_id}")
             bindings[layout_id] = binding
     elif lottery_type is LotteryType.POWER_LOTTO:
-        for spec in (*WAVE1_STRATEGIES, *WAVE2_STRATEGIES):
+        for spec in (
+            *WAVE1_STRATEGIES,
+            *WAVE2_STRATEGIES,
+            *WAVE3_STRATEGIES,
+            *WAVE4_STRATEGIES,
+            *WAVE5_STRATEGIES,
+            *WAVE6_STRATEGIES,
+            *SOURCE_FFT_STRATEGIES,
+            *SOURCE_V1_STRATEGIES,
+            *GSV2_POWER_STRATEGIES,
+        ):
             binding = binding_from_p638_spec(spec)
             bindings[binding.strategy.strategy_id] = binding
         for binding in power_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for binding in powerlotto_source_fft_layout_bindings():
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for spec in SOURCE_V1_STRATEGIES:
+            if spec.native_ticket_count < 2:
+                continue
+            binding = binding_from_p638_spec(power_layout_spec(spec))
+            layout_id = binding.strategy.strategy_id
+            if layout_id in bindings:
+                raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
+            bindings[layout_id] = binding
+        for spec in GSV2_POWER_STRATEGIES:
+            binding = binding_from_p638_spec(power_layout_spec(spec))
             layout_id = binding.strategy.strategy_id
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
@@ -598,6 +746,16 @@ def native_strategy_inventory(
         if reference_id in bindings:
             raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
         bindings[reference_id] = binding
+    for binding in fixed_layout_flr3_bindings(lottery_type):
+        reference_id = binding.strategy.strategy_id
+        if reference_id in bindings:
+            raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
+        bindings[reference_id] = binding
+    for binding in fixed_layout_flr5_bindings(lottery_type):
+        reference_id = binding.strategy.strategy_id
+        if reference_id in bindings:
+            raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
+        bindings[reference_id] = binding
     for binding in fixed_layout_reference_bindings(lottery_type):
         reference_id = binding.strategy.strategy_id
         if reference_id in bindings:
@@ -605,6 +763,11 @@ def native_strategy_inventory(
         bindings[reference_id] = binding
     for descriptor in strategy_descriptors():
         if descriptor.lottery_type is not lottery_type:
+            continue
+        if (
+            descriptor.strategy_id in SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
+            and not include_explicit_k5_research
+        ):
             continue
         implementation = descriptor.implementation()
         fingerprint, source_hashes, runtime_dependencies = _native_implementation_fingerprint(
@@ -736,12 +899,31 @@ def native_strategy_inventory(
                         Path(dependency_file).read_bytes()
                     ).hexdigest()
                 fingerprint_payload["dependency_sha256"] = dependency_sha
+            if sid == (
+                "legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d"
+                "__source_parity_v1"
+            ):
+                from lottolab.strategies.adapters.biglotto_wave3 import _ticket
+                from lottolab.strategies.adapters.biglotto_wave10 import (
+                    BigLottoDiversifiedEnsembleV6Adapter,
+                )
+
+                for dependency in (BigLottoDiversifiedEnsembleV6Adapter, _ticket, CausalDrawRow):
+                    dependency_file = inspect.getsourcefile(dependency)
+                    if dependency_file is None:
+                        raise ValueError("V6 source-parity dependency source is unavailable")
+                    dependency_sha[dependency.__module__] = hashlib.sha256(
+                        Path(dependency_file).read_bytes()
+                    ).hexdigest()
+                fingerprint_payload["dependency_sha256"] = dependency_sha
             if seed_contract is not None:
                 fingerprint_payload["seed_contract"] = seed_contract
             if unseeded_live_rng:
                 fingerprint_payload.update(
                     {"seed_contract": seed_contract, "seed_wrapper_sha256": wrapper_sha}
                 )
+            fingerprint = identity(fingerprint_payload)
+            fingerprint = _PRESERVED_ADDITIVE_PARENT_FINGERPRINTS.get(sid, fingerprint)
             strategy = ReplayStrategy(
                 sid,
                 descriptor.strategy_name,
@@ -749,7 +931,7 @@ def native_strategy_inventory(
                 behavior,
                 descriptor.native_ticket_count,
                 max(descriptor.min_history, implementation.min_history),
-                fingerprint=identity(fingerprint_payload),
+                fingerprint=fingerprint,
                 seed_contract=seed_contract,
             )
             bindings[sid] = ReplayStrategyBinding(strategy, implementation)
@@ -809,6 +991,23 @@ def native_strategy_inventory(
     # LGV1: fourteen listed parents only; runs after every parent above is bound.
     if lottery_type is LotteryType.BIG_LOTTO and include_explicit_k5_research:
         add_ledger_layout_variants(bindings, accounts)
+    for strategy_id, fingerprint in _PRESERVED_ADDITIVE_PARENT_FINGERPRINTS.items():
+        binding = bindings.get(strategy_id)
+        if binding is not None:
+            stable_strategy = replace(binding.strategy, fingerprint=fingerprint)
+            bindings[strategy_id] = ReplayStrategyBinding(stable_strategy, binding.implementation)
+            if strategy_id in accounts:
+                accounts[strategy_id]["fingerprint"] = fingerprint
+    if lottery_type is LotteryType.BIG_LOTTO:
+        _add_source_order_v1_variants(bindings, accounts)
+        # Only parents that already have a layout variant get one for the sibling.
+        source_order_bindings = {
+            f"{parent_id}__source_order_v1": bindings[f"{parent_id}__source_order_v1"]
+            for parent_id in SOURCE_ORDER_V1_PARENT_IDS
+            if parent_id in bindings and f"{parent_id}{STRUCTURAL_SUFFIX}" in bindings
+        }
+        _add_selection_layouts(source_order_bindings, accounts)
+        bindings.update(source_order_bindings)
     descriptors = {item.strategy_id: item for item in catalog.list(lottery_type=lottery_type)}
     for strategy_id, binding in bindings.items():
         descriptor = descriptors.get(strategy_id)
@@ -830,6 +1029,83 @@ def native_strategy_inventory(
             account["training_status"] = "NOT_TRAINABLE"
         account["source_identity"] = account.get("source_sha256") or binding.strategy.fingerprint
     return tuple(bindings[k] for k in sorted(bindings)), accounts
+
+
+def _add_source_order_v1_variants(
+    bindings: dict[str, ReplayStrategyBinding], accounts: JsonObject
+) -> None:
+    """Register source-order siblings without changing their frozen parents."""
+
+    builder = "src/lottolab/application/biglotto_source_order_v1.py"
+    builder_sha = hashlib.sha256(
+        (Path(__file__).resolve().parents[3] / builder).read_bytes()
+    ).hexdigest()
+    pairs: list[tuple[str, str]] = []
+    for parent_id in SOURCE_ORDER_V1_PARENT_IDS:
+        pairs.append((parent_id, f"{parent_id}__source_order_v1"))
+        parent = bindings.get(parent_id)
+        layout_id = f"{parent_id}{STRUCTURAL_SUFFIX}"
+        layout = bindings.get(layout_id)
+        if (
+            parent is not None
+            and parent.strategy.native_ticket_count > MAX_LAYOUT_TICKETS
+            and layout is not None
+            and isinstance(layout.implementation, BigLottoLayoutAdapter)
+        ):
+            pairs.append((layout_id, f"{parent_id}__source_order_v1{STRUCTURAL_SUFFIX}"))
+    for parent_id, strategy_id in pairs:
+        parent = bindings.get(parent_id)
+        if parent is None:
+            continue
+        if strategy_id in bindings:
+            raise ValueError(f"duplicate source-order strategy id: {strategy_id}")
+        implementation: ReplayStrategyImplementation
+        if isinstance(parent.implementation, NativeSourceReplay):
+            implementation = cast(
+                ReplayStrategyImplementation,
+                source_order_v1_native_replay(
+                    parent.implementation,
+                    strategy_id=strategy_id,
+                    strategy_version=f"{parent.strategy.strategy_version}+source_order_v1",
+                ),
+            )
+        elif isinstance(parent.implementation, (BetAdapter, PortfolioBetAdapter)):
+            implementation = cast(
+                ReplayStrategyImplementation,
+                source_order_v1_adapter(parent.implementation, strategy_id=strategy_id),
+            )
+        else:
+            raise ValueError(f"source-order parent has no supported runtime: {parent_id}")
+        fingerprint = identity(
+            {
+                "contract": "BIG_LOTTO_SOURCE_ORDER_V1",
+                "parent": asdict(parent.strategy),
+                "source_sha256": {builder: builder_sha},
+            }
+        )
+        binding = binding_from_implementation(
+            implementation,
+            behavior=parent.strategy.behavior,
+            fingerprint=fingerprint,
+            seed_contract=parent.strategy.seed_contract,
+        )
+        bindings[strategy_id] = binding
+        accounts[strategy_id] = {
+            "status": "EXECUTABLE",
+            "strategy_version": binding.strategy.strategy_version,
+            "source": builder,
+            "source_sha256": builder_sha,
+            "parent_strategy_id": parent_id,
+            "parent_strategy_version": parent.strategy.strategy_version,
+            "parent_fingerprint": parent.strategy.fingerprint,
+            "fingerprint": fingerprint,
+            "behavior": parent.strategy.behavior.value,
+            "seed_contract": parent.strategy.seed_contract,
+            "catalog_provenance": [
+                f"source_order_parent:{parent_id}",
+                "source_order_variant:source_order_v1",
+            ],
+        }
 
 
 def _add_selection_layouts(

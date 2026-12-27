@@ -21,6 +21,7 @@ from pytest import MonkeyPatch
 import lottolab.infrastructure.local_runtime as local_infra
 import lottolab.interfaces.cli.main as cli_main
 from lottolab.application.local_runtime import (
+    B649_GOALC_HEALTH_PATH_ENV,
     BACKEND_PORT,
     FRONTEND_PORT,
     ConcurrentLocalRuntimeOperation,
@@ -108,6 +109,56 @@ def make_policy(tmp_path: Path) -> LocalRuntimePolicy:
     repository = tmp_path / "repo"
     repository.mkdir(parents=True)
     return LocalRuntimePolicy.for_repository(repository, runtime_dir=tmp_path / "runtime")
+
+
+def test_backend_service_health_path_default_and_environment_override(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    policy = make_policy(tmp_path)
+    monkeypatch.delenv(B649_GOALC_HEALTH_PATH_ENV, raising=False)
+
+    environment = local_infra.build_service_environment(
+        policy.repository_root,
+        ServiceRole.BACKEND,
+    )
+
+    assert environment[B649_GOALC_HEALTH_PATH_ENV] == str(
+        tmp_path
+        / ".task-data"
+        / "B649_OPERATIONAL_PREDICTION_LOOP_R1"
+        / "scheduler"
+        / "health.json"
+    )
+
+    configured_path = str(tmp_path / "owner-selected-health.json")
+    monkeypatch.setenv(B649_GOALC_HEALTH_PATH_ENV, configured_path)
+    overridden = local_infra.build_service_environment(
+        policy.repository_root,
+        ServiceRole.BACKEND,
+    )
+
+    assert overridden[B649_GOALC_HEALTH_PATH_ENV] == configured_path
+
+
+def test_backend_service_health_path_resolves_from_task_worktree_workspace(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    worktree_root = tmp_path / "workspace" / ".task-worktrees" / "forecast-task"
+    monkeypatch.delenv(B649_GOALC_HEALTH_PATH_ENV, raising=False)
+
+    environment = local_infra.build_service_environment(
+        worktree_root,
+        ServiceRole.BACKEND,
+    )
+
+    assert environment[B649_GOALC_HEALTH_PATH_ENV] == str(
+        tmp_path
+        / "workspace"
+        / ".task-data"
+        / "B649_OPERATIONAL_PREDICTION_LOOP_R1"
+        / "scheduler"
+        / "health.json"
+    )
 
 
 def make_identity(
@@ -1401,6 +1452,7 @@ def test_smoke_verifies_health_proxy_catalog_openapi_and_local_listeners(
                             "/api/experiment-results/ranking-exclusions": {"post": {}},
                             "/api/b649/canonical-forecast/current": {"get": {}},
                             "/api/b649/native-forecast/current": {"get": {}},
+                            "/api/forward-results/latest": {"get": {}},
                             "/api/v1/strategies": {"get": {}},
                                 "/api/v1/strategy-overview": {"get": {}},
                                 "/api/v1/strategy-evidence": {"get": {}},
@@ -1563,6 +1615,7 @@ def test_smoke_verifies_health_proxy_catalog_openapi_and_local_listeners(
                         "/api/v1/replay-backfill/k3-comparison": {"get": {}},
                         "/api/v1/replay-backfill/predictions": {"get": {}},
                         "/api/v1/replay-backfill/coverage": {"get": {}},
+                        "/api/v1/replay-backfill/coverage/summary": {"get": {}},
                         "/api/v1/replay-backfill/coverage/scan": {"get": {}},
                         "/api/v1/replay-backfill/results": {"get": {}},
                         "/api/v1/replay-backfill/official-ranking": {"get": {}},

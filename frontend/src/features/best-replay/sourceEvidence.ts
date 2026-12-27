@@ -3,10 +3,10 @@ import {
   deriveEvidenceStatus,
   extractBestHit,
   formatRatePercentage,
+  rankByNativeTicketCount,
 } from '../../api/bestReplay'
 import {
-  getP638Rankings,
-  listP638Runs,
+  getP638CurrentRankings,
   type P638Ranking,
 } from '../../api/p638Historical'
 import {
@@ -41,22 +41,26 @@ function mapRanking<T extends P638Ranking | T539Ranking>(
   horizon: HorizonKey,
   sourceRunId: string,
   sourceCompletedAt: string | null,
-  sourceAsOfDate: string | null,
+  sourceSelectionEndDrawId: string | null = null,
 ): BestReplayItem {
   const horizonLabel = getHorizonLabel(horizon)
   const strategyVersion = ranking.strategy_version || null
   const common = {
-    id: `${game}-${ranking.strategy_id}-1-${horizon}`,
+    id: `${game}-${ranking.strategy_id}-${ranking.native_ticket_count || 'unknown'}-${horizon}`,
     strategyId: ranking.strategy_id,
     strategyVersion,
     methodFamily: game === 'P638' ? 'p638_native' : 't539_native',
     game,
-    ticketCount: 1 as const,
+    ticketCount: Number.isInteger(ranking.native_ticket_count) && ranking.native_ticket_count > 0
+      ? ranking.native_ticket_count as BestReplayItem['ticketCount']
+      : null,
+    sourceRank: ranking.rank,
     horizon,
     horizonLabel,
     sourceRunId,
     sourceCompletedAt,
-    sourceAsOfDate,
+    sourceSelectionEndDrawId,
+      sourceAsOfDate: ranking.last_eligible_draw || null,
   }
 
   if (horizon !== 'FULL') {
@@ -86,10 +90,10 @@ function mapRanking<T extends P638Ranking | T539Ranking>(
   const winningTargets = ranking.winning_target_count ?? null
   const sourceRate = ranking.winning_target_rate ?? null
   const hasRate = typeof sourceRate === 'number' && Number.isFinite(sourceRate)
-  const isAvailable = hasRate && evaluatedTargets !== 0
-  const hitRate = isAvailable ? sourceRate : null
+  const isAvailable = hasRate && winningTargets !== null && evaluatedTargets !== null && evaluatedTargets > 0
+  const hitRate = isAvailable && winningTargets !== null ? winningTargets / evaluatedTargets : null
   const prizeCounts = getPrizeCounts(ranking.prize_tier_counts)
-  const rank = ranking.rank
+  const rank = ranking.native_ticket_count > 0 ? ranking.rank : null
   const evidenceStatus = deriveEvidenceStatus(
     isAvailable,
     rank,
@@ -121,24 +125,17 @@ export async function loadP638SourceEvidence(
   horizon: HorizonKey,
   signal?: AbortSignal,
 ): Promise<BestReplayItem[]> {
-  const runPage = await listP638Runs({ limit: 5, offset: 0 }, signal)
-  const latestRun = runPage.items[0]
-  if (!latestRun) return []
+  const rankingPage = await getP638CurrentRankings('latest', signal)
 
-  const rankingPage = await getP638Rankings(latestRun.run_id, signal)
-  if (rankingPage.run_id !== latestRun.run_id
-    || rankingPage.items.some((ranking) => ranking.run_id !== latestRun.run_id)) {
-    throw new Error('P638 rankings did not match the selected source run.')
-  }
-
-  return rankingPage.items.map((ranking) => mapRanking(
+  const items = rankingPage.items.map((ranking) => mapRanking(
     'P638',
     ranking,
     horizon,
-    latestRun.run_id,
-    latestRun.completed_at || null,
+    rankingPage.run_id,
     null,
+    rankingPage.selection_end_draw_id,
   ))
+  return rankByNativeTicketCount(items)
 }
 
 export async function loadT539SourceEvidence(
@@ -155,12 +152,12 @@ export async function loadT539SourceEvidence(
     throw new Error('T539 rankings did not match the selected source run.')
   }
 
-  return rankingPage.items.map((ranking) => mapRanking(
+  const items = rankingPage.items.map((ranking) => mapRanking(
     'T539',
     ranking,
     horizon,
     latestRun.run_id,
     null,
-    latestRun.as_of_date || null,
   ))
+  return rankByNativeTicketCount(items)
 }

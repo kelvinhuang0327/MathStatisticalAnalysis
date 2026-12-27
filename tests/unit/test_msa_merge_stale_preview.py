@@ -20,12 +20,18 @@ from typing import Any
 
 import pytest
 import tools.msa_merge as merge
+from tests.msa_tool_version_support import stub_official_tool_version
 from tests.unit.test_msa_merge_atomic_activate import FLAG, _Terminal, _world
 
 from lottolab.infrastructure.persistence import replay_backfill_store
 
 DATABASE = "replay-backfill.sqlite3"
 CLEAN = "--clean-stale-previews"
+
+
+@pytest.fixture(autouse=True)
+def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_official_tool_version(monkeypatch, merge)
 
 
 def _legacy_name(token: str = "a" * 32) -> str:
@@ -135,8 +141,12 @@ def _preview_files(directory: Path) -> list[str]:
     return sorted(path.name for path in directory.glob(".*.atomic-preview-*"))
 
 
-def test_sigterm_during_first_preview_removes_clone_and_journal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
+def test_termination_signal_during_first_preview_removes_clone_and_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    signum: signal.Signals,
 ) -> None:
     target, source = _world(tmp_path, monkeypatch)
     target_before = target.read_bytes()
@@ -148,24 +158,27 @@ def test_sigterm_during_first_preview_removes_clone_and_journal(
         counts = original_copy(*args)
         if counts[0] and not seen:
             seen.extend(_preview_files(target.parent))
-            os.kill(os.getpid(), signal.SIGTERM)
+            # The preview runs with the journal off; plant a sidecar so that
+            # cleanup of one is still checked.
+            (target.parent / f"{seen[0]}-journal").write_bytes(b"sidecar")
+            os.kill(os.getpid(), signum)
         return counts
 
     def outside_handler(signum: int, _frame: object) -> None:
         escaped.append(signum)
 
     monkeypatch.setattr(merge, "_copy_stage_rows", copy_then_terminate)
-    previous = signal.signal(signal.SIGTERM, outside_handler)
+    previous = signal.signal(signum, outside_handler)
     try:
         rc = merge.main(["--source", str(source), FLAG, "--clone-target", str(target)])
-        assert signal.getsignal(signal.SIGTERM) is outside_handler
+        assert signal.getsignal(signum) is outside_handler
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        signal.signal(signum, previous)
 
     assert rc == 1
-    assert "interrupted by SIGTERM" in capsys.readouterr().err
+    assert f"interrupted by {signum.name}" in capsys.readouterr().err
     assert not escaped
-    assert [name.endswith("-journal") for name in seen] == [False, True]
+    assert [name.endswith("-journal") for name in seen] == [False]
     created = merge._PREVIEW_NAME.fullmatch(seen[0])
     assert created is not None and created["pid"] == str(os.getpid())
     assert not _preview_files(target.parent)

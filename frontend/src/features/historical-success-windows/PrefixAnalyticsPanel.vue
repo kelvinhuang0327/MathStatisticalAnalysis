@@ -164,7 +164,7 @@ async function loadReplay(offset = 0): Promise<void> {
 function errorMessage(error: unknown, label: string): string {
   if (error instanceof HistoricalPrefixAnalyticsRequestError) {
     if (error.errorCode?.toUpperCase().includes('NOT_CONFIGURED')) {
-      return 'SOURCE_NOT_CONFIGURED (HTTP ' + error.status + '): ' + error.message
+      return '尚缺 Historical Prefix Analytics 歷史資料來源；請設定 LOTTOLAB_HISTORICAL_RESULTS_DB。'
     }
     if (error.status === 404) {
       return 'HTTP_ERROR (404): That exact strategy, version, and replicate was not found.'

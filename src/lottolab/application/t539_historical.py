@@ -94,6 +94,8 @@ class T539DrawPage:
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +125,8 @@ class T539StrategyPage:
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +181,8 @@ class T539ReplayPage:
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +197,8 @@ class T539StrategyMetrics:
     prize_tier_counts: tuple[tuple[str, int], ...]
     first_target_draw_date: str | None
     last_target_draw_date: str | None
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +231,8 @@ class T539RankingRecord:
 class T539RankingPage:
     run_id: str
     items: tuple[T539RankingRecord, ...]
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

@@ -9,6 +9,8 @@ function k5Page(window: string, records = k5Packaged): B649K5RecordPage {
     items, total: items.length, limit: 100, offset: 0, ticket_count: 5,
     window: window as B649K5RecordPage['window'], criterion: 'OFFICIAL_ANY_PRIZE',
     research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。',
+    selection_end_draw_id: '115000084',
+    hidden_record_count: 0,
     projection_sha256: k5Projection.projection_sha256, provenance: k5Projection.provenance,
     window_boundary: k5Packaged.find((r) => r.window === window)!.window_boundary,
     ties: k5Projection.ties_by_window[window],
@@ -17,7 +19,7 @@ function k5Page(window: string, records = k5Packaged): B649K5RecordPage {
 const k10Packaged = JSON.parse(readFileSync('../src/lottolab/strategies/data/biglotto_exact_native_k10_115000084_records_v1.json', 'utf8')).records as B649K10Record[]
 function k10Page(window: string, records = k10Packaged) {
   const items = records.filter((r) => r.window === window)
-  return { items, total: items.length, limit: 100, offset: 0, ticket_count: 10, window, criterion: 'OFFICIAL_ANY_PRIZE', research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。' }
+  return { items, total: items.length, limit: 100, offset: 0, ticket_count: 10, window, criterion: 'OFFICIAL_ANY_PRIZE', research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。', selection_end_draw_id: '115000084', hidden_record_count: 0 }
 }
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 
@@ -160,6 +162,8 @@ describe('rankingMatrix API and utilities', () => {
               metrics_unavailable_strategy_count: 5,
               primary_ranking_criterion: 'OFFICIAL_ANY_PRIZE',
               research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。',
+              selection_end_draw_id: '115000084',
+              hidden_record_count: 0,
             }),
           } as Response)
         }
@@ -197,6 +201,8 @@ describe('rankingMatrix API and utilities', () => {
               window,
               criterion,
               research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。',
+              selection_end_draw_id: '115000084',
+              hidden_record_count: 0,
               items: [
                 {
                   strategy_id: 'strat_1',
@@ -255,6 +261,8 @@ describe('rankingMatrix API and utilities', () => {
               window: win,
               criterion: 'OFFICIAL_ANY_PRIZE',
               research_disclaimer: '歷史成功率、排名與隨機基準差異僅供描述性研究，不構成未來預測、推薦、上線決策或中獎保證。',
+              selection_end_draw_id: '115000084',
+              hidden_record_count: 0,
               items: [
                 {
                   strategy_id: 'strat_1',
@@ -380,8 +388,16 @@ describe('rankingMatrix API and utilities', () => {
         eligible_target_count: 90,
         winning_target_count: 9,
         winning_target_rate: 0.1004,
+        total_complete_ticket_count: 180,
+        winning_ticket_count: 27,
+        ticket_winning_rate: 0.15,
         prize_tier_counts: [],
         highest_prize_tier_achieved: 'sixth',
+        first_eligible_draw: '113000001',
+        last_eligible_draw: '114000065',
+        prize_rule_version: 'P638_TEST_RULE_V1',
+        prize_rule_provenance: 'backend current ranking response',
+        provenance: 'backend current ranking response',
         ...overrides,
       }
     }
@@ -411,11 +427,29 @@ describe('rankingMatrix API and utilities', () => {
     ): void {
       const route = lottery === 'POWER_LOTTO' ? 'p638' : 't539'
       fetchMock.mockImplementation((input) => {
-        const url = String(input)
-        if (url.includes(`/api/v1/${route}-historical/runs?`)) {
+        const url = new URL(String(input), 'http://localhost')
+        if (lottery === 'POWER_LOTTO') {
+          if (url.pathname === '/api/v1/p638-historical/current-runs/latest/rankings') {
+            if (!runs.some((run) => run.status === 'COMPLETE')) {
+              return Promise.resolve(jsonResponse({
+                error_code: 'P638_CURRENT_RUN_NOT_FOUND',
+                message: 'The requested P638 current ranking run was not found.',
+              }, 404))
+            }
+            return Promise.resolve(jsonResponse({
+              run_id: runId,
+              strategy_set_fingerprint: 'a'.repeat(64),
+              selection_end_draw_id: '114000065',
+              hidden_draw_count: 0,
+              items: rankings,
+            }))
+          }
+          return Promise.resolve(jsonResponse({ message: 'not found' }, 404))
+        }
+        if (url.pathname === `/api/v1/${route}-historical/runs`) {
           return Promise.resolve(jsonResponse({ items: runs, total_count: runs.length, limit: 25, offset: 0 }))
         }
-        if (url.includes(`/api/v1/${route}-historical/runs/${runId}/rankings`)) {
+        if (url.pathname === `/api/v1/${route}-historical/runs/${runId}/rankings`) {
           return Promise.resolve(jsonResponse({ run_id: runId, items: rankings }))
         }
         return Promise.resolve(jsonResponse({ message: 'not found' }, 404))
@@ -453,8 +487,19 @@ describe('rankingMatrix API and utilities', () => {
       ['POWER_LOTTO', 'P638HistoricalRequestError'],
       ['DAILY_539', 'T539HistoricalRequestError'],
     ] as const)('%s treats a successful empty run page as normal empty data', async (lottery) => {
+      if (lottery === 'POWER_LOTTO') {
+        fetchMock.mockResolvedValue(jsonResponse({
+          error_code: 'P638_CURRENT_RUN_NOT_FOUND',
+          message: 'The requested P638 current ranking run was not found.',
+        }, 404))
+        await expect(fetchRankingData(lottery, 5, 'FULL')).rejects.toMatchObject({
+          name: 'P638HistoricalRequestError',
+          kind: 'NOT_FOUND',
+          status: 404,
+        })
+        return
+      }
       fetchMock.mockResolvedValue(jsonResponse({ items: [], total_count: 0, limit: 25, offset: 0 }))
-
       await expect(fetchRankingData(lottery, 5, 'FULL')).resolves.toEqual([])
     })
 
@@ -488,12 +533,14 @@ describe('rankingMatrix API and utilities', () => {
         sourceWindow: null,
         sourceRun: {
           runId,
-          status: 'COMPLETE',
-          firstDraw: 'draw-1',
-          firstDrawDate: '2026-01-01',
-          lastDraw: 'draw-90',
-          lastDrawDate: '2026-07-30',
-          drawCount: 90,
+          status: 'REGISTERED CURRENT RANKING',
+          firstDraw: null,
+          firstDrawDate: null,
+          lastDraw: '114000065',
+          lastDrawDate: null,
+          drawCount: null,
+          selectionEndDrawId: '114000065',
+          strategyCount: 1,
         },
         officialRank: 2,
         rawRank: 2,
@@ -582,7 +629,11 @@ describe('rankingMatrix API and utilities', () => {
 
       const error = await fetchRankingData(lottery, 5, 'FULL').catch((value: unknown) => value)
 
-      expect(error).toMatchObject({ name: errorName, kind: 'UNAVAILABLE', status: 503 })
+      expect(error).toMatchObject({
+        name: errorName,
+        kind: lottery === 'POWER_LOTTO' ? 'NOT_FOUND' : 'UNAVAILABLE',
+        status: lottery === 'POWER_LOTTO' ? 404 : 503,
+      })
       expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/failed-run/rankings'))).toBe(false)
     })
 

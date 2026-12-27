@@ -9,6 +9,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, cast
 
+try:
+    from tools.backend_shard_config import SHARD_IDS
+except ModuleNotFoundError as exc:
+    if exc.name != "tools":
+        raise
+    from backend_shard_config import SHARD_IDS
+
 _PHASES = ("setup", "call", "teardown")
 _TOP_FILES = 10
 _PREFIX = "MSA_BACKEND_TEST_DURATION_JSON="
@@ -197,6 +204,11 @@ def build_summary(
     )
     safe_limit = max(0, min(int(limit), _TOP_FILES))
     top = rows[:safe_limit]
+    all_file_totals = [
+        [str(row["test_file"]), round(cast(float, row["observed_total_seconds"]), 3)]
+        for row in sorted(rows, key=lambda row: str(row["test_file"]))
+        if row["observed_total_seconds"] is not None
+    ]
     other_values = [
         cast(float, row["observed_total_seconds"])
         for row in rows[safe_limit:]
@@ -218,7 +230,7 @@ def build_summary(
     )
     return {
         "schema_version": 1,
-        "shard": shard if shard in {f"shard-{n}" for n in range(1, 6)} else "unknown",
+        "shard": shard if shard in SHARD_IDS else "unknown",
         "source": "pytest_runtest_logreport",
         "pytest_exit_code": exit_code,
         "complete": complete,
@@ -226,6 +238,7 @@ def build_summary(
         "file_count": len(rows),
         "top_limit": safe_limit,
         "files": top,
+        "observed_file_totals": all_file_totals,
         "other_observed_total_seconds": other_total,
         "observed_total_seconds": observed_total,
         "missing_phase_count": missing_phase_count,

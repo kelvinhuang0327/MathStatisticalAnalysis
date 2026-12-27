@@ -4,7 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import MultiWindowSuccessWindowsPanel from '../multiwindow-success/MultiWindowSuccessWindowsPanel.vue'
 import {
   getP638Metrics,
-  getP638Rankings,
+  getP638CurrentRankings,
   listP638Runs,
   listP638Strategies,
   P638HistoricalRequestError,
@@ -200,7 +200,7 @@ async function loadRankings(): Promise<void> {
   rankingsState.value = 'loading'
   rankingsMessage.value = ''
   try {
-    const page = await getP638Rankings(LATEST_RANKING_RUN, controller.signal)
+    const page = await getP638CurrentRankings(LATEST_RANKING_RUN, controller.signal)
     if (!mounted || generation !== rankingsGeneration) return
     rankingsPage.value = page
     rankingsState.value = page.items.length ? 'ready' : 'empty'
@@ -320,19 +320,19 @@ onBeforeUnmount(() => {
         <p class="eyebrow">Registry coverage · descriptive statistics</p>
         <h1 id="p638-analysis-title">P638 Strategy Analysis</h1>
         <p class="page-intro">
-          All 10 P638 strategy identities are executable, replayed, and ranked. No strategy is
-          hidden because of low or zero historical performance. No historical statistic is
-          presented as a forecast, rank guarantee, or recommendation.
+          The registry snapshot describes P638 strategy identities. The ranking table uses the
+          registered current ranking set returned by the API. Historical statistics are
+          descriptive and are not a forecast, rank guarantee, or recommendation.
         </p>
       </div>
-      <div class="scope-card"><span>Analysis scope</span><strong>10 identities</strong><small>10 executable · 0 excluded</small></div>
+      <div class="scope-card"><span>Ranking scope</span><strong>{{ rankingsPage?.items.length ?? '—' }} strategy rows</strong><small>Registered current ranking set</small></div>
     </header>
 
     <section aria-labelledby="p638-ranking-title" class="panel p638-ranking-panel">
       <div class="panel__heading">
         <div>
-          <p class="step-label">Historical winning performance</p>
-          <h2 id="p638-ranking-title">All-10 official prize ranking</h2>
+          <p class="step-label">Registered current ranking</p>
+          <h2 id="p638-ranking-title">Current strategy set prize ranking</h2>
         </div>
         <button class="button button--quiet" type="button" @click="loadRankings">Refresh</button>
       </div>
@@ -340,18 +340,24 @@ onBeforeUnmount(() => {
         Historical winning rank describes past replay only and does not guarantee future
         winning.
       </p>
-      <p v-if="rankingsState === 'loading'" class="state-panel">Loading the all-10 ranking…</p>
+      <p v-if="rankingsPage" class="panel__note" data-testid="p638-ranking-source">
+        Ranking source Run {{ rankingsPage.run_id }} · current ranking rows {{ rankingsPage.items.length }} · selection cutoff draw {{ rankingsPage.selection_end_draw_id }}.
+      </p>
+      <p v-if="rankingsPage?.hidden_draw_count" class="panel__note" data-testid="p638-ranking-hidden-draws">
+        另有 {{ rankingsPage.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ rankingsPage.selection_end_draw_id }}）。
+      </p>
+      <p v-if="rankingsState === 'loading'" class="state-panel">Loading the registered current ranking…</p>
       <div v-else-if="rankingsState === 'not-configured'" class="state-panel state-panel--warning">
-        <p>The all-10 ranking projection is not configured for this local runtime.</p>
+        <p>The registered current ranking is not configured for this local runtime.</p>
       </div>
       <div v-else-if="rankingsState === 'unavailable' || rankingsState === 'error'" class="state-panel state-panel--error">
         <p>{{ rankingsMessage }}</p>
         <button class="button button--quiet" type="button" @click="loadRankings">Retry</button>
       </div>
-      <p v-else-if="rankingsState === 'empty'" class="state-panel">No all-10 ranking run is available yet.</p>
+      <p v-else-if="rankingsState === 'empty'" class="state-panel">No registered current ranking run is available yet.</p>
       <div v-else-if="rankingsPage" class="table-wrap">
         <table>
-          <caption>10 executable strategies ranked by historical winning-target rate</caption>
+          <caption>{{ rankingsPage.items.length }} registered current strategies ranked by historical winning-target rate</caption>
           <thead>
             <tr>
               <th>Rank</th>
@@ -435,6 +441,9 @@ onBeforeUnmount(() => {
       <div v-else-if="aggregateMetricsState === 'unavailable' || aggregateMetricsState === 'error'" class="state-panel state-panel--error"><p>{{ aggregateMetricsMessage }}</p><button class="button button--quiet" type="button" @click="loadAggregateMetrics(selectedRunId)">Retry</button></div>
       <template v-else-if="metrics">
         <div class="section-heading p638-section-heading"><div><p class="step-label">Run aggregate</p><h2>Descriptive coverage</h2></div><span class="table-note">P638 only · no predictive interpretation</span></div>
+        <p v-if="metrics?.hidden_draw_count" class="panel__note" data-testid="p638-metrics-hidden-draws">
+          另有 {{ metrics.hidden_draw_count }} 期不顯示（只顯示至挑選期終點 {{ metrics.selection_end_draw_id }}）。
+        </p>
         <div class="metric-grid metric-grid--p638"><div><span>Targets</span><strong>{{ formatCount(metrics.target_count) }}</strong></div><div><span>Complete</span><strong>{{ formatCount(metrics.complete_target_count) }}</strong></div><div><span>Excluded</span><strong>{{ formatCount(metrics.excluded_target_count) }}</strong></div><div><span>Failed</span><strong>{{ formatCount(metrics.failed_target_count) }}</strong></div><div><span>Tickets</span><strong>{{ formatCount(metrics.ticket_count) }}</strong></div><div><span>4+ + zone 2</span><strong>{{ formatCount(metrics.combined_zone1_4plus_zone2_hit_count) }}</strong></div></div>
         <div class="workspace-grid workspace-grid--p638"><article class="panel"><p class="step-label">Zone 1 hit distribution</p><h2>Stored comparisons</h2><p class="distribution-line">{{ distributionText(metrics.zone1_hit_distribution) }}</p></article><article class="panel"><p class="step-label">Zone 2 distribution</p><h2>Stored comparisons</h2><p class="distribution-line">{{ distributionText(metrics.zone2_hit_distribution) }}</p></article></div>
       </template>

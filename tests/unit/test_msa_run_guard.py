@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -22,13 +22,34 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "msa_run_guard.py"
 TAIPEI = ZoneInfo("Asia/Taipei")
 FIXED_NOW = datetime(2026, 12, 21, 12, 0, tzinfo=TAIPEI)
+REAL_CLOCK_TESTS = {
+    "test_output_written_after_terminal_record_blocks_takeover",
+    "test_terminal_record_releases_a_recently_active_parent",
+    "test_worktree_activity_after_the_terminal_record_blocks",
+    "test_worktree_changes_made_before_the_terminal_record_do_not_block",
+    "test_recent_worktree_delete_and_rename_activity_blocks_idle_takeover",
+    "test_recent_deletion_blocks_when_the_directory_mtime_was_set_back",
+    "test_deleted_file_idle_threshold_boundary",
+    "test_deleted_worktree_file_older_than_idle_threshold_does_not_block",
+}
 
 
 @pytest.fixture(autouse=True)
-def isolate_guard_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def isolate_guard_root(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+) -> Path:
     root = tmp_path / "run-guard-root"
     monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(root))
-    monkeypatch.setenv("MSA_RUN_GUARD_NOW", datetime.now(TAIPEI).isoformat())
+    now = datetime.now(TAIPEI)
+    test_time = os.environ.get("MSA_RUN_GUARD_TEST_TIME")
+    test_name = str(cast(Any, request).node.name).split("[", 1)[0]
+    if test_time is not None and test_name not in REAL_CLOCK_TESTS:
+        hour, minute, second = (int(part) for part in test_time.split(":"))
+        now = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", now.isoformat())
+    monkeypatch.setenv("CODEX_SESSIONS_ROOT", str(tmp_path / "codex-sessions"))
     monkeypatch.delenv("MSA_RUN_GUARD_FREE_BYTES", raising=False)
     return root
 
@@ -889,7 +910,7 @@ def test_output_root_blocks_child_when_parent_claim_already_started(
     assert not child_root.exists()
 
 
-def test_output_root_parent_owner_blocks_valid_child_but_existing_parent_is_invalid(
+def test_output_root_parent_owner_blocks_existing_parent_and_nested_child(
     isolate_guard_root: Path,
     tmp_path: Path,
 ) -> None:
@@ -905,8 +926,7 @@ def test_output_root_parent_owner_blocks_valid_child_but_existing_parent_is_inva
     assert parent.returncode == 0
     parent_root.mkdir()
 
-    # A is now a valid parent for A/B and is held by parent-owner. A new
-    # request for A itself is invalid because output roots must not exist.
+    # The existing parent path and a nested child both overlap the active claim.
     barrier = Barrier(3)
 
     def run_after_barrier(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -934,7 +954,8 @@ def test_output_root_parent_owner_blocks_valid_child_but_existing_parent_is_inva
         parent_attempt = parent_future.result()
         child_attempt = child_future.result()
 
-    assert parent_attempt.returncode == 2
+    assert parent_attempt.returncode == 3
+    assert "DUPLICATE_RUN=" in parent_attempt.stdout
     assert child_attempt.returncode == 3
     assert not (isolate_guard_root / "parent-contender").exists()
     assert not (isolate_guard_root / "child-contender").exists()
@@ -1520,9 +1541,12 @@ def test_attempt_log_records_each_decision_reason_and_append_failure_is_nonfatal
         )
     )
 
-    attempt_day = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
-    log = isolate_guard_root.parent / "msa-guard-attempts" / f"{attempt_day:%Y%m%d}.jsonl"
-    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    attempt_directory = isolate_guard_root.parent / "msa-guard-attempts"
+    records = [
+        json.loads(line)
+        for log in sorted(attempt_directory.glob("*.jsonl"))
+        for line in log.read_text(encoding="utf-8").splitlines()
+    ]
     reasons = {record["reason"] for record in records}
     assert {
         "CLAIMED",
@@ -1576,6 +1600,53 @@ def test_attempt_log_records_each_decision_reason_and_append_failure_is_nonfatal
     assert failure.returncode == 0
     assert "WARN=attempt log write failed" in failure.stderr
     assert (broken_root / "attempt-log-failure" / "owner.json").is_file()
+
+
+def test_attempt_log_reasons_are_read_across_midnight_from_2340(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    start = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"]).replace(
+        hour=23, minute=40, second=0, microsecond=0
+    )
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", start.isoformat())
+
+    parent = _run_guard("midnight-parent", "--goal", "midnight parent")
+    continued = _run_guard(
+        "midnight-child-a",
+        "--continue-of",
+        "midnight-parent",
+        "--goal",
+        "first continuation",
+    )
+    sibling = _run_guard(
+        "midnight-child-b",
+        "--continue-of",
+        "midnight-parent",
+        "--goal",
+        "first continuation",
+    )
+    missing = _run_guard(
+        "midnight-missing-child",
+        "--continue-of",
+        "missing-parent",
+        "--goal",
+        "missing continuation",
+    )
+
+    assert parent.returncode == continued.returncode == 0
+    assert sibling.returncode == 3
+    assert missing.returncode == 2
+    records = _attempt_records(tmp_path)
+    reasons = {record["reason"] for record in records}
+    assert {"CLAIMED", "CONTINUATION_CONFLICT", "CONTINUE_NOT_FOUND"} <= reasons
+    record_dates = {
+        datetime.fromisoformat(timestamp).date()
+        for record in records
+        if isinstance(timestamp := record.get("ts"), str)
+    }
+    assert record_dates == {start.date(), (start + timedelta(minutes=31)).date()}
 
 
 def test_attempt_directory_is_outside_run_guard_namespaces(
@@ -2122,6 +2193,430 @@ def test_finish_scratch_result_requires_outcome_and_can_be_retried(
     assert json.loads(done_path.read_text(encoding="utf-8"))["outcome"] == "PARTIAL"
 
 
+def test_same_registered_identifier_wins_before_created_output_path_validation(
+    isolate_guard_root: Path,
+    tmp_path: Path,
+) -> None:
+    output_parent = isolate_guard_root.parent / "outputs"
+    output_parent.mkdir()
+    output_root = output_parent / "claimed-output"
+    claimed = _run_guard(
+        "output-root-duplicate",
+        "--goal",
+        "output root duplicate target",
+        "--output-root",
+        str(output_root),
+        extra_env={"CODEX_THREAD_ID": "claimant", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+    output_root.mkdir()
+    duplicate = _run_guard(
+        "output-root-duplicate",
+        "--goal",
+        "output root duplicate target",
+        "--output-root",
+        str(output_root),
+        "--check-only",
+        extra_env={"CODEX_THREAD_ID": "pasted-prompt", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert duplicate.returncode == 3
+    assert "DUPLICATE_RUN=" in duplicate.stdout
+    assert "不要執行 --finish" in duplicate.stdout
+    assert "must name a new, non-existent directory" not in duplicate.stderr
+    assert not (isolate_guard_root / "output-root-duplicate" / "DONE").exists()
+
+
+def test_registered_identifier_wins_before_argparse_reports_other_bad_arguments(
+    isolate_guard_root: Path,
+) -> None:
+    claimed = _run_guard("parse-priority", "--goal", "parse priority target")
+    duplicate = _run_guard(
+        "parse-priority",
+        "--goal",
+        "parse priority target",
+        "--unexpected-option",
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert duplicate.returncode == 3
+    assert "DUPLICATE_RUN=" in duplicate.stdout
+    assert "不要執行 --finish" in duplicate.stdout
+    assert "unrecognized arguments" not in duplicate.stderr
+    assert not (isolate_guard_root / "parse-priority" / "DONE").exists()
+
+
+@pytest.mark.parametrize(
+    ("owner_env", "other_env"),
+    [
+        (
+            {"CODEX_THREAD_ID": "codex-owner", "CLAUDE_CODE_SESSION_ID": ""},
+            {"CODEX_THREAD_ID": "codex-other", "CLAUDE_CODE_SESSION_ID": ""},
+        ),
+        (
+            {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-owner"},
+            {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-other"},
+        ),
+        (
+            {"CODEX_THREAD_ID": "codex-owner", "CLAUDE_CODE_SESSION_ID": ""},
+            {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-other"},
+        ),
+    ],
+    ids=("codex-to-codex", "claude-to-claude", "codex-to-claude"),
+)
+def test_finish_rejects_a_different_conversation(
+    isolate_guard_root: Path,
+    owner_env: dict[str, str],
+    other_env: dict[str, str],
+) -> None:
+    claimed = _run_guard(
+        "conversation-owned", "--goal", "conversation finish authorization", extra_env=owner_env
+    )
+    rejected = _run_guard(
+        "--finish",
+        "conversation-owned",
+        "--result",
+        "947",
+        extra_env=other_env,
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert rejected.returncode == 3
+    assert "DUPLICATE_RUN=" in rejected.stdout
+    assert "REGISTERED_AT=" in rejected.stdout
+    assert "OUTPUT_ROOT=UNSPECIFIED" in rejected.stdout
+    assert "不要執行 --finish" in rejected.stdout
+    assert not (isolate_guard_root / "conversation-owned" / "DONE").exists()
+
+
+def _turn_line(trigger: str, started_at: datetime) -> str:
+    event = {
+        "timestamp": started_at.isoformat(),
+        "type": "event_msg",
+        "payload": {
+            "type": "task_started",
+            "turn_attribution": {"turn_trigger": trigger},
+        },
+    }
+    return json.dumps(event) + "\n"
+
+
+def _resume_fixture_env(
+    tmp_path: Path, trigger: str, minutes_ago: int, *, suffix: str = ""
+) -> dict[str, str]:
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    sessions_root = tmp_path / "sessions"
+    session_path = sessions_root / now.strftime("%Y") / now.strftime("%m") / now.strftime("%d")
+    session_path.mkdir(parents=True)
+    (session_path / "rollout-2026-12-24T00-00-00-resume-test.jsonl").write_text(
+        _turn_line(trigger, now - timedelta(minutes=minutes_ago)) + suffix
+    )
+    return {
+        "CODEX_THREAD_ID": "resume-test",
+        "CLAUDE_CODE_SESSION_ID": "",
+        "CODEX_SESSIONS_ROOT": str(sessions_root),
+    }
+
+
+def _claim_and_finish(
+    code: str, owner_env: dict[str, str], *extra: str, outcome: str = "PARTIAL"
+) -> subprocess.CompletedProcess[str]:
+    assert _run_guard(code, "--goal", code, extra_env=owner_env).returncode == 0
+    return _run_guard(
+        "--finish", code, "--result", "1", "--outcome", outcome, *extra, extra_env=owner_env
+    )
+
+
+@pytest.mark.parametrize("trigger", ["resume_interrupted_task", "app_update_resume"])
+def test_recent_automatic_resume_blocks_incomplete_finish(
+    isolate_guard_root: Path, tmp_path: Path, trigger: str
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, trigger, 6)
+
+    rejected = _claim_and_finish("resume-blocked", owner_env)
+
+    assert rejected.returncode == 4
+    assert "INCOMPLETE_FINISH_BLOCKED=" in rejected.stdout
+    assert f"RESUME_TRIGGER={trigger}" in rejected.stdout
+    assert "PROGRESS_PATH=" in rejected.stdout
+    assert "NEXT=接著做" in rejected.stdout
+    assert not (isolate_guard_root / "resume-blocked" / "DONE").exists()
+
+
+@pytest.mark.parametrize("outcome", ["BLOCKED", "FAILED"])
+def test_recent_resume_blocks_every_incomplete_outcome(tmp_path: Path, outcome: str) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 6)
+    assert _claim_and_finish("outcome", owner_env, outcome=outcome).returncode == 4
+
+
+def test_recent_resume_keeps_completed_finish(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 1)
+    finished = _claim_and_finish("completed", owner_env, outcome="COMPLETED")
+    assert finished.returncode == 0
+    assert "INCOMPLETE_FINISH_BLOCKED" not in finished.stdout
+
+
+def test_recent_resume_allows_owner_stop_request(
+    isolate_guard_root: Path, tmp_path: Path
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "app_update_resume", 3)
+    finished = _claim_and_finish("owner-stop", owner_env, "--reason", "Owner 要求停止本任務")
+    assert finished.returncode == 0
+    done = json.loads((isolate_guard_root / "owner-stop" / "DONE").read_text())
+    assert done["reason"] == "Owner 要求停止本任務"
+
+
+@pytest.mark.parametrize(
+    "next_step",
+    ["在終端機執行 msa_merge 並輸入 y", "合併 PR #12", "接上電源後重開任務"],
+)
+def test_recent_resume_allows_owner_only_next_step(tmp_path: Path, next_step: str) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 3)
+    finished = _claim_and_finish(
+        "owner-step",
+        owner_env,
+        "--reason",
+        "剩下的步驟只有 Owner 能做",
+        "--next",
+        next_step,
+        "--next-by",
+        "owner",
+    )
+    assert finished.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--reason", "需要 Owner 看結果"),
+        ("--reason", "需要 Owner 看結果", "--next", "看結果", "--next-by", "owner"),
+        ("--reason", "Owner 沒有要求停止, 需要 Owner 看結果"),
+        ("--reason", "Owner interrupted the active turn"),
+        ("--reason", "尚未完成", "--next", "合併最新 main 後推送", "--next-by", "owner"),
+        ("--reason", "等待合併", "--next", "合併 PR #12", "--next-by", "agent"),
+        ("--next", "合併 PR #12", "--next-by", "owner"),
+        ("--reason", "尚未完成", "--next", "清出空間後續跑", "--next-by", "owner"),
+        ("--reason", "尚未完成", "--next", "rerun the authorized check", "--next-by", "owner"),
+        ("--reason", "尚未完成", "--next", "提供完整比對表", "--next-by", "owner"),
+    ],
+)
+def test_recent_resume_rejects_vague_or_incomplete_owner_exit(
+    tmp_path: Path, extra: tuple[str, ...]
+) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 3)
+    assert _claim_and_finish("vague", owner_env, *extra).returncode == 4
+
+
+def test_user_started_turn_does_not_block_incomplete_finish(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "composer", 2)
+    assert _claim_and_finish("composer-turn", owner_env).returncode == 0
+
+
+def test_resume_older_than_30_minutes_does_not_block_incomplete_finish(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 31)
+    assert _claim_and_finish("old-resume", owner_env).returncode == 0
+
+
+def test_missing_codex_record_fails_open_with_warning(tmp_path: Path) -> None:
+    owner_env = {
+        "CODEX_THREAD_ID": "missing-record",
+        "CLAUDE_CODE_SESSION_ID": "",
+        "CODEX_SESSIONS_ROOT": str(tmp_path / "missing-sessions"),
+    }
+    finished = _claim_and_finish("missing-log", owner_env)
+    assert finished.returncode == 0
+    assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
+
+
+@pytest.mark.parametrize("filler_mib", [1, 3, 7])
+def test_turn_start_further_back_than_one_mib_is_still_found(
+    tmp_path: Path, filler_mib: int
+) -> None:
+    filler = '{"type":"response_item"}\n' * (filler_mib * 1024 * 1024 // 25 + 1000)
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2, suffix=filler)
+    assert _claim_and_finish("deep-turn", owner_env).returncode == 4
+
+
+def test_turn_start_beyond_eight_mib_fails_open_with_warning(tmp_path: Path) -> None:
+    filler = '{"type":"response_item"}\n' * (9 * 1024 * 1024 // 25)
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2, suffix=filler)
+    finished = _claim_and_finish("too-deep", owner_env)
+    assert finished.returncode == 0
+    assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
+
+
+def test_half_written_last_line_is_ignored(tmp_path: Path) -> None:
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    half = _turn_line("composer", now)[:-4]
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2, suffix=half)
+    assert _claim_and_finish("half-line", owner_env).returncode == 4
+
+
+def test_continued_conversation_log_name_is_still_found(tmp_path: Path) -> None:
+    owner_env = _resume_fixture_env(tmp_path, "resume_interrupted_task", 2)
+    log = next(Path(owner_env["CODEX_SESSIONS_ROOT"]).glob("*/*/*/*.jsonl"))
+    log.rename(log.with_name(f"{log.stem}_segment.jsonl"))
+    assert _claim_and_finish("continued-log", owner_env).returncode == 4
+
+
+def test_claude_incomplete_finish_keeps_legacy_behavior_with_warning() -> None:
+    owner_env = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-session"}
+    finished = _claim_and_finish("claude-finish", owner_env)
+    assert finished.returncode == 0
+    assert "WARN=CODEX_RESUME_STATUS_UNKNOWN" in finished.stdout
+
+
+def test_registration_without_conversation_id_keeps_legacy_finish_behavior(
+    isolate_guard_root: Path,
+) -> None:
+    no_id = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("legacy-owner", "--goal", "legacy owner finish", extra_env=no_id)
+    finished = _run_guard(
+        "--finish", "legacy-owner", "--result", "948", extra_env=no_id
+    )
+    owner = json.loads((isolate_guard_root / "legacy-owner" / "owner.json").read_text())
+    done = json.loads((isolate_guard_root / "legacy-owner" / "DONE").read_text())
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert "conversation_id" not in owner
+    assert finished.returncode == 0, finished.stderr
+    assert "LEGACY_OWNER_CONVERSATION_ID_MISSING" in finished.stdout
+    assert done["result"] == "948"
+
+
+def test_finish_without_conversation_id_cannot_close_new_registration(
+    isolate_guard_root: Path,
+) -> None:
+    claimed = _run_guard(
+        "no-id-finisher",
+        "--goal",
+        "finish identity required",
+        extra_env={"CODEX_THREAD_ID": "known-owner", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+    rejected = _run_guard(
+        "--finish",
+        "no-id-finisher",
+        "--result",
+        "949",
+        extra_env={"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert rejected.returncode == 3
+    assert "REGISTERED_AT=" in rejected.stdout
+    assert not (isolate_guard_root / "no-id-finisher" / "DONE").exists()
+
+
+def test_finish_for_other_requires_reason(isolate_guard_root: Path) -> None:
+    claimed = _run_guard(
+        "other-finisher",
+        "--goal",
+        "explicit other finisher",
+        extra_env={"CODEX_THREAD_ID": "owner", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+    rejected = _run_guard(
+        "--finish",
+        "other-finisher",
+        "--result",
+        "950",
+        "--finish-for-other",
+        extra_env={"CODEX_THREAD_ID": "delegate", "CLAUDE_CODE_SESSION_ID": ""},
+    )
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert rejected.returncode == 2
+    assert "--finish-for-other requires --reason" in rejected.stderr
+    assert not (isolate_guard_root / "other-finisher" / "DONE").exists()
+
+
+def test_claiming_conversation_finishes_and_records_one_conversation_id(
+    isolate_guard_root: Path,
+) -> None:
+    owner_env = {"CODEX_THREAD_ID": "same-conversation", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard(
+        "same-conversation", "--goal", "same conversation finish", extra_env=owner_env
+    )
+    finished = _run_guard(
+        "--finish", "same-conversation", "--result", "951", extra_env=owner_env
+    )
+    owner = json.loads((isolate_guard_root / "same-conversation" / "owner.json").read_text())
+    done = json.loads((isolate_guard_root / "same-conversation" / "DONE").read_text())
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert finished.returncode == 0, finished.stderr
+    assert owner["conversation_id"] == "codex:same-conversation"
+    assert done["conversation_id"] == "codex:same-conversation"
+    assert set(owner).isdisjoint({"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"})
+
+
+def test_original_conversation_amends_wrong_done_and_preserves_previous_bytes(
+    isolate_guard_root: Path,
+) -> None:
+    owner_env = {"CODEX_THREAD_ID": "original-owner", "CLAUDE_CODE_SESSION_ID": ""}
+    other_env = {"CODEX_THREAD_ID": "other-finisher", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("amend-wrong-done", "--goal", "amend wrong done", extra_env=owner_env)
+    other_finished = _run_guard(
+        "--finish",
+        "amend-wrong-done",
+        "--result",
+        "952",
+        "--finish-for-other",
+        "--reason",
+        "confirmed cover",
+        extra_env=other_env,
+    )
+    marker = isolate_guard_root / "amend-wrong-done" / "DONE"
+    previous_bytes = marker.read_bytes()
+    owner_finished = _run_guard(
+        "--finish", "amend-wrong-done", "--result", "953", extra_env=owner_env
+    )
+    current = json.loads(marker.read_text())
+    previous_paths = list(marker.parent.glob("DONE.previous-*.json"))
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert other_finished.returncode == 0, other_finished.stderr
+    assert owner_finished.returncode == 0, owner_finished.stderr
+    assert len(previous_paths) == 1
+    assert previous_paths[0].read_bytes() == previous_bytes
+    assert current["result"] == "953"
+    assert current["conversation_id"] == "codex:original-owner"
+    assert f"AMENDED_PREVIOUS_DONE={previous_paths[0]}" in owner_finished.stdout
+
+
+def test_legacy_done_requires_amend_reason_and_archives_previous_marker(
+    isolate_guard_root: Path,
+) -> None:
+    no_id = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("legacy-amend", "--goal", "legacy amend target", extra_env=no_id)
+    wrong_finish = _run_guard(
+        "--finish", "legacy-amend", "--result", "954", extra_env=no_id
+    )
+    marker = isolate_guard_root / "legacy-amend" / "DONE"
+    previous_bytes = marker.read_bytes()
+    blocked_rewrite = _run_guard(
+        "--finish", "legacy-amend", "--result", "955", extra_env=no_id
+    )
+    amended = _run_guard(
+        "--finish",
+        "legacy-amend",
+        "--result",
+        "955",
+        "--amend",
+        "--reason",
+        "correct mistaken result",
+        extra_env=no_id,
+    )
+    archived = list(marker.parent.glob("DONE.previous-*.json"))
+
+    assert claimed.returncode == 0, claimed.stderr
+    assert wrong_finish.returncode == 0, wrong_finish.stderr
+    assert "ALREADY_DONE=" in blocked_rewrite.stdout
+    assert amended.returncode == 0, amended.stderr
+    assert len(archived) == 1
+    assert archived[0].read_bytes() == previous_bytes
+    assert json.loads(marker.read_text())["result"] == "955"
+
+
 @pytest.mark.parametrize(
     ("result_target", "outcome"),
     [
@@ -2187,6 +2682,7 @@ def test_finish_warns_when_branched_task_is_completed_without_pr(
     marker_path = isolate_guard_root / "branch-no-pr" / "DONE"
 
     assert claimed.returncode == 0
+    assert finished is not None
     assert finished.returncode == 0, finished.stderr
     assert "WARN=COMPLETED_WITHOUT_PR" in finished.stdout
     assert json.loads(marker_path.read_text(encoding="utf-8"))["outcome"] == "COMPLETED"
@@ -2479,9 +2975,13 @@ def _launcher_repository(path: Path) -> Path:
     return repo
 
 
-def _run_guard_from_stdin(repo: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+def _run_guard_from_stdin(
+    repo: Path, *arguments: str, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run like msa_start: script on stdin, cwd in tools/, no test overrides."""
     environment = os.environ.copy()
+    if extra_env is not None:
+        environment.update(extra_env)
     environment.pop("MSA_RUN_GUARD_ROOT", None)
     environment.pop("MSA_RUN_GUARD_NOW", None)
     environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
@@ -2524,6 +3024,178 @@ def test_check_only_from_stdin_works_in_a_synthetic_repository(tmp_path: Path) -
 
     assert result.returncode == 0, result.stderr
     assert "CHECK_ONLY=" in result.stdout
+
+
+def _merged_registered_task(
+    tmp_path: Path,
+    *,
+    code: str,
+    outcome: str = "PARTIAL",
+    with_large_file: bool = False,
+    conversation_id: str | None = None,
+    finish_conversation_id: str | None = None,
+    finish_task: bool = True,
+) -> tuple[Path, subprocess.CompletedProcess[str], subprocess.CompletedProcess[str] | None]:
+    repo = _launcher_repository(tmp_path / "primary")
+    branch = f"codex/{code}"
+    registered_conversation = f"conversation-{code}" if conversation_id is None else conversation_id
+    conversation = {"CODEX_THREAD_ID": registered_conversation}
+    (repo / "base.txt").write_text("base", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    base = _git_commit(repo, "base", "2026-12-01T00:00:00+00:00")
+    _git(repo, "update-ref", "refs/remotes/origin/main", base)
+    _git(repo, "checkout", "-b", branch)
+    (repo / "branch.txt").write_text("merged", encoding="utf-8")
+    _git(repo, "add", "branch.txt")
+    branch_tip = _git_commit(repo, "branch change", "2026-12-02T00:00:00+00:00")
+    _git(repo, "update-ref", f"refs/remotes/origin/{branch}", branch_tip)
+    _git(repo, "checkout", "main")
+    claimed = _run_guard_from_stdin(
+        repo, code, "--branch", branch, "--goal", f"{code} goal", extra_env=conversation
+    )
+    assert claimed.returncode == 0, claimed.stderr
+    if with_large_file:
+        task_output = next((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}"))
+        (task_output / "cleanup-candidate.bin").write_bytes(b"x" * (100 * 1024 * 1024 + 1))
+    merged = subprocess.run(
+        ["git", "merge", "--no-ff", branch, "-m", "merge task branch"],
+        cwd=repo,
+        env={
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_DATE": "2027-01-03T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2027-01-03T00:00:00+00:00",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert merged.returncode == 0, merged.stderr
+    merge_tip = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/main", merge_tip)
+    if not finish_task:
+        return repo, claimed, None
+    caller_conversation = finish_conversation_id or registered_conversation
+    finished = _run_guard_from_stdin(
+        repo,
+        "--finish",
+        code,
+        "--result",
+        "#1234",
+        "--outcome",
+        outcome,
+        extra_env={"CODEX_THREAD_ID": caller_conversation},
+    )
+    return repo, claimed, finished
+
+
+@pytest.mark.parametrize("outcome", ["COMPLETED", "PARTIAL"])
+def test_finish_writes_record_when_registered_branch_merged_first(
+    tmp_path: Path, outcome: str
+) -> None:
+    code = f"merged-before-finish-{outcome.lower()}"
+    repo, claimed, finished = _merged_registered_task(tmp_path, code=code, outcome=outcome)
+
+    assert claimed.returncode == 0
+    assert finished is not None
+    assert finished.returncode == 0, finished.stderr
+    marker = next((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}/DONE"))
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    assert record["result"] == "1234"
+    assert record["outcome"] == outcome
+    assert record["pr_merged_before_finish"] is True
+    assert "FINISHED=" in finished.stdout
+
+    second = _run_guard_from_stdin(
+        repo,
+        "--finish",
+        code,
+        "--result",
+        "#1234",
+        "--outcome",
+        "PARTIAL",
+        extra_env={"CODEX_THREAD_ID": f"conversation-{code}"},
+    )
+    assert second.returncode == 0 and "ALREADY_DONE=" in second.stdout
+    expected_marker = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    assert marker.read_text(encoding="utf-8") == expected_marker
+
+
+def test_merged_finish_requires_registered_conversation_and_keeps_legacy_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    unauthorized_root = tmp_path / "unauthorized"
+    unauthorized_root.mkdir()
+    unauthorized_repo, _, unauthorized = _merged_registered_task(
+        unauthorized_root,
+        code="merged-unauthorized",
+        finish_conversation_id="other-conversation",
+    )
+    unauthorized_task = next(
+        (unauthorized_repo / ".task-data" / "_scratch").glob(
+            "run-guard-*/merged-unauthorized"
+        )
+    )
+    assert unauthorized is not None
+    assert unauthorized.returncode == 3
+    assert "DUPLICATE_RUN=" in unauthorized.stdout
+    assert not (unauthorized_task / "DONE").exists()
+
+    legacy_root = tmp_path / "legacy"
+    legacy_root.mkdir()
+    legacy_repo, _, legacy = _merged_registered_task(
+        legacy_root, code="merged-legacy", conversation_id="", finish_conversation_id=""
+    )
+    legacy_task = next(
+        (legacy_repo / ".task-data" / "_scratch").glob("run-guard-*/merged-legacy")
+    )
+    assert legacy is not None
+    assert legacy.returncode == 0 and "ALREADY_DONE=" in legacy.stdout
+    assert not (legacy_task / "DONE").exists()
+
+
+def test_inferred_merged_claim_still_blocks_duplicate_identifier(
+    tmp_path: Path,
+) -> None:
+    code = "merged-duplicate-claim"
+    repo, claimed, not_finished = _merged_registered_task(
+        tmp_path, code=code, finish_task=False
+    )
+    assert claimed.returncode == 0
+    assert not_finished is None
+
+    duplicate = _run_guard_from_stdin(
+        repo,
+        code,
+        "--branch",
+        f"codex/{code}",
+        "--goal",
+        f"{code} goal",
+        "--check-only",
+        extra_env={"CODEX_THREAD_ID": f"conversation-{code}"},
+    )
+
+    assert duplicate.returncode == 3
+    assert "DUPLICATE_RUN=" in duplicate.stdout
+    assert not list((repo / ".task-data" / "_scratch").glob(f"run-guard-*/{code}/DONE"))
+
+
+def test_finish_scans_and_lists_large_files_after_branch_was_merged(tmp_path: Path) -> None:
+    repo, _, finished = _merged_registered_task(
+        tmp_path, code="merged-large-file", with_large_file=True
+    )
+    assert finished is not None
+    assert finished.returncode == 0, finished.stderr
+    marker = next((repo / ".task-data" / "_scratch").glob("run-guard-*/merged-large-file/DONE"))
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    assert len(record["large_files"]) == 1
+    assert record["large_files"][0]["relative_path"] == "cleanup-candidate.bin"
+    output = marker.parent
+    lists = list(output.glob("owner-delete-list.txt"))
+    assert len(lists) == 1
+    assert "cleanup-candidate.bin" in lists[0].read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -2598,22 +3270,23 @@ def test_attempt_detail_keeps_the_original_failure_text(
 
     details = [record["detail"] for record in _attempt_records(tmp_path)]
     assert claimed.returncode == 0
-    assert missing_result.returncode == unknown.returncode == oversized.returncode == 2
+    assert missing_result.returncode == unknown.returncode == 2
+    assert oversized.returncode == 3
     assert duplicate.returncode == 3
     assert "--finish requires --result" in missing_result.stderr
     assert details[0] is None
     assert details[1] == "--finish requires --result"
     assert details[2] == "NOT_FOUND=nobody"
     assert details[3] == f"EXISTS={isolate_guard_root / 'detail-task'}"
-    assert isinstance(details[4], str) and len(details[4]) == 300
-    assert details[4].startswith("unrecognized arguments: --xxx")
+    assert details[4] == f"EXISTS={isolate_guard_root / 'detail-task'}"
 
 
 def test_done_markers_and_attempt_records_without_new_fields_stay_readable(
     isolate_guard_root: Path,
     tmp_path: Path,
 ) -> None:
-    claimed = _run_guard("legacy-parent", "--goal", "legacy target")
+    no_id = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}
+    claimed = _run_guard("legacy-parent", "--goal", "legacy target", extra_env=no_id)
     legacy_done = {
         "code": "legacy-parent",
         "finished_at": os.environ["MSA_RUN_GUARD_NOW"],
@@ -2627,9 +3300,9 @@ def test_done_markers_and_attempt_records_without_new_fields_stay_readable(
     log = tmp_path / "msa-guard-attempts" / f"{day:%Y%m%d}.jsonl"
     with log.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps({"mode": "claim", "reason": "CLAIMED"}) + "\n")
-    again = _run_guard("--finish", "legacy-parent", "--result", "916")
+    again = _run_guard("--finish", "legacy-parent", "--result", "916", extra_env=no_id)
     taken = _take_over("legacy-parent")
-    summary = _run_guard("--attempt-summary", "--days", "1")
+    summary = _run_guard("--attempt-summary", "--days", "1", extra_env=no_id)
 
     assert claimed.returncode == 0
     assert again.returncode == 0 and "ALREADY_DONE=" in again.stdout
@@ -2821,6 +3494,8 @@ def test_finish_scan_failures_keep_done_readable_and_exit_zero(
             "finish": f"finish-{failure}",
             "result": "987",
             "outcome": "COMPLETED",
+            "finish_for_other": False,
+            "amend": False,
             "reason": None,
             "next": None,
             "next_by": None,

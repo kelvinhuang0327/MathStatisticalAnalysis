@@ -28,10 +28,10 @@ from pathlib import Path
 from typing import Any, cast
 
 if __package__:
-    from . import msa_delete, msa_worktree_new
+    from . import msa_delete, msa_main_freshness, msa_worktree_new
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools import msa_delete, msa_worktree_new
+    from tools import msa_delete, msa_main_freshness, msa_worktree_new
 
 GIB = 1024**3
 MIB = 1024**2
@@ -1141,6 +1141,11 @@ def _print_plan(plan: Plan) -> None:
 
 
 def _main(argv: Sequence[str] | None = None) -> int:
+    version_status = msa_main_freshness.check_official_tool_version(
+        "msa_worktree_share_blocks", argv, tool_path=Path(__file__)
+    )
+    if version_status:
+        return version_status
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--execute", action="store_true", help="確認後以 APFS clonefile 共用檔案區塊"

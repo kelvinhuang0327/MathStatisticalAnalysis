@@ -85,3 +85,15 @@ def test_bh_is_looser_than_holm() -> None:
     result = family_verdict(rows)
     assert result["holm_significant"] == 0  # 3 x 0.02 = 0.06
     assert result["bh_significant"] == 3  # all q-values 0.02
+
+
+def test_identical_ticket_sequences_are_one_family_test() -> None:
+    first = _row("first", p_value=0.02)
+    duplicate = _row("duplicate", p_value=0.02)
+    other = _row("other", p_value=0.6)
+    for row, fingerprint in ((first, "same"), (duplicate, "same"), (other, "different")):
+        row.update(comparison_group_id="group", ticket_sequence_fingerprint=fingerprint)
+    result = family_verdict([first, duplicate, other])
+    assert result["ranked"] == 3
+    assert result["tested"] == 2
+    assert result["best"]["p_holm"] == pytest.approx(0.04)

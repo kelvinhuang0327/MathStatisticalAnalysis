@@ -36,6 +36,7 @@ function setup(lookup: (url: URL) => Promise<Response>) {
     if (url.pathname === '/api/v1/historical-results/runs') return Promise.resolve(response({ items: [], total_count: 0, limit: 50, offset: 0 }))
     if (url.pathname === '/api/v1/replay-strategy-inventory') return Promise.resolve(response({ strategy_count: 1, strategies: [inventory] }))
     if (url.pathname === '/api/v1/replay-backfill/strategies') return url.searchParams.has('q') ? lookup(url) : Promise.resolve(response(page([])))
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') return Promise.resolve(response({ lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO', expected_strategy_count: 0, expected_target_count: 0, expected_cell_count: 0, run_id: 'run', selection_end_draw_id: 115000011, hidden_after_selection_count: 0 }))
     if (url.pathname === '/api/v1/replay-backfill/coverage') return Promise.resolve(response({ expected_strategy_count: 0, expected_target_count: 0, expected_cell_count: 0, completed_cell_count: 0, failed_cell_count: 0, closed_cell_count: 0, complete_coverage_percent: 0, missing_strategy_ids: [], run_id: 'run' }))
     throw new Error(`Unexpected URL: ${url}`)
   }))

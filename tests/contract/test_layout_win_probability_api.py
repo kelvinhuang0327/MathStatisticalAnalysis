@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import json
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -110,13 +112,14 @@ TABLE_PATH = PATH + "/table"
 
 
 @pytest.mark.parametrize("lottery", ["BIG_LOTTO", "DAILY_539", "POWER_LOTTO"])
-def test_table_has_twenty_complete_rows(lottery: str) -> None:
+def test_table_has_complete_rows(lottery: str) -> None:
     response = client().get(TABLE_PATH, params={"lottery": lottery})
     assert response.status_code == 200
     body = cast(dict[str, Any], response.json())
     assert body["lottery"] == lottery
     assert body["win_definition"] == "ANY_PRIZE"
-    assert [row["ticket_count"] for row in body["rows"]] == list(range(1, 21))
+    expected = range(1, 55) if lottery == "BIG_LOTTO" else range(1, 26)
+    assert [row["ticket_count"] for row in body["rows"]] == list(expected)
     for row in body["rows"]:
         best = Fraction(row["best_known_probability"])
         random = Fraction(row["random_probability"])
@@ -127,6 +130,38 @@ def test_table_has_twenty_complete_rows(lottery: str) -> None:
             (ticket["special_number"] is None) == (lottery != "POWER_LOTTO")
             for ticket in row["tickets"]
         )
+
+
+@pytest.mark.parametrize("lottery", ["DAILY_539", "POWER_LOTTO"])
+@pytest.mark.parametrize("ticket_count", range(21, 26))
+def test_individual_endpoint_reports_new_k21_k25_layouts(lottery: str, ticket_count: int) -> None:
+    response = client().get(PATH, params={"lottery": lottery, "ticket_count": ticket_count})
+    assert response.status_code == 200
+    body = cast(dict[str, Any], response.json())
+    assert body["best_known_probability"] is not None
+    assert body["best_known_value"] is not None
+    assert body["best_known_source"] in {"stored", "search-r5", "search-r4"}
+    if body["best_known_probability"] == "1/1":
+        assert body["ceiling_probability"] == "1/1"
+        assert body["ceiling_kind"] == "PROVEN_OPTIMUM"
+        assert body["gap_value"] == 0
+    else:
+        assert body["ceiling_probability"] is None
+        assert body["ceiling_kind"] is None
+
+
+def test_shared_frontend_table_fixtures_match_current_api_responses() -> None:
+    fixture_path = (
+        Path(__file__).resolve().parents[2]
+        / "frontend/src/api/__fixtures__/layout-decision-table-responses.json"
+    )
+    fixtures = json.loads(fixture_path.read_text(encoding="utf-8"))
+    api = client()
+    actual = {
+        lottery: api.get(TABLE_PATH, params={"lottery": lottery}).json()
+        for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+    }
+    assert json.loads(json.dumps(fixtures)) == json.loads(json.dumps(actual))
 
 
 def test_daily_539_table_reports_r4_probability_and_ceiling() -> None:

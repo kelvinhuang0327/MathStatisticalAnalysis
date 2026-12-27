@@ -16,6 +16,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from tests.msa_tool_version_support import stub_official_tool_version
 
 from lottolab.application.holdout import promotion as h
 from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
@@ -72,6 +73,22 @@ def load_cli() -> ModuleType:
     cli = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli)
     return cli
+
+
+def run_cli_without_live_version_check(
+    arguments: Sequence[str],
+) -> subprocess.CompletedProcess[str]:
+    command = (
+        "from tools import msa_promote; "
+        "msa_promote.check_official_tool_version = lambda *_args, **_kwargs: 0; "
+        "raise SystemExit(msa_promote.main())"
+    )
+    return subprocess.run(
+        [sys.executable, "-B", "-c", command, *arguments],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
 
 
 def fresh_checkout(_tool_name: str, _args: Sequence[str] | None = None) -> int:
@@ -287,10 +304,8 @@ def test_ledger_counts_per_holdout_and_detects_tampering() -> None:
 
 
 def test_noninteractive_rejected() -> None:
-    run = subprocess.run(
+    run = run_cli_without_live_version_check(
         [
-            sys.executable,
-            str(ROOT / "tools/msa_promote.py"),
             "--strategy",
             "new",
             "--registration-date",
@@ -299,19 +314,15 @@ def test_noninteractive_rejected() -> None:
             "none",
             "--tickets",
             "none",
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
     assert run.returncode == 2 and "需要互動終端" in run.stderr
 
 
 @pytest.mark.parametrize("option", ["--log", "--draws"])
 def test_caller_supplied_log_and_draws_are_refused(option: str) -> None:
-    run = subprocess.run(
+    run = run_cli_without_live_version_check(
         [
-            sys.executable,
-            str(ROOT / "tools/msa_promote.py"),
             "--strategy",
             "new",
             "--registration-date",
@@ -322,9 +333,7 @@ def test_caller_supplied_log_and_draws_are_refused(option: str) -> None:
             "none",
             option,
             "anything.jsonl",
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
     assert run.returncode == 2 and "unrecognized arguments" in run.stderr
 
@@ -333,6 +342,7 @@ def test_rejections_that_write_nothing_skip_the_freshness_check(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cli = load_cli()
+    stub_official_tool_version(monkeypatch, cli)
     monkeypatch.setattr(cli, "check_main_freshness", stale_checkout)
     argv = [
         "msa_promote",
@@ -369,6 +379,7 @@ def test_ledger_is_shared_by_every_checkout() -> None:
 
 def test_cli_append_and_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cli = load_cli()
+    stub_official_tool_version(monkeypatch, cli)
 
     class FixedDate(date):
         @classmethod
@@ -445,6 +456,7 @@ def test_cli_refuses_missing_shared_log_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cli = load_cli()
+    stub_official_tool_version(monkeypatch, cli)
     tickets, draws = samples()
 
     def fake_read(_ids: Sequence[str]) -> list[dict[str, Any]]:

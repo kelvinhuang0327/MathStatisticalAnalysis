@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from tools import msa_merge
+from tools.msa_merge_lineage_extend import ExtensionPlan
 
 
 def _retention_output(
@@ -271,6 +272,7 @@ def test_reclaim_hint_runs_after_lease_and_writer_lock_release(
         task_id="synthetic",
         operation="synthetic",
         confirmation="Continue? [y/N] ",
+        notification_message="0 策略; 0 格; 請回終端機輸入 y.",
         plan_changed_error="changed",
         details=lambda _recorded: {},
         summary=lambda _recorded: "synthetic write",
@@ -289,10 +291,6 @@ def test_no_write_path_does_not_call_reclaim_hint(
     class ReadConnection:
         def close(self) -> None:
             pass
-
-    class EmptyPlan:
-        candidates: tuple[object, ...] = ()
-        skipped: tuple[object, ...] = ()
 
     def fake_root() -> Path:
         return tmp_path
@@ -315,10 +313,10 @@ def test_no_write_path_does_not_call_reclaim_hint(
     def fake_verify_schema(_connection: Any) -> None:
         return None
 
-    def fake_extension_plan(_connection: Any, _evidence_directory: Path) -> EmptyPlan:
-        return EmptyPlan()
+    def fake_extension_plan(_connection: Any, _evidence_directory: Path) -> ExtensionPlan:
+        return ExtensionPlan(candidates=(), skipped=())
 
-    def fake_print_plan(_plan: EmptyPlan) -> None:
+    def fake_print_plan(_plan: ExtensionPlan) -> None:
         return None
 
     def fail_hint(_root: Path) -> None:
@@ -397,6 +395,7 @@ def test_failed_write_path_does_not_call_reclaim_hint(
             task_id="synthetic",
             operation="synthetic",
             confirmation="Continue? [y/N] ",
+            notification_message="0 策略; 0 格; 請回終端機輸入 y.",
             plan_changed_error="changed",
             details=lambda _recorded: {},
             summary=lambda _recorded: "synthetic write",

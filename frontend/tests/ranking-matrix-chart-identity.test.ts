@@ -81,7 +81,10 @@ function selectStrategy(row: RankingRow): void {
 }
 
 async function mountPage(): Promise<void> {
-  wrapper = shallowMount(RankingMatrixPage)
+  wrapper = shallowMount(RankingMatrixPage, {
+    global: { stubs: { SectionHeader: { template: '<section><slot name="actions" /></section>' } } },
+  })
+  wrapper.get('[data-testid="view-table-btn"]').element.click()
   await flushPromises()
 }
 

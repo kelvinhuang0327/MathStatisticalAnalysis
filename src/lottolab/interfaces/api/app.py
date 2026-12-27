@@ -66,6 +66,7 @@ from lottolab.infrastructure.persistence.draw_schema import (
     verify_schema_read_only,
 )
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
+from lottolab.infrastructure.persistence.replay_history_selection_end import ReplayHistoryPageStore
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
 from lottolab.infrastructure.strategy_evidence_registry import (
     CommittedStrategyEvidenceRegistry,
@@ -95,6 +96,7 @@ from lottolab.interfaces.api.draw_data import (
     create_draw_data_router,
 )
 from lottolab.interfaces.api.experiment_results import create_experiment_results_router
+from lottolab.interfaces.api.forward_results import create_forward_results_router
 from lottolab.interfaces.api.generate_bet import create_generate_bet_router
 from lottolab.interfaces.api.historical_prefix_analytics import (
     HistoricalPrefixAnalyticsResultProvider,
@@ -196,7 +198,7 @@ def create_app(
     if resolved_replay_backfill_store is None:
         configured_replay_backfill_db = os.environ.get("LOTTOLAB_REPLAY_BACKFILL_DB")
         resolved_replay_backfill_store = (
-            SQLiteBackfillStore(Path(configured_replay_backfill_db), read_only=True)
+            ReplayHistoryPageStore(Path(configured_replay_backfill_db), read_only=True)
             if configured_replay_backfill_db
             else None
         )
@@ -291,6 +293,7 @@ def create_app(
     app.include_router(create_b649_sealed084_replays_router(b649_sealed084_replay_source_root))
     app.include_router(create_strategy_catalog_router(resolved_catalog))
     app.include_router(create_experiment_results_router())
+    app.include_router(create_forward_results_router())
     app.include_router(create_replay_strategy_inventory_router())
     app.include_router(
         create_b649_research_record_archive_router(

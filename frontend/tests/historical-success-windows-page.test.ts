@@ -428,7 +428,8 @@ describe('HistoricalSuccessWindowsPage', () => {
     )
     const unconfigured = mount(HistoricalSuccessWindowsPage)
     await flushPromises()
-    expect(unconfigured.text()).toContain('Historical database configuration required.')
+    expect(unconfigured.text()).toContain('尚缺既有 Historical Results 資料庫')
+    expect(unconfigured.text()).toContain('LOTTOLAB_HISTORICAL_RESULTS_DB')
     expect(unconfigured.text()).not.toContain('/secret')
     unconfigured.unmount()
 

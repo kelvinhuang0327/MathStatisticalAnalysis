@@ -91,6 +91,8 @@ class P638DrawPage:
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +134,8 @@ class P638StrategyPage:
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +208,8 @@ class P638ReplayPage:
     total_count: int
     limit: int
     offset: int
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +228,8 @@ class P638StrategyMetrics:
     first_draw_date: str | None
     last_draw_number: str | None
     last_draw_date: str | None
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +263,8 @@ class P638RankingRecord:
 class P638RankingPage:
     run_id: str
     items: tuple[P638RankingRecord, ...]
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +280,8 @@ class P638CurrentRankingPage:
     run_id: str
     strategy_set_fingerprint: str
     items: tuple[P638RankingRecord, ...]
+    selection_end_draw_id: str = ""
+    hidden_draw_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

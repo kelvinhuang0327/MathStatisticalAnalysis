@@ -76,8 +76,11 @@ def main() -> None:
         if count in (1, 2, 3, 5, 8, 10, 16, 20):
             command.append("--brute")
         result = subprocess.run(command, check=True, capture_output=True, text=True)
-        results.append(json.loads(result.stdout))
+        row = json.loads(result.stdout)
+        results.append(row)
         args.output.write_text(json.dumps({"results": results}, indent=2) + "\n", encoding="utf-8")
+        if row.get("difference", 0) != 0:
+            raise SystemExit(f"enumeration mismatch at {count} tickets")
 
 
 if __name__ == "__main__":

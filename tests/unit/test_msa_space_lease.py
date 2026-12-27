@@ -1642,6 +1642,7 @@ raise SystemExit(m.main(["status", "--measure-untracked"]))
 """
     env = os.environ.copy()
     env["PYTHONPATH"] = os.getcwd()
+    env["MSA_SPACE_LEASE_ROOT"] = str(tmp_path)
     env["MSA_GUARD_ROOT"] = str(tmp_path.parent / f"{tmp_path.name}-guard-scratch")
     env["MSA_SCAN_STARTED"] = str(started_path)
     env["MSA_SCAN_RELEASE"] = str(release_path)

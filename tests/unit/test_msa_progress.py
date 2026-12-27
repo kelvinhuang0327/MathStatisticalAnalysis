@@ -523,7 +523,11 @@ def test_active_import_lease_stops_before_database_open(tmp_path: Path) -> None:
     lease.write_text("{}", encoding="utf-8")
 
     with pytest.raises(progress.ImportInProgressError, match="未讀取正式庫"):
-        progress.read_formal_inventory(database, lease)
+        progress.read_formal_inventory(
+            database,
+            lease,
+            progress.load_selection_ends(),
+        )
     assert not database.exists()
 
 
@@ -535,8 +539,11 @@ def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:
         "CREATE TABLE replay_backfill_execution_lineage("
         "decision_type TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
         "CREATE TABLE replay_backfill_runs(run_id TEXT, expected_cells INTEGER);"
+        "CREATE TABLE replay_backfill_targets(run_id TEXT, lottery_type TEXT, target_draw_id TEXT);"
         "CREATE TABLE replay_backfill_strategy_inventory("
         "run_id TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
         "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
     )
     connection.executemany(
@@ -549,6 +556,13 @@ def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:
         ],
     )
     connection.execute("INSERT INTO replay_backfill_runs VALUES('imported-run', 1)")
+    connection.execute(
+        "INSERT INTO replay_backfill_targets VALUES(?,?,?)",
+        ("imported-run", "BIG_LOTTO", "1"),
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_cells VALUES(?,?,?)", ("cell-1", "BIG_LOTTO", "1")
+    )
     connection.execute("INSERT INTO replay_backfill_run_cells VALUES('imported-run', 'cell-1')")
     connection.execute(
         "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?)",
@@ -557,7 +571,11 @@ def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:
     connection.commit()
     connection.close()
 
-    formal = progress.read_formal_inventory(database, lease)
+    formal = progress.read_formal_inventory(
+        database,
+        lease,
+        progress.load_selection_ends(),
+    )
 
     assert formal.activated == {
         ("BIG_LOTTO", "native-a", "v1"),
@@ -568,6 +586,120 @@ def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:
         "imported-run": frozenset({("BIG_LOTTO", "native-a", "v1")})
     }
     assert formal.partial_run_ids == set()
+
+
+def test_formal_inventory_uses_same_selection_scope_for_expected_and_actual_cells(
+    tmp_path: Path,
+) -> None:
+    selection_ends = progress.load_selection_ends()
+    upper_bound = int(selection_ends["BIG_LOTTO"])
+    database = tmp_path / "formal.sqlite3"
+    lease = tmp_path / "inactive.lease.json"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        "CREATE TABLE replay_backfill_execution_lineage("
+        "decision_type TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
+        "CREATE TABLE replay_backfill_runs(run_id TEXT, expected_cells INTEGER);"
+        "CREATE TABLE replay_backfill_targets(run_id TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE TABLE replay_backfill_strategy_inventory("
+        "run_id TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_runs VALUES(?,?)",
+        [("complete", 4), ("partial", 2), ("outside", 1), ("orphan", 1)],
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_targets VALUES(?,?,?)",
+        [
+            ("complete", "BIG_LOTTO", str(upper_bound - 1)),
+            ("complete", "BIG_LOTTO", str(upper_bound + 1)),
+            ("partial", "BIG_LOTTO", str(upper_bound - 2)),
+            ("partial", "BIG_LOTTO", str(upper_bound)),
+            ("outside", "BIG_LOTTO", str(upper_bound + 1)),
+        ],
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?)",
+        [
+            ("complete", "BIG_LOTTO", "complete-a", "v1"),
+            ("complete", "BIG_LOTTO", "complete-b", "v1"),
+            ("partial", "BIG_LOTTO", "partial-a", "v1"),
+            ("outside", "BIG_LOTTO", "outside-a", "v1"),
+        ],
+    )
+    cell_rows = [
+        ("complete-in-a", "BIG_LOTTO", str(upper_bound - 1)),
+        ("complete-in-b", "BIG_LOTTO", str(upper_bound - 1)),
+        ("complete-out-a", "BIG_LOTTO", str(upper_bound + 1)),
+        ("complete-out-b", "BIG_LOTTO", str(upper_bound + 1)),
+        ("partial-in", "BIG_LOTTO", str(upper_bound - 2)),
+        ("outside-out", "BIG_LOTTO", str(upper_bound + 1)),
+        ("orphan-in", "BIG_LOTTO", str(upper_bound)),
+    ]
+    connection.executemany(
+        "INSERT INTO replay_backfill_cells VALUES(?,?,?)", cell_rows
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
+        [
+            ("complete", "complete-in-a"),
+            ("complete", "complete-in-b"),
+            ("complete", "complete-out-a"),
+            ("complete", "complete-out-b"),
+            ("partial", "partial-in"),
+            ("outside", "outside-out"),
+            ("orphan", "orphan-in"),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+    formal = progress.read_formal_inventory(
+        database,
+        lease,
+        selection_ends,
+    )
+
+    assert formal.imported_run_ids == {"complete", "partial"}
+    assert formal.partial_run_ids == {"partial"}
+    assert formal.unknown_run_ids == {"orphan"}
+    assert formal.imported_identities_by_run == {
+        "complete": frozenset(
+            {
+                ("BIG_LOTTO", "complete-a", "v1"),
+                ("BIG_LOTTO", "complete-b", "v1"),
+            }
+        ),
+        "partial": frozenset({("BIG_LOTTO", "partial-a", "v1")}),
+    }
+
+
+def test_unknown_formal_run_is_not_reported_pending_or_complete(tmp_path: Path) -> None:
+    identity = ("BIG_LOTTO", "orphan-strategy", "v1")
+    stage = _manifest(tmp_path / "orphan.json", "orphan-run", [identity[1]])
+    report = progress.build_report(
+        main_commit="d" * 40,
+        executable={identity},
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids=set(),
+        stage_summaries=[stage],
+        unknown_run_ids={"orphan-run"},
+    )
+
+    row = cast(list[dict[str, object]], report["pending_files"])[0]
+    assert row["new_strategy_count"] == 0
+    assert row["run_count_pending"] == 0
+    assert row["import_state_unknown_run_count"] == 1
+    issues = cast(list[dict[str, object]], report["issues"])
+    assert any(
+        isinstance(status := item.get("status"), str) and status.startswith("UNKNOWN")
+        for item in issues
+    )
 
 
 def test_stale_checkout_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

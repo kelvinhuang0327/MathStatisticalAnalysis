@@ -7,12 +7,16 @@ from typing import cast
 import pytest
 from tools import msa_regen_snapshots as regen
 
+from lottolab.application.biglotto_borda_interleaved_k5 import BordaInterleavedTailK5
+from lottolab.application.biglotto_consensus_k5 import ConsensusRankedSupplementK5
 from lottolab.application.biglotto_structural_variants import structural_strategy_id
+from lottolab.application.biglotto_tail_blocks_k5 import InterleavedRank30TailK5
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import (
     CausalDrawRow,
+    InsufficientHistory,
     InvalidOutput,
     TargetAwarePortfolioBetAdapter,
 )
@@ -46,6 +50,7 @@ K5_STRATEGIES = {
     "research_cwmc_consensus_borda10_ascending_k5_r6": "CWMC_CONSENSUS_V1",
     "research_cwmc_consensus_borda10_ranked_k5_r6": "CWMC_CONSENSUS_V1",
     "research_cwmc_rank30_interleaved_tail_k5_r6": "CWMC_RANK30_INTERLEAVED_TAIL_V1",
+    "research_cwmc_borda10_interleaved_tail_k5_r8": "CWMC_BORDA10_INTERLEAVED_TAIL_V1",
     "research_cwmc_weighted_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_uniform_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_weighted_pool15_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
@@ -68,6 +73,7 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
                 "research_cwmc_consensus_borda10_ascending_k5_r6",
                 "research_cwmc_consensus_borda10_ranked_k5_r6",
                 "research_cwmc_rank30_interleaved_tail_k5_r6",
+                "research_cwmc_borda10_interleaved_tail_k5_r8",
             }
         )
     }
@@ -101,6 +107,7 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
                 "research_cwmc_consensus_borda10_ascending_k5_r6",
                 "research_cwmc_consensus_borda10_ranked_k5_r6",
                 "research_cwmc_rank30_interleaved_tail_k5_r6",
+                "research_cwmc_borda10_interleaved_tail_k5_r8",
             }
         )
     )
@@ -144,6 +151,15 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
             "src/lottolab/strategies/adapters/base.py",
         },
+        "research_cwmc_borda10_interleaved_tail_k5_r8": {
+            "src/lottolab/application/biglotto_borda_interleaved_k5.py",
+            "src/lottolab/application/biglotto_consensus_k5.py",
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/application/biglotto_rank30_k5.py",
+            "src/lottolab/application/biglotto_tail_blocks_k5.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        },
         "research_cwmc_rank30_interleaved_tail_k5_r6": {
             "src/lottolab/application/biglotto_tail_blocks_k5.py",
             "src/lottolab/application/biglotto_rank30_k5.py",
@@ -163,6 +179,7 @@ def test_repeated_native_inventory_builds_include_all_explicit_k5_strategies() -
         "research_cwmc_consensus_borda10_ascending_k5_r6",
         "research_cwmc_consensus_borda10_ranked_k5_r6",
         "research_cwmc_rank30_interleaved_tail_k5_r6",
+        "research_cwmc_borda10_interleaved_tail_k5_r8",
     }
     first, _ = native_strategy_inventory(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True
@@ -294,7 +311,25 @@ def _causal_history(count: int) -> tuple[CausalDrawRow, ...]:
     )
 
 
-def test_round6_k5_bindings_ignore_earlier_history_and_reject_target_or_future_rows() -> None:
+def test_borda_interleaved_uses_frozen_parent_blocks_on_the_same_pool() -> None:
+    history = _causal_history(751)
+    lottery = LotteryType.BIG_LOTTO
+    target = "000000752"
+    strategy = BordaInterleavedTailK5()
+    borda = ConsensusRankedSupplementK5().get_bets_for_target(history, lottery, target)
+    interleaved = InterleavedRank30TailK5().get_bets_for_target(history, lottery, target)
+    bets = strategy.get_bets_for_target(history, lottery, target)
+    assert bets == (*borda[:2], *interleaved[2:])
+    assert len(bets) == 5 and all(len(ticket) == 6 for ticket in bets)
+    pool = {number for ticket in bets for number in ticket}
+    assert len(pool) == 30
+    assert pool == {n for ticket in borda for n in ticket}
+    assert pool == {n for ticket in interleaved for n in ticket}
+    with pytest.raises(InsufficientHistory):
+        strategy.get_bets_for_target(history[1:], lottery, target)
+
+
+def test_k5_bindings_ignore_earlier_history_and_reject_target_or_future_rows() -> None:
     bindings, _accounts = native_strategy_inventory(
         LotteryType.BIG_LOTTO,
         include_explicit_k5_research=True,
@@ -309,6 +344,7 @@ def test_round6_k5_bindings_ignore_earlier_history_and_reject_target_or_future_r
         "research_cwmc_consensus_borda10_ascending_k5_r6",
         "research_cwmc_consensus_borda10_ranked_k5_r6",
         "research_cwmc_rank30_interleaved_tail_k5_r6",
+        "research_cwmc_borda10_interleaved_tail_k5_r8",
     )
     full_history = _causal_history(800)
     recent_history = full_history[-751:]

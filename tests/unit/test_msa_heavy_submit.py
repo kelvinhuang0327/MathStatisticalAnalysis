@@ -416,3 +416,72 @@ def test_low_memory_keeps_the_job_queued_until_it_recovers(
     assert launchd.wait("memory").returncode == 0
     assert marker.exists()
     assert launchd.status("memory")["state"] == "succeeded"
+
+
+def test_resumable_exit_75_retries_once_without_duplicate_start(
+    launchd: Launchd, tmp_path: Path
+) -> None:
+    checkpoint = tmp_path / "checkpoint.json"
+    audit = tmp_path / "cell-audit"
+    code = (
+        "import json, sys; from pathlib import Path\n"
+        "checkpoint, audit = map(Path, sys.argv[1:3])\n"
+        "cells = json.loads(checkpoint.read_text()) if checkpoint.exists() else []\n"
+        "start = len(cells); end = min(1000, start + 334)\n"
+        "cells.extend(range(start, end))\n"
+        "checkpoint.write_text(json.dumps(cells))\n"
+        "with audit.open('a') as stream:\n"
+        "    stream.writelines(f'{cell}\\n' for cell in range(start, end))\n"
+        "raise SystemExit(75 if end < 1000 else 0)\n"
+    )
+    launchd.submit(
+        "resumable",
+        *_python(code, str(checkpoint), str(audit)),
+        extra=(
+            "--resumable",
+            "--min-free-memory-percent",
+            "20",
+            "--max-retries",
+            "2",
+        ),
+    )
+    _until(lambda: launchd.status("resumable").get("state") == "waiting_resources")
+    paused = launchd.status("resumable")
+    assert isinstance(paused.get("paused_minutes"), (float, int))
+    assert paused.get("paused_since") is not None
+    assert launchd.wait("resumable").returncode == 0
+    record = launchd.status("resumable")
+    assert record["state"] == "succeeded"
+    assert record["retry_count"] == 2
+    assert record["max_total_hours"] == 24
+    assert record["paused_seconds"] >= 0
+    assert record["paused_minutes"] >= 0
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == list(range(1000))
+    assert audit.read_text(encoding="utf-8").splitlines() == [str(value) for value in range(1000)]
+
+
+def test_resumable_job_stops_at_zero_retry_limit(launchd: Launchd, tmp_path: Path) -> None:
+    attempts = tmp_path / "attempts"
+    command = _python(
+        "from pathlib import Path; import sys; Path(sys.argv[1]).open('a').write('run\\n'); "
+        "raise SystemExit(75)",
+        str(attempts),
+    )
+    launchd.submit(
+        "bounded-resume",
+        *command,
+        extra=(
+            "--resumable",
+            "--min-free-memory-percent",
+            "20",
+            "--max-retries",
+            "0",
+            "--max-total-hours",
+            "1",
+        ),
+    )
+    assert launchd.wait("bounded-resume").returncode == 75
+    record = launchd.status("bounded-resume")
+    assert record["state"] == "stopped_resources"
+    assert record["retry_count"] == 1
+    assert attempts.read_text(encoding="utf-8").splitlines() == ["run"]

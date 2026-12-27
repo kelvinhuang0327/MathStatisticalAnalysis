@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+FIXED_NOW = 1_700_000_000.0
 
 
 def _load_cleanup_module(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -64,10 +65,10 @@ def test_preview_lists_stale_candidate_without_deleting_it(
     root = tmp_path / "temp-root"
     root.mkdir()
     folder = root / "msa-pytest.A1b2C3"
-    _stale_file(folder, now=time.time())
+    _stale_file(folder, now=FIXED_NOW)
 
     inspect = module.inspect_temp_folders
-    result = inspect(root, preview=True, budget_seconds=None)
+    result = inspect(root, preview=True, now=FIXED_NOW, budget_seconds=None)
 
     assert len(result.candidates) == 1
     assert result.candidates[0].will_remove is True
@@ -96,7 +97,7 @@ def test_each_uncertain_or_recent_candidate_is_retained(
     expected_reason: str,
 ) -> None:
     module = _load_cleanup_module(monkeypatch)
-    now = time.time()
+    now = FIXED_NOW
     root = tmp_path / "temp-root"
     root.mkdir()
     folder_name = "msa-pytest.A1b2C3"
@@ -157,10 +158,10 @@ def test_only_first_level_candidates_are_considered(
     nested_root = root / "nested"
     nested_root.mkdir(parents=True)
     nested = nested_root / "msa-pytest.A1b2C3"
-    _stale_file(nested, now=time.time())
+    _stale_file(nested, now=FIXED_NOW)
 
     inspect = module.inspect_temp_folders
-    result = inspect(root, preview=False)
+    result = inspect(root, preview=False, now=FIXED_NOW)
 
     assert result.candidates == ()
     assert nested.is_dir()
@@ -173,7 +174,7 @@ def test_folder_owned_by_another_user_is_retained(
     root = tmp_path / "temp-root"
     root.mkdir()
     folder = root / "msa-pytest.A1b2C3"
-    _stale_file(folder, now=time.time())
+    _stale_file(folder, now=FIXED_NOW)
     actual_uid = os.getuid()
 
     def another_user_uid() -> int:
@@ -183,7 +184,7 @@ def test_folder_owned_by_another_user_is_retained(
     _set_usage(monkeypatch, module)
 
     inspect = module.inspect_temp_folders
-    result = inspect(root, preview=False)
+    result = inspect(root, preview=False, now=FIXED_NOW)
 
     assert result.candidates[0].will_remove is False
     assert "擁有者不是目前使用者" in result.candidates[0].reason
@@ -200,14 +201,14 @@ def test_old_failed_folder_and_empty_folder_are_removed(
     old_folder = root / "msa-pytest.Old123"
     empty_folder = root / "msa-pytest.Empty1"
     recent_folder = root / "msa-pytest.New123"
-    old_file = _stale_file(old_folder, now=time.time())
+    old_file = _stale_file(old_folder, now=FIXED_NOW)
     empty_folder.mkdir()
     recent_file = recent_folder / "failure.txt"
     recent_folder.mkdir()
     recent_file.write_text("test failed recently\n", encoding="utf-8")
 
     inspect = module.inspect_temp_folders
-    result = inspect(root, preview=False)
+    result = inspect(root, preview=False, now=FIXED_NOW)
 
     assert old_file.parent in result.removed
     assert empty_folder in result.removed
@@ -225,7 +226,7 @@ def test_empty_folder_is_removed_before_slow_nonempty_scan(
     root = tmp_path / "temp-root"
     root.mkdir()
     nonempty = root / "msa-pytest.A00000"
-    _stale_file(nonempty, now=time.time())
+    _stale_file(nonempty, now=FIXED_NOW)
     empty = root / "msa-pytest.Z99999"
     empty.mkdir()
     original_assess = module._assess_candidate
@@ -235,7 +236,9 @@ def test_empty_folder_is_removed_before_slow_nonempty_scan(
         return original_assess(*args, **kwargs)
 
     monkeypatch.setattr(module, "_assess_candidate", slow_assess)
-    result = module.inspect_temp_folders(root, preview=False, budget_seconds=0.5)
+    result = module.inspect_temp_folders(
+        root, preview=False, now=FIXED_NOW, budget_seconds=0.5
+    )
 
     assert empty in result.removed
     assert not empty.exists()
@@ -250,7 +253,7 @@ def test_permission_failure_keeps_folder_and_cleanup_returns_success(
     root = tmp_path / "temp-root"
     root.mkdir()
     folder = root / "msa-pytest.A1b2C3"
-    _stale_file(folder, now=time.time())
+    _stale_file(folder, now=FIXED_NOW)
     _set_usage(monkeypatch, module)
     monkeypatch.setenv("TMPDIR", str(root))
 
@@ -297,7 +300,7 @@ def test_cleanup_failure_does_not_change_test_exit_code(
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     stale_folder = scratch / "msa-pytest.A1b2C3"
-    _stale_file(stale_folder, now=time.time())
+    _stale_file(stale_folder, now=FIXED_NOW)
     probe = tmp_path / "test_cleanup_failure_probe.py"
     probe.write_text("def test_probe_passes():\n    assert True\n", encoding="utf-8")
     fake_bin = tmp_path / "fake-bin"

@@ -104,7 +104,7 @@ class _MemoryLotteryDrawCache:
     def draws_for(self, lottery_type: str, selection_end: int) -> tuple[int, ...]:
         cached = self._draws.get(lottery_type)
         if cached is not None and cached[0] >= selection_end:
-            return cached[1]
+            return cached[1][:bisect_right(cached[1], selection_end)]
         draws = _scan_lottery_draws(self._connection, lottery_type, selection_end)
         self._draws[lottery_type] = (selection_end, draws)
         return draws
@@ -128,11 +128,13 @@ class _TempLotteryDrawCache:
             "selection_end INTEGER NOT NULL,"
             "draws_json TEXT NOT NULL)"
         )
+        # SQLite trigger bodies require unqualified DML targets. A TEMP
+        # trigger resolves this connection's private temp table first.
         for action in ("INSERT", "UPDATE", "DELETE"):
             connection.execute(
                 f"CREATE TEMP TRIGGER {self._table}_{action.lower()} "
                 f"AFTER {action} ON main.replay_backfill_cells "
-                f"BEGIN DELETE FROM temp.{self._table}; END"
+                f"BEGIN DELETE FROM {self._table}; END"
             )
         self._data_version = int(
             connection.execute("PRAGMA main.data_version").fetchone()[0]
@@ -152,7 +154,8 @@ class _TempLotteryDrawCache:
             parsed: object = json.loads(str(row[2]))
             if isinstance(parsed, list):
                 return tuple(
-                    number for item in cast(list[object], parsed) if isinstance(number := item, int)
+                    number for item in cast(list[object], parsed)
+                    if isinstance(number := item, int) and number <= selection_end
                 )
         draws = _scan_lottery_draws(self._connection, lottery_type, selection_end)
         self._connection.execute(

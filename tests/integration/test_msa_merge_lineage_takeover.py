@@ -462,6 +462,47 @@ def test_transaction_draw_cache_scopes_by_lottery_connection_and_transaction(
         second.close()
 
 
+def test_cache_bounds_and_portable_temp_trigger_invalidation() -> None:
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute(
+            "CREATE TABLE replay_backfill_cells(lottery_type TEXT, target_draw_id TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO replay_backfill_cells VALUES('BIG_LOTTO', ?)", [("1",), ("5",), ("9",)]
+        )
+        connection.commit()
+        connection.execute("BEGIN")
+        memory = msa_merge_lineage_takeover._MemoryLotteryDrawCache(connection)
+        cache = msa_merge_lineage_takeover.transaction_draw_cache(connection)
+        for reader in (memory, cache):
+            assert reader.draws_for("BIG_LOTTO", 10) == (1, 5, 9)
+            assert reader.draws_for("BIG_LOTTO", 5) == (1, 5)
+            assert reader.draws_for("BIG_LOTTO", 0) == ()
+            assert reader.draws_for("BIG_LOTTO", 10) == (1, 5, 9)
+
+        # Older SQLite releases reject a qualified table in the trigger body.
+        definitions = connection.execute(
+            "SELECT sql FROM sqlite_temp_master WHERE type='trigger'"
+        ).fetchall()
+        assert len(definitions) == 3
+        assert all("DELETE FROM TEMP." not in sql.upper() for (sql,) in definitions)
+        connection.execute("SAVEPOINT before_change")
+        connection.execute("INSERT INTO replay_backfill_cells VALUES('BIG_LOTTO', '6')")
+        assert cache.draws_for("BIG_LOTTO", 10) == (1, 5, 6, 9)
+        connection.execute(
+            "UPDATE replay_backfill_cells SET target_draw_id='7' WHERE target_draw_id='6'"
+        )
+        assert cache.draws_for("BIG_LOTTO", 10) == (1, 5, 7, 9)
+        connection.execute("DELETE FROM replay_backfill_cells WHERE target_draw_id='1'")
+        assert cache.draws_for("BIG_LOTTO", 10) == (5, 7, 9)
+        connection.execute("ROLLBACK TO before_change")
+        assert cache.draws_for("BIG_LOTTO", 10) == (1, 5, 9)
+        connection.rollback()
+    finally:
+        connection.close()
+
+
 def test_one_ineligible_strategy_in_one_run_refuses_the_whole_stage(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

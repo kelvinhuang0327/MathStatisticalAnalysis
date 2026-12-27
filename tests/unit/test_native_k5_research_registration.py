@@ -264,6 +264,24 @@ def test_replay_strategy_inventory_exposes_the_bound_k_for_all_causal_k5_ids() -
         assert item.execution_block_reason is None
 
 
+def test_r9_ticket_count_does_not_change_other_direct_code_inventory_rows() -> None:
+    inventory = load_replay_strategy_inventory()
+    by_id = {item.strategy_id: item for item in inventory.items}
+
+    r9 = by_id["research_k5_switch_r9_orthogonal_quick_251"]
+    assert r9.native_ticket_count == 5
+
+    existing_direct_bindings = {
+        "research_biglotto__quick_ml_corrected_successor_v1",
+        "research_biglotto__quick_ml_pattern_bounds_v1",
+        "research_biglotto__k3_nonoverlap_optimizer_candidate_20261116",
+        "research_biglotto__k3_nonoverlap_ecp_candidate_20261116",
+    }
+    assert all(
+        by_id[strategy_id].native_ticket_count is None for strategy_id in existing_direct_bindings
+    )
+
+
 def test_strategy_fingerprints_include_generation_sources_and_numpy_runtime() -> None:
     bindings, accounts = native_strategy_inventory(
         LotteryType.BIG_LOTTO,

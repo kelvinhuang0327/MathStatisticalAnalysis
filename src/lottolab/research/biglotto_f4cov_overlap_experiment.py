@@ -16,6 +16,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from fractions import Fraction
+from functools import cache
+from math import comb
 from pathlib import Path
 from typing import cast
 
@@ -26,8 +28,14 @@ from lottolab.application.biglotto_layout_catalog import (
     remap_to_best_known_layout,
 )
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
-from lottolab.application.layout_paired_backtest import portfolio_wins
-from lottolab.application.replay_official_ranking import configure_exact_expectation_cache
+from lottolab.application.replay_official_ranking import (
+    configure_exact_expectation_cache,
+    portfolio_geometry_key,
+    ranking_draws,
+    representative_tickets_from_geometry_key,
+)
+from lottolab.domain import era_scorer
+from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 
 type Ticket = tuple[int, ...]
 type Tickets = tuple[Ticket, ...]
@@ -36,10 +44,62 @@ type JsonObject = dict[str, object]
 LOTTERY = "BIG_LOTTO"
 FREEZE_FORMAT = "f4cov-frozen-candidates-v1"
 RESULT_FORMAT = "f4cov-paired-evaluation-v1"
+SUCCESS_DEFINITION = "ERA_AWARE_OFFICIAL_BIG_LOTTO_PRIZE"
 CANDIDATE_RULE = (
     "remap each period's original ticket portfolio to the repository's best-known "
     "exact-any-prize layout at the same ticket count; no draw outcomes or tuning"
 )
+
+
+@cache
+def _historical_three_main_geometry_probability(
+    key: tuple[tuple[int, int], ...], ticket_count: int
+) -> Fraction:
+    tickets = representative_tickets_from_geometry_key(key, ticket_count)
+    return evaluate_portfolio(tickets, draws=ranking_draws()).m3_plus
+
+
+@cache
+def _historical_three_main_random_probability(ticket_count: int) -> Fraction:
+    total = comb(49, 6)
+    single = Fraction(
+        sum(comb(6, hits) * comb(43, 6 - hits) for hits in range(3, 7)), total
+    )
+    return 1 - (1 - single) ** ticket_count
+
+
+def historical_portfolio_wins(
+    tickets: Sequence[Sequence[int]],
+    target_draw_id: str,
+    winning_main: Sequence[int],
+    winning_special: int,
+) -> bool:
+    """Score a portfolio with the historical Big Lotto rule for its draw."""
+    return any(
+        era_scorer.score_ticket(
+            target_draw_id, ticket, winning_main, winning_special
+        )["is_winner"]
+        for ticket in tickets
+    )
+
+
+def historical_exact_win_probability(
+    tickets: Sequence[Sequence[int]], target_draw_id: str
+) -> Fraction:
+    """Exact portfolio probability for the target draw's rule era."""
+    if int(target_draw_id) < era_scorer.BOUNDARY:
+        normalized = tuple(tuple(ticket) for ticket in tickets)
+        return _historical_three_main_geometry_probability(
+            portfolio_geometry_key(normalized), len(normalized)
+        )
+    return exact_win_probability(tickets, OFFICIAL_ANY_PRIZE)
+
+
+def historical_random_win_probability(target_draw_id: str, ticket_count: int) -> Fraction:
+    """Exact same-cost random baseline under the target draw's rule era."""
+    if int(target_draw_id) < era_scorer.BOUNDARY:
+        return _historical_three_main_random_probability(ticket_count)
+    return random_win_probability(OFFICIAL_ANY_PRIZE, ticket_count)
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,6 +548,8 @@ def evaluate_frozen(
         rows = frozen_cells[spec.strategy_id]
         both = original_only = candidate_only = 0
         original_success = candidate_success = 0
+        pre_boundary_periods = 0
+        current_rule_periods = 0
         original_expected = Fraction()
         candidate_expected = Fraction()
         for row in rows:
@@ -497,22 +559,36 @@ def evaluate_frozen(
             candidate = _tickets_from(
                 row.get("candidate_tickets"), spec=spec, label="candidate_tickets"
             )
-            winning_main, winning_special = results[str(row["target_draw_id"])]
-            original_won = portfolio_wins(
-                original, winning_main, winning_special, OFFICIAL_ANY_PRIZE
+            target_draw_id = str(row["target_draw_id"])
+            winning_main, winning_special = results[target_draw_id]
+            if int(target_draw_id) < era_scorer.BOUNDARY:
+                pre_boundary_periods += 1
+            else:
+                current_rule_periods += 1
+            original_won = historical_portfolio_wins(
+                original, target_draw_id, winning_main, winning_special
             )
-            candidate_won = portfolio_wins(
-                candidate, winning_main, winning_special, OFFICIAL_ANY_PRIZE
+            candidate_won = historical_portfolio_wins(
+                candidate, target_draw_id, winning_main, winning_special
             )
             original_success += original_won
             candidate_success += candidate_won
             both += original_won and candidate_won
             original_only += original_won and not candidate_won
             candidate_only += candidate_won and not original_won
-            original_expected += exact_win_probability(original, OFFICIAL_ANY_PRIZE)
-            candidate_expected += exact_win_probability(candidate, OFFICIAL_ANY_PRIZE)
+            original_expected += historical_exact_win_probability(original, target_draw_id)
+            candidate_expected += historical_exact_win_probability(candidate, target_draw_id)
         denominator = len(rows)
-        baseline = random_win_probability(OFFICIAL_ANY_PRIZE, spec.ticket_count)
+        pre_boundary_baseline = historical_random_win_probability(
+            str(era_scorer.BOUNDARY - 1), spec.ticket_count
+        )
+        current_rule_baseline = historical_random_win_probability(
+            str(era_scorer.BOUNDARY), spec.ticket_count
+        )
+        baseline = (
+            pre_boundary_baseline * pre_boundary_periods
+            + current_rule_baseline * current_rule_periods
+        ) / denominator
         original_rate = Fraction(original_success, denominator)
         candidate_rate = Fraction(candidate_success, denominator)
         expected_original_rate = original_expected / denominator
@@ -525,37 +601,49 @@ def evaluate_frozen(
                 "warmup_periods": spec.warmup_periods,
                 "periods": denominator,
                 "missing_periods": 0,
+                "pre_boundary_periods": pre_boundary_periods,
+                "current_rule_periods": current_rule_periods,
                 "expected_original_successes_from_handoff": spec.expected_original_successes,
                 "original_successes": original_success,
                 "candidate_successes": candidate_success,
                 "original_rate": _fraction_json(original_rate),
                 "candidate_rate": _fraction_json(candidate_rate),
                 "random_baseline": _fraction_json(baseline),
-                "original_vs_random_pp": _fraction_json((original_rate - baseline) * 100),
-                "candidate_vs_random_pp": _fraction_json((candidate_rate - baseline) * 100),
+                "original_vs_random_pp": _percentage_points_json(
+                    (original_rate - baseline) * 100
+                ),
+                "candidate_vs_random_pp": _percentage_points_json(
+                    (candidate_rate - baseline) * 100
+                ),
                 "paired": {
                     "both_won": both,
                     "original_only_won": original_only,
                     "candidate_only_won": candidate_only,
                     "candidate_net_wins": candidate_only - original_only,
                 },
+                "random_baseline_by_era": {
+                    "pre_boundary": _fraction_json(pre_boundary_baseline),
+                    "current_rule": _fraction_json(current_rule_baseline),
+                },
                 "exact_expectation": {
                     "original_mean": _fraction_json(expected_original_rate),
                     "candidate_mean": _fraction_json(expected_candidate_rate),
-                    "original_structural_gain_vs_random_pp": _fraction_json(
+                    "original_structural_gain_vs_random_pp": _percentage_points_json(
                         (expected_original_rate - baseline) * 100
                     ),
-                    "candidate_structural_gain_vs_random_pp": _fraction_json(
+                    "candidate_structural_gain_vs_random_pp": _percentage_points_json(
                         (expected_candidate_rate - baseline) * 100
                     ),
-                    "original_predictive_gain_pp": _fraction_json(
+                    "original_predictive_gain_pp": _percentage_points_json(
                         (original_rate - expected_original_rate) * 100
                     ),
-                    "candidate_predictive_gain_pp": _fraction_json(
+                    "candidate_predictive_gain_pp": _percentage_points_json(
                         (candidate_rate - expected_candidate_rate) * 100
                     ),
                 },
-                "actual_gain_pp": _fraction_json((candidate_rate - original_rate) * 100),
+                "actual_gain_pp": _percentage_points_json(
+                    (candidate_rate - original_rate) * 100
+                ),
                 "replay_matches_handoff": original_success == spec.expected_original_successes,
             }
         )
@@ -565,7 +653,10 @@ def evaluate_frozen(
         "input_sha256": freeze["input_sha256"],
         "lottery_type": LOTTERY,
         "selection_end": freeze["selection_end"],
-        "success_definition": OFFICIAL_ANY_PRIZE,
+        "success_definition": SUCCESS_DEFINITION,
+        "historical_rule_boundary": era_scorer.BOUNDARY,
+        "pre_boundary_success_event": "at least 3 main-number matches",
+        "current_rule_success_event": "any current official prize, including 2 main + special",
         "candidate_rule": freeze["candidate_rule"],
         "strategies": strategy_results,
     }
@@ -582,6 +673,14 @@ def _fraction_json(value: Fraction) -> JsonObject:
         "numerator": value.numerator,
         "denominator": value.denominator,
         "percent": float(value * 100),
+    }
+
+
+def _percentage_points_json(value: Fraction) -> JsonObject:
+    return {
+        "numerator": value.numerator,
+        "denominator": value.denominator,
+        "percentage_points": float(value),
     }
 
 

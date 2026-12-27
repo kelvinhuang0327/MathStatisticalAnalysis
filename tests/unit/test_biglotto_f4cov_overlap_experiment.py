@@ -9,17 +9,22 @@ from typing import cast
 
 import pytest
 
+from lottolab.application.biglotto_layout_catalog import OFFICIAL_ANY_PRIZE, exact_win_probability
+from lottolab.domain.era_scorer import BOUNDARY
+from lottolab.research.b649_official_any_prize_exact import evaluate_portfolio
 from lottolab.research.biglotto_f4cov_overlap_experiment import (
     ExperimentInputError,
     StrategySpec,
     evaluate_frozen,
     freeze_candidates,
+    historical_exact_win_probability,
+    historical_portfolio_wins,
     ticket_shape,
 )
 
 SPEC = StrategySpec("synthetic", "Synthetic", 2, 1, 2, 1)
 FIRST = ((1, 2, 3, 4, 5, 6), (7, 8, 9, 10, 11, 12))
-SECOND = ((1, 2, 3, 4, 5, 6), (13, 14, 15, 16, 17, 18))
+SECOND = ((1, 2, 3, 4, 5, 6), (1, 2, 3, 4, 5, 6))
 
 
 def _database(path: Path, *, include_results: bool) -> None:
@@ -61,7 +66,7 @@ def _database(path: Path, *, include_results: bool) -> None:
                 "INSERT INTO replay_backfill_targets VALUES ('BIG_LOTTO', ?, ?, ?)",
                 [
                     ("115000010", json.dumps([1, 2, 3, 4, 5, 6]), json.dumps([7])),
-                    ("115000011", json.dumps([20, 21, 22, 23, 24, 25]), json.dumps([26])),
+                    ("115000011", json.dumps([7, 8, 9, 10, 11, 12]), json.dumps([13])),
                 ],
             )
 
@@ -83,6 +88,27 @@ def test_ticket_shape_counts_blank_numbers_duplicates_and_intersections() -> Non
     }
 
 
+def test_historical_scoring_excludes_seventh_before_boundary() -> None:
+    two_main_plus_special = ((1, 2, 7, 8, 9, 10),)
+    three_main = ((1, 2, 3, 8, 9, 10),)
+    winning_main = (1, 2, 3, 4, 5, 6)
+
+    assert not historical_portfolio_wins(
+        two_main_plus_special, str(BOUNDARY - 1), winning_main, 7
+    )
+    assert historical_portfolio_wins(
+        two_main_plus_special, str(BOUNDARY), winning_main, 7
+    )
+    assert historical_portfolio_wins(
+        three_main, str(BOUNDARY - 1), winning_main, 7
+    )
+
+    old_exact = historical_exact_win_probability(two_main_plus_special, str(BOUNDARY - 1))
+    new_exact = historical_exact_win_probability(two_main_plus_special, str(BOUNDARY))
+    assert old_exact == evaluate_portfolio(two_main_plus_special).m3_plus
+    assert new_exact == exact_win_probability(two_main_plus_special, OFFICIAL_ANY_PRIZE)
+
+
 def test_freeze_succeeds_without_draw_results_then_evaluates_after_freeze(tmp_path: Path) -> None:
     database = tmp_path / "stage.sqlite3"
     frozen = tmp_path / "frozen.json"
@@ -93,6 +119,12 @@ def test_freeze_succeeds_without_draw_results_then_evaluates_after_freeze(tmp_pa
     frozen_text = frozen.read_text(encoding="utf-8")
     candidate_rows = payload["candidate_rows"]
     assert isinstance(candidate_rows, list) and candidate_rows
+    last_candidate = cast(dict[str, object], candidate_rows[-1])
+    candidate_tickets = cast(list[list[int]], last_candidate["candidate_tickets"])
+    candidate_ticket = next(
+        tuple(ticket) for ticket in candidate_tickets if tuple(ticket) not in SECOND
+    )
+    winning_special = next(number for number in range(1, 50) if number not in candidate_ticket)
     assert "actual_main_numbers_json" not in frozen_text
     assert "actual_special_numbers_json" not in frozen_text
     shapes = payload["shape_before"]
@@ -107,7 +139,11 @@ def test_freeze_succeeds_without_draw_results_then_evaluates_after_freeze(tmp_pa
             "INSERT INTO replay_backfill_targets VALUES ('BIG_LOTTO', ?, ?, ?)",
             [
                 ("115000010", json.dumps([1, 2, 3, 4, 5, 6]), json.dumps([7])),
-                ("115000011", json.dumps([20, 21, 22, 23, 24, 25]), json.dumps([26])),
+                    (
+                        "115000011",
+                        json.dumps(candidate_ticket),
+                        json.dumps([winning_special]),
+                    ),
             ],
         )
 
@@ -124,7 +160,11 @@ def test_freeze_succeeds_without_draw_results_then_evaluates_after_freeze(tmp_pa
     paired = cast(dict[str, object], strategy["paired"])
     exact = cast(dict[str, object], strategy["exact_expectation"])
     candidate_mean = cast(dict[str, object], exact["candidate_mean"])
+    actual_gain = cast(dict[str, object], strategy["actual_gain_pp"])
     assert cast(int, paired["both_won"]) + cast(int, paired["original_only_won"]) == 1
+    assert strategy["candidate_successes"] == 2
+    assert actual_gain["percentage_points"] == 50.0
+    assert "percent" not in actual_gain
     assert cast(int, candidate_mean["numerator"]) > 0
 
 

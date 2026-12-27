@@ -22,7 +22,7 @@ import pytest
 import tools.msa_merge as merge_module
 import tools.msa_merge_runtime as msa_merge_runtime
 from tests.msa_tool_version_support import stub_official_tool_version
-from tools import msa_space_lease
+from tools import msa_merge_space, msa_space_lease
 
 from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.application.strategy_source_parity import load_strategy_source_parity
@@ -53,8 +53,11 @@ def _ignore_notification(_message: str) -> None:
 
 
 @pytest.fixture(autouse=True)
-def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+def allow_synthetic_cli_version_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     stub_official_tool_version(monkeypatch, merge_module)
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
 
 
 class _Terminal(io.StringIO):
@@ -1135,6 +1138,15 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
     monkeypatch.setattr(merge_module, "_acquire_writer_lock", lock_then_reserve)
     monkeypatch.setattr("builtins.input", answer)
     monkeypatch.setattr(sys, "stdin", _Terminal())
+    run_lease_command = msa_merge_space._run_lease_command
+
+    def timeout_wait(root: Path, arguments: list[str]) -> tuple[int, str]:
+        if arguments[0] == "wait":
+            return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+        return run_lease_command(root, arguments)
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
     if moment == "before-preview":
         reserve()
 
@@ -1143,7 +1155,8 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
     )
 
     assert status == 1
-    assert "other-task" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "other-task" in captured.out + captured.err
     assert len(previews) == {
         "before-preview": 0,
         "before-prompt": 1,
@@ -1155,3 +1168,282 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
     assert target.read_bytes() == before
     assert not list(leases.glob("msa-merge-import-*.json"))
     assert not list(target.parent.glob(f"{target.name}.2*.sqlite3"))
+
+
+def test_later_lease_is_blocked_during_preview_and_owner_prompt_is_reached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before = target.read_bytes()
+    free = 3 * 1024**3
+    estimate = msa_merge_space.estimate_space(0, 0, 0, floor_bytes=2 * 1024**3)
+    lease_root = tmp_path / ".task-data" / "_scratch" / "space-leases"
+    later_status: list[int] = []
+    later_wait_status: list[int] = []
+    waiter_threads: list[threading.Thread] = []
+    preview_calls: list[Path | None] = []
+    prompts: list[str] = []
+    tried_later = False
+    original_copy = merge_module._copy_stage_rows
+
+    def fixed_estimate(
+        _source: Path, _target: Path, *, floor_bytes: int
+    ) -> msa_merge_space.SpaceEstimate:
+        del floor_bytes
+        return estimate
+
+    def fake_disk_usage(_path: str | os.PathLike[str]) -> Any:
+        return SimpleNamespace(free=free)
+
+    def no_version_check(*_args: object) -> int:
+        return 0
+
+    monkeypatch.setattr(merge_module, "estimate_stage", fixed_estimate)
+    monkeypatch.setattr(
+        merge_module.shutil,
+        "disk_usage",
+        fake_disk_usage,
+    )
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free)
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
+    monkeypatch.setattr(msa_space_lease, "check_official_tool_version", no_version_check)
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(lease_root))
+
+    def copy_rows(*args: Any, **kwargs: Any) -> tuple[int, int]:
+        nonlocal tried_later
+        if not tried_later:
+            tried_later = True
+            own_leases = list(lease_root.glob("msa-merge-import-*.json"))
+            assert len(own_leases) == 1
+            lease = json.loads(own_leases[0].read_text(encoding="utf-8"))
+            preview_path = Path(lease["paths"][0])
+            assert preview_path.is_file()
+            later_status.append(
+                msa_space_lease.main(
+                    [
+                        "acquire",
+                        "--code",
+                        "later-task",
+                        "--need-gib",
+                        "2",
+                        "--pid",
+                        str(os.getpid()),
+                        "--max-heavy",
+                        "1000000",
+                    ]
+                )
+            )
+
+            def wait_for_capacity() -> None:
+                later_wait_status.append(
+                    msa_space_lease.main(
+                        [
+                            "wait",
+                            "--code",
+                            "later-task",
+                            "--need-gib",
+                            "2",
+                            "--floor-gib",
+                            "1",
+                            "--max-minutes",
+                            "0.25",
+                            "--poll-seconds",
+                            "0.01",
+                            "--report-seconds",
+                            "1",
+                        ]
+                    )
+                )
+
+            waiter = threading.Thread(target=wait_for_capacity, daemon=True)
+            waiter_threads.append(waiter)
+            waiter.start()
+        return original_copy(*args, **kwargs)
+
+    def stop_at_prompt(*args: Any, **_kwargs: object) -> str:
+        prompts.append(str(args[0]) if args else "")
+        return "n"
+
+    def count_preview(*args: Any, **kwargs: Any) -> Any:
+        preview_calls.append(kwargs.get("preview_path"))
+        return original_preview(*args, **kwargs)
+
+    original_preview = merge_module._preview_atomic_import
+    monkeypatch.setattr(merge_module, "_copy_stage_rows", copy_rows)
+    monkeypatch.setattr(merge_module, "_preview_atomic_import", count_preview)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", stop_at_prompt)
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+
+    result = merge_module.main(
+        ["--source", str(source), FLAG, "--clone-target", str(target), "--execute"]
+    )
+    for waiter in waiter_threads:
+        waiter.join(timeout=20)
+        assert not waiter.is_alive()
+
+    output = capsys.readouterr().out
+    assert result == 1
+    assert later_status == [4]
+    assert later_wait_status == [0]
+    assert "WAIT_COMMAND=tools/msa_space_lease.py wait --code later-task" in output
+    assert len(preview_calls) == 1
+    assert len(prompts) == 1
+    assert target.read_bytes() == before
+    assert not list(lease_root.glob("msa-merge-import-*.json"))
+    assert (lease_root / "later-task.json").exists()
+    assert msa_space_lease.main(["release", "--code", "later-task"]) == 0
+
+
+def test_space_recovery_reaches_prompt_without_repeating_preview(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before = target.read_bytes()
+    free = {"bytes": 5 * 1024**3}
+    estimate = msa_merge_space.estimate_space(0, 0, 0, floor_bytes=4 * 1024**3)
+    lease_root = tmp_path / ".task-data" / "_scratch" / "space-leases"
+    preview_calls: list[Path | None] = []
+    prompts: list[str] = []
+    original_preview = merge_module._preview_atomic_import
+    original_lease_command = msa_merge_space._run_lease_command
+    wait_calls: list[list[str]] = []
+
+    def fixed_estimate(
+        _source: Path, _target: Path, *, floor_bytes: int
+    ) -> msa_merge_space.SpaceEstimate:
+        del floor_bytes
+        return estimate
+
+    def fake_disk_usage(_path: str | os.PathLike[str]) -> Any:
+        return SimpleNamespace(free=free["bytes"])
+
+    def no_version_check(*_args: object) -> int:
+        return 0
+
+    def skip_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(merge_module, "estimate_stage", fixed_estimate)
+    monkeypatch.setattr(
+        merge_module.shutil,
+        "disk_usage",
+        fake_disk_usage,
+    )
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free["bytes"])
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
+    monkeypatch.setattr(msa_space_lease, "check_official_tool_version", no_version_check)
+    monkeypatch.setattr(msa_space_lease.time, "sleep", skip_sleep)
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(lease_root))
+
+    def recover_space(root: Path, arguments: list[str]) -> tuple[int, str]:
+        if arguments[0] == "wait":
+            wait_calls.append(arguments)
+            free["bytes"] = 5 * 1024**3
+        return original_lease_command(root, arguments)
+
+    def reduce_space_after_preview(*args: Any, **kwargs: Any) -> Any:
+        preview_calls.append(kwargs.get("preview_path"))
+        result = original_preview(*args, **kwargs)
+        free["bytes"] = 3 * 1024**3
+        return result
+
+    def stop_at_prompt(*args: Any, **_kwargs: object) -> str:
+        prompts.append(str(args[0]) if args else "")
+        return "n"
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", recover_space)
+    monkeypatch.setattr(merge_module, "_preview_atomic_import", reduce_space_after_preview)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", stop_at_prompt)
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+
+    result = merge_module.main(
+        ["--source", str(source), FLAG, "--clone-target", str(target), "--execute"]
+    )
+
+    output = capsys.readouterr().out
+    assert result == 1
+    assert len(preview_calls) == 1
+    assert len(wait_calls) == 1
+    assert wait_calls[0][wait_calls[0].index("--max-minutes") + 1] == "60"
+    assert wait_calls[0][wait_calls[0].index("--poll-seconds") + 1] == "60"
+    assert wait_calls[0][wait_calls[0].index("--report-seconds") + 1] == "60"
+    assert "short 1073741824 bytes" in output
+    assert len(prompts) == 1
+    assert target.read_bytes() == before
+    assert not list(lease_root.glob("msa-merge-import-*.json"))
+
+
+def test_wait_timeout_after_preview_stops_before_prompt_and_releases_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before = target.read_bytes()
+    free = {"bytes": 5 * 1024**3}
+    estimate = msa_merge_space.estimate_space(0, 0, 0, floor_bytes=4 * 1024**3)
+    lease_root = tmp_path / ".task-data" / "_scratch" / "space-leases"
+    preview_calls = 0
+    prompts: list[str] = []
+    original_preview = merge_module._preview_atomic_import
+    original_lease_command = msa_merge_space._run_lease_command
+
+    def fixed_estimate(
+        _source: Path, _target: Path, *, floor_bytes: int
+    ) -> msa_merge_space.SpaceEstimate:
+        del floor_bytes
+        return estimate
+
+    def fake_disk_usage(_path: str | os.PathLike[str]) -> Any:
+        return SimpleNamespace(free=free["bytes"])
+
+    def no_version_check(*_args: object) -> int:
+        return 0
+
+    monkeypatch.setattr(merge_module, "estimate_stage", fixed_estimate)
+    monkeypatch.setattr(
+        merge_module.shutil,
+        "disk_usage",
+        fake_disk_usage,
+    )
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free["bytes"])
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
+    monkeypatch.setattr(msa_space_lease, "check_official_tool_version", no_version_check)
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(lease_root))
+
+    def timeout_wait(root: Path, arguments: list[str]) -> tuple[int, str]:
+        if arguments[0] == "wait":
+            return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+        return original_lease_command(root, arguments)
+
+    def reduce_space_after_preview(*args: Any, **kwargs: Any) -> Any:
+        nonlocal preview_calls
+        preview_calls += 1
+        result = original_preview(*args, **kwargs)
+        free["bytes"] = 3 * 1024**3
+        return result
+
+    def stop_at_prompt(*args: Any, **_kwargs: object) -> str:
+        prompts.append(str(args[0]) if args else "")
+        return "n"
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
+    monkeypatch.setattr(merge_module, "_preview_atomic_import", reduce_space_after_preview)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", stop_at_prompt)
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+
+    result = merge_module.main(
+        ["--source", str(source), FLAG, "--clone-target", str(target), "--execute"]
+    )
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert preview_calls == 1
+    assert not prompts
+    assert "預覽已通過，只差空間" in captured.err  # noqa: RUF001
+    assert target.read_bytes() == before
+    assert not list(lease_root.glob("msa-merge-import-*.json"))

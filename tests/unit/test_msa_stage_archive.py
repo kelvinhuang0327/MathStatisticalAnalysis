@@ -6,13 +6,15 @@ import os
 import shutil
 import sqlite3
 import stat
-import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import pytest
 from tools import msa_stage_archive as archive
 from tools.msa_stage_compress import LsofSnapshot
+
+OLD_MTIME_NS = 1_700_000_000_000_000_000
+TEST_NOW_NS = 1_800_000_000_000_000_000
 
 
 def _database(path: Path, *, mode: int = 0o640) -> Path:
@@ -25,8 +27,7 @@ def _database(path: Path, *, mode: int = 0o640) -> Path:
         )
         connection.commit()
     os.chmod(path, mode)
-    old_time = time.time_ns() - 48 * 60 * 60 * 1_000_000_000
-    os.utime(path, ns=(old_time, old_time))
+    os.utime(path, ns=(OLD_MTIME_NS, OLD_MTIME_NS))
     return path
 
 
@@ -60,7 +61,7 @@ def _candidate(
         [path],
         scratch_root,
         scratch_root / archive.LOG_DIRECTORY_NAME,
-        now_ns=time.time_ns(),
+        now_ns=TEST_NOW_NS,
         min_size=0,
         patterns=(),
         private_size=private_size,
@@ -132,7 +133,7 @@ def test_discovery_prunes_excluded_directories(
 
 def test_recent_database_is_not_archivable(scratch_root: Path) -> None:
     path = _database(scratch_root / "recent" / "stage.sqlite3")
-    os.utime(path, None)
+    os.utime(path, ns=(TEST_NOW_NS, TEST_NOW_NS))
 
     candidate = _candidate(path, scratch_root)
 

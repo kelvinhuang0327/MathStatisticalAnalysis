@@ -9,6 +9,9 @@ import os
 from pathlib import Path
 from typing import Any, cast
 
+# Disabled until every ranking input is proven selection-bound.
+SELECTION_SAFE_ENABLED = False
+
 
 def stable_file_digest(path: Path) -> str:
     """Hash one stable regular file; reject changes observed while it is read."""
@@ -37,6 +40,8 @@ def canonical_json(value: Any) -> bytes:
 
 def ranking_sources(root: Path) -> dict[str, str]:
     """Fingerprint the ranking import closure and the executable snapshot driver."""
+    if not SELECTION_SAFE_ENABLED:
+        raise ValueError("ranking source inventory is not yet selection-bound")
     from lottolab.infrastructure.persistence.official_ranking_result_cache import (
         ranking_program_files,
     )
@@ -257,6 +262,9 @@ def check_snapshot(
     """Check an authenticated snapshot, without reading the formal database."""
     import subprocess
 
+    if not SELECTION_SAFE_ENABLED:
+        return 2, ["無法判斷: 尚未證明來源符合挑選期界"]
+
     try:
         key_path = shared_root / ".authentication-key"
         proof_path = Path(f"{snapshot_path}.proof.json")
@@ -435,6 +443,8 @@ def calculate_snapshot(
     import subprocess
     import sys
 
+    if not SELECTION_SAFE_ENABLED:
+        raise ValueError("ranking calculation is not yet selection-bound")
     current, database, _, main_root = bounded_inputs(root, lotteries, windows)
     if current != request:
         raise ValueError("ranking inputs changed before calculation")
@@ -805,6 +815,9 @@ def get_snapshot(
     import sys
     import time
     import uuid
+
+    if not SELECTION_SAFE_ENABLED:
+        raise ValueError("shared ranking is not yet selection-bound")
 
     import lottolab
     from lottolab.infrastructure.persistence.project_database_paths import (

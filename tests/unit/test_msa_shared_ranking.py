@@ -129,6 +129,7 @@ def test_check_rejects_mutated_result_and_changed_database(
 ) -> None:
     import json
 
+    monkeypatch.setattr(shared, "SELECTION_SAFE_ENABLED", True)
     database = tmp_path / "source.db"
     database.write_bytes(b"database")
     cache = tmp_path / "cache.db"
@@ -255,3 +256,15 @@ def test_snapshot_launcher_refuses_oversized_output(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert not output.exists()
     assert b"snapshot write exceeds" in result.stderr
+
+
+def test_shared_ranking_fails_closed_until_selection_isolation_is_proven(tmp_path: Path) -> None:
+    assert shared.SELECTION_SAFE_ENABLED is False
+    with pytest.raises(ValueError, match="not yet selection-bound"):
+        shared.get_snapshot(tmp_path, ("BIG_LOTTO",), ("FULL",), "sample")
+    assert (
+        shared.check_snapshot(
+            tmp_path, tmp_path / "snapshot", tmp_path, "HEAD", tmp_path, tmp_path, tmp_path
+        )[0]
+        == 2
+    )

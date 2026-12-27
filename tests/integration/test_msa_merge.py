@@ -393,7 +393,7 @@ print("MSA_AUDIT_JSON=" + json.dumps({
     environment["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + str(repo_root)
     from tools import msa_main_freshness
 
-    dependencies = msa_main_freshness._merge_dependency_paths(str(repo_root))
+    dependencies = msa_main_freshness.merge_dependency_paths(str(repo_root))
     assert dependencies is not None
     environment["MSA_MERGE_AUDIT_DEPENDENCIES"] = json.dumps(sorted(dependencies))
     result = subprocess.run(

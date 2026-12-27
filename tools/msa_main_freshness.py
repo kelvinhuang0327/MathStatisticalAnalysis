@@ -394,7 +394,7 @@ def _source_check_command(args: Sequence[str]) -> str | None:
 
 
 @lru_cache(maxsize=8)
-def _merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
+def merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
     """Resolve msa_merge's Python import closure and audited runtime data files."""
     root = Path(repo_root)
     roots = (root, root / "src")
@@ -520,7 +520,7 @@ def merge_dependency_change_report(
     repo_path: Path, *, since: str = "HEAD"
 ) -> tuple[int, tuple[str, ...]] | None:
     """Return dependency count and changed paths between a commit and origin/main."""
-    dependency_paths = _merge_dependency_paths(str(repo_path.resolve()))
+    dependency_paths = merge_dependency_paths(str(repo_path.resolve()))
     if dependency_paths is None:
         return None
     base = _git(

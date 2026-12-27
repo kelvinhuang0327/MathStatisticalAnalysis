@@ -172,6 +172,42 @@ def test_declared_path_without_matching_plan_item_is_hold(tmp_path: Path) -> Non
     assert rows[0]["reason_code"] == "DECLARED_PATH_NOT_IN_INVENTORY"
 
 
+def test_untrusted_empty_inventory_does_not_claim_declared_paths_are_missing(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "declared-but-unverified"
+    rows = build_resources(
+        [_chain(output=str(path))],
+        [],
+        scratch_root=tmp_path,
+        trusted=False,
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(path)
+    assert rows[0]["status"] == "HOLD"
+    assert rows[0]["reason"] == "回收盤點來源未確認"
+    assert rows[0]["reason_code"] == "INVENTORY_SOURCE_UNVERIFIED"
+    assert rows[0]["required_release_evidence"]
+
+
+def test_untrusted_matching_inventory_candidate_remains_held_as_unverified(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "declared-and-listed"
+    rows = build_resources(
+        [_chain(output=str(path))],
+        [_item(str(path))],
+        scratch_root=tmp_path,
+        trusted=False,
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["status"] == "HOLD"
+    assert rows[0]["reason_code"] == "INVENTORY_SOURCE_UNVERIFIED"
+    assert rows[0]["status"] != "PREVIEW_ONLY"
+
+
 def test_unsafe_paths_are_not_associated_and_review_paths_are_review_only(tmp_path: Path) -> None:
     chain = _chain(output=str(tmp_path / "../outside"), review=["src/module.py", "../secret"])
     rows = build_resources(

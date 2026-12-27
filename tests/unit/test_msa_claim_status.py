@@ -4,7 +4,6 @@ import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 from tools.msa_claim_status import status_for_code, status_for_codes
@@ -373,11 +372,15 @@ def test_cli_repeated_codes_emits_bounded_batch_json(
     from tools import msa_claim_status
 
     today = date(2026, 12, 25)
-    fixed_clock = Mock()
-    fixed_clock.now.return_value = datetime(2026, 12, 25)
-    monkeypatch.setattr(msa_claim_status, "datetime", fixed_clock)
+
+    class FixedClock:
+        @staticmethod
+        def now(tz: Any) -> datetime:
+            return datetime(2026, 12, 25, 8, tzinfo=tz)
+
     _write_owner(tmp_path, today, "active")
     monkeypatch.setattr(msa_claim_status, "_default_scratch_root", lambda: tmp_path)
+    monkeypatch.setattr(msa_claim_status, "datetime", FixedClock)
 
     rc = msa_claim_status.main(["--code", "active", "--code", "unknown", "--days", "2"])
 

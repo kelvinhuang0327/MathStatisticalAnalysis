@@ -6,8 +6,7 @@ import {
   rankByNativeTicketCount,
 } from '../../api/bestReplay'
 import {
-  getP638Rankings,
-  listP638Runs,
+  getP638CurrentRankings,
   type P638Ranking,
 } from '../../api/p638Historical'
 import {
@@ -42,6 +41,7 @@ function mapRanking<T extends P638Ranking | T539Ranking>(
   horizon: HorizonKey,
   sourceRunId: string,
   sourceCompletedAt: string | null,
+  sourceSelectionEndDrawId: string | null = null,
 ): BestReplayItem {
   const horizonLabel = getHorizonLabel(horizon)
   const strategyVersion = ranking.strategy_version || null
@@ -59,6 +59,7 @@ function mapRanking<T extends P638Ranking | T539Ranking>(
     horizonLabel,
     sourceRunId,
     sourceCompletedAt,
+    sourceSelectionEndDrawId,
       sourceAsOfDate: ranking.last_eligible_draw || null,
   }
 
@@ -124,22 +125,15 @@ export async function loadP638SourceEvidence(
   horizon: HorizonKey,
   signal?: AbortSignal,
 ): Promise<BestReplayItem[]> {
-  const runPage = await listP638Runs({ limit: 5, offset: 0 }, signal)
-  const latestRun = runPage.items[0]
-  if (!latestRun) return []
-
-  const rankingPage = await getP638Rankings(latestRun.run_id, signal)
-  if (rankingPage.run_id !== latestRun.run_id
-    || rankingPage.items.some((ranking) => ranking.run_id !== latestRun.run_id)) {
-    throw new Error('P638 rankings did not match the selected source run.')
-  }
+  const rankingPage = await getP638CurrentRankings('latest', signal)
 
   const items = rankingPage.items.map((ranking) => mapRanking(
     'P638',
     ranking,
     horizon,
-    latestRun.run_id,
-    latestRun.completed_at || null,
+    rankingPage.run_id,
+    null,
+    rankingPage.selection_end_draw_id,
   ))
   return rankByNativeTicketCount(items)
 }

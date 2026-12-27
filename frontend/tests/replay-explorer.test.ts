@@ -199,11 +199,22 @@ function mockP638Strategies() {
 function mockP638Rankings() {
   return {
     run_id: 'p638_wave1_reproduction',
+    strategy_set_fingerprint: 'a'.repeat(64),
+    selection_end_draw_id: '114000065',
+    hidden_draw_count: 0,
     items: [
       {
+        run_id: 'p638_wave1_reproduction',
         strategy_id: 'p638_cold_pool_splicer',
+        strategy_version: 'v1.0',
         rank: 1,
+        native_ticket_count: 1,
+        eligible_target_count: 1000,
+        winning_target_count: 125,
         winning_target_rate: 0.125,
+        total_complete_ticket_count: 1000,
+        winning_ticket_count: 125,
+        ticket_winning_rate: 0.125,
         prize_tier_counts: [
           { prize_tier: 'first', count: 0 },
           { prize_tier: 'second', count: 0 },
@@ -211,6 +222,12 @@ function mockP638Rankings() {
           { prize_tier: 'fourth', count: 15 },
           { prize_tier: 'fifth', count: 108 },
         ],
+        highest_prize_tier_achieved: 'third',
+        first_eligible_draw: '100000001',
+        last_eligible_draw: '114000065',
+        prize_rule_version: 'P638_TEST_RULE_V1',
+        prize_rule_provenance: 'backend current ranking fixture',
+        provenance: 'backend current ranking fixture',
       },
     ],
   }
@@ -373,7 +390,7 @@ describe('Shared Replay Explorer R2 Architecture', () => {
       if (u.includes('/p638-historical/runs/p638_wave1_reproduction/strategies')) {
         return Promise.resolve(apiResponse(mockP638Strategies()))
       }
-      if (u.includes('/p638-historical/runs/p638_wave1_reproduction/rankings')) {
+      if (u.includes('/p638-historical/current-runs/p638_wave1_reproduction/rankings')) {
         return Promise.resolve(apiResponse(mockP638Rankings()))
       }
       return Promise.reject(new Error(`Unhandled URL: ${u}`))
@@ -1017,7 +1034,7 @@ function successPayload(game: string, url: string): unknown {
   }
   if (game === 'P638') {
     if (url.includes('/p638-historical/runs/') && url.includes('/strategies?')) return mockP638Strategies()
-    if (url.includes('/p638-historical/runs/') && url.includes('/rankings')) return mockP638Rankings()
+    if (url.includes('/p638-historical/current-runs/') && url.includes('/rankings')) return mockP638Rankings()
     return mockP638Runs()
   }
   if (url.includes('/t539-historical/runs/') && url.includes('/strategies?')) return mockT539Strategies()

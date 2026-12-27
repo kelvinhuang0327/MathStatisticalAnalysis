@@ -29,11 +29,6 @@ if [ ! -x "$PYTHON" ]; then
     exit 70
 fi
 
-if ! "$PYTHON" -B -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 13))'; then
-    printf 'error: required Python 3.13 interpreter is unavailable: %s\n' "$PYTHON" >&2
-    exit 70
-fi
-
 has_target=0
 expect_condition=0
 pending_condition_option=
@@ -254,6 +249,31 @@ if [ "$tmp_parent_is_system_temp" -ne 1 ]; then
     printf 'error: TMPDIR must resolve beneath an operating-system temp root: %s\n' \
         "$tmp_parent_real" >&2
     exit 73
+fi
+
+if ! "$PYTHON" -B -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 13) else 70)'; then
+    printf 'error: required Python 3.13 interpreter is unavailable: %s\n' "$PYTHON" >&2
+    exit 70
+fi
+
+cleanup_rc=0
+"$PYTHON" -B - "$tmp_parent_real" "$script_dir" <<'PY' || cleanup_rc=$?
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[2])
+try:
+    from msa_pytest_temp_cleanup import cleanup_temp_folders
+
+    cleanup_temp_folders(Path(sys.argv[1]), budget_seconds=4.5)
+except Exception as exc:
+    print(
+        f"WARNING: focused-pytest temp cleanup failed; continuing with tests: {exc}",
+        file=sys.stderr,
+    )
+PY
+if [ "$cleanup_rc" -ne 0 ]; then
+    printf 'warning: pytest temp cleanup failed; continuing with the test run\n' >&2
 fi
 
 pytest_basetemp=$(mktemp -d "$tmp_parent_real/msa-pytest.XXXXXX") || exit 70

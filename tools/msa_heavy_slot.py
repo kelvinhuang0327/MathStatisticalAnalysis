@@ -206,7 +206,17 @@ def _allocate_ticket(directory: Path, label: str, *, short: bool) -> tuple[int, 
             os.close(counter_descriptor)
 
         lane = "short" if short else "general"
-        waiter_path = directory / f"wait-{lane}-{ticket:020d}-{os.getpid()}-{uuid.uuid4().hex}.lock"
+        if short:
+            # Keep the HSP2 prefix format for short waiters. A pre-lane worker
+            # cannot use short slots, so these must sort after numeric general
+            # waiters and stay out of their way when general capacity is free.
+            waiter_path = (
+                directory / f"wait-short-{ticket:020d}-{os.getpid()}-{uuid.uuid4().hex}.lock"
+            )
+        else:
+            # Pre-lane workers sort all waiters by filename. Numeric general
+            # names preserve general FIFO when those workers share the queue.
+            waiter_path = directory / f"wait-{ticket:020d}-{os.getpid()}-{uuid.uuid4().hex}.lock"
         waiter_descriptor = _open_lock_file(waiter_path)
         fcntl.lockf(waiter_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _write_json(
@@ -225,7 +235,9 @@ def _allocate_ticket(directory: Path, label: str, *, short: bool) -> tuple[int, 
         os.close(guard)
 
 
-def _active_waiters(directory: Path, own_path: Path) -> list[tuple[Path, dict[str, Any]]]:
+def _active_waiters(
+    directory: Path, own_path: Path, *, own_lane: str | None = None
+) -> list[tuple[Path, dict[str, Any]]]:
     active: list[tuple[Path, dict[str, Any]]] = []
     legacy_name = re.compile(r"wait-(\d{20})-(\d+)-([a-f0-9]+)\.lock")
     current_name = re.compile(r"wait-(short|general)-(\d{20})-(\d+)-([a-f0-9]+)\.lock")
@@ -233,8 +245,18 @@ def _active_waiters(directory: Path, own_path: Path) -> list[tuple[Path, dict[st
         legacy_match = legacy_name.fullmatch(path.name)
         current_match = current_name.fullmatch(path.name)
         if path == own_path:
-            ticket = int(current_match.group(2)) if current_match else 0
-            lane = current_match.group(1) if current_match else "unknown"
+            ticket = (
+                int(current_match.group(2))
+                if current_match is not None
+                else int(legacy_match.group(1))
+                if legacy_match is not None
+                else 0
+            )
+            lane = (
+                current_match.group(1)
+                if current_match is not None
+                else own_lane or "unknown"
+            )
             active.append((path, {"ticket": ticket, "lane": lane}))
             continue
 
@@ -460,7 +482,9 @@ def wait_for_slot(
             lane = "short" if short else "general"
             waiting = [
                 (path, value)
-                for path, value in _active_waiters(selected_directory, waiter_path)
+                for path, value in _active_waiters(
+                    selected_directory, waiter_path, own_lane=lane
+                )
                 if value.get("lane") == lane
             ]
             # Read busy slots before taking one: probing our own slot would unlock it.
@@ -480,7 +504,7 @@ def wait_for_slot(
                         general_waiters = [
                             (path, value)
                             for path, value in _active_waiters(
-                                selected_directory, waiter_path
+                                selected_directory, waiter_path, own_lane="short"
                             )
                             if value.get("lane") == "general"
                         ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import os
@@ -143,6 +144,161 @@ def _spawn_worker(
     return subprocess.Popen(
         command,
         env=_environment(lock_directory, capacity=capacity),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+
+def _waiter_for_ticket(
+    lock_directory: Path, *, ticket: int, label: str, timeout: float = 5
+) -> Path | None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for path in lock_directory.glob("wait-*.lock"):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if value.get("ticket") == ticket and value.get("label") == label:
+                return path
+        time.sleep(0.005)
+    return None
+
+
+def _has_waiter_lane(lock_directory: Path, lane: str) -> bool:
+    for path in lock_directory.glob("wait-*.lock"):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if value.get("lane") == lane:
+            return True
+    return False
+
+
+def _spawn_current_marker_worker(
+    lock_directory: Path,
+    starts_path: Path,
+    label: str,
+    *,
+    short: bool = False,
+    poll_seconds: float = 0.01,
+) -> subprocess.Popen[str]:
+    child_code = (
+        "from pathlib import Path\n"
+        "import sys\n"
+        "with Path(sys.argv[1]).open('a', encoding='utf-8') as starts:\n"
+        "    starts.write(sys.argv[2] + '\\n')\n"
+        "    starts.flush()\n"
+        "print('READY ' + sys.argv[2], flush=True)\n"
+        "sys.stdin.readline()\n"
+    )
+    command = [sys.executable, "-B", str(TOOL), "run", "--label", label, "--wait-forever"]
+    if short:
+        command.extend(["--max-minutes", "1"])
+    command.extend(["--", sys.executable, "-B", "-c", child_code, str(starts_path), label])
+    environment = _environment(lock_directory, capacity=1)
+    environment["MSA_HEAVY_SLOT_POLL_SECONDS"] = str(poll_seconds)
+    return subprocess.Popen(
+        command,
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+
+def _spawn_legacy_scheduler_worker(
+    lock_directory: Path,
+    starts_path: Path,
+    label: str,
+) -> subprocess.Popen[str]:
+    # This fixture preserves the pre-lane scheduler's filename sort and
+    # queue.guard behavior. It only touches the isolated test lock directory.
+    legacy_code = r'''
+import errno, fcntl, json, os, sys, time, uuid
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+starts_path = Path(sys.argv[2])
+label = sys.argv[3]
+guard_path = directory / "queue.guard"
+guard = os.open(guard_path, os.O_RDWR | os.O_CREAT, 0o666)
+fcntl.lockf(guard, fcntl.LOCK_EX)
+try:
+    counter = os.open(directory / "queue.counter", os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        raw = os.read(counter, 128).decode("ascii", errors="ignore")
+        ticket = int(raw.strip() or "0") + 1
+        os.ftruncate(counter, 0)
+        os.lseek(counter, 0, os.SEEK_SET)
+        os.write(counter, str(ticket).encode("ascii"))
+    finally:
+        os.close(counter)
+    waiter_path = directory / f"wait-{ticket:020d}-{os.getpid()}-{uuid.uuid4().hex}.lock"
+    waiter = os.open(waiter_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666)
+    fcntl.lockf(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.write(waiter, json.dumps({"label": label, "pid": os.getpid(), "ticket": ticket}).encode())
+finally:
+    os.close(guard)
+
+announced = False
+while True:
+    guard = os.open(guard_path, os.O_RDWR | os.O_CREAT, 0o666)
+    fcntl.lockf(guard, fcntl.LOCK_EX)
+    lease = None
+    try:
+        waiting = sorted(directory.glob("wait-*.lock"))
+        if waiting and waiting[0] == waiter_path:
+            lease_path = directory / "slot-1.lock"
+            lease = os.open(lease_path, os.O_RDWR | os.O_CREAT, 0o666)
+            try:
+                fcntl.lockf(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    os.close(lease)
+                    lease = None
+                else:
+                    raise
+            if lease is not None:
+                os.ftruncate(lease, 0)
+                os.write(lease, json.dumps({"label": label, "pid": os.getpid()}).encode())
+                waiter_path.unlink(missing_ok=True)
+                os.close(waiter)
+    finally:
+        os.close(guard)
+    if lease is not None:
+        break
+    if not announced:
+        print("WAITING legacy", file=sys.stderr, flush=True)
+        announced = True
+    time.sleep(0.01)
+
+with starts_path.open("a", encoding="utf-8") as starts:
+    starts.write(label + "\n")
+    starts.flush()
+print("READY " + label, flush=True)
+sys.stdin.readline()
+os.close(lease)
+'''
+    environment = _environment(lock_directory, capacity=1)
+    environment["MSA_HEAVY_SLOT_POLL_SECONDS"] = "0.01"
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            legacy_code,
+            str(lock_directory),
+            str(starts_path),
+            label,
+        ],
+        env=environment,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -409,10 +565,7 @@ def test_short_lane_uses_extra_slot_and_keeps_its_fifo_order(tmp_path: Path) -> 
         processes.append(general_waiter)
 
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not (
-            list(lock_directory.glob("wait-short-*.lock"))
-            and list(lock_directory.glob("wait-general-*.lock"))
-        ):
+        while time.monotonic() < deadline and len(list(lock_directory.glob("wait-*.lock"))) < 2:
             time.sleep(0.01)
         status = subprocess.run(
             [sys.executable, "-B", str(TOOL), "status"],
@@ -432,7 +585,7 @@ def test_short_lane_uses_extra_slot_and_keeps_its_fifo_order(tmp_path: Path) -> 
         _write_line(general[0])
         assert _read_until(general_waiter, "READY ") == "READY general-waiter"
         assert general[0].wait(timeout=5) == 0
-        assert list(lock_directory.glob("wait-short-*.lock"))
+        assert _has_waiter_lane(lock_directory, "short")
         started_at = time.monotonic()
         _write_line(general[1])
         assert wait_for_start(start_markers[1])
@@ -680,6 +833,157 @@ def test_new_general_waiter_queues_behind_legacy_general_waiter(tmp_path: Path) 
         if current is not None and current.poll() is None:
             current.kill()
             current.wait()
+
+
+@pytest.mark.parametrize("first_scheduler", ["current", "legacy"])
+def test_mixed_legacy_and_current_workers_keep_ticket_order(
+    tmp_path: Path, first_scheduler: str
+) -> None:
+    lock_directory = tmp_path / "locks"
+    lock_directory.mkdir()
+    (lock_directory / "queue.counter").write_text("0", encoding="ascii")
+    starts_path = tmp_path / "starts.txt"
+    blocker_path = lock_directory / "slot-1.lock"
+    blocker = os.open(blocker_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.lockf(blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    current: subprocess.Popen[str] | None = None
+    legacy: subprocess.Popen[str] | None = None
+    blocker_open = True
+    try:
+        if first_scheduler == "current":
+            current = _spawn_current_marker_worker(
+                lock_directory, starts_path, "current-first", poll_seconds=1
+            )
+            first_label, second_label = "current-first", "legacy-second"
+            assert _waiter_for_ticket(lock_directory, ticket=1, label=first_label) is not None
+            assert _read_stderr_line(current).startswith("WAITING elapsed=")
+            legacy = _spawn_legacy_scheduler_worker(lock_directory, starts_path, second_label)
+        else:
+            legacy = _spawn_legacy_scheduler_worker(
+                lock_directory, starts_path, "legacy-first"
+            )
+            first_label, second_label = "legacy-first", "current-second"
+            assert _waiter_for_ticket(lock_directory, ticket=1, label=first_label) is not None
+            assert _read_stderr_line(legacy).startswith("WAITING legacy")
+            current = _spawn_current_marker_worker(
+                lock_directory, starts_path, second_label, poll_seconds=1
+            )
+
+        second_process = legacy if second_label.startswith("legacy") else current
+        first_process = current if first_label.startswith("current") else legacy
+        assert first_process is not None
+        assert second_process is not None
+        assert _waiter_for_ticket(lock_directory, ticket=2, label=second_label) is not None
+        if second_process is current:
+            assert _read_stderr_line(current).startswith("WAITING elapsed=")
+        else:
+            assert _read_stderr_line(legacy).startswith("WAITING legacy")
+
+        os.close(blocker)
+        blocker_open = False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not starts_path.exists():
+            time.sleep(0.005)
+        assert starts_path.read_text(encoding="utf-8").splitlines() == [first_label]
+        _write_line(first_process)
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            starts = (
+                starts_path.read_text(encoding="utf-8").splitlines()
+                if starts_path.exists()
+                else []
+            )
+            if len(starts) == 2:
+                break
+            time.sleep(0.005)
+        assert starts_path.read_text(encoding="utf-8").splitlines() == [first_label, second_label]
+        _write_line(second_process)
+        assert first_process.wait(timeout=5) == 0
+        assert second_process.wait(timeout=5) == 0
+    finally:
+        if blocker_open:
+            os.close(blocker)
+        for process in (legacy, current):
+            if process is not None and process.poll() is None:
+                if process.stdin is not None:
+                    process.stdin.write("go\n")
+                    process.stdin.flush()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    process.wait(timeout=2)
+
+
+def test_current_short_waiter_keeps_lane_with_legacy_general_worker(
+    tmp_path: Path,
+) -> None:
+    lock_directory = tmp_path / "locks"
+    lock_directory.mkdir()
+    (lock_directory / "queue.counter").write_text("0", encoding="ascii")
+    starts_path = tmp_path / "starts.txt"
+    blocker_path = lock_directory / "slot-1.lock"
+    blocker = os.open(blocker_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.lockf(blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    short_blocker_path = lock_directory / "short-slot-1.lock"
+    short_blocker = os.open(short_blocker_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.lockf(short_blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    short_worker: subprocess.Popen[str] | None = None
+    legacy: subprocess.Popen[str] | None = None
+    blocker_open = True
+    short_blocker_open = True
+    try:
+        short_worker = _spawn_current_marker_worker(
+            lock_directory, starts_path, "short-first", short=True
+        )
+        assert _waiter_for_ticket(lock_directory, ticket=1, label="short-first") is not None
+        assert _read_stderr_line(short_worker).startswith("WAITING elapsed=")
+
+        legacy = _spawn_legacy_scheduler_worker(
+            lock_directory, starts_path, "general-second"
+        )
+        assert _waiter_for_ticket(lock_directory, ticket=2, label="general-second") is not None
+        assert _read_stderr_line(legacy).startswith("WAITING legacy")
+
+        os.close(blocker)
+        blocker_open = False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not starts_path.exists():
+            time.sleep(0.005)
+        assert starts_path.read_text(encoding="utf-8").splitlines() == ["general-second"]
+
+        os.close(short_blocker)
+        short_blocker_open = False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            starts = starts_path.read_text(encoding="utf-8").splitlines()
+            if len(starts) == 2:
+                break
+            time.sleep(0.005)
+        assert starts_path.read_text(encoding="utf-8").splitlines() == [
+            "general-second",
+            "short-first",
+        ]
+        _write_line(legacy)
+        _write_line(short_worker)
+        assert legacy.wait(timeout=5) == 0
+        assert short_worker.wait(timeout=5) == 0
+    finally:
+        if blocker_open:
+            os.close(blocker)
+        if short_blocker_open:
+            os.close(short_blocker)
+        for process in (legacy, short_worker):
+            if process is not None and process.poll() is None:
+                if process.stdin is not None:
+                    process.stdin.write("go\n")
+                    process.stdin.flush()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    process.wait(timeout=2)
 
 
 def test_active_waiters_ignores_dequeue_between_scan_and_open(

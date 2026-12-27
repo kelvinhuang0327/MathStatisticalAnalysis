@@ -289,16 +289,62 @@ def _timed_call(
     elapsed = time.perf_counter() - started
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
+    profile = adapter.profile
     return {
         "elapsed_seconds": elapsed,
         "peak_traced_bytes": peak,
         "tickets": tickets,
-        "profile": adapter.profile,
+        "profile": {
+            "fit_calls": profile.fit_calls,
+            "candidate_count": profile.candidate_count,
+            "validation_candidates": profile.validation_candidates,
+            "validation_failure_count": profile.validation_failure_count,
+            "validation_prediction_calls_upper_bound": (
+                profile.validation_prediction_calls_upper_bound
+            ),
+            "development_seconds": profile.development_seconds,
+            "validation_seconds": profile.validation_seconds,
+            "ticket_and_wrapper_seconds": profile.ticket_and_wrapper_seconds,
+            "uncached_total_seconds": profile.uncached_total_seconds,
+            "exact_history_cache_hits": profile.exact_history_cache_hits,
+            "prototype_metric_cache_hits": profile.prototype_metric_cache_hits,
+            "prototype_metric_cache_misses": profile.prototype_metric_cache_misses,
+            "score_trace": [list(score) for score in profile.score_trace],
+            "development_failures": dict(profile.development_failures or {}),
+        },
     }
 
 
 def _median(values: list[float]) -> float:
     return round(statistics.median(values), 6)
+
+
+def _profile_difference(first: dict[str, object], other: dict[str, object]) -> str | None:
+    first_profile = cast(dict[str, object], first["profile"])
+    other_profile = cast(dict[str, object], other["profile"])
+    for field in ("score_trace", "development_failures", "validation_failure_count"):
+        if first_profile.get(field) != other_profile.get(field):
+            return f"profile.{field}"
+    return None
+
+
+def _repetition_difference(first: dict[str, object], other: dict[str, object]) -> str | None:
+    if first.get("tickets") != other.get("tickets"):
+        return "tickets"
+    return _profile_difference(first, other)
+
+
+def _validate_benchmark_inputs(
+    prefix_lengths: tuple[int, ...], repeats: int, history_length: int | None = None
+) -> None:
+    if repeats < 3:
+        raise ValueError("repeats must be at least 3")
+    if len(prefix_lengths) < 3 or any(length < 551 for length in prefix_lengths):
+        raise ValueError("at least three prefix lengths of 551 or more are required")
+    if len(set(prefix_lengths)) != len(prefix_lengths):
+        raise ValueError("prefix lengths must be unique")
+    if history_length is not None and max(prefix_lengths) > history_length:
+        raise ValueError("prefix length exceeds available history rows")
 
 
 def _run_group(
@@ -313,14 +359,26 @@ def _run_group(
             warm_adapter = adapter
     if warm_adapter is None:
         raise ValueError("at least one cold repetition is required")
-    first_tickets = cast(tuple[tuple[int, ...], ...], cold[0]["tickets"])
-    ticket_equivalent = all(item["tickets"] == first_tickets for item in cold)
-
     warm: list[dict[str, object]] = [
         _timed_call(warm_adapter, history) for _ in range(repeats)
     ]
-    warm_equivalent = all(item["tickets"] == first_tickets for item in warm)
-    first_profile = cast(_Profile, cold[0]["profile"])
+    first = cold[0]
+    first_tickets = cast(tuple[tuple[int, ...], ...], first["tickets"])
+    all_repetitions = [*cold, *warm]
+    ticket_equivalent = all(item["tickets"] == first_tickets for item in all_repetitions)
+    first_difference = None
+    profile_difference = None
+    for phase, phase_runs in (("cold", cold), ("warm", warm)):
+        for index, item in enumerate(phase_runs):
+            difference = _repetition_difference(first, item)
+            if difference is not None and first_difference is None:
+                first_difference = f"{phase}[{index}].{difference}"
+            difference = _profile_difference(first, item)
+            if difference is not None and profile_difference is None:
+                profile_difference = f"{phase}[{index}].{difference}"
+        if first_difference is not None and profile_difference is not None:
+            break
+    first_profile = cast(dict[str, object], first["profile"])
     return {
         "cold_median_seconds": _median(
             [cast(float, item["elapsed_seconds"]) for item in cold]
@@ -329,25 +387,43 @@ def _run_group(
             cast(int, item["peak_traced_bytes"]) for item in cold
         ),
         "cold_fit_calls_median": int(
-            statistics.median(cast(_Profile, item["profile"]).fit_calls for item in cold)
+            statistics.median(
+                cast(
+                    int,
+                    cast(dict[str, object], item["profile"])["fit_calls"],
+                )
+                for item in cold
+            )
         ),
         "cold_development_median_seconds": _median(
-            [cast(_Profile, item["profile"]).development_seconds for item in cold]
+            [
+                cast(float, cast(dict[str, object], item["profile"])["development_seconds"])
+                for item in cold
+            ]
         ),
         "cold_validation_median_seconds": _median(
-            [cast(_Profile, item["profile"]).validation_seconds for item in cold]
+            [
+                cast(float, cast(dict[str, object], item["profile"])["validation_seconds"])
+                for item in cold
+            ]
         ),
         "cold_ticket_and_wrapper_median_seconds": _median(
-            [cast(_Profile, item["profile"]).ticket_and_wrapper_seconds for item in cold]
+            [
+                cast(
+                    float,
+                    cast(dict[str, object], item["profile"])["ticket_and_wrapper_seconds"],
+                )
+                for item in cold
+            ]
         ),
-        "candidate_count": first_profile.candidate_count,
-        "validation_candidate_count": first_profile.validation_candidates,
-        "validation_failure_count": first_profile.validation_failure_count,
-        "validation_prediction_calls_upper_bound": (
-            first_profile.validation_prediction_calls_upper_bound
-        ),
-        "prototype_metric_cache_hits": first_profile.prototype_metric_cache_hits,
-        "prototype_metric_cache_misses": first_profile.prototype_metric_cache_misses,
+        "candidate_count": first_profile["candidate_count"],
+        "validation_candidate_count": first_profile["validation_candidates"],
+        "validation_failure_count": first_profile["validation_failure_count"],
+        "validation_prediction_calls_upper_bound": first_profile[
+            "validation_prediction_calls_upper_bound"
+        ],
+        "prototype_metric_cache_hits": first_profile["prototype_metric_cache_hits"],
+        "prototype_metric_cache_misses": first_profile["prototype_metric_cache_misses"],
         "warm_median_seconds": _median(
             [cast(float, item["elapsed_seconds"]) for item in warm]
         ),
@@ -355,10 +431,15 @@ def _run_group(
             cast(int, item["peak_traced_bytes"]) for item in warm
         ),
         "warm_exact_history_cache_hits": warm_adapter.profile.exact_history_cache_hits,
-        "ticket_equivalent": ticket_equivalent and warm_equivalent,
+        "ticket_equivalent": ticket_equivalent,
+        "profile_equivalent": profile_difference is None,
+        "repetition_equivalent": ticket_equivalent and first_difference is None,
+        "first_repetition_difference": first_difference,
+        "cold_repetitions": cold,
+        "warm_repetitions": warm,
         "ticket_signature": [list(ticket) for ticket in first_tickets],
-        "score_trace": [list(score) for score in first_profile.score_trace],
-        "development_failures": first_profile.development_failures or {},
+        "score_trace": first_profile["score_trace"],
+        "development_failures": first_profile["development_failures"],
     }
 
 
@@ -371,10 +452,10 @@ def run_benchmark(
     history_source: str = "fixed deterministic synthetic history, seed 20261227",
     history_digest: str | None = None,
 ) -> dict[str, object]:
+    _validate_benchmark_inputs(prefix_lengths, repeats)
     if history is None:
         history = synthetic_history(max(prefix_lengths))
-    if max(prefix_lengths) > len(history):
-        raise ValueError("prefix length exceeds available history rows")
+    _validate_benchmark_inputs(prefix_lengths, repeats, len(history))
     results: dict[str, object] = {}
     equivalence: dict[str, bool] = {}
     for length in prefix_lengths:
@@ -409,17 +490,27 @@ def run_benchmark(
             )
             continue
         prototype = _run_group(prefix, prototype=True, repeats=repeats)
-        baseline_signature = (
-            baseline["ticket_signature"],
-            baseline["score_trace"],
-            baseline["development_failures"],
+        baseline_cold = cast(list[dict[str, object]], baseline["cold_repetitions"])
+        baseline_warm = cast(list[dict[str, object]], baseline["warm_repetitions"])
+        prototype_cold = cast(list[dict[str, object]], prototype["cold_repetitions"])
+        prototype_warm = cast(list[dict[str, object]], prototype["warm_repetitions"])
+        reference = baseline_cold[0]
+        differences: list[str] = []
+        for group_name, runs, start_index in (
+            ("baseline.cold", baseline_cold[1:], 1),
+            ("baseline.warm", baseline_warm, 0),
+            ("prototype.cold", prototype_cold, 0),
+            ("prototype.warm", prototype_warm, 0),
+        ):
+            for offset, item in enumerate(runs):
+                difference = _repetition_difference(reference, item)
+                if difference is not None:
+                    differences.append(f"{group_name}[{start_index + offset}].{difference}")
+        same = (
+            cast(bool, baseline["repetition_equivalent"])
+            and cast(bool, prototype["repetition_equivalent"])
+            and not differences
         )
-        prototype_signature = (
-            prototype["ticket_signature"],
-            prototype["score_trace"],
-            prototype["development_failures"],
-        )
-        same = baseline_signature == prototype_signature
         equivalence[str(length)] = same
         results[str(length)] = {
             "history_length": length,
@@ -438,6 +529,7 @@ def run_benchmark(
                 4,
             ),
             "bitwise_equivalent": same,
+            "first_equivalence_difference": differences[0] if differences else None,
         }
         prefix_result = cast(dict[str, object], results[str(length)])
         print(
@@ -489,10 +581,10 @@ def main() -> int:
     parser.add_argument("--prefix-lengths", type=int, nargs="+", default=(551, 601, 651))
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if args.repeats < 3:
-        parser.error("--repeats must be at least 3")
-    if len(args.prefix_lengths) < 3 or any(length < 551 for length in args.prefix_lengths):
-        parser.error("at least three prefix lengths of 551 or more are required")
+    try:
+        _validate_benchmark_inputs(tuple(args.prefix_lengths), args.repeats)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.history_json is None:
         report = run_benchmark(
             tuple(args.prefix_lengths), args.repeats, mode=args.mode

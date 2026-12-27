@@ -80,10 +80,11 @@ class _Clock:
 
 
 @contextmanager
-def _busy_slot(directory: Path, number: int = 1) -> Generator[None]:
+def _busy_slot(directory: Path, number: int = 1, lane: str = "general") -> Generator[None]:
     """Hold a slot from another process, as running heavy work would."""
 
     directory.mkdir(parents=True, exist_ok=True)
+    slot_name = f"short-slot-{number}.lock" if lane == "short" else f"slot-{number}.lock"
     holder = subprocess.Popen(
         [
             sys.executable,
@@ -92,10 +93,11 @@ def _busy_slot(directory: Path, number: int = 1) -> Generator[None]:
             "import fcntl, json, os, sys\n"
             "d = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o666)\n"
             "fcntl.lockf(d, fcntl.LOCK_EX)\n"
-            "os.write(d, json.dumps({'label': 'running-work', 'pid': os.getpid()}).encode())\n"
+            f"state = {{'label': 'running-work', 'pid': os.getpid(), 'lane': {lane!r}}}\n"
+            "os.write(d, json.dumps(state).encode())\n"
             "print('HELD', flush=True)\n"
             "sys.stdin.readline()\n",
-            str(directory / f"slot-{number}.lock"),
+            str(directory / slot_name),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -199,6 +201,23 @@ def test_low_memory_holds_new_work_until_the_limit(
     assert _events(tmp_path)[0]["active"] == (["running-work"] if busy else [])
 
 
+def test_low_memory_counts_busy_short_slot_before_granting_work(tmp_path: Path) -> None:
+    module = _load_module()
+    output: list[str] = []
+    clock = _Clock()
+    with _busy_slot(tmp_path, lane="short"), pytest.raises(module.MemoryWaitExceeded):
+        _acquire(
+            module,
+            tmp_path,
+            clock,
+            lambda: MemoryStatus(15),
+            output,
+            wait_seconds=1,
+        )
+    assert clock.now >= 100
+    assert _events(tmp_path)[0]["active"] == ["running-work"]
+
+
 def test_unreadable_memory_keeps_current_behaviour_with_one_note(tmp_path: Path) -> None:
     module = _load_module()
     output: list[str] = []
@@ -276,8 +295,14 @@ def test_cli_exit_75_at_the_limit_only_without_wait_forever(
     def reader() -> MemoryStatus:
         return MemoryStatus(int(memory[0]))
 
-    for key in ("CI", "MSA_HEAVY_SLOT_HELD", "MSA_HEAVY_SLOT_ATTEMPTED"):
+    for key in (
+        "CI",
+        "MSA_HEAVY_SLOT_HELD",
+        "MSA_HEAVY_SLOT_ATTEMPTED",
+        "MSA_HEAVY_SLOT_TESTING",
+    ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MSA_HEAVY_SLOT_TESTING", "1")
     monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path / "locks"))
     monkeypatch.setenv("MSA_HEAVY_SLOT_GUARD_ROOT", str(tmp_path / "guard"))
     monkeypatch.setenv("MSA_HEAVY_SLOT_WAIT_SECONDS", "0.01")

@@ -369,8 +369,9 @@ def test_context_gh_timeout_retries_once_and_retracts_reused_worktree_items(
         *,
         runner: msa_reclaim_plan.Runner,
         now_epoch: float,
+        recent: msa_delete.DeleteManager,
     ) -> tuple[str, dict[str, dict[str, object]]]:
-        del runner, now_epoch
+        del runner, now_epoch, recent
         return "same-context", {}
 
     def state_fingerprint(path: Path, *_args: object, **_kwargs: object) -> str:
@@ -1317,14 +1318,14 @@ def test_scratch_inspections_use_bounded_parallel_workers(
     maximum = 0
     lock = threading.Lock()
 
-    def inspect(_path: Path) -> tuple[float, bool]:
+    def inspect(_path: Path) -> tuple[float, bool, str | None, bool, bool]:
         nonlocal active, maximum
         with lock:
             active += 1
             maximum = max(maximum, active)
         try:
             time.sleep(0.01)
-            return FIXED_NOW_2026 - 20 * 86400, False
+            return FIXED_NOW_2026 - 20 * 86400, False, None, False, False
         finally:
             with lock:
                 active -= 1
@@ -1552,3 +1553,77 @@ def test_scratch_owner_step_uses_absolute_list_path_and_has_no_force(tmp_path: P
     assert str(project / "tools/msa_delete.py") in commands
     assert "--execute" in commands
     assert "--force" not in commands
+
+
+def test_partial_holder_scan_never_publishes_candidates(tmp_path: Path) -> None:
+    root, _, output = _scratch_fixture(tmp_path)
+    original = _fake_runner(root, [])
+
+    def interrupted(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "--delete-list" in argv:
+            destination = Path(argv[argv.index("--delete-list") + 1])
+            destination.write_text("/unchecked/holder\n", encoding="utf-8")
+            raise KeyboardInterrupt
+        return original(argv, **kwargs)
+
+    with pytest.raises(KeyboardInterrupt):
+        msa_reclaim_plan.build_plan(
+            output, runtime=_runtime(root), runner=interrupted, scratch_only=True
+        )
+    assert not (output / "clones.txt").exists()
+
+
+def test_overlapping_references_and_legacy_clone_are_all_retained(tmp_path: Path) -> None:
+    root, scratch, output = _scratch_fixture(tmp_path)
+    for name in ("sample", "sample-extended", "old-container"):
+        (scratch / name).mkdir()
+    (scratch / "old-container" / ".msa-legacy-clone").mkdir()
+    for folder in (scratch / "sample", scratch / "sample-extended"):
+        os.utime(folder, (FIXED_NOW_2026 - 900000, FIXED_NOW_2026 - 900000))
+    reference = root / "tools" / "references.py"
+    reference.write_text("SAMPLE-extended", encoding="utf-8")
+    os.utime(reference, (FIXED_NOW_2026, FIXED_NOW_2026))
+    items, failures = _classify_fixture(
+        root, scratch, output, runner=_scratch_runner(root), now_epoch=FIXED_NOW_2026
+    )
+    assert not failures
+    categories = {Path(str(item["path"])).name: item["category"] for item in items}
+    assert categories["sample"] == categories["sample-extended"] == "SCRATCH_REFERENCED"
+    assert categories["old-container"] == "SCRATCH_CLONE"
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_group_sizes_require_all_paths_and_isolate_hardlinks(
+    tmp_path: Path, truncated: bool
+) -> None:
+    root, scratch, output = _scratch_fixture(tmp_path)
+    for index in range(40):
+        (scratch / f"group {index}").mkdir()
+    linked = scratch / "group 0" / "entry"
+    linked.write_text("x", encoding="utf-8")
+    os.link(linked, scratch / "group 1" / "alias")
+    calls: list[list[str]] = []
+    base = _scratch_runner(root)
+
+    def run(argv: list[str], *, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+        if argv[:2] != ["du", "-sk"]:
+            return base(argv, cwd=cwd, timeout=timeout)
+        paths = argv[2:]
+        calls.append(paths)
+        reported = paths[1:] if truncated and len(paths) > 1 else paths
+        return subprocess.CompletedProcess(argv, 0, "".join(f"1\t{p}\n" for p in reported), "")
+
+    items, failures = _classify_fixture(
+        root, scratch, output, runner=run, now_epoch=FIXED_NOW_2026
+    )
+    assert failures == []
+    assert [str(scratch / "group 0")] in calls
+    assert [str(scratch / "group 1")] in calls
+    assert len(calls) == 4
+    assert sum(len(batch) for batch in calls) == len(items) == 41
+    for item in items:
+        if truncated and item["path"] not in {str(scratch / f"group {i}") for i in (0, 1)}:
+            assert item["category"] == "SCRATCH_UNKNOWN"
+            assert item["logical_bytes"] is None
+        else:
+            assert item["logical_bytes"] == 1024

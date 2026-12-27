@@ -17,6 +17,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -446,6 +447,7 @@ def _build_worktree_context(
     protected: msa_delete.ProtectionSnapshot,
     *,
     worker_count: int = WORKTREE_DELETE_WORKERS,
+    recent: msa_delete.DeleteManager | None = None,
 ) -> _WorktreeContext:
     """Load expensive shared state once and bound independent worktree status reads."""
     if worker_count < 1:
@@ -521,24 +523,16 @@ def _build_worktree_context(
                         flush=True,
                     )
 
-    main_aliases = msa_delete._path_aliases(root)  # pyright: ignore[reportPrivateUsage]
-    aliases_for_records = {
-        path: aliases.get(path, msa_delete._path_aliases(path))  # pyright: ignore[reportPrivateUsage]
-        for path in trees
-    }
+    aliases_for_records = dict(aliases)
+    for tree in trees:
+        if tree not in aliases_for_records:
+            aliases_for_records[tree] = msa_delete._path_aliases(tree)  # pyright: ignore[reportPrivateUsage]
     states_by_target: dict[str, tuple[msa_delete.Worktree, ...]] = {}
     for target in trees:
         target_aliases = aliases_for_records[target]
-        target_is_inside_main = any(
-            msa_delete._is_ancestor_or_same(main_alias, target_alias)  # pyright: ignore[reportPrivateUsage]
-            for main_alias in main_aliases
-            for target_alias in target_aliases
-        )
         matched: list[msa_delete.Worktree] = []
         for candidate in secondary:
             candidate_aliases = aliases_for_records[candidate]
-            if _same_path(candidate, root) and target_is_inside_main:
-                continue
             if any(
                 msa_delete._paths_overlap(left, right)  # pyright: ignore[reportPrivateUsage]
                 for left in target_aliases
@@ -552,10 +546,11 @@ def _build_worktree_context(
     recent_targets = {
         str(Path(os.path.normpath(str(path))).expanduser().absolute()) for path in paths_to_read
     }
+    recent = recent or seed
     try:
-        seed.prepare_recent_conversation_paths(recent_targets)
+        recent.prepare_recent_conversation_paths(recent_targets)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        seed.recent_conversation_error = str(exc)
+        recent.recent_conversation_error = str(exc)
     return _WorktreeContext(
         records=record_tuple,
         trees=trees,
@@ -570,9 +565,9 @@ def _build_worktree_context(
         worktree_list=worktree_list,
         worktree_entries=worktree_entries,
         path_index=path_index,
-        recent_conversation_paths=set(seed.recent_conversation_paths),
-        recent_conversation_targets=set(seed._recent_conversation_targets),  # pyright: ignore[reportPrivateUsage]
-        recent_conversation_error=seed.recent_conversation_error,
+        recent_conversation_paths=set(recent.recent_conversation_paths),
+        recent_conversation_targets=set(recent._recent_conversation_targets),  # pyright: ignore[reportPrivateUsage]
+        recent_conversation_error=recent.recent_conversation_error,
     )
 
 
@@ -650,6 +645,7 @@ def _worktree_reuse_context(
     *,
     runner: Runner,
     now_epoch: float,
+    recent: msa_delete.DeleteManager | None = None,
 ) -> tuple[str | None, dict[str, dict[str, object]]]:
     """Capture changing global inputs and per-worktree recent-use flags for safe reuse."""
     root = runtime.main_checkout or runtime.repo
@@ -673,7 +669,7 @@ def _worktree_reuse_context(
         for path, _ in records
         if not _same_path(path, root)
     ]
-    manager = msa_delete.DeleteManager(runtime)
+    manager = recent or msa_delete.DeleteManager(runtime)
     manager.prepare_recent_conversation_paths(targets, now_ns=int(now_epoch * 1_000_000_000))
     busy = msa_worktree_salvage.busy_branches(root / ".task-data" / "_scratch")
     context = {
@@ -1183,7 +1179,7 @@ def _scratch_top_dirs(scratch_root: Path) -> list[Path]:
         raise RuntimeError(f"cannot enumerate _scratch: {exc}") from exc
 
 
-def _scratch_metadata(path: Path) -> tuple[float, bool, str | None]:
+def _scratch_metadata(path: Path) -> tuple[float, bool, str | None, bool, bool]:
     """Return descendant metadata and any reason the parent scratch is protected."""
     root_info = path.lstat()
     if stat.S_ISLNK(root_info.st_mode):
@@ -1192,29 +1188,37 @@ def _scratch_metadata(path: Path) -> tuple[float, bool, str | None]:
     has_database = False
     protection_reason: str | None = None
 
-    def failed(error: OSError) -> None:
-        raise error
-
-    for current, directories, files in os.walk(
-        path, topdown=True, followlinks=False, onerror=failed
-    ):
-        current_path = Path(current)
-        directory_info = current_path.lstat()
-        newest = max(newest, directory_info.st_mtime)
-        for name in (*directories, *files):
-            child = current_path / name
-            info = child.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                raise OSError(f"symlink prevents complete scratch inspection: {child}")
-            newest = max(newest, info.st_mtime)
-            folded = name.casefold()
-            if folded.endswith(DATABASE_SUFFIXES):
-                has_database = True
-            if folded == "merge_pending.json":
-                protection_reason = "contains MERGE_PENDING.json"
-            elif folded == ".git" and current_path != path:
-                protection_reason = "contains nested Git metadata/worktree"
-    return newest, has_database, protection_reason
+    legacy_clone = False
+    has_links = False
+    pending = [path]
+    while pending:
+        directory = pending.pop()
+        before = directory.lstat()
+        if not stat.S_ISDIR(before.st_mode):
+            raise OSError(f"scratch directory changed during inspection: {directory}")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    raise OSError(f"symlink prevents complete scratch inspection: {entry.path}")
+                newest = max(newest, info.st_mtime)
+                folded = entry.name.casefold()
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(Path(entry.path))
+                    if folded.startswith(".msa-") and "clone" in folded:
+                        legacy_clone = True
+                elif info.st_nlink > 1:
+                    has_links = True
+                if folded.endswith(DATABASE_SUFFIXES):
+                    has_database = True
+                if folded == "merge_pending.json":
+                    protection_reason = "contains MERGE_PENDING.json"
+                elif folded == ".git" and directory != path:
+                    protection_reason = "contains nested Git metadata/worktree"
+        after = directory.lstat()
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise OSError(f"scratch directory changed during inspection: {directory}")
+    return newest, has_database, protection_reason, legacy_clone, has_links
 
 
 def _scratch_du(runner: Runner, path: Path, root: Path) -> tuple[int | None, str | None]:
@@ -1231,6 +1235,29 @@ def _scratch_du(runner: Runner, path: Path, root: Path) -> tuple[int | None, str
     if not fields or not fields[0].isdecimal():
         return None, "du returned an invalid size"
     return int(fields[0]) * 1024, None
+
+
+def _scratch_batch_sizes(
+    runner: Runner, paths: Sequence[Path], root: Path
+) -> dict[Path, tuple[int | None, str | None]]:
+    """Use one du per group. Any ambiguity keeps every path in that group."""
+    if len(paths) == 1:
+        return {paths[0]: _scratch_du(runner, paths[0], root)}
+    try:
+        result = runner(["du", "-sk", *map(str, paths)], cwd=root, timeout=20)
+        if result.returncode or result.stderr:
+            raise ValueError(result.stderr.strip() or f"du exited {result.returncode}")
+        sizes: dict[Path, tuple[int | None, str | None]] = {}
+        for line in result.stdout.splitlines():
+            size, tab, name = line.partition("\t")
+            if not tab or not size.strip().isdecimal() or Path(name) in sizes:
+                raise ValueError("ambiguous du output")
+            sizes[Path(name)] = (int(size) * 1024, None)
+        if sizes.keys() != set(paths):
+            raise ValueError("du returned a different set of paths")
+        return sizes
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return dict.fromkeys(paths, (None, str(exc)))
 
 
 def _scratch_infra_reasons(root: Path, output_dir: Path) -> dict[str, str]:
@@ -1429,19 +1456,16 @@ def _scratch_references(
                     if file_path.stat().st_mtime >= cutoff_epoch:
                         recent_files.append(file_path)
         pending = names.difference(references)
-        if pending:
-            alternatives = "|".join(
-                re.escape(name) for name in sorted(pending, key=len, reverse=True)
-            )
-            match_names = re.compile(alternatives) if alternatives else None
-            for source in recent_files:
-                content = source.read_text(encoding="utf-8", errors="replace").casefold()
-                if match_names is None:
-                    continue
-                for match in match_names.finditer(content):
-                    references.setdefault(
-                        match.group(0), f"referenced by recent file {source.relative_to(root)}"
-                    )
+        # Literal matching also catches overlapping names that a single
+        # leftmost-longest regex match would hide. Consume each source once.
+        for source in recent_files:
+            if not pending:
+                break
+            content = source.read_text(encoding="utf-8", errors="replace").casefold()
+            found = {name for name in pending if name in content}
+            for name in found:
+                references[name] = f"referenced by recent file {source.relative_to(root)}"
+            pending.difference_update(found)
         return references, None
     except (OSError, ValueError, re.error) as exc:
         return {}, f"scratch reference scan failed: {exc}"
@@ -1479,12 +1503,14 @@ def classify_scratch(
     output_dir: Path,
     root: Path,
     runner: Runner,
-    holders_report: JsonObject,
+    holders_report: JsonObject | Callable[[], JsonObject],
     now_epoch: float,
     worker_count: int = SCRATCH_INSPECTION_WORKERS,
     paths: list[Path] | None = None,
     recent_conversation_paths: set[str] | None = None,
     recent_conversation_error: str | None = None,
+    timings: dict[str, float] | None = None,
+    recent_lookup: Callable[[], msa_delete.DeleteManager] | None = None,
 ) -> tuple[list[JsonObject], list[dict[str, str]]]:
     """Classify each top-level scratch directory exactly once, without changing it."""
     if worker_count < 1:
@@ -1498,55 +1524,63 @@ def classify_scratch(
     infra = {
         name.casefold(): reason for name, reason in _scratch_infra_reasons(root, output_dir).items()
     }
-    clone_names = _holder_scratch_names(holders_report, scratch_root)
-    # Legacy clone directories without holder files are also reserved by clone guard.
-    for path in paths:
-        try:
-            for current, directories, _files in os.walk(path, followlinks=False):
-                directories[:] = [
-                    name for name in directories if not (Path(current) / name).is_symlink()
-                ]
-                for name in directories:
-                    folded = name.casefold()
-                    if folded.startswith(".msa-") and "clone" in folded:
-                        clone_names.add(path.name.casefold())
-        except OSError:
-            continue
-
-    def inspect(
-        path: Path,
-    ) -> tuple[float | None, bool, str | None, int | None, str | None, str | None]:
-        try:
-            newest, has_database, protection_reason = _scratch_metadata(path)
-        except OSError as exc:
-            return None, False, None, None, None, f"cannot read directory metadata: {exc}"
-        size, size_error = _scratch_du(runner, path, root)
-        return newest, has_database, protection_reason, size, size_error, None
-
+    clone_names: set[str] = set()
     measurements: list[
         tuple[float | None, bool, str | None, int | None, str | None, str | None] | None
     ] = [None] * len(paths)
     if paths:
         worker_count = min(worker_count, len(paths))
+        metadata: dict[Path, tuple[float, bool, str | None]] = {}
+        indices = {path: index for index, path in enumerate(paths)}
+        batch: list[Path] = []
         with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="msa-scratch") as pool:
-            futures = {pool.submit(inspect, path): index for index, path in enumerate(paths)}
+            futures = {pool.submit(_scratch_metadata, path): path for path in paths}
+            groups: list[list[Path]] = []
             for completed, future in enumerate(as_completed(futures), start=1):
-                index = futures[future]
+                path = futures[future]
                 try:
-                    measurements[index] = future.result()
+                    newest, has_db, protection, legacy, links = future.result()
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                    measurements[index] = (None, False, None, None, None, str(exc))
-                if completed == 1 or completed % 25 == 0 or completed == len(paths):
+                    measurements[indices[path]] = (None, False, None, None, None, str(exc))
+                    continue
+                metadata[path] = newest, has_db, protection
+                if legacy:
+                    clone_names.add(path.name.casefold())
+                # du counts hard links only once across operands. Keep those
+                # directories independent, as well as non-line-safe names.
+                if links or len(paths) < 32 or any(c in str(path) for c in "\t\r\n"):
+                    groups.append([path])
+                else:
+                    batch.append(path)
+                    if len(batch) == 32:
+                        groups.append(batch)
+                        batch = []
+                if completed == 1 or completed % 100 == 0 or completed == len(paths):
                     print(
                         f"msa_reclaim_plan: scratch assessment {completed}/{len(paths)}",
                         file=sys.stderr,
                         flush=True,
                     )
+            if batch:
+                groups.append(batch)
+            size_jobs = [pool.submit(_scratch_batch_sizes, runner, group, root) for group in groups]
+            for job in as_completed(size_jobs):
+                for path, (size, error) in job.result().items():
+                    measurements[indices[path]] = (*metadata[path], size, error, None)
 
+    if recent_lookup is not None:
+        recent = recent_lookup()
+        recent_paths = set(recent.recent_conversation_paths)
+        recent_conversation_error = recent.recent_conversation_error
+    report = holders_report() if callable(holders_report) else holders_report
+    clone_names.update(_holder_scratch_names(report, scratch_root))
+    reference_start = time.monotonic()
     claims, claim_error = _claim_data(runner, root, scratch_root, now_epoch=now_epoch)
     references, reference_error = _scratch_references(
         root, scratch_root, names, cutoff_epoch=now_epoch - 7 * 24 * 60 * 60
     )
+    if timings is not None:
+        timings["scratch_references_and_claims"] = round(time.monotonic() - reference_start, 3)
     open_paths, lsof_error = _scratch_open_paths(runner, root, output_dir)
     global_failures: list[dict[str, str]] = []
     for source, error in (
@@ -1994,6 +2028,30 @@ def build_plan(
     private_size: PrivateSizeFor = _private_size,
 ) -> tuple[JsonObject, int]:
     """Collect sources and assemble JSON-safe output; caller owns output writes."""
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="msa-source") as probes:
+        return _build_plan(
+            output_dir, probes=probes, runtime=runtime, now_epoch=now_epoch,
+            scratch_only=scratch_only, previous_plan=previous_plan, runner=runner,
+            delete_preview=delete_preview, protection_snapshot=protection_snapshot,
+            salvage_preview=salvage_preview, private_size=private_size,
+        )
+
+
+def _build_plan(
+    output_dir: Path,
+    *,
+    probes: ThreadPoolExecutor,
+    runtime: msa_delete.Runtime,
+    now_epoch: float | None = None,
+    scratch_only: bool = False,
+    previous_plan: JsonObject | None = None,
+    runner: Runner = _run,
+    delete_preview: DecisionFor | None = None,
+    protection_snapshot: msa_delete.ProtectionSnapshot | None = None,
+    salvage_preview: Callable[[msa_delete.Runtime], JsonObject] | None = None,
+    private_size: PrivateSizeFor = _private_size,
+) -> tuple[JsonObject, int]:
+    """Collect sources and assemble JSON-safe output; caller owns output writes."""
     root = (runtime.main_checkout or runtime.repo).resolve()
     scratch_root = root / ".task-data" / "_scratch"
     effective_now = time.time() if now_epoch is None else now_epoch
@@ -2017,178 +2075,56 @@ def build_plan(
             return action()
         finally:
             timings[name] = round(time.monotonic() - started, 3)
+            print(f"msa_reclaim_plan: {name} {timings[name]}s", file=sys.stderr, flush=True)
 
-    try:
-        sources["main"] = timed("main", lambda: _main_comparison(runner, root))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        failures.append({"source": "main", "error": str(exc)})
-        sources["main"] = {"matches_remote_main": None}
+    # The guard's output has not yet passed the merge-pending and count checks.
+    clones_list = output_dir / ".holders-unfiltered.pending"
 
-    retention_report: JsonObject = {}
-    if scratch_only:
-        sources["retention"] = {"status": "not_run", "reason": "--scratch-only"}
-    else:
+    def retention_call() -> JsonObject:
+        result = _require_success(
+            runner,
+            [
+                str(root / ".venv/bin/python"),
+                str(root / "tools/msa_backup_retention.py"),
+                "--json",
+            ],
+            cwd=root,
+            source="msa_backup_retention --json",
+            timeout=300,
+        )
+        return _object(
+            _parse_json(result.stdout, "msa_backup_retention --json"), "retention"
+        )
+
+    def holders_call() -> JsonObject:
+        result = _require_success(
+            runner,
+            [
+                str(root / ".venv/bin/python"),
+                str(root / "tools/msa_scratch_clone_guard.py"),
+                "holders",
+                "--delete-list",
+                str(clones_list),
+            ],
+            cwd=root,
+            source="msa_scratch_clone_guard holders",
+            timeout=600,
+        )
+        return _holders_report(result.stdout)
+
+    # Collect independent snapshots concurrently. Only the final scratch
+    # classification depends on holder data. Never publish a partial probe.
+    main_job = probes.submit(timed, "main", lambda: _main_comparison(runner, root))
+    retention_job = None if scratch_only else probes.submit(timed, "retention", retention_call)
+    holders_job = probes.submit(timed, "holders", holders_call)
+
+    def holder_input() -> JsonObject:
         try:
+            return holders_job.result()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            # The final source gate disables both lists on this error.
+            return {}
 
-            def retention_call() -> JsonObject:
-                result = _require_success(
-                    runner,
-                    [
-                        str(root / ".venv/bin/python"),
-                        str(root / "tools/msa_backup_retention.py"),
-                        "--json",
-                    ],
-                    cwd=root,
-                    source="msa_backup_retention --json",
-                    timeout=300,
-                )
-                return _object(
-                    _parse_json(result.stdout, "msa_backup_retention --json"), "retention"
-                )
-
-            retention_report = timed("retention", retention_call)
-            backup_items = _retention_items(retention_report)
-            items.extend(backup_items)
-            sources["retention"] = {"status": "ok", "delete_count": len(backup_items)}
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            failures.append({"source": "retention", "error": str(exc)})
-            sources["retention"] = {"status": "failed", "reason": str(exc)}
-
-    holders_report: JsonObject = {}
-    clones_list = output_dir / "clones.txt"
-    try:
-
-        def holders_call() -> JsonObject:
-            result = _require_success(
-                runner,
-                [
-                    str(root / ".venv/bin/python"),
-                    str(root / "tools/msa_scratch_clone_guard.py"),
-                    "holders",
-                    "--delete-list",
-                    str(clones_list),
-                ],
-                cwd=root,
-                source="msa_scratch_clone_guard holders",
-                timeout=600,
-            )
-            return _holders_report(result.stdout)
-
-        holders_report = timed("holders", holders_call)
-        if clones_list.is_symlink() or not clones_list.is_file():
-            raise RuntimeError("holders did not create a regular clone delete list")
-        items.extend(
-            _clone_delete_items(
-                holders_report,
-                private_size,
-                scratch_root=scratch_root,
-                audit_path=scratch_root / "merge_pending_audit" / "merged_verified.json",
-                runtime=runtime,
-            )
-        )
-        items.extend(_unknown_clones(holders_report, root / ".task-data/_scratch"))
-        raw_delete_list: object = holders_report.get("delete_list", [])
-        delete_assets = (
-            cast(list[object], raw_delete_list) if isinstance(raw_delete_list, list) else []
-        )
-        sources["holders"] = {
-            "status": "ok",
-            "delete_asset_count": len(delete_assets),
-            "unknown_count": sum(1 for item in items if item["category"] == "CLONE_UNKNOWN"),
-        }
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        failures.append({"source": "holders", "error": str(exc)})
-        sources["holders"] = {"status": "failed", "reason": str(exc)}
-        holders_report = {}
-
-    stale_preview_items: list[JsonObject] = []
-    if scratch_only:
-        sources["stale_previews"] = {"status": "not_run", "reason": "--scratch-only"}
-    else:
-        try:
-            stale_preview_items = timed(
-                "stale_previews", lambda: _stale_preview_items(root, private_size)
-            )
-            items.extend(stale_preview_items)
-            known_private_sizes = [
-                item.get("private_bytes") for item in stale_preview_items
-            ]
-            sources["stale_previews"] = {
-                "status": "ok",
-                "listed_count": len(stale_preview_items),
-                "private_bytes": (
-                    sum(cast(int, value) for value in known_private_sizes)
-                    if all(isinstance(value, int) for value in known_private_sizes)
-                    else None
-                ),
-            }
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            failures.append({"source": "stale_previews", "error": str(exc)})
-            sources["stale_previews"] = {"status": "failed", "reason": str(exc)}
-
-    scratch_items: list[JsonObject] = []
-    scratch_failures: list[dict[str, str]] = []
-    try:
-        scratch_paths = _scratch_top_dirs(scratch_root)
-        scratch_recent = msa_delete.DeleteManager(runtime)
-        scratch_recent.prepare_recent_conversation_paths(
-            {str(path.expanduser().absolute()) for path in scratch_paths},
-            now_ns=int(effective_now * 1_000_000_000),
-        )
-        scratch_items, scratch_failures = timed(
-            "scratch_inventory",
-            lambda: classify_scratch(
-                scratch_root,
-                output_dir=output_dir,
-                root=root,
-                runner=runner,
-                holders_report=holders_report,
-                now_epoch=effective_now,
-                worker_count=worker_budget["scratch_inspections"],
-                paths=scratch_paths,
-                recent_conversation_paths=set(scratch_recent.recent_conversation_paths),
-                recent_conversation_error=scratch_recent.recent_conversation_error,
-            ),
-        )
-        holders_complete = (
-            _object(sources.get("holders", {}), "holders source").get("status") == "ok"
-        )
-        if scratch_failures or not holders_complete:
-            unavailable_reasons = [
-                str(failure.get("error", "scratch source failed")) for failure in scratch_failures
-            ]
-            if not holders_complete:
-                unavailable_reasons.append(
-                    str(_object(sources.get("holders", {}), "holders source").get("reason")
-                        or "holders source failed")
-                )
-            for item in scratch_items:
-                if item.get("category") == "SCRATCH_DELETE_NOW":
-                    item["category"] = "SCRATCH_UNKNOWN"
-                    item["reason"] = (
-                        "; ".join(unavailable_reasons)
-                        + "; this path is not in a deletion list"
-                    )
-        items.extend(scratch_items)
-        failures.extend(scratch_failures)
-        sources["scratch"] = {
-            "status": "failed" if scratch_failures else "ok",
-            "listed_count": len(scratch_items),
-            "failure_count": len(scratch_failures),
-            "reason": "; ".join(
-                f"{failure.get('source', 'scratch')}: {failure.get('error', 'unknown error')}"
-                for failure in scratch_failures
-            )
-            if scratch_failures
-            else None,
-        }
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        failures.append({"source": "scratch_inventory", "error": str(exc)})
-        sources["scratch"] = {"status": "failed", "listed_count": 0, "reason": str(exc)}
-
-    state_fingerprints: dict[str, str | None] = {}
-    worktree_reuse_context: str | None = None
-    reused_items: dict[str, JsonObject] = {}
     if not scratch_only:
         try:
             records, record_details = timed(
@@ -2199,6 +2135,49 @@ def build_plan(
             failures.append({"source": "worktree_list", "error": str(exc)})
             sources["worktrees"] = {"status": "failed", "listed_count": 0, "reason": str(exc)}
 
+    # Bind a single recent-use observation to this inventory only. If a
+    # directory cannot be enumerated, both the error and its scope survive.
+    scratch_paths_job = probes.submit(_scratch_top_dirs, scratch_root)
+
+    def recent_snapshot() -> msa_delete.DeleteManager:
+        recent = msa_delete.DeleteManager(runtime)
+        targets = {str(path.expanduser().absolute()) for path, _ in records}
+        # inspect_scratch surfaces the original failure to the source gate.
+        with suppress(OSError, RuntimeError, ValueError):
+            targets.update(str(path.expanduser().absolute()) for path in scratch_paths_job.result())
+        try:
+            recent.prepare_recent_conversation_paths(
+                targets, now_ns=int(effective_now * 1_000_000_000)
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            recent.recent_conversation_error = str(exc)
+        return recent
+
+    recent_job = probes.submit(timed, "recent_paths", recent_snapshot)
+
+    def inspect_scratch() -> tuple[list[JsonObject], list[dict[str, str]]]:
+        scratch_paths = scratch_paths_job.result()
+        return timed(
+            "scratch_inventory",
+            lambda: classify_scratch(
+                scratch_root,
+                output_dir=output_dir,
+                root=root,
+                runner=runner,
+                holders_report=holder_input,
+                now_epoch=effective_now,
+                worker_count=worker_budget["scratch_inspections"],
+                paths=scratch_paths,
+                recent_lookup=recent_job.result,
+                timings=timings,
+            ),
+        )
+
+    scratch_job = probes.submit(timed, "scratch_total", inspect_scratch)
+    state_fingerprints: dict[str, str | None] = {}
+    worktree_reuse_context: str | None = None
+    reused_items: dict[str, JsonObject] = {}
+    if not scratch_only:
         delete_manager = msa_delete.DeleteManager(runtime)
         delete_manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
         protected: msa_delete.ProtectionSnapshot = (
@@ -2232,15 +2211,20 @@ def build_plan(
                 worktree_reuse_context, extras_by_path = timed(
                     "worktree_reuse_context",
                     lambda: _worktree_reuse_context(
-                        runtime, records, protected, runner=runner, now_epoch=effective_now
+                        runtime, records, protected, runner=runner, now_epoch=effective_now,
+                        recent=recent_job.result(),
                     ),
                 )
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 worktree_reuse_context = None
                 extras_by_path = {}
 
+        fingerprint_start = time.monotonic()
+        print("msa_reclaim_plan: checking worktree fingerprints", file=sys.stderr, flush=True)
         prepared_protected_paths = msa_delete.prepare_protected_paths(protected)
-        for path, lock_reason in records:
+        for number, (path, lock_reason) in enumerate(records, start=1):
+            if number % 50 == 0:
+                print(f"msa_reclaim_plan: fingerprints {number}/{len(records)}", file=sys.stderr)
             key = os.path.normpath(str(path))
             details = record_details.get(key, {})
             extras = extras_by_path.get(key, {})
@@ -2269,6 +2253,7 @@ def build_plan(
             )
             state_fingerprints[key] = fingerprint
 
+        timings["worktree_fingerprints"] = round(time.monotonic() - fingerprint_start, 3)
         prior_context, prior_items = _previous_worktree_items(previous_plan)
         if (
             worktree_reuse_context is not None
@@ -2300,6 +2285,7 @@ def build_plan(
                         records_to_check,
                         protected,
                         worker_count=worker_budget["worktree_states"],
+                        recent=recent_job.result(),
                     ),
                 )
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -2487,7 +2473,6 @@ def build_plan(
             or new_by_path[os.path.normpath(str(path))]
             for path, _lock_reason in records
         ]
-        items.extend(worktree_items)
         worktree_list_complete = (
             _object(sources.get("worktrees", {}), "worktrees source").get("status") == "ok"
         )
@@ -2514,6 +2499,121 @@ def build_plan(
         sources["worktree_context"] = {"status": "not_run", "reason": "--scratch-only"}
         sources["salvage"] = {"status": "not_run", "reason": "--scratch-only"}
 
+    try:
+        sources["main"] = main_job.result()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        failures.append({"source": "main", "error": str(exc)})
+        sources["main"] = {"matches_remote_main": None}
+
+    retention_report: JsonObject = {}
+    if scratch_only:
+        sources["retention"] = {"status": "not_run", "reason": "--scratch-only"}
+    else:
+        try:
+            assert retention_job is not None
+            retention_report = retention_job.result()
+            backup_items = _retention_items(retention_report)
+            items.extend(backup_items)
+            sources["retention"] = {"status": "ok", "delete_count": len(backup_items)}
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            failures.append({"source": "retention", "error": str(exc)})
+            sources["retention"] = {"status": "failed", "reason": str(exc)}
+
+    holders_report: JsonObject = {}
+    try:
+        holders_report = holders_job.result()
+        if clones_list.is_symlink() or not clones_list.is_file():
+            raise RuntimeError("holders did not create a regular clone delete list")
+        items.extend(
+            _clone_delete_items(
+                holders_report,
+                private_size,
+                scratch_root=scratch_root,
+                audit_path=scratch_root / "merge_pending_audit" / "merged_verified.json",
+                runtime=runtime,
+            )
+        )
+        items.extend(_unknown_clones(holders_report, root / ".task-data/_scratch"))
+        raw_delete_list: object = holders_report.get("delete_list", [])
+        delete_assets = (
+            cast(list[object], raw_delete_list) if isinstance(raw_delete_list, list) else []
+        )
+        sources["holders"] = {
+            "status": "ok",
+            "delete_asset_count": len(delete_assets),
+            "unknown_count": sum(1 for item in items if item["category"] == "CLONE_UNKNOWN"),
+        }
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        failures.append({"source": "holders", "error": str(exc)})
+        sources["holders"] = {"status": "failed", "reason": str(exc)}
+        holders_report = {}
+
+    stale_preview_items: list[JsonObject] = []
+    if scratch_only:
+        sources["stale_previews"] = {"status": "not_run", "reason": "--scratch-only"}
+    else:
+        try:
+            stale_preview_items = timed(
+                "stale_previews", lambda: _stale_preview_items(root, private_size)
+            )
+            items.extend(stale_preview_items)
+            known_private_sizes = [
+                item.get("private_bytes") for item in stale_preview_items
+            ]
+            sources["stale_previews"] = {
+                "status": "ok",
+                "listed_count": len(stale_preview_items),
+                "private_bytes": (
+                    sum(cast(int, value) for value in known_private_sizes)
+                    if all(isinstance(value, int) for value in known_private_sizes)
+                    else None
+                ),
+            }
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            failures.append({"source": "stale_previews", "error": str(exc)})
+            sources["stale_previews"] = {"status": "failed", "reason": str(exc)}
+
+    scratch_items: list[JsonObject] = []
+    scratch_failures: list[dict[str, str]] = []
+    try:
+        scratch_items, scratch_failures = scratch_job.result()
+        holders_complete = (
+            _object(sources.get("holders", {}), "holders source").get("status") == "ok"
+        )
+        if scratch_failures or not holders_complete:
+            unavailable_reasons = [
+                str(failure.get("error", "scratch source failed")) for failure in scratch_failures
+            ]
+            if not holders_complete:
+                unavailable_reasons.append(
+                    str(_object(sources.get("holders", {}), "holders source").get("reason")
+                        or "holders source failed")
+                )
+            for item in scratch_items:
+                if item.get("category") == "SCRATCH_DELETE_NOW":
+                    item["category"] = "SCRATCH_UNKNOWN"
+                    item["reason"] = (
+                        "; ".join(unavailable_reasons)
+                        + "; this path is not in a deletion list"
+                    )
+        items.extend(scratch_items)
+        failures.extend(scratch_failures)
+        sources["scratch"] = {
+            "status": "failed" if scratch_failures else "ok",
+            "listed_count": len(scratch_items),
+            "failure_count": len(scratch_failures),
+            "reason": "; ".join(
+                f"{failure.get('source', 'scratch')}: {failure.get('error', 'unknown error')}"
+                for failure in scratch_failures
+            )
+            if scratch_failures
+            else None,
+        }
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        failures.append({"source": "scratch_inventory", "error": str(exc)})
+        sources["scratch"] = {"status": "failed", "listed_count": 0, "reason": str(exc)}
+
+    items.extend(worktree_items)
     scratch_counts: dict[str, int | None] = dict(
         count_categories(scratch_items, SCRATCH_CATEGORIES)
     )
@@ -2653,7 +2753,10 @@ def write_outputs(output_dir: Path, plan: JsonObject) -> None:
         }
         counts["CLONE_DELETE_NOW"] = None
         clone_paths = []
-    clones_path.write_text("".join(f"{path}\n" for path in clone_paths), encoding="utf-8")
+    # A retry or an interrupted export must not expose a stale or partial list.
+    if clones_path.is_symlink():
+        raise ValueError("refusing symlink at clones.txt")
+    clones_path.write_text("", encoding="utf-8")
     stale_preview_paths = [
         str(item["path"])
         for item in _object_list(plan["items"])
@@ -2718,6 +2821,11 @@ def write_outputs(output_dir: Path, plan: JsonObject) -> None:
     (output_dir / "owner_commands.md").write_text(
         "# Owner 指令（預覽估算）\n\n" + commands, encoding="utf-8"
     )
+    if clone_paths:
+        pending_list = output_dir / ".clones-final.pending"
+        with pending_list.open("x", encoding="utf-8") as stream:
+            stream.writelines(f"{path}\n" for path in clone_paths)
+        pending_list.replace(clones_path)
 
 
 def load_previous_plan(path: Path, scratch_root: Path) -> JsonObject:

@@ -183,15 +183,15 @@ class TakeoverCohort:
 class TakeoverPlan:
     run_id: str
     execution_version: str
-    lottery_type: str
     manifest_bytes: bytes
     source_path: Path
     source_sha256: str
-    selection_end: int
     first_target: str
     last_target: str
     target_count: int
     cohorts: tuple[TakeoverCohort, ...]
+    lottery_type: str = ""
+    selection_end: int = 0
 
     @property
     def held_versions(self) -> tuple[tuple[str, str, str, str], ...]:

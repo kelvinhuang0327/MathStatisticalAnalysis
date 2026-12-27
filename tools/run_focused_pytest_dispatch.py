@@ -10,7 +10,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from backend_test_shards import CERTIFICATE_FILES
+from backend_test_shards import CERTIFICATE_FILES  # pyright: ignore[reportMissingTypeStubs]
 
 ROOT = Path(__file__).resolve().parents[1]
 HEAVY_SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"

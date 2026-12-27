@@ -38,6 +38,7 @@ from tools import (
     msa_sync_draws,
     msa_weekly_forward_sources,
     msa_weekly_purchase_plan,
+    msa_weekly_registration_deadline,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -652,7 +653,8 @@ def apply_private_official_stage(
     return count
 
 
-def _next_registration_deadline(records: bytes, plan_week: date) -> str:
+def next_registration_week(records: bytes, plan_week: date) -> date:
+    """Return the first unregistered Monday using the weekly cycle's rule."""
     registered_weeks: set[date] = set()
     for record in _jsonl(records.decode("utf-8"), "records"):
         value = record.get("week_start")
@@ -661,9 +663,11 @@ def _next_registration_deadline(records: bytes, plan_week: date) -> str:
                 registered_weeks.add(date.fromisoformat(value))
             except ValueError:
                 continue
-    next_week = plan_week
-    while next_week in registered_weeks:
-        next_week += timedelta(days=7)
+    return msa_weekly_registration_deadline.next_unregistered_week(registered_weeks, plan_week)
+
+
+def _next_registration_deadline(records: bytes, plan_week: date) -> str:
+    next_week = next_registration_week(records, plan_week)
     return f"下一次最晚登記：{next_week.isoformat()}（週一 20:00，台北時間）"
 
 

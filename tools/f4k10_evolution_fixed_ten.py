@@ -30,6 +30,8 @@ from lottolab.research.biglotto_fixed_ten_completion import (  # noqa: E402
     EXPERIMENT_ID,
     FixedTenCompletionError,
     freeze_prefix_portfolios,
+    historical_probability_for_target,
+    uses_pre_rule_o,
 )
 
 
@@ -231,7 +233,7 @@ def _score_frozen(
         if isinstance(target_date, str):
             target_dates.append(target_date)
 
-        old_rule = int(target_draw_id) < era_scorer.BOUNDARY
+        old_rule = uses_pre_rule_o(target_draw_id)
         iid_probability = ranking.iid_period_probability("BIG_LOTTO", 10, rule_o=old_rule)
         if iid_probability is None:
             raise FixedTenCompletionError("official random-ten baseline is unavailable")
@@ -247,10 +249,16 @@ def _score_frozen(
                     fixed_geometry, 10
                 )
             fixed_rule_o, fixed_current = direct_exact_by_geometry[fixed_geometry]
-            fixed_exact_total += fixed_rule_o if old_rule else fixed_current
+            fixed_exact_total += historical_probability_for_target(
+                target_draw_id, rule_o=fixed_rule_o, current=fixed_current
+            )
         else:
             fixed_cache_hits += 1
-            fixed_exact_total += fixed_exact.rule_o if old_rule else fixed_exact.current
+            fixed_exact_total += historical_probability_for_target(
+                target_draw_id,
+                rule_o=fixed_exact.rule_o,
+                current=fixed_exact.current,
+            )
 
         random_geometry = ranking.portfolio_geometry_key(random_control)
         random_exact = _cached_expectation(cache_connection, random_geometry)
@@ -263,10 +271,16 @@ def _score_frozen(
                     random_geometry, 10
                 )
             random_rule_o, random_current = direct_exact_by_geometry[random_geometry]
-            random_exact_total += random_rule_o if old_rule else random_current
+            random_exact_total += historical_probability_for_target(
+                target_draw_id, rule_o=random_rule_o, current=random_current
+            )
         else:
             random_cache_hits += 1
-            random_exact_total += random_exact.rule_o if old_rule else random_exact.current
+            random_exact_total += historical_probability_for_target(
+                target_draw_id,
+                rule_o=random_exact.rule_o,
+                current=random_exact.current,
+            )
 
     if cache_connection is not None:
         cache_connection.close()

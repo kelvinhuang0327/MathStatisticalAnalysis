@@ -11,7 +11,10 @@ import hashlib
 import json
 import random
 from collections.abc import Iterable, Mapping, Sequence
+from fractions import Fraction
 from typing import Final, cast
+
+from lottolab.domain.era_scorer import BOUNDARY as BIG_LOTTO_RULE_BOUNDARY
 
 EXPERIMENT_ID: Final[str] = "F4K10-evolution-fixed-ten-completion-v1"
 LEGACY_STRATEGY_ID: Final[str] = "legacy_biglotto__evolution_engine__3df019c31ce4"
@@ -199,6 +202,19 @@ def _draw_id(value: object, field: str) -> tuple[str, int]:
     if not text.isascii() or not text.isdigit():
         raise FixedTenCompletionError(f"{field} must be a numeric draw id")
     return text, int(text)
+
+
+def uses_pre_rule_o(target_draw_id: str) -> bool:
+    """Whether a target draw uses the historical pre-103000081 prize event."""
+    _, value = _draw_id(target_draw_id, "target draw id")
+    return value < BIG_LOTTO_RULE_BOUNDARY
+
+
+def historical_probability_for_target(
+    target_draw_id: str, *, rule_o: Fraction, current: Fraction
+) -> Fraction:
+    """Select the exact event probability that applied on this target draw."""
+    return rule_o if uses_pre_rule_o(target_draw_id) else current
 
 
 def _source_tickets(payload: Mapping[str, object]) -> tuple[Ticket, ...]:

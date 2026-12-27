@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from fractions import Fraction
 from typing import cast
 
 import pytest
@@ -11,7 +12,9 @@ from lottolab.research.biglotto_fixed_ten_completion import (
     FixedTenCompletionError,
     complete_fixed_ten,
     freeze_prefix_portfolios,
+    historical_probability_for_target,
     random_fixed_ten_control,
+    uses_pre_rule_o,
 )
 
 
@@ -140,3 +143,24 @@ def test_freezing_rejects_history_cutoff_at_or_after_target() -> None:
             source_stage_visible_rows=618,
             source_stage_warmup_rows=551,
         )
+
+
+@pytest.mark.parametrize(
+    ("target_draw_id", "expected_rule_o", "expected_probability"),
+    [
+        ("103000080", True, Fraction(1, 3)),
+        ("103000081", False, Fraction(2, 3)),
+    ],
+)
+def test_exact_expectation_uses_the_draw_era_at_the_exclusive_boundary(
+    target_draw_id: str, expected_rule_o: bool, expected_probability: Fraction
+) -> None:
+    assert uses_pre_rule_o(target_draw_id) is expected_rule_o
+    assert (
+        historical_probability_for_target(
+            target_draw_id,
+            rule_o=Fraction(1, 3),
+            current=Fraction(2, 3),
+        )
+        == expected_probability
+    )

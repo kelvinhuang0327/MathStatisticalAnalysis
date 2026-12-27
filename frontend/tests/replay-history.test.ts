@@ -150,6 +150,26 @@ afterEach(() => {
 })
 
 describe('ReplayHistoryPage overview replay', () => {
+  it('opens on strategy replay without requesting historical-results until Overview is opened', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      apiResponse({ error_code: 'NOT_CONFIGURED', message: 'not configured' }, 503),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(ReplayHistoryPage)
+    await flushPromises()
+
+    expect(wrapper.get('nav[aria-label="Replay history sections"] button:last-child').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('section[aria-labelledby="strategy-backfill-title"]').exists()).toBe(true)
+    expect(fetchMock.mock.calls.map(([input]) => String(input)).some((url) => url.includes('/historical-results/runs'))).toBe(false)
+
+    await wrapper.findAll('nav[aria-label="Replay history sections"] button')[0]?.trigger('click')
+    await flushPromises()
+    expect(fetchMock.mock.calls.map(([input]) => String(input)).some((url) => url.includes('/historical-results/runs'))).toBe(true)
+    expect(wrapper.text()).toContain('not configured')
+    wrapper.unmount()
+  })
+
   it('loads runs, shows strategies with a screen-safe lottery label, and drills into replay', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
       const url = String(input)
@@ -180,6 +200,8 @@ describe('ReplayHistoryPage overview replay', () => {
 
     const wrapper = mount(ReplayHistoryPage)
     await flushPromises()
+    await wrapper.findAll('nav[aria-label="Replay history sections"] button')[0]?.trigger('click')
+    await flushPromises()
 
     expect(wrapper.text()).toContain('B649')
     expect(wrapper.text()).not.toContain('BIG_LOTTO')
@@ -206,6 +228,8 @@ describe('ReplayHistoryPage overview replay', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const wrapper = mount(ReplayHistoryPage)
+    await flushPromises()
+    await wrapper.findAll('nav[aria-label="Replay history sections"] button')[0]?.trigger('click')
     await flushPromises()
 
     expect(wrapper.text()).toContain('unavailable')

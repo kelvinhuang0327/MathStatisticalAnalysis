@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, tzinfo
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -372,15 +372,15 @@ def test_cli_repeated_codes_emits_bounded_batch_json(
     from tools import msa_claim_status
 
     today = date(2026, 12, 25)
+
+    class FixedClock:
+        @staticmethod
+        def now(tz: Any) -> datetime:
+            return datetime(2026, 12, 25, 8, tzinfo=tz)
+
     _write_owner(tmp_path, today, "active")
     monkeypatch.setattr(msa_claim_status, "_default_scratch_root", lambda: tmp_path)
-
-    class FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> FixedDateTime:
-            return cls(2026, 12, 25, 12, 0, tzinfo=tz)
-
-    monkeypatch.setattr(msa_claim_status, "datetime", FixedDateTime)
+    monkeypatch.setattr(msa_claim_status, "datetime", FixedClock)
 
     rc = msa_claim_status.main(["--code", "active", "--code", "unknown", "--days", "2"])
 

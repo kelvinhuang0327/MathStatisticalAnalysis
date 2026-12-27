@@ -758,10 +758,14 @@ onBeforeUnmount(() => {
           <strong>所選窗口 {{ activeWindowLabel }} 的來源身份未驗證</strong>
           <p>以下為具名 Run 的描述性結果，保留其 API 排名與原始資料；不代表所選窗口的正式回測或排名。</p>
           <p>Source Run: {{ selectedHistoricalSource.runId }} · Status: {{ selectedHistoricalSource.status }}</p>
-          <p>
+          <p v-if="selectedHistoricalSource.selectionEndDrawId">
+            Ranking selection cutoff: {{ selectedHistoricalSource.selectionEndDrawId }}
+            · current ranking rows: {{ selectedHistoricalSource.strategyCount ?? 'Not reported' }}
+          </p>
+          <p v-else>
             Source range: {{ formatDrawBoundary(selectedHistoricalSource.firstDraw, selectedHistoricalSource.firstDrawDate) }}
             – {{ formatDrawBoundary(selectedHistoricalSource.lastDraw, selectedHistoricalSource.lastDrawDate) }}
-            · {{ selectedHistoricalSource.drawCount }} draws
+            · {{ selectedHistoricalSource.drawCount ?? 'Not reported' }} draws
           </p>
         </div>
       </div>

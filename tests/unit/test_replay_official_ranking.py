@@ -1328,3 +1328,49 @@ def test_unlinked_ranking_read_peak_memory_is_bounded_as_cells_quadruple(
         f"4x cells grew traced peak from {small_peak} to {large_peak} bytes; "
         f"read time {small_seconds:.3f}s to {large_seconds:.3f}s"
     )
+
+
+def test_unlinked_membership_temp_store_is_private_and_read_only(
+    tmp_path: Path, bounded_reads: None
+) -> None:
+    path = tmp_path / "temp-store-isolation.sqlite3"
+    _build_unlinked_memory_database(path, 8)
+    external = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    external_before = (
+        external.execute("PRAGMA temp_store").fetchone()[0],
+        external.execute("PRAGMA temp.cache_size").fetchone()[0],
+    )
+    database_before = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    class _ObservedStore(_RankingStore):
+        temp_store_after: int | None = None
+        temp_cache_size_after: int | None = None
+
+        @contextmanager
+        def read_connection(self) -> Generator[sqlite3.Connection]:
+            connection = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+            try:
+                yield connection
+            finally:
+                self.temp_store_after = int(
+                    connection.execute("PRAGMA temp_store").fetchone()[0]
+                )
+                self.temp_cache_size_after = int(
+                    connection.execute("PRAGMA temp.cache_size").fetchone()[0]
+                )
+                connection.close()
+
+    observed_store = _ObservedStore(path, DrawReadMode.STANDARD)
+    store = cast(SQLiteBackfillStore, observed_store)
+    try:
+        with ranking_reads.official_ranking_data(store, "BIG_LOTTO") as (_targets, cells):
+            assert sum(1 for _cell in cells) == 8
+        assert observed_store.temp_store_after == 1
+        assert observed_store.temp_cache_size_after == -1_024
+        assert (
+            external.execute("PRAGMA temp_store").fetchone()[0],
+            external.execute("PRAGMA temp.cache_size").fetchone()[0],
+        ) == external_before
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == database_before
+    finally:
+        external.close()

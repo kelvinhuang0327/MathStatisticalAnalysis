@@ -267,7 +267,10 @@ def _database_official_ranking_snapshot(
             else None
         )
     with store.read_connection() as connection:
-        connection.execute("PRAGMA temp_store=MEMORY")
+        # Unlinked-cell membership builds an ephemeral B-tree over run_cells.
+        # Keep that index file-backed with a small private-connection cache.
+        connection.execute("PRAGMA temp_store=FILE")
+        connection.execute("PRAGMA temp.cache_size=-1024")
         connection.execute("BEGIN")
         try:
             safe_run_ids: set[str] | None = None

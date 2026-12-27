@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import date, timedelta
 from typing import ClassVar
 
@@ -48,8 +49,9 @@ class _FixedMother:
     def __init__(self, tickets: tuple[tuple[int, ...], ...]) -> None:
         self.tickets = tickets
 
-    def get_bets(self, history: object, lottery_type: LotteryType) -> tuple[tuple[int, ...], ...]:
-        assert type(history) is tuple
+    def get_bets(
+        self, history: tuple[CausalDrawRow, ...], lottery_type: LotteryType
+    ) -> tuple[tuple[int, ...], ...]:
         assert lottery_type is LotteryType.BIG_LOTTO
         return self.tickets
 
@@ -128,6 +130,140 @@ def test_switch_r9_fails_closed_when_historical_special_number_is_missing(
 
     with pytest.raises(switch.InvalidOutput, match="missing special number"):
         switch.BigLottoSwitchR9Adapter().get_replay_tickets(tuple(history), target)
+
+
+def test_switch_r9_selection_uses_both_historical_prize_eras(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orthogonal_tickets = (
+        (30, 31, 32, 33, 34, 35),
+        (36, 37, 38, 39, 40, 41),
+        (42, 43, 44, 45, 46, 47),
+        (8, 10, 12, 14, 16, 18),
+        (9, 11, 13, 15, 17, 19),
+    )
+    quick_tickets = (
+        (1, 2, 7, 8, 9, 10),
+        (11, 12, 13, 14, 15, 16),
+        (17, 18, 19, 27, 28, 29),
+        (30, 31, 32, 33, 34, 35),
+        (36, 37, 38, 39, 40, 41),
+    )
+
+    def fixed_mother_portfolios(
+        _fingerprint: bytes,
+        _prefix: tuple[CausalDrawRow, ...],
+    ) -> tuple[
+        tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]
+    ]:
+        return orthogonal_tickets, quick_tickets
+
+    monkeypatch.setattr(switch, "_ORTHOGONAL", _FixedMother(orthogonal_tickets))
+    monkeypatch.setattr(switch, "_QUICK", _FixedMother(quick_tickets))
+    monkeypatch.setattr(switch, "_mother_portfolios", fixed_mother_portfolios)
+
+    def history_ending_at(last_draw_number: int) -> tuple[ReplayDraw, ...]:
+        first_draw_number = last_draw_number - 750
+        history = [
+            ReplayDraw(
+                lottery_type=LotteryType.BIG_LOTTO,
+                draw_number=str(first_draw_number + index),
+                draw_date=date(2000, 1, 1) + timedelta(days=index),
+                main_numbers=(20, 21, 22, 23, 24, 25),
+                special_number=26,
+            )
+            for index in range(751)
+        ]
+        history[-1] = ReplayDraw(
+            lottery_type=LotteryType.BIG_LOTTO,
+            draw_number=str(last_draw_number),
+            draw_date=date(2000, 1, 1) + timedelta(days=750),
+            main_numbers=(1, 2, 3, 4, 5, 6),
+            special_number=7,
+        )
+        return tuple(history)
+
+    target = ReplayDraw(
+        lottery_type=LotteryType.BIG_LOTTO,
+        draw_number="103000082",
+        draw_date=date(2002, 1, 21),
+        main_numbers=(1, 3, 5, 7, 9, 11),
+        special_number=49,
+    )
+    adapter = switch.BigLottoSwitchR9Adapter()
+
+    before_boundary = adapter.get_replay_tickets(
+        history_ending_at(103000080), target
+    )
+    at_boundary = adapter.get_replay_tickets(history_ending_at(103000081), target)
+
+    assert tuple(ticket.main_numbers for ticket in before_boundary) == orthogonal_tickets
+    assert tuple(ticket.main_numbers for ticket in at_boundary) == quick_tickets
+
+
+def test_switch_r9_cache_separates_prefixes_when_prior_special_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountingMother(_FixedMother):
+        def __init__(self, tickets: tuple[tuple[int, ...], ...]) -> None:
+            super().__init__(tickets)
+            self.prefix_lengths: list[int] = []
+
+        def get_bets(
+            self, history: tuple[CausalDrawRow, ...], lottery_type: LotteryType
+        ) -> tuple[tuple[int, ...], ...]:
+            self.prefix_lengths.append(len(history))
+            return super().get_bets(history, lottery_type)
+
+    orthogonal = CountingMother(_ORTHOGONAL_TICKETS)
+    quick = CountingMother(_QUICK_TICKETS)
+    monkeypatch.setattr(switch, "_ORTHOGONAL", orthogonal)
+    monkeypatch.setattr(switch, "_QUICK", quick)
+    cache: OrderedDict[
+        bytes,
+        tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]],
+    ] = OrderedDict()
+    monkeypatch.setattr(switch, "_PORTFOLIO_CACHE", cache)
+
+    history = [
+        ReplayDraw(
+            lottery_type=LotteryType.BIG_LOTTO,
+            draw_number=str(200000000 + index),
+            draw_date=date(2060, 1, 1) + timedelta(days=index),
+            main_numbers=_ORTHOGONAL_TICKETS[0],
+            special_number=48,
+        )
+        for index in range(751)
+    ]
+    first_history = tuple(history)
+    second_history_list = list(first_history)
+    first_draw = second_history_list[0]
+    second_history_list[0] = ReplayDraw(
+        lottery_type=LotteryType.BIG_LOTTO,
+        draw_number=first_draw.draw_number,
+        draw_date=first_draw.draw_date,
+        main_numbers=first_draw.main_numbers,
+        special_number=49,
+    )
+    target = ReplayDraw(
+        lottery_type=LotteryType.BIG_LOTTO,
+        draw_number="200000751",
+        draw_date=date(2062, 1, 21),
+        main_numbers=(1, 3, 5, 7, 9, 11),
+        special_number=49,
+    )
+
+    adapter = switch.BigLottoSwitchR9Adapter()
+    adapter.get_replay_tickets(first_history, target)
+    adapter.get_replay_tickets(tuple(second_history_list), target)
+
+    expected_prefix_lengths = list(range(500, 751)) * 2
+    orthogonal_prefixes = [
+        length for length in orthogonal.prefix_lengths if 500 <= length <= 750
+    ]
+    quick_prefixes = [length for length in quick.prefix_lengths if 500 <= length <= 750]
+    assert sorted(orthogonal_prefixes) == sorted(expected_prefix_lengths)
+    assert sorted(quick_prefixes) == sorted(expected_prefix_lengths)
 
 
 def test_switch_r9_is_registered_in_native_inventory() -> None:

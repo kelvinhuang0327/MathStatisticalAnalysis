@@ -287,6 +287,15 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_borda_interleaved"] = (
     "src/lottolab/application/biglotto_tail_blocks_k5.py",
     "src/lottolab/application/biglotto_rank30_k5.py",
 )
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_switch_r9"] = (
+    "src/lottolab/strategies/adapters/biglotto_switch_r9.py",
+    "src/lottolab/strategies/adapters/biglotto_orthogonal_5bet.py",
+    "src/lottolab/strategies/adapters/biglotto_composite_quick_predict_5bet.py",
+    "src/lottolab/strategies/adapters/base.py",
+    "src/lottolab/domain/prize_evaluation.py",
+    "src/lottolab/domain/era_scorer.py",
+    "src/lottolab/application/historical_replay_adapters.py",
+)
 
 
 # These aliases preserve fingerprints already stored in replay cells.  A key is
@@ -415,6 +424,7 @@ def _native_implementation_fingerprint(
         "layout",
         "bhy1",
         "ehg4",
+        "k5_switch_r9",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""

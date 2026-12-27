@@ -1718,6 +1718,70 @@ def test_acquire_rechecks_roster_after_usage_scan_changes_it(
     assert not (tmp_path / "new.json").exists()
 
 
+def test_preview_rechecks_roster_after_usage_scan_changes_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured-preview"
+    folder.mkdir()
+    old_path = write_lease(tmp_path, "old-preview", 2)
+    attach_paths(old_path, [folder])
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 5 * lease.GIB)
+    original_usage = lease._lease_usage  # pyright: ignore[reportPrivateUsage]
+    changed = False
+
+    def add_reservation_during_scan(item: lease.Lease) -> tuple[int, int]:
+        nonlocal changed
+        if not changed:
+            changed = True
+            write_lease(tmp_path, "arrived-preview", 2)
+        return original_usage(item)
+
+    monkeypatch.setattr(lease, "_lease_usage", add_reservation_during_scan)
+
+    assert preview("new-preview", "3") == 4
+    output = capsys.readouterr().out
+    assert changed
+    assert "reserved_bytes=4294967296" in output
+    assert "remaining_bytes=1073741824" in output
+    assert "reason=INSUFFICIENT_SPACE" in output
+
+
+def test_check_rechecks_roster_after_usage_scan_changes_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured-check"
+    folder.mkdir()
+    target_path = write_lease(tmp_path, "checked", 2)
+    attach_paths(target_path, [folder])
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 3 * lease.GIB)
+    original_usage = lease._lease_usage  # pyright: ignore[reportPrivateUsage]
+    changed = False
+
+    def add_reservation_during_scan(item: lease.Lease) -> tuple[int, int]:
+        nonlocal changed
+        if not changed:
+            changed = True
+            write_lease(
+                tmp_path,
+                "arrived-check",
+                2,
+                created_at="2024-01-01T00:00:00+08:00",
+            )
+        return original_usage(item)
+
+    monkeypatch.setattr(lease, "_lease_usage", add_reservation_during_scan)
+
+    assert check("checked") == 5
+    output = capsys.readouterr().out
+    assert changed
+    assert "REACTIVATION_BLOCKED code=checked reason=INSUFFICIENT_SPACE" in output
+    assert "yield_codes=checked" in output
+
+
 def test_check_still_overruns_when_private_size_is_large(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

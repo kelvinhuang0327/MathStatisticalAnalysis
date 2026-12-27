@@ -23,7 +23,7 @@ from functools import cache
 from math import comb
 from typing import Final, Literal
 
-from lottolab.application.biglotto_searched_layouts_r3 import current_best_big_lotto
+from lottolab.application.biglotto_searched_layouts_r4 import current_best_big_lotto
 from lottolab.application.power_lotto_searched_layouts_r2 import current_best_power
 from lottolab.application.t539_searched_layouts_r4 import current_best_t539
 from lottolab.research.b649_chained_upper_bounds_r1 import (

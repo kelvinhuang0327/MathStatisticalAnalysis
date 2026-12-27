@@ -7,8 +7,8 @@ import {
   type B649PrefixCount,
 } from './b649MultiTicketRecords'
 import {
-  getP638Rankings,
-  listP638Runs,
+  getP638CurrentRankings,
+  P638HistoricalRequestError,
   type P638Ranking,
 } from './p638Historical'
 import {
@@ -355,42 +355,39 @@ export async function loadP638BestReplayData(
   if (horizon !== 'FULL') {
     const unavailableNote = `P638 canonical evidence does not publish an exact ${horizon} ranking window. Descriptive historical evidence only; does not infer future performance.`
     try {
-      const runsPage = await listP638Runs({ limit: 5, offset: 0 }, signal)
-      if (runsPage.items.length > 0) {
-        const latestRun = runsPage.items[0]
-        if (latestRun) {
-          const rankingPage = await getP638Rankings(latestRun.run_id, signal)
-          if (rankingPage.items.length > 0) {
-            return rankingPage.items.map((r: P638Ranking): BestReplayItem => ({
-              id: `P638-${r.strategy_id}-${r.native_ticket_count || 'unknown'}-${horizon}`,
-              sourceRank: r.rank,
-              rank: null,
-              strategyId: r.strategy_id,
-              strategyVersion: r.strategy_version || null,
-              methodFamily: 'p638_native',
-              game: 'P638',
-              ticketCount: Number.isInteger(r.native_ticket_count) && r.native_ticket_count > 0 ? r.native_ticket_count as TicketCount : null,
-              horizon,
-              horizonLabel,
-              evaluatedTargets: null,
-              winningTargets: null,
-              hitRate: null,
-              hitRateFormatted: 'Unavailable',
-              baselineProbability: null,
-              baselineDelta: null,
-              baselineDeltaFormatted: 'Unavailable',
-              coverage: null,
-              bestHit: 'Unavailable',
-              prizeCounts: null,
-              evidenceStatus: 'EVIDENCE UNAVAILABLE',
-              notes: unavailableNote,
-              isAvailable: false,
-              unavailableReasonCode: 'NO_CANONICAL_WINDOW_EVIDENCE',
-            }))
-          }
-        }
+      const rankingPage = await getP638CurrentRankings('latest', signal)
+      if (rankingPage.items.length > 0) {
+        return rankingPage.items.map((r: P638Ranking): BestReplayItem => ({
+          id: `P638-${r.strategy_id}-${r.native_ticket_count || 'unknown'}-${horizon}`,
+          sourceRank: r.rank,
+          rank: null,
+          strategyId: r.strategy_id,
+          strategyVersion: r.strategy_version || null,
+          sourceRunId: rankingPage.run_id,
+          sourceSelectionEndDrawId: rankingPage.selection_end_draw_id,
+          methodFamily: 'p638_native',
+          game: 'P638',
+          ticketCount: Number.isInteger(r.native_ticket_count) && r.native_ticket_count > 0 ? r.native_ticket_count as TicketCount : null,
+          horizon,
+          horizonLabel,
+          evaluatedTargets: null,
+          winningTargets: null,
+          hitRate: null,
+          hitRateFormatted: 'Unavailable',
+          baselineProbability: null,
+          baselineDelta: null,
+          baselineDeltaFormatted: 'Unavailable',
+          coverage: null,
+          bestHit: 'Unavailable',
+          prizeCounts: null,
+          evidenceStatus: 'EVIDENCE UNAVAILABLE',
+          notes: unavailableNote,
+          isAvailable: false,
+          unavailableReasonCode: 'NO_CANONICAL_WINDOW_EVIDENCE',
+        }))
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof P638HistoricalRequestError) throw error
       // return fallback item below
     }
 
@@ -409,12 +406,7 @@ export async function loadP638BestReplayData(
   }
 
   try {
-    const runsPage = await listP638Runs({ limit: 5, offset: 0 }, signal)
-    if (!runsPage.items.length) return []
-    const latestRun = runsPage.items[0]
-    if (!latestRun) return []
-
-    const rankingPage = await getP638Rankings(latestRun.run_id, signal)
+    const rankingPage = await getP638CurrentRankings('latest', signal)
 
     return rankByNativeTicketCount(rankingPage.items.map((r: P638Ranking): BestReplayItem => {
       const evaluatedTargets = r.eligible_target_count ?? null
@@ -453,6 +445,9 @@ export async function loadP638BestReplayData(
         rank,
         strategyId: r.strategy_id,
         strategyVersion: r.strategy_version || null,
+        sourceRunId: rankingPage.run_id,
+        sourceSelectionEndDrawId: rankingPage.selection_end_draw_id,
+        sourceAsOfDate: r.last_eligible_draw,
         methodFamily: 'p638_native',
         game: 'P638',
         ticketCount: Number.isInteger(r.native_ticket_count) && r.native_ticket_count > 0 ? r.native_ticket_count as TicketCount : null,
@@ -473,7 +468,8 @@ export async function loadP638BestReplayData(
         isAvailable: true,
       }
     }))
-  } catch {
+  } catch (error) {
+    if (error instanceof P638HistoricalRequestError) throw error
     return []
   }
 }

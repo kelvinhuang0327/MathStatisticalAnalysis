@@ -388,8 +388,16 @@ describe('rankingMatrix API and utilities', () => {
         eligible_target_count: 90,
         winning_target_count: 9,
         winning_target_rate: 0.1004,
+        total_complete_ticket_count: 180,
+        winning_ticket_count: 27,
+        ticket_winning_rate: 0.15,
         prize_tier_counts: [],
         highest_prize_tier_achieved: 'sixth',
+        first_eligible_draw: '113000001',
+        last_eligible_draw: '114000065',
+        prize_rule_version: 'P638_TEST_RULE_V1',
+        prize_rule_provenance: 'backend current ranking response',
+        provenance: 'backend current ranking response',
         ...overrides,
       }
     }
@@ -419,11 +427,29 @@ describe('rankingMatrix API and utilities', () => {
     ): void {
       const route = lottery === 'POWER_LOTTO' ? 'p638' : 't539'
       fetchMock.mockImplementation((input) => {
-        const url = String(input)
-        if (url.includes(`/api/v1/${route}-historical/runs?`)) {
+        const url = new URL(String(input), 'http://localhost')
+        if (lottery === 'POWER_LOTTO') {
+          if (url.pathname === '/api/v1/p638-historical/current-runs/latest/rankings') {
+            if (!runs.some((run) => run.status === 'COMPLETE')) {
+              return Promise.resolve(jsonResponse({
+                error_code: 'P638_CURRENT_RUN_NOT_FOUND',
+                message: 'The requested P638 current ranking run was not found.',
+              }, 404))
+            }
+            return Promise.resolve(jsonResponse({
+              run_id: runId,
+              strategy_set_fingerprint: 'a'.repeat(64),
+              selection_end_draw_id: '114000065',
+              hidden_draw_count: 0,
+              items: rankings,
+            }))
+          }
+          return Promise.resolve(jsonResponse({ message: 'not found' }, 404))
+        }
+        if (url.pathname === `/api/v1/${route}-historical/runs`) {
           return Promise.resolve(jsonResponse({ items: runs, total_count: runs.length, limit: 25, offset: 0 }))
         }
-        if (url.includes(`/api/v1/${route}-historical/runs/${runId}/rankings`)) {
+        if (url.pathname === `/api/v1/${route}-historical/runs/${runId}/rankings`) {
           return Promise.resolve(jsonResponse({ run_id: runId, items: rankings }))
         }
         return Promise.resolve(jsonResponse({ message: 'not found' }, 404))
@@ -461,8 +487,19 @@ describe('rankingMatrix API and utilities', () => {
       ['POWER_LOTTO', 'P638HistoricalRequestError'],
       ['DAILY_539', 'T539HistoricalRequestError'],
     ] as const)('%s treats a successful empty run page as normal empty data', async (lottery) => {
+      if (lottery === 'POWER_LOTTO') {
+        fetchMock.mockResolvedValue(jsonResponse({
+          error_code: 'P638_CURRENT_RUN_NOT_FOUND',
+          message: 'The requested P638 current ranking run was not found.',
+        }, 404))
+        await expect(fetchRankingData(lottery, 5, 'FULL')).rejects.toMatchObject({
+          name: 'P638HistoricalRequestError',
+          kind: 'NOT_FOUND',
+          status: 404,
+        })
+        return
+      }
       fetchMock.mockResolvedValue(jsonResponse({ items: [], total_count: 0, limit: 25, offset: 0 }))
-
       await expect(fetchRankingData(lottery, 5, 'FULL')).resolves.toEqual([])
     })
 
@@ -496,12 +533,14 @@ describe('rankingMatrix API and utilities', () => {
         sourceWindow: null,
         sourceRun: {
           runId,
-          status: 'COMPLETE',
-          firstDraw: 'draw-1',
-          firstDrawDate: '2026-01-01',
-          lastDraw: 'draw-90',
-          lastDrawDate: '2026-07-30',
-          drawCount: 90,
+          status: 'REGISTERED CURRENT RANKING',
+          firstDraw: null,
+          firstDrawDate: null,
+          lastDraw: '114000065',
+          lastDrawDate: null,
+          drawCount: null,
+          selectionEndDrawId: '114000065',
+          strategyCount: 1,
         },
         officialRank: 2,
         rawRank: 2,
@@ -590,7 +629,11 @@ describe('rankingMatrix API and utilities', () => {
 
       const error = await fetchRankingData(lottery, 5, 'FULL').catch((value: unknown) => value)
 
-      expect(error).toMatchObject({ name: errorName, kind: 'UNAVAILABLE', status: 503 })
+      expect(error).toMatchObject({
+        name: errorName,
+        kind: lottery === 'POWER_LOTTO' ? 'NOT_FOUND' : 'UNAVAILABLE',
+        status: lottery === 'POWER_LOTTO' ? 404 : 503,
+      })
       expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/failed-run/rankings'))).toBe(false)
     })
 

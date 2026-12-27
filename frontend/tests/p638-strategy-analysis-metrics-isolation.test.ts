@@ -16,14 +16,14 @@ type MetricRequest = {
 const api = vi.hoisted(() => ({
   metricRequests: [] as MetricRequest[],
   getP638Metrics: vi.fn(),
-  getP638Rankings: vi.fn(),
+  getP638CurrentRankings: vi.fn(),
   listP638Runs: vi.fn(),
   listP638Strategies: vi.fn(),
 }))
 
 vi.mock('../src/api/p638Historical', () => ({
   getP638Metrics: api.getP638Metrics,
-  getP638Rankings: api.getP638Rankings,
+  getP638CurrentRankings: api.getP638CurrentRankings,
   listP638Runs: api.listP638Runs,
   listP638Strategies: api.listP638Strategies,
   P638HistoricalRequestError: class P638HistoricalRequestError extends Error {
@@ -120,7 +120,7 @@ const wrappers: Array<ReturnType<typeof mount>> = []
 beforeEach(() => {
   api.metricRequests.length = 0
   api.getP638Metrics.mockReset()
-  api.getP638Rankings.mockReset()
+  api.getP638CurrentRankings.mockReset()
   api.listP638Runs.mockReset()
   api.listP638Strategies.mockReset()
 
@@ -134,7 +134,13 @@ beforeEach(() => {
     offset: 0,
   })
   api.listP638Strategies.mockImplementation((runId: string) => Promise.resolve(strategyPage(runId)))
-  api.getP638Rankings.mockResolvedValue({ run_id: 'latest', items: [] })
+  api.getP638CurrentRankings.mockResolvedValue({
+    run_id: 'p638-current-run',
+    strategy_set_fingerprint: 'a'.repeat(64),
+    items: [],
+    selection_end_draw_id: '114000065',
+    hidden_draw_count: 0,
+  })
   api.getP638Metrics.mockImplementation(
     (runId: string, strategyId: string | undefined, signal: AbortSignal | undefined) =>
       new Promise((resolve, reject) => {
@@ -149,6 +155,15 @@ afterEach(() => {
 })
 
 describe('P638 Strategy Analysis metrics request isolation', () => {
+  it('labels the ranking as the registered current set without fixed All-10 copy', async () => {
+    const wrapper = await openPage()
+
+    expect(wrapper.text()).toContain('Current strategy set prize ranking')
+    expect(wrapper.text()).toContain('0 strategy rows')
+    expect(wrapper.text()).toContain('registered current ranking set returned by the API')
+    expect(wrapper.text()).not.toContain('All 10 P638 strategy identities')
+  })
+
   it('keeps aggregate and selected requests active together and renders each result in its own section', async () => {
     const wrapper = await openPage()
     const aggregate = requestFor(undefined)

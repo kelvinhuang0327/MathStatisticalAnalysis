@@ -3,9 +3,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { queryLayoutDecisionTable, type LayoutDecisionTableResponse, type LayoutLottery } from '../../../api/layoutWinProbability'
 import OfficialRankingPanel from '../OfficialRankingPanel.vue'
+import { sortByExactExpectation } from '../rankingComparison'
 import rankingFixtures from '../../../api/__fixtures__/official-ranking-pydantic-responses.json'
 import layoutFixtures from '../../../api/__fixtures__/layout-decision-table-responses.json'
 import familyVerdictCases from './fixtures/family-verdict-cases.json'
+import snapshotSortFixture from './fixtures/rse1-snapshot-sort.json'
 import type { FamilyVerdict } from '../familyVerdictText'
 
 interface VerdictSeedRow {
@@ -819,6 +821,133 @@ const rankingRows = (wrapper: ReturnType<typeof mount>) =>
 
 const rankTexts = (wrapper: ReturnType<typeof mount>) =>
   wrapper.findAll('[data-testid="comparison-rank"]').map(cell => cell.text())
+
+const visibleStrategyIds = (wrapper: ReturnType<typeof mount>) =>
+  rankingRows(wrapper).map(row => row.get('a').text().match(/\(([^)]+)\)$/)?.[1])
+
+it('sorts exact expectation within ticket-count groups, puts missing values last, and restores default order', async () => {
+  const wrapper = await mountRows([
+    comparisonRow('z-missing', { comparison_group_id: 'group-a', comparison_group_size: 4, comparison_rank: 1, exact_expectation: null }),
+    comparisonRow('a-high', { comparison_group_id: 'group-z', comparison_group_size: 2, comparison_rank: 1, exact_expectation: 0.95 }),
+    comparisonRow('z-low', { comparison_group_id: 'group-a', comparison_group_size: 4, comparison_rank: 3, exact_expectation: 0.1 }),
+    comparisonRow('m-first-ticket', { ticket_count: 3, comparison_group_id: 'group-c', comparison_group_size: 2, comparison_rank: 1, exact_expectation: 0.5 }),
+    comparisonRow('a-low', { comparison_group_id: 'group-z', comparison_group_size: 2, comparison_rank: 2, exact_expectation: 0.8 }),
+    comparisonRow('z-high', { comparison_group_id: 'group-a', comparison_group_size: 4, comparison_rank: 2, exact_expectation: 0.2 }),
+    comparisonRow('z-tied', { comparison_group_id: 'group-a', comparison_group_size: 4, comparison_rank: 4, exact_expectation: 0.1 }),
+  ])
+  const originalOrder = visibleStrategyIds(wrapper)
+
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('exact_expectation')
+  expect(visibleStrategyIds(wrapper)).toEqual([
+    'm-first-ticket', 'z-high', 'z-low', 'z-tied', 'z-missing', 'a-high', 'a-low',
+  ])
+  expect(wrapper.get('thead').text()).toContain('精確期望')
+
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('default')
+  expect(visibleStrategyIds(wrapper)).toEqual(originalOrder)
+})
+
+it('matches the standalone K1 first choices for every comparison group in the fixed snapshot', () => {
+  const fixture = snapshotSortFixture as unknown as {
+    results: Array<{
+      lottery: string
+      groups: Array<{
+        ticket_count: number | null
+        comparison_group_id: string | null
+        expected_order: string[]
+        rows: Array<{
+          strategy_id: string
+          ticket_count: number | null
+          comparison_group_id: string | null
+          comparison_group_size: number | null
+          comparison_rank: number | null
+          rank: number | null
+          exact_expectation: number | null
+        }>
+      }>
+    }>
+  }
+  expect(fixture.results.map(result => result.groups.length)).toEqual([9, 10, 6])
+  for (const result of fixture.results) {
+    const allRows = result.groups.flatMap(group => group.rows)
+    const sorted = sortByExactExpectation(allRows)
+    for (const group of result.groups) {
+      const actualOrder = sorted
+        .filter(row => row.ticket_count === group.ticket_count && row.comparison_group_id === group.comparison_group_id)
+        .map(row => row.strategy_id)
+      expect(actualOrder).toEqual(group.expected_order)
+      expect(actualOrder[0]).toBe(group.expected_order[0])
+    }
+    const groupKeys = sorted.map(row => `${row.ticket_count}/${row.comparison_group_id}`)
+    expect(new Set(groupKeys).size).toBe(result.groups.length)
+    expect(groupKeys.filter((key, index) => index === 0 || key !== groupKeys[index - 1])).toHaveLength(result.groups.length)
+  }
+})
+
+it('calculates the predictive-gain reminder from each visible comparison group', async () => {
+  const first = await mountRows([
+    comparisonRow('predictive-leader', { comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 1,
+      predictive_gain: 0.2, predictive_gain_p_holm: null, exact_expectation: 0.15 }),
+    comparisonRow('higher-expectation', { comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 2,
+      predictive_gain: 0.1, predictive_gain_p_holm: null, exact_expectation: 0.3 }),
+  ])
+  await first.get('[data-testid="ranking-sort"]').setValue('predictive_gain')
+  expect(first.get('[data-testid="predictive-gain-warning"]').text())
+    .toContain('目前沒有策略通過預測力檢定')
+  expect(first.get('[data-testid="predictive-gain-warning"]').text()).toContain('最多少 15.00 個百分點')
+  first.unmount()
+
+  const second = await mountRows([
+    comparisonRow('predictive-leader', { comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 1,
+      predictive_gain: 0.2, predictive_gain_p_holm: null, exact_expectation: 0.275 }),
+    comparisonRow('higher-expectation', { comparison_group_id: 'g', comparison_group_size: 2, comparison_rank: 2,
+      predictive_gain: 0.1, predictive_gain_p_holm: null, exact_expectation: 0.3 }),
+  ])
+  await second.get('[data-testid="ranking-sort"]').setValue('predictive_gain')
+  expect(second.get('[data-testid="predictive-gain-warning"]').text()).toContain('最多少 2.50 個百分點')
+})
+
+it('changes the predictive-gain reminder when a strategy passes the full-page test', async () => {
+  const wrapper = await mountRows([
+    comparisonRow('passed', { comparison_group_id: 'g', comparison_group_size: 1, comparison_rank: 1,
+      predictive_gain: 0.2, exact_expectation: 0.15 }),
+  ], {
+    family_verdict: {
+      verdict: 'PREDICTION_SIGNIFICANT', alpha: 0.05, ranked: 1, layout_above_random: 1,
+      tested: 1, holm_significant: 1, bh_significant: 1,
+      best: { strategy_id: 'passed', strategy_name: 'passed', ticket_count: 5,
+        predictive_gain: 0.2, p_value: 0.01, p_holm: 0.01 },
+    },
+  })
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('predictive_gain')
+  expect(wrapper.get('[data-testid="predictive-gain-warning"]').text()).toContain('有策略通過檢定')
+  expect(wrapper.get('[data-testid="predictive-gain-warning"]').text()).not.toContain('目前沒有策略通過預測力檢定')
+})
+
+it('does not treat a within-group Holm result as a full-page pass', async () => {
+  const wrapper = await mountRows([
+    comparisonRow('within-group-pass', { comparison_group_id: 'g', comparison_group_size: 1, comparison_rank: 1,
+      predictive_gain_p_holm: 0.01 }),
+  ])
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('predictive_gain')
+  expect(wrapper.get('[data-testid="predictive-gain-warning"]').text())
+    .toContain('目前沒有策略通過預測力檢定')
+  expect(wrapper.get('[data-testid="predictive-gain-warning"]').text()).not.toContain('有策略通過檢定')
+})
+
+it('shows the short-window reminder only when rate sorting uses fewer than 300 periods', async () => {
+  const wrapper = await mountRows([comparisonRow('window-row')])
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('rate')
+  expect(wrapper.find('[data-testid="short-rate-warning"]').exists()).toBe(false)
+
+  await wrapper.get('[data-testid="official-window"]').setValue('RECENT_50')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="short-rate-warning"]').text()).toBe('期數少，成功率受運氣影響大。')
+
+  await wrapper.get('[data-testid="official-window"]').setValue('RECENT_300')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="short-rate-warning"]').exists()).toBe(false)
+})
 
 it('shows the best-layout gain and labels a row that is already at that probability', async () => {
   vi.mocked(queryLayoutDecisionTable).mockImplementation(async (lottery) => layoutTable(lottery, { 5: 0.516 }))

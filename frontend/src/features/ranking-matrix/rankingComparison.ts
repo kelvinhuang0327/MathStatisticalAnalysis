@@ -35,6 +35,96 @@ export interface BinomialRate {
   probability: number
 }
 
+type ExactSortRow = Pick<
+  OfficialRankingRow,
+  'ticket_count' | 'comparison_group_id' | 'comparison_group_size' | 'comparison_rank' |
+  'rank' | 'strategy_id' | 'exact_expectation'
+>
+
+type PredictiveExpectationRow = Pick<
+  OfficialRankingRow,
+  'ticket_count' | 'comparison_group_id' | 'predictive_gain' | 'comparison_rank' | 'exact_expectation'
+>
+
+export interface ExpectedExpectationLossSummary {
+  maximumLoss: number | null
+  comparableGroupCount: number
+  incompleteGroupCount: number
+}
+
+function compareGroupScope(a: ExactSortRow, b: ExactSortRow): number {
+  return (a.ticket_count ?? Number.MAX_SAFE_INTEGER) - (b.ticket_count ?? Number.MAX_SAFE_INTEGER)
+    || Number(!a.comparison_group_id) - Number(!b.comparison_group_id)
+    || (b.comparison_group_size ?? 0) - (a.comparison_group_size ?? 0)
+    || (a.comparison_group_id ?? '').localeCompare(b.comparison_group_id ?? '')
+}
+
+function sameComparisonGroup(a: ExactSortRow, b: ExactSortRow): boolean {
+  return a.ticket_count === b.ticket_count
+    && a.comparison_group_id !== null
+    && a.comparison_group_id !== undefined
+    && a.comparison_group_id === b.comparison_group_id
+}
+
+function compareExistingRank(a: ExactSortRow, b: ExactSortRow): number {
+  return (a.comparison_rank ?? Number.MAX_SAFE_INTEGER) - (b.comparison_rank ?? Number.MAX_SAFE_INTEGER)
+    || (a.rank ?? Number.MAX_SAFE_INTEGER) - (b.rank ?? Number.MAX_SAFE_INTEGER)
+    || a.strategy_id.localeCompare(b.strategy_id)
+}
+
+/** Sort exact expectations only inside the same ticket-count comparison group. */
+export function sortByExactExpectation<T extends ExactSortRow>(rows: readonly T[]): T[] {
+  return rows.slice().sort((a, b) => {
+    const sameGroup = sameComparisonGroup(a, b)
+    const scopeOrder = sameGroup ? 0 : compareGroupScope(a, b)
+    if (scopeOrder !== 0) return scopeOrder
+    if (sameGroup) {
+      const aExpected = a.exact_expectation ?? null
+      const bExpected = b.exact_expectation ?? null
+      if (aExpected === null && bExpected !== null) return 1
+      if (aExpected !== null && bExpected === null) return -1
+      if (aExpected !== null && bExpected !== null && aExpected !== bExpected) return bExpected - aExpected
+    }
+    return compareExistingRank(a, b)
+  })
+}
+
+/** Measure the largest exact-expectation drop among visible predictive-gain group leaders. */
+export function expectedExpectationLossByPredictiveLeader(
+  rows: readonly PredictiveExpectationRow[],
+): ExpectedExpectationLossSummary {
+  const groups = new Map<string, PredictiveExpectationRow[]>()
+  for (const row of rows) {
+    if (row.comparison_group_id === null || row.comparison_group_id === undefined) continue
+    const key = JSON.stringify([row.ticket_count, row.comparison_group_id])
+    const group = groups.get(key) ?? []
+    group.push(row)
+    groups.set(key, group)
+  }
+
+  const losses: number[] = []
+  let incompleteGroupCount = 0
+  for (const group of groups.values()) {
+    const candidates = group.filter((row) => row.predictive_gain !== null && row.predictive_gain !== undefined)
+    candidates.sort((a, b) => (b.predictive_gain ?? 0) - (a.predictive_gain ?? 0)
+      || (a.comparison_rank ?? Number.MAX_SAFE_INTEGER) - (b.comparison_rank ?? Number.MAX_SAFE_INTEGER))
+    const leader = candidates[0]
+    if (leader === undefined) continue
+    if (leader.exact_expectation === null || leader.exact_expectation === undefined
+      || group.some((row) => row.exact_expectation === null || row.exact_expectation === undefined)) {
+      incompleteGroupCount += 1
+      continue
+    }
+    const groupMaximum = Math.max(...group.map((row) => row.exact_expectation ?? Number.NEGATIVE_INFINITY))
+    losses.push(Math.max(0, groupMaximum - leader.exact_expectation))
+  }
+  return {
+    maximumLoss: losses.length === 0 ? null : Math.max(...losses),
+    comparableGroupCount: losses.length,
+    incompleteGroupCount,
+  }
+}
+
 function historicalBigLottoRuleReason(row: RuleAwareRow, lottery: LotteryType): string | null {
   if (lottery !== 'BIG_LOTTO') return null
   const excluded = Math.max(0, row.warmup_excluded_count ?? 0)

@@ -328,7 +328,7 @@ describe('ranking row direct history links', () => {
     wrapper.unmount()
   })
 
-  it('K2 returns invalid URL parameters to defaults with a visible explanation', async () => {
+  it('K2 returns invalid URL parameters to Strategy history replay defaults with a visible explanation', async () => {
     const fetchMock = installApi()
     window.history.replaceState(
       null,
@@ -341,11 +341,13 @@ describe('ranking row direct history links', () => {
     expect(wrapper.get('[data-testid="replay-history-link-message"]').text()).toContain('參數不完整或無效')
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(0)
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/strategy-runs')).toHaveLength(0)
-    expect(wrapper.get('nav[aria-label="Replay history sections"] button').attributes('aria-pressed')).toBe('true')
+    const defaultTab = wrapper.findAll('nav[aria-label="Replay history sections"] button')
+      .find((button) => button.text().trim() === 'Strategy history replay')
+    expect(defaultTab?.attributes('aria-pressed')).toBe('true')
     wrapper.unmount()
   })
 
-  it('K2 keeps the no-parameter page on its existing default tab without querying predictions', async () => {
+  it('K2 keeps the no-parameter page on Strategy history replay without querying predictions', async () => {
     const fetchMock = installApi()
     window.history.replaceState(null, '', '/#/replay-history')
     const wrapper = mount(ReplayHistoryPage)
@@ -354,7 +356,9 @@ describe('ranking row direct history links', () => {
     expect(wrapper.find('[data-testid="replay-history-link-message"]').exists()).toBe(false)
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/predictions')).toHaveLength(0)
     expect(requestUrls(fetchMock, '/api/v1/replay-backfill/strategy-runs')).toHaveLength(0)
-    expect(wrapper.get('nav[aria-label="Replay history sections"] button').attributes('aria-pressed')).toBe('true')
+    const defaultTab = wrapper.findAll('nav[aria-label="Replay history sections"] button')
+      .find((button) => button.text().trim() === 'Strategy history replay')
+    expect(defaultTab?.attributes('aria-pressed')).toBe('true')
     wrapper.unmount()
   })
 

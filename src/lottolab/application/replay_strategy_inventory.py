@@ -192,6 +192,11 @@ _DIRECT_CODE_BINDING_IDENTITIES = frozenset(
             "research_biglotto__k3_nonoverlap_ecp_candidate_20261116",
             "v1.0.0",
         ),
+        (
+            LotteryType.BIG_LOTTO,
+            "research_k5_switch_r9_orthogonal_quick_251",
+            "K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1",
+        ),
     }
 )
 

@@ -88,7 +88,7 @@ def test_switch_r9_tie_breaks_to_orthogonal(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(switch, "_ORTHOGONAL", _FixedMother(_ORTHOGONAL_TICKETS))
     monkeypatch.setattr(switch, "_QUICK", _FixedMother(_QUICK_TICKETS))
     monkeypatch.setattr(switch, "_mother_portfolios", _mother_portfolios)
-    history = tuple(_draw(index, (1, 3, 5, 7, 9, 11)) for index in range(751))
+    history = tuple(_draw(index, (1, 8, 15, 22, 29, 36)) for index in range(751))
     target = ReplayDraw(
         lottery_type=LotteryType.BIG_LOTTO,
         draw_number="100000751",

@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 def stable_file_digest(path: Path) -> str:
@@ -77,3 +77,92 @@ def source_file_identity(path: Path) -> dict[str, int | str]:
 def evidence_key(value: dict[str, Any]) -> str:
     """Name a request from its entire normalized evidence record."""
     return hashlib.sha256(canonical_json(value)).hexdigest()
+
+
+def request_evidence(
+    root: Path,
+    database: Path,
+    expectation_cache: Path,
+    lotteries: tuple[str, ...],
+    windows: tuple[str, ...],
+    bounds: dict[str, int],
+) -> dict[str, Any]:
+    """Record request inputs for subsequent validation."""
+    if not lotteries or not windows or set(bounds) != set(lotteries):
+        raise ValueError("a selection bound is required for every lottery")
+    if len(lotteries) != len(set(lotteries)) or len(windows) != len(set(windows)):
+        raise ValueError("duplicate lottery or window")
+    if any(type(bound) is not int or bound <= 0 for bound in bounds.values()):
+        raise ValueError("selection bounds must be positive integers")
+    return {
+        "version": 1,
+        "program": ranking_sources(root),
+        "database": source_file_identity(database),
+        "exact_expectation_sha256": stable_file_digest(expectation_cache),
+        "lotteries": sorted(lotteries),
+        "windows": sorted(windows),
+        "bounds": bounds,
+        "mode": "experiment",
+    }
+
+
+def verify_snapshot(
+    snapshot_path: Path, proof: dict[str, Any], expected: dict[str, Any]
+) -> bool:
+    """Reject incomplete, changed, differently scoped or unbounded snapshots."""
+    try:
+        if proof.get("version") != 1 or proof.get("evidence") != expected:
+            return False
+        raw = snapshot_path.read_bytes()
+        if proof.get("sha256") != hashlib.sha256(raw).hexdigest():
+            return False
+        parsed: Any = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return False
+        parsed = cast(dict[str, Any], parsed)
+        provenance: Any = parsed.get("provenance")
+        rankings: Any = parsed.get("rankings")
+        if not isinstance(provenance, dict) or not isinstance(rankings, dict):
+            return False
+        provenance = cast(dict[str, Any], provenance)
+        rankings = cast(dict[str, Any], rankings)
+        if provenance.get("mode") != "experiment":
+            return False
+        if provenance.get("boundary_isolation") != "selection_end_only":
+            return False
+        if provenance.get("bounds") != expected["bounds"]:
+            return False
+        requested = {
+            f"{lottery}/{window}"
+            for lottery in expected["lotteries"]
+            for window in expected["windows"]
+        }
+        if set(rankings) != requested:
+            return False
+        observed: Any = provenance.get("max_observed_draw_ids")
+        fingerprints: Any = provenance.get("fingerprints")
+        if not isinstance(observed, dict) or set(cast(dict[str, Any], observed)) != requested:
+            return False
+        if not isinstance(fingerprints, dict) or set(cast(dict[str, Any], fingerprints)) != requested:
+            return False
+        observed = cast(dict[str, Any], observed)
+        fingerprints = cast(dict[str, Any], fingerprints)
+        for name in requested:
+            lottery = name.split("/", 1)[0]
+            draw = observed[name]
+            if draw is not None and (
+                not isinstance(draw, str)
+                or not draw.isascii()
+                or not draw.isdigit()
+                or not 0 < int(draw) <= expected["bounds"][lottery]
+            ):
+                return False
+            if not isinstance(rankings[name], list):
+                return False
+            digest = fingerprints[name]
+            if not isinstance(digest, str) or len(digest) != 64:
+                return False
+            int(digest, 16)
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False

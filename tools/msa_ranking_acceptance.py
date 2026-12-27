@@ -306,6 +306,19 @@ def exact_expectation_cache_status() -> dict[str, Any]:
     return {"state": "ACTIVE", "path": str(resolved), "entries": entries}
 
 
+def _registered_exact_expectation_cache_path() -> Path | None:
+    """Return the configured cache path without an explicit environment override."""
+    from lottolab.application.replay_official_ranking import EXACT_EXPECTATION_CACHE_DB_ENV
+    from lottolab.infrastructure.persistence.project_database_paths import (
+        project_database_environment,
+    )
+
+    environment = dict(os.environ)
+    environment.pop(EXACT_EXPECTATION_CACHE_DB_ENV, None)
+    path = project_database_environment(environment).get(EXACT_EXPECTATION_CACHE_DB_ENV)
+    return None if not path else Path(path).expanduser().resolve()
+
+
 def _print_exact_expectation_cache_status(
     status: dict[str, Any], *, warn_for_big_lotto: bool
 ) -> None:
@@ -1120,6 +1133,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.require_expectation_cache:
+            selected_path = Path(str(cache_status.get("path", ""))).expanduser().resolve()
+            try:
+                registered_path = _registered_exact_expectation_cache_path()
+            except (OSError, TypeError, ValueError) as exc:
+                print(
+                    "--require-expectation-cache: cannot verify registered cache path "
+                    f"({exc}); refusing before database read",
+                    file=sys.stderr,
+                )
+                return 2
+            if registered_path is None or selected_path != registered_path:
+                print(
+                    "--require-expectation-cache: selected cache is not the registered cache; "
+                    "refusing before database read",
+                    file=sys.stderr,
+                )
+                return 2
         from lottolab.infrastructure.persistence.replay_backfill_store import (
             SQLiteBackfillStore,
         )

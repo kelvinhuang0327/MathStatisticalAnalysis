@@ -635,6 +635,48 @@ def test_require_expectation_cache_fails_before_database_read(
     assert "refusing before database read" in stderr
 
 
+def test_require_expectation_cache_rejects_an_unregistered_override_before_database_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registered = tmp_path / "registered-cache.sqlite3"
+    override = tmp_path / "override-cache.sqlite3"
+    with sqlite3.connect(override) as connection:
+        connection.execute(replay_official_ranking.EXACT_EXPECTATION_SCHEMA)
+    cache_env = "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
+    monkeypatch.setenv(cache_env, str(override))
+
+    def selected_cache(environment: Mapping[str, str]) -> dict[str, str]:
+        selected = environment.get(cache_env, str(registered))
+        return {cache_env: selected}
+
+    monkeypatch.setattr(project_database_paths, "project_database_environment", selected_cache)
+
+    def unexpected_open(*_: Any, **__: Any) -> Any:
+        raise AssertionError("database must not be opened")
+
+    monkeypatch.setattr(replay_backfill_store, "SQLiteBackfillStore", unexpected_open)
+    code = acceptance.main(
+        [
+            "snapshot",
+            "--db",
+            str(tmp_path / "does-not-exist.db"),
+            "--out",
+            str(tmp_path / "out.json"),
+            "--lottery",
+            "BIG_LOTTO",
+            "--require-expectation-cache",
+        ]
+    )
+
+    assert code == 2
+    stderr = capsys.readouterr().err
+    assert "精確期望快取: ACTIVE" in stderr
+    assert "selected cache is not the registered cache" in stderr
+    assert "refusing before database read" in stderr
+
+
 def test_require_expectation_cache_rejects_a_missing_geometry_group_after_ranking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -645,6 +687,11 @@ def test_require_expectation_cache_rejects_a_missing_geometry_group_after_rankin
         acceptance,
         "exact_expectation_cache_status",
         lambda: {"state": "ACTIVE", "path": str(tmp_path / "cache.db"), "entries": 1},
+    )
+    monkeypatch.setattr(
+        acceptance,
+        "_registered_exact_expectation_cache_path",
+        lambda: tmp_path / "cache.db",
     )
 
     def allow_copy(_database: Path) -> None:

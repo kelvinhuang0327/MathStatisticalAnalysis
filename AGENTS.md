@@ -11,6 +11,7 @@
   - **預測增益**：實際命中率，減去這組票自己的精確期望命中率。
   - 先做大樂透。其他彩種補上精確期望之前，照舊顯示「成功率 vs 基準」。
 - 研究做完的定義：標準回測已併入正式庫、已登記 `replay_strategy_inventory`、UI 上可以和其他策略比對。
+- 原始程式對票結論集中記錄於 `config/strategy_source_parity.json`；新結論必須寫入此清單。
 
 ## 工作方式
 
@@ -26,11 +27,13 @@
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
 - 推送被拒或遠端 PR 分支有新提交時，先跑 `tools/msa_branch_adopt.py`；只有 main 合併就接上續做，不結案、不等 Owner。
 - PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
-- PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；更新只會被實際使用本次變更檔案或無法判斷來源的程序擋下，僅使用虛擬環境或路徑的程序不擋。
+- PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；沒有新提交時顯示「已是最新」並退出 0；需要確認時先送通知，只在互動終端詢問，預設最多等 10 分鐘（可用 --confirmation-timeout-seconds 調整），逾時等同拒絕；更新只會被實際使用本次變更檔案或無法判斷來源的程序擋下，僅使用虛擬環境或路徑的程序不擋。
 - main 更新後先用 `tools/msa_stage_rerun_check.py` 檢查暫存庫；只重跑判定「要重跑」的策略，「無法判斷」先釐清原因。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
+- 回報進度一律執行 `.venv/bin/python -B tools/msa_progress.py`；需要機器可讀格式時加 `--json`。
 - App 重啟或回合中斷後自動續接不算停止；先讀 `progress.md` 與 git 狀態、看程序是否還在，再接著做，排隊也不是結案理由。續接後 30 分鐘內的未完成結案只有兩個出口：`--reason` 寫明 Owner 要求停止，或下一步只有 Owner 能做（`--reason` 加 `--next-by owner`，`--next` 寫出 Owner 要做的動作）。
 - 超過 2 分鐘的重工作用 `tools/msa_heavy_submit.py submit --task-id <任務代號> --name <工作名稱> -- <指令>` 送出（launchd 一次性工作，App 被強制結束仍會跑完、排隊號碼不變），之後用 `status`、`wait`、`logs`、`stop` 加同樣兩個參數接續；同名工作只執行一次，重開機後顯示 `disappeared`，要重跑請換工作名稱。只傳 `PATH`、`PYTHONPATH` 和用 `--env <名稱>` 列出的變數。
+- 5 分鐘內的檢查用 `--max-minutes`；可續跑的回放用 `--resumable`；不可用 `kill -STOP`。
 - 本機非 CI 的聚焦 pytest、`msa_merge --check`、`msa_stage_rank_preview` 與 replay-backfill 回放會自動共用 heavy-slot 隊列；使用電池且低於 40% 時，新的重工作等接上電源再開始。可用記憶體低於 20% 時，隊伍內沒有其他重工作才放行 1 個，低於 10% 不放行新的（已在跑的不停；沒有 `--wait-forever` 時因記憶體等超過 2 小時回傳 75；紀錄在隊伍資料夾的 `memory-events.jsonl`）。
 - 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`；代號用 `msa_start` 登記的完整代號。並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；只有最晚預約的任務因空間超額退出 5；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
@@ -96,6 +99,7 @@ msa_start() (
 - 在 worktree 裡要設 `PYTHONPATH=<worktree>/src`，並確認 `lottolab.__file__` 指向這個 worktree。
 - 測試用 `tools/run_focused_pytest.sh <路徑或 node id>`，整套就傳 `tests`。
   - 只能加 `-x`、`-q`、`-qq`、`-v`、`-vv`、`-k`、`-m` 這幾個選項。
+  - 聚焦測試啟動會在 5 秒內清理 `$TMPDIR` 第一層符合格式、超過 24 小時未修改且無使用中的舊暫存；可用 `tools/msa_pytest_temp_cleanup.py --preview` 唯讀預覽。
   - 它印出的 `MSA_PYTEST_BASETEMP` 要寫進 PR 說明。
   - 本機空間不足或忙碌時，可在主 checkout 用 `.venv/bin/python -B tools/msa_remote_pytest.py --records-dir <絕對路徑> [允許選項] tests/...` 在 GitHub 跑聚焦測試；必須是乾淨且已推送的目前 HEAD，並用 `--resume <執行編號>` 接續，遠端結果不取代真實資料驗收。
   - 暫時例外：有 3 個測試修好之前，pytest 的暫存目錄留在系統暫存區。
@@ -108,6 +112,7 @@ msa_start() (
 - 正式庫放在主 checkout 的 `data/`，只有 G1 可以寫。雲端備份和還原的做法見 `data/databases/CLOUD_BACKUP_RESTORE.md`。
 - 閒置暫存 SQLite 庫可先用 `tools/msa_stage_compress.py` 預覽，再以 `--execute` 和終端機輸入 `y` 壓縮；以可寫方式改動已壓縮檔時，系統會把整個檔案還原成原本大小。lsof 只檢查目前使用者；root 的備份與索引唯讀程序不阻擋，唯讀 handle 可繼續讀取原 inode。
 - 任務產生的資料庫和暫存檔，放在 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/<名稱>/`。名稱不能含 `B649`（不分大小寫），路徑裡不能有叫 `LotteryNew` 的目錄。產品程式只放行這個子目錄。
+- 回放來源一律用 `tools/msa_replay_source.py` 產生，不直接複製 `lottolab.db`。
 - 正式庫複本使用 `tools/msa_scratch_clone_guard.py`（同程序用臨時類別，跨程序用 `clone --holder <代號>`），不要直接用 `cp -c`；任務結束時執行 `release`，工具會直接清掉自己建立、內容未改、沒有人開啟的複本；印出 KEPT 的才在回報附上 `msa_delete` 指令。分片合併並逐列核對後，中間檔也要在回報附上 `msa_delete` 指令。
 - 不在專案外建新資料。專案外現有的路徑，沒有發布計畫就不搬。
 

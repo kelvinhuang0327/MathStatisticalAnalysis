@@ -2758,3 +2758,42 @@ def test_release_with_real_lsof_keeps_an_open_clone_and_removes_a_closed_one(
     closed_case = _release_case(tmp_path / "closed", monkeypatch)
     assert guard._release_cli(closed_case.clone, "task-code") == 0  # pyright: ignore[reportPrivateUsage]
     assert list(closed_case.clone.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_holder_batch_requires_clear_low_level_and_sentinel_for_every_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, busy: bool
+) -> None:
+    _, scratch = _scratch_project(tmp_path, monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _make_database(source)
+    paths: list[Path] = []
+    for index in range(3):
+        clone = scratch / f"test {index}.sqlite3"
+        sidecar = _write_holder_clone(
+            source, clone, holder=f"batch-{index}", pid=808, released=True
+        )
+        paths.extend([clone, sidecar])
+    probes: list[list[str]] = []
+    sentinel: list[Path] = []
+
+    def low(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        probes.append(args)
+        return subprocess.CompletedProcess(args, 0 if busy else 1, "open" if busy else "", "")
+
+    def observe(
+        files: Sequence[Path], _root: Path
+    ) -> dict[Path, tuple[bool | None, str | None]]:
+        sentinel.extend(files)
+        return {f: (f == paths[-1], None) for f in files}
+
+    def test_lsof(_name: str) -> str:
+        return "/test/lsof"
+
+    monkeypatch.setattr(guard.shutil, "which", test_lsof)
+    monkeypatch.setattr(guard.subprocess, "run", low)
+    report = guard.scan_holders(scratch, lsof_status_checker=observe, now=_TEST_NOW)
+    assert probes == [["/test/lsof", "-nPw", "--", *map(str, paths)]]
+    assert sentinel == ([] if busy else paths)
+    assert report["delete_list"] == ([] if busy else sorted(map(str, paths[:-2])))
+    assert all(asset.exists() for asset in paths)

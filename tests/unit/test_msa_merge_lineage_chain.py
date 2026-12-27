@@ -32,6 +32,7 @@ from tools.msa_merge_lineage_decisions import (
 )
 
 from lottolab.application.holdout import promotion
+from lottolab.application.strategy_source_parity import load_strategy_source_parity
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     install_cell_lineage_schema,
     install_execution_lineage_schema,
@@ -739,6 +740,69 @@ def test_msa_merge_chain_mode_defaults_to_read_only_preview(
     assert record["operation"] == "chain_multi_version_cohorts"
     assert record["before_sha256"] == before_hash
     assert record["after_sha256"] == after_hash
+
+
+def test_chain_batch_skips_different_strategy_before_confirmation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    connection = _connection()
+    target = tmp_path / ".task-data" / "_scratch" / "formal-clone.sqlite3"
+    target.parent.mkdir(parents=True)
+    _seed_run(connection, run_id="run-a", created_at=_at(1), execution_version="exec-a")
+    _seed_run(connection, run_id="run-b", created_at=_at(2), execution_version="exec-b")
+    connection.commit()
+    destination = sqlite3.connect(target)
+    try:
+        connection.backup(destination)
+    finally:
+        destination.close()
+        connection.close()
+
+    registry_path = tmp_path / "strategy_source_parity.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "DAILY_539",
+                        "strategy_id": "multi",
+                        "strategy_version": "v1",
+                        "conclusion": "DIFFERENT",
+                        "compared_periods": 40,
+                        "different_periods": 2,
+                        "reason": "source parity differs",
+                        "evidence_path": ".task-data/_scratch/parity/report.csv",
+                        "repaired_strategy_id": "multi__source_v1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        merge_module,
+        "load_strategy_source_parity",
+        lambda: load_strategy_source_parity(registry_path),
+    )
+    monkeypatch.setattr(merge_module, "check_main_freshness", _freshness_pass)
+    monkeypatch.setattr(merge_module, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(merge_module, "is_project_scratch_database_boundary", _scratch_target)
+    monkeypatch.setattr(
+        merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
+    )
+    before = merge_module._sha256(target)
+
+    assert merge_module.main(
+        ["--chain-multi-version-cohorts", "--clone-target", str(target)]
+    ) == 0
+    output = capsys.readouterr().out
+    assert "Skipped by source parity: 1" in output
+    assert "SKIPPED_SOURCE_PARITY DAILY_539|multi|v1|DIFFERENT" in output
+    assert "SUPERSEDE DAILY_539|multi|v1|exec-a->exec-b" not in output
+    assert merge_module._sha256(target) == before
 
 
 def test_install_lineage_schema_then_chain_mode_preview_succeeds(

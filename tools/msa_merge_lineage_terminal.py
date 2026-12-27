@@ -45,6 +45,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -912,6 +913,7 @@ def record_terminal_evidence_chains(
     independent_rosters: dict[ExecutionCohortKey, dict[str, object]] | None = None,
     only_strategy: tuple[str, ...] = (),
     verify_undecided_activation_compatibility: bool = False,
+    select: Callable[[TerminalEvidencePlan], TerminalEvidencePlan] | None = None,
 ) -> TerminalEvidencePlan:
     """Materialise the evidence, record each planned cohort, then read it back."""
     if not connection.in_transaction:
@@ -928,6 +930,8 @@ def record_terminal_evidence_chains(
             verify_undecided_activation_compatibility
         ),
     )
+    if select is not None:
+        plan = select(plan)
     if plan.candidates:
         prepare_evidence_directory(evidence_directory)
     timestamp = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")

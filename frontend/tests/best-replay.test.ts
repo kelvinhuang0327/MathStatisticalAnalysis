@@ -216,18 +216,25 @@ function mockP638Runs() {
 
 function mockP638Rankings() {
   return {
-    run_id: 'p638-canonical-run-1',
+    run_id: 'p638-current-run-1',
+    strategy_set_fingerprint: 'a'.repeat(64),
+    selection_end_draw_id: '114000065',
+    hidden_draw_count: 0,
     items: [
       {
-        run_id: 'p638-canonical-run-1',
+        run_id: 'p638-current-run-1',
         strategy_id: 'p638_zonal_entropy_leader',
         strategy_version: p638StrategyVersion,
         rank: 2,
         native_ticket_count: 1,
-        last_eligible_draw: '115000098',
+        first_eligible_draw: '113000001',
+        last_eligible_draw: '114000065',
         eligible_target_count: p638RankingEligibleTargetCount,
         winning_target_count: p638WinningTargetCount,
         winning_target_rate: p638WinningTargetRate,
+        total_complete_ticket_count: p638RankingEligibleTargetCount,
+        winning_ticket_count: p638WinningTargetCount,
+        ticket_winning_rate: p638WinningTargetRate,
         prize_tier_counts: [
           { prize_tier: 'first', count: 1 },
           { prize_tier: 'second', count: 2 },
@@ -235,17 +242,25 @@ function mockP638Rankings() {
           { prize_tier: 'fourth', count: 45 },
           { prize_tier: 'fifth', count: 125 },
         ],
+        highest_prize_tier_achieved: 'first',
+        prize_rule_version: 'P638_TEST_RULE_V1',
+        prize_rule_provenance: 'backend-generated current ranking sample',
+        provenance: 'backend-generated current ranking sample',
       },
       {
-        run_id: 'p638-canonical-run-1',
+        run_id: 'p638-current-run-1',
         strategy_id: 'p638_cyclical_shift_runner_up',
         strategy_version: 'p638-cyclic-v2',
         rank: 3,
         native_ticket_count: 2,
-        last_eligible_draw: '115000098',
+        first_eligible_draw: '113000001',
+        last_eligible_draw: '114000065',
         eligible_target_count: 1000,
         winning_target_count: 162,
         winning_target_rate: 0.162,
+        total_complete_ticket_count: 2000,
+        winning_ticket_count: 324,
+        ticket_winning_rate: 0.162,
         prize_tier_counts: [
           { prize_tier: 'first', count: 0 },
           { prize_tier: 'second', count: 1 },
@@ -253,18 +268,30 @@ function mockP638Rankings() {
           { prize_tier: 'fourth', count: 38 },
           { prize_tier: 'fifth', count: 114 },
         ],
+        highest_prize_tier_achieved: 'second',
+        prize_rule_version: 'P638_TEST_RULE_V1',
+        prize_rule_provenance: 'backend-generated current ranking sample',
+        provenance: 'backend-generated current ranking sample',
       },
       {
-        run_id: 'p638-canonical-run-1',
+        run_id: 'p638-current-run-1',
         strategy_id: 'p638_twenty_five_ticket_fixture',
         strategy_version: 'p638-25-v1',
         rank: 1,
         native_ticket_count: 25,
+        first_eligible_draw: '113000001',
+        last_eligible_draw: '114000065',
         eligible_target_count: 1000,
         winning_target_count: 250,
         winning_target_rate: 0.25,
-        last_eligible_draw: '115000098',
+        total_complete_ticket_count: 25000,
+        winning_ticket_count: 6250,
+        ticket_winning_rate: 0.25,
         prize_tier_counts: [],
+        highest_prize_tier_achieved: null,
+        prize_rule_version: 'P638_TEST_RULE_V1',
+        prize_rule_provenance: 'backend-generated current ranking sample',
+        provenance: 'backend-generated current ranking sample',
       },
     ],
   }
@@ -366,7 +393,7 @@ beforeEach(() => {
     if (url.pathname.includes('/b649-multi-ticket-records')) {
       return Promise.resolve(apiResponse(mockB649RecordsPage(url)))
     }
-    if (url.pathname.includes('/p638-historical/runs') && url.pathname.includes('/rankings')) {
+    if (url.pathname.includes('/p638-historical/current-runs/') && url.pathname.endsWith('/rankings')) {
       return Promise.resolve(apiResponse(mockP638Rankings()))
     }
     if (url.pathname.includes('/p638-historical/runs')) {
@@ -419,8 +446,9 @@ describe('Best Replay source-value regressions', () => {
     expect(cells[5]?.text()).toBe('300')
     expect(cells[6]?.text()).toBe('80')
     expect(cells[7]?.text()).toBe('26.67%')
-    expect(wrapper.text()).toContain('Source run: p638-canonical-run-1')
-    expect(wrapper.text()).toContain('Source completed: 2026-08-01T01:00:00Z')
+    expect(wrapper.text()).toContain('Source run: p638-current-run-1')
+    expect(wrapper.text()).toContain('Ranking selection cutoff draw: 114000065')
+    expect(wrapper.text()).not.toContain('Source completed:')
 
     wrapper.unmount()
   })
@@ -499,24 +527,17 @@ describe('Best Replay source-value regressions', () => {
     wrapper.unmount()
   })
 
-  it('keeps a missing P638 numerator and strategy version unavailable', async () => {
+  it('rejects current P638 rows that omit required numerator fields', async () => {
     p638WinningTargetCount = null
     p638StrategyVersion = null
 
-    const item = (await loadP638BestReplayData([1], 'FULL'))[0]
-
-    expect(item?.winningTargets).toBeNull()
-    expect(item?.strategyVersion).toBeNull()
+    await expect(loadP638BestReplayData([1], 'FULL')).rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
   })
 
-  it('does not infer a winning-target count from a rate and sample count', async () => {
+  it('rejects a current P638 row that omits its winning-target count', async () => {
     p638WinningTargetCount = null
 
-    const item = (await loadP638BestReplayData([1], 'FULL'))[0]
-
-    expect(item?.evaluatedTargets).toBe(1000)
-    expect(item?.hitRate).toBeNull()
-    expect(item?.winningTargets).toBeNull()
+    await expect(loadP638BestReplayData([1], 'FULL')).rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
   })
 
   it('preserves a sourced B649 sample count and leaves a missing count unknown', () => {
@@ -660,7 +681,7 @@ describe('Best Replay source-value regressions', () => {
     wrapper.unmount()
   })
 
-  it('renders missing P638 sample, numerator, and version sources as unavailable', async () => {
+  it('renders an explicit error when required current P638 source fields are missing', async () => {
     p638RankingEligibleTargetCount = null
     p638WinningTargetCount = null
     p638StrategyVersion = null
@@ -669,12 +690,8 @@ describe('Best Replay source-value regressions', () => {
     await wrapper.find('[data-testid="game-btn-p638"]').trigger('click')
     await flushPromises()
 
-    const visibleText = wrapper.text()
-    expect(visibleText).toContain('p638_zonal_entropy_leader')
-    expect(visibleText).toContain('Sample count unknown')
-    expect(visibleText).toContain('Unknown')
-    expect(visibleText).toContain('Not provided')
-    expect(visibleText).not.toContain('v1.0')
+    expect(wrapper.text()).toContain('P638 Historical Results returned an unexpected response.')
+    expect(wrapper.find('tbody tr.data-row').exists()).toBe(false)
 
     wrapper.unmount()
   })
@@ -797,7 +814,7 @@ describe('BestReplayPage Workspace & Cross-Game Features', () => {
     expect(wrapper.text()).toContain('legacy_biglotto__portfolio_optimizer__fixture')
 
     const requestedUrls = fetchMock.mock.calls.map(([input]) => new URL(String(input), 'http://localhost'))
-    expect(requestedUrls.some((url) => url.pathname.includes('/p638-historical/runs'))).toBe(true)
+    expect(requestedUrls.some((url) => url.pathname.includes('/p638-historical/current-runs/') && url.pathname.endsWith('/rankings'))).toBe(true)
     expect(requestedUrls.some((url) => url.pathname.includes('/t539-historical/runs'))).toBe(true)
     expect(requestedUrls.some((url) =>
       url.pathname.includes('/b649-multi-ticket-records') && url.searchParams.get('prefix_count') === '5',
@@ -875,7 +892,7 @@ describe('BestReplayPage Workspace & Cross-Game Features', () => {
     expect(defaultFetch).toBeDefined()
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(String(input), 'http://localhost')
-      if (url.pathname === '/api/v1/p638-historical/runs') {
+      if (url.pathname === '/api/v1/p638-historical/current-runs/latest/rankings') {
         p638Signal = init?.signal
         return new Promise<Response>((resolve) => {
           releaseP638Runs = resolve
@@ -1556,7 +1573,9 @@ describe('P638 Best Replay Horizon Authority Validation (Correction R1)', () => 
       evaluatedTargets: p638RankingEligibleTargetCount,
       winningTargets: p638WinningTargetCount,
       hitRate: (p638WinningTargetCount ?? 0) / (p638RankingEligibleTargetCount ?? 1),
-      sourceAsOfDate: '115000098',
+      sourceAsOfDate: '114000065',
+      sourceRunId: 'p638-current-run-1',
+      sourceSelectionEndDrawId: '114000065',
     })
     expect(items[2]?.hitRate).toBe(0.25)
   })

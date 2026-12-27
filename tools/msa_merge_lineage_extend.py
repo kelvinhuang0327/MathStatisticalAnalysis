@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -653,6 +654,7 @@ def record_existing_chain_extensions(
     *,
     decision_actor: str = "msa_merge",
     allow_leading_warmup: bool = False,
+    select: Callable[[ExtensionPlan], ExtensionPlan] | None = None,
 ) -> ExtensionPlan:
     """Materialise source evidence and append extension/retirement edges in caller's tx."""
     if not connection.in_transaction:
@@ -664,6 +666,8 @@ def record_existing_chain_extensions(
         evidence_directory,
         allow_leading_warmup=allow_leading_warmup,
     )
+    if select is not None:
+        plan = select(plan)
     decisions = tuple(row for cohort in plan.candidates for row in cohort.decisions)
     if decisions:
         _prepare_evidence_directory(evidence_directory)

@@ -167,10 +167,14 @@ def _other_upper_bounds(game: Game) -> dict[int, Fraction]:
 
 
 def layout_ceiling(
-    lottery: LayoutLottery, ticket_count: int
+    lottery: LayoutLottery,
+    ticket_count: int,
+    *,
+    best_known: Fraction | None = None,
 ) -> tuple[Fraction | None, LayoutCeilingKind | None]:
     """Proven optimum or certified upper bound; ``(None, None)`` when unknown."""
-    best_known, _ = _best_known(lottery, ticket_count)
+    if best_known is None:
+        best_known, _ = _best_known(lottery, ticket_count)
     if best_known == 1:
         return Fraction(1), "PROVEN_OPTIMUM"
     if lottery == "BIG_LOTTO":
@@ -206,5 +210,5 @@ def layout_win_probability(lottery: LayoutLottery, ticket_count: int) -> LayoutW
     if type(ticket_count) is not int or not 1 <= ticket_count <= MAX_TICKET_COUNT:
         raise ValueError(f"ticket_count must be an integer in 1..{MAX_TICKET_COUNT}")
     best_known, source = _best_known(lottery, ticket_count)
-    ceiling, kind = layout_ceiling(lottery, ticket_count)
+    ceiling, kind = layout_ceiling(lottery, ticket_count, best_known=best_known)
     return LayoutWinProbability(lottery, ticket_count, best_known, source, ceiling, kind)

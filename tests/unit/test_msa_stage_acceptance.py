@@ -1,3 +1,5 @@
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import hashlib
@@ -22,6 +24,10 @@ from lottolab.infrastructure.persistence.replay_stage_manifest import (
 
 TARGETS = ("96000001", "96000002", "96000003", "96000004")
 STRATEGIES = (("strategy-a", "v1"),)
+DIRECT_STRATEGIES = (
+    ("legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1", "v1.0"),
+    ("legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1", "v1.0"),
+)
 
 
 def _write_stage(
@@ -142,16 +148,55 @@ def _write_stage(
                         )
 
 
-def _manifest(path: Path) -> Path:
+def _manifest(path: Path, *, task_id: str = "task-a") -> Path:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    source = path.parent / "replay-source" / "lottolab.db"
+    source_hash = (
+        hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else "source-a"
+    )
+    with sqlite3.connect(path) as connection:
+        run_id, expected_cells = connection.execute(
+            "SELECT run_id,expected_cells FROM replay_backfill_runs"
+        ).fetchone()
+        strategies = [
+            {"strategy_id": str(row[0]), "strategy_version": str(row[1])}
+            for row in connection.execute(
+                "SELECT strategy_id,strategy_version FROM replay_backfill_strategy_inventory "
+                "ORDER BY strategy_id"
+            )
+        ]
+        target_count, first_date, last_date = connection.execute(
+            "SELECT COUNT(*),MIN(target_draw_date),MAX(target_draw_date) "
+            "FROM replay_backfill_targets"
+        ).fetchone()
     manifest_path = path.parent / "MERGE_PENDING.json"
     manifest_path.write_text(
         json.dumps(
             {
                 "manifest_version": STAGE_MANIFEST_VERSION,
-                "task_id": "task-a",
+                "task_id": task_id,
                 "db_path": str(path.resolve()),
                 "db_sha256": digest,
+                "runs": [{
+                    "run_id": run_id,
+                    "lottery_type": "BIG_LOTTO",
+                    "source_hash": source_hash,
+                    "expected_counts": {
+                        "cells": expected_cells,
+                        "targets": target_count,
+                        "strategies": len(strategies),
+                    },
+                    "target_draw_range": {
+                        "first_target_draw_date": first_date,
+                        "last_target_draw_date": last_date,
+                    },
+                    "source_records": [{
+                        "source_kind": "OFFICIAL_HISTORICAL",
+                        "source_locator": str(source) + "#" + source_hash,
+                        "source_hash": source_hash,
+                    }],
+                }],
+                "strategies": strategies,
             },
             sort_keys=True,
         ),
@@ -324,6 +369,80 @@ def _accept(
         formal_token_reader=lambda _root: next(token_iter, formal_tokens[-1]),
     )
     return result, commands, manifest_path
+
+
+def _direct_worker_case(
+    tmp_path: Path,
+    *,
+    summary_overrides: dict[str, object] | None = None,
+    command_override: str | None = None,
+) -> tuple[Path, Path, Path]:
+    main_root = tmp_path / "main"
+    stage_directory = main_root / ".task-data/_scratch/spf3-nonengine-port-land-20261224"
+    stage_directory.mkdir(parents=True)
+    stage = stage_directory / "replay-stage.db"
+    _write_stage(
+        stage,
+        strategies=DIRECT_STRATEGIES,
+        statuses={(strategy_id, TARGETS[0]): "NOT_ELIGIBLE"
+                  for strategy_id, _version in DIRECT_STRATEGIES},
+        ticket_counts={
+            (DIRECT_STRATEGIES[0][0], draw_id): 3 for draw_id in TARGETS[1:]
+        } | {
+            (DIRECT_STRATEGIES[1][0], draw_id): 40 for draw_id in TARGETS[1:]
+        },
+    )
+    source = stage_directory / "replay-source/lottolab.db"
+    source.parent.mkdir()
+    source.write_bytes(b"synthetic replay source")
+    worktree = tmp_path / "workspace/.task-worktrees/spf1-nonengine-port-fix"
+    worktree.mkdir(parents=True)
+    strategy_args = " ".join((
+        "--strategy-id legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+        "--strategy-id legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+    ))
+    command = (
+        "$M/.venv/bin/python -B $M/tools/msa_heavy_slot.py run --label SPF3-K5-retry -- "
+        "env PYTHONPATH=$W/src $M/.venv/bin/python -B -m "
+        "lottolab.interfaces.cli.replay_backfill --lottery-type BIG_LOTTO "
+        "--source-database $O/replay-source/lottolab.db --database $O/replay-stage.db "
+        f"{strategy_args} --start-date 2026-01-01 --end-date 2026-01-04 "
+        "--read-mode experiment --batch-size 250"
+    )
+    script = stage_directory / "run-k5-retry.zsh"
+    script.write_text(
+        "\n".join((
+            "#!/bin/zsh",
+            f"M={main_root}",
+            f"W={worktree}",
+            "O=$M/.task-data/_scratch/spf3-nonengine-port-land-20261224",
+            (command_override or command) + " >$O/k5-replay-retry.log 2>&1",
+            "rc=$?",
+            "printf '%s\\n' \"$rc\" >$O/k5-replay-retry.rc",
+            "exit $rc",
+        )) + "\n",
+        encoding="utf-8",
+    )
+    summary: dict[str, object] = {
+        "run_id": "run-a",
+        "status": "FINISHED_WITH_GAPS",
+        "expected_cells": 8,
+        "processed_cells": 8,
+        "pending_cells": 0,
+        "failed_count": 0,
+        "newly_calculated_count": 8,
+        "existing_skipped_count": 0,
+        "missing_history_cells": 2,
+        "status_counts": {"COMPLETE": 6, "NOT_ELIGIBLE": 2},
+    }
+    summary.update(summary_overrides or {})
+    (stage_directory / "k5-replay-retry.log").write_text(
+        json.dumps(summary, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (stage_directory / "k5-replay-retry.rc").write_text("2\n", encoding="ascii")
+    _manifest(stage, task_id="spf3-nonengine-port-land")
+    return stage, main_root, script
 
 
 def _unexpected_runner(
@@ -642,6 +761,124 @@ def test_exit_two_is_accepted_only_for_complete_leading_warmup(tmp_path: Path) -
     assert result.progress.strategies[0].complete == 3
     assert result.owner_command is not None
     assert len(commands) == 3
+
+
+def test_direct_spf3_exit_two_evidence_is_bound_to_script_log_and_stage(
+    tmp_path: Path,
+) -> None:
+    stage, main_root, script = _direct_worker_case(tmp_path)
+    progress = acceptance.inspect_stage(stage)
+    manifest_path, _manifest_hash, task_id = acceptance._manifest_token(stage, progress.sha256)
+
+    classification, evidence_token, log_token = acceptance._direct_replay_warmup_evidence(
+        script,
+        stage=stage,
+        main_root=main_root,
+        manifest_path=manifest_path,
+        manifest_task_id=task_id,
+        stage_sha256=progress.sha256,
+        progress=progress,
+        work_exit_code=2,
+    )
+
+    assert classification == "EXPECTED_LEADING_WARMUP_EXIT"
+    assert len(evidence_token) == 64
+    assert len(log_token) == 64
+
+    def runner(command: Sequence[str], _cwd: Path) -> acceptance.CommandResult:
+        if "msa_stage_rerun_check.py" in command[1]:
+            return acceptance.CommandResult(
+                0,
+                json.dumps({
+                    "summary": {"no_rerun": 2, "rerun": 0, "unknown": 0},
+                    "exit_code": 0,
+                }),
+            )
+        if "msa_stage_rank_preview.py" in command[1]:
+            return acceptance.CommandResult(
+                0,
+                json.dumps({
+                    "assertion_passed": True,
+                    "summary": "FULL 2/2",
+                    "databases": [{"lotteries": [{
+                        "lottery_type": "BIG_LOTTO",
+                        "strategies": [
+                            {"windows": {"FULL": {"has_rank": True}}},
+                            {"windows": {"FULL": {"has_rank": True}}},
+                        ],
+                    }]}],
+                    "comparison": {"counts": {
+                        "ADDED": 0, "KEPT": 2, "LOST": 0, "UNDETERMINED": 0,
+                    }},
+                }),
+            )
+        return acceptance.CommandResult(
+            0,
+            "Preflight: ready\n"
+            "Owner command (interactive; review it and type y yourself to confirm): "
+            + shlex.join([
+                str(main_root / ".venv/bin/python"),
+                str(main_root / "tools/msa_merge.py"),
+                "--source",
+                str(stage),
+            ]),
+        )
+
+    result = acceptance.evaluate_stage(
+        stage,
+        expected_full_ranked=2,
+        main_root=main_root,
+        work_exit_code=2,
+        direct_worker_script=script,
+        runner=runner,
+        head_reader=lambda _root: ("main", "main"),
+        formal_token_reader=lambda _root: (1, 2, 3, 4),
+    )
+    assert result.status == "READY_FOR_OWNER", result.reasons
+    assert result.work_exit_classification == "EXPECTED_LEADING_WARMUP_EXIT"
+    assert result.owner_command is not None
+
+
+@pytest.mark.parametrize(
+    ("summary_overrides", "command_override", "expected_reason"),
+    [
+        ({"failed_count": 1}, None, "DIRECT_WORK_EXIT_NOT_EXPLAINED_BY_LEADING_WARMUP"),
+        ({"pending_cells": 1}, None, "DIRECT_WORK_EXIT_NOT_EXPLAINED_BY_LEADING_WARMUP"),
+        (None, "$M/.venv/bin/python -B $M/tools/msa_heavy_slot.py run --label SPF3-K5-retry -- "
+         "env PYTHONPATH=$W/src $M/.venv/bin/python -B -m "
+         "lottolab.interfaces.cli.replay_backfill --lottery-type BIG_LOTTO "
+         "--source-database $O/replay-source/lottolab.db --database $O/replay-stage.db "
+         "--strategy-id legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1 "
+         "--strategy-id legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1 "
+         "--start-date 2026-01-01 --end-date 2026-01-03 --read-mode experiment --batch-size 250",
+         "DIRECT_WORK_EXIT_COMMAND_MISMATCH"),
+    ],
+)
+def test_direct_spf3_exit_two_rejects_mismatched_evidence(
+    tmp_path: Path,
+    summary_overrides: dict[str, object] | None,
+    command_override: str | None,
+    expected_reason: str,
+) -> None:
+    stage, main_root, script = _direct_worker_case(
+        tmp_path,
+        summary_overrides=summary_overrides,
+        command_override=command_override,
+    )
+    progress = acceptance.inspect_stage(stage)
+    manifest_path, _manifest_hash, task_id = acceptance._manifest_token(stage, progress.sha256)
+
+    with pytest.raises(ValueError, match=expected_reason):
+        acceptance._direct_replay_warmup_evidence(
+            script,
+            stage=stage,
+            main_root=main_root,
+            manifest_path=manifest_path,
+            manifest_task_id=task_id,
+            stage_sha256=progress.sha256,
+            progress=progress,
+            work_exit_code=2,
+        )
 
 
 @pytest.mark.parametrize(

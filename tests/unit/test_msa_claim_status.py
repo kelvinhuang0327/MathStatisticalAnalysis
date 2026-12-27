@@ -9,6 +9,12 @@ import pytest
 from tools.msa_claim_status import status_for_code, status_for_codes
 
 
+class _FixedDate(date):
+    @classmethod
+    def today(cls) -> _FixedDate:
+        return cls(2026, 12, 25)
+
+
 def _guard_root(root: Path, day: date, code: str) -> Path:
     return root / f"run-guard-{day:%Y%m%d}" / code
 
@@ -374,6 +380,7 @@ def test_cli_repeated_codes_emits_bounded_batch_json(
     today = date(2026, 12, 25)
     _write_owner(tmp_path, today, "active")
     monkeypatch.setattr(msa_claim_status, "_default_scratch_root", lambda: tmp_path)
+    monkeypatch.setattr(msa_claim_status, "date", _FixedDate)
 
     rc = msa_claim_status.main(["--code", "active", "--code", "unknown", "--days", "2"])
 

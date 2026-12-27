@@ -37,6 +37,7 @@ class StrategyDescriptor:
         "k5_borda_interleaved",
         "bhy1",
         "ehg4",
+        "k5_switch_r9",
     ]
     behavior: ReplayBehavior = ReplayBehavior.DETERMINISTIC
     source_file: str = ""

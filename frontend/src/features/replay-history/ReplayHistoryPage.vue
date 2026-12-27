@@ -736,8 +736,13 @@ watch(
     backfillStrategyVersion,
     autoRunKey,
   ],
+  clearPredictionResults,
+  { flush: 'sync' },
+)
+
+watch(
+  [backfillLotteryType, backfillRunId, backfillStrategyId, autoRunKey],
   () => {
-    clearPredictionResults()
     if (!applyingStrategyRun) selectedStrategyRunIdentity.value = null
   },
   { flush: 'sync' },

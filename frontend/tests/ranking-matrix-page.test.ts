@@ -87,18 +87,6 @@ function mountLegacyRankingMatrixPage() {
   return wrapper
 }
 
-function p638Run(runId: string, status: string) {
-  return {
-    run_id: runId,
-    status,
-    draw_count: 90,
-    first_draw_number: 'draw-1',
-    first_draw_date: '2026-01-01',
-    last_draw_number: 'draw-90',
-    last_draw_date: '2026-07-30',
-  }
-}
-
 function t539Run(runId: string, status: string) {
   return {
     run_id: runId,
@@ -127,6 +115,11 @@ function p638Ranking(runId: string) {
     ticket_winning_rate: 0.15,
     prize_tier_counts: [],
     highest_prize_tier_achieved: 'sixth',
+    first_eligible_draw: '113000001',
+    last_eligible_draw: '114000065',
+    prize_rule_version: 'P638_TEST_RULE_V1',
+    prize_rule_provenance: 'backend generated current ranking response',
+    provenance: 'backend generated current ranking response',
   }
 }
 
@@ -1536,15 +1529,6 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
     const fallback = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(String(input), 'http://localhost')
-      if (url.pathname === '/api/v1/p638-historical/runs') {
-        const runId = 'p638-complete-run'
-        return Promise.resolve(apiResponse({
-          items: [p638Run('p638-failed-run', 'FAILED'), p638Run(runId, 'COMPLETE')],
-          total_count: 2,
-          limit: 25,
-          offset: 0,
-        }))
-      }
       if (url.pathname === '/api/v1/t539-historical/runs') {
         const runId = 't539-complete-run'
         return Promise.resolve(apiResponse({
@@ -1554,8 +1538,15 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
           offset: 0,
         }))
       }
-      if (url.pathname === '/api/v1/p638-historical/runs/p638-complete-run/rankings') {
-        return Promise.resolve(apiResponse({ run_id: 'p638-complete-run', items: [p638Ranking('p638-complete-run')] }))
+      if (url.pathname === '/api/v1/p638-historical/current-runs/latest/rankings') {
+        const runId = 'p638-current-run'
+        return Promise.resolve(apiResponse({
+          run_id: runId,
+          strategy_set_fingerprint: 'a'.repeat(64),
+          selection_end_draw_id: '114000065',
+          hidden_draw_count: 0,
+          items: [p638Ranking(runId)],
+        }))
       }
       if (url.pathname === '/api/v1/t539-historical/runs/t539-complete-run/rankings') {
         return Promise.resolve(apiResponse({ run_id: 't539-complete-run', items: [t539Ranking('t539-complete-run')] }))
@@ -1568,7 +1559,7 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
     const fallback = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(String(input), 'http://localhost')
-      if (url.pathname === '/api/v1/p638-historical/runs') {
+      if (url.pathname === '/api/v1/p638-historical/current-runs/latest/rankings') {
         if (mode === 'network') return Promise.reject(new Error('offline'))
         if (mode === 'malformed') return Promise.resolve(apiResponse({ malformed: true }))
         return Promise.resolve(apiResponse({
@@ -1590,8 +1581,9 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
 
     const p638Banner = wrapper.get('[data-testid="historical-run-source-banner"]')
     expect(p638Banner.text()).toContain('所選窗口 300 的來源身份未驗證')
-    expect(p638Banner.text()).toContain('p638-complete-run · Status: COMPLETE')
-    expect(p638Banner.text()).toContain('draw-1 · 2026-01-01')
+    expect(p638Banner.text()).toContain('p638-current-run · Status: REGISTERED CURRENT RANKING')
+    expect(p638Banner.text()).toContain('Ranking selection cutoff: 114000065')
+    expect(p638Banner.text()).toContain('current ranking rows: 1')
     expect(wrapper.get('[data-testid="ranking-row-p638-source-strategy"]').text()).toContain('#2')
     expect(wrapper.get('[data-testid="ranking-row-p638-source-strategy"]').text()).toContain('窗口來源未驗證')
     expect(wrapper.text()).not.toContain('p638-failed-run')
@@ -1630,7 +1622,9 @@ describe('P638 and T539 Ranking Matrix source identity', () => {
     const fallback = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation((input, init) => {
       const url = new URL(String(input), 'http://localhost')
-      const route = lottery === 'POWER_LOTTO' ? '/api/v1/p638-historical/runs' : '/api/v1/t539-historical/runs'
+      const route = lottery === 'POWER_LOTTO'
+        ? '/api/v1/p638-historical/current-runs/latest/rankings'
+        : '/api/v1/t539-historical/runs'
       const errorCode = lottery === 'POWER_LOTTO' ? 'P638_HISTORICAL_NOT_CONFIGURED' : 'T539_HISTORICAL_NOT_CONFIGURED'
       if (url.pathname === route) return Promise.resolve(apiResponse({ error_code: errorCode, message: 'Historical source is not configured.' }, 503))
       return fallback(input, init)

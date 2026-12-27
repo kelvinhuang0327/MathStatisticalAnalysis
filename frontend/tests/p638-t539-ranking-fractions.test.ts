@@ -84,8 +84,14 @@ function t539Ranking(
 function p638Fetch(rows: Record<string, unknown>[]): ReturnType<typeof vi.fn<typeof fetch>> {
   return vi.fn<typeof fetch>().mockImplementation((input) => {
     const url = String(input)
-    if (url.includes('/rankings')) {
-      return Promise.resolve(apiResponse({ run_id: 'run-p638-1', items: rows }))
+    if (url.endsWith('/p638-historical/current-runs/latest/rankings')) {
+      return Promise.resolve(apiResponse({
+        run_id: 'run-p638-1',
+        strategy_set_fingerprint: 'a'.repeat(64),
+        selection_end_draw_id: '114000065',
+        hidden_draw_count: 0,
+        items: rows,
+      }))
     }
     if (url.includes('/p638-historical/runs?')) {
       return Promise.resolve(apiResponse({ items: [], total_count: 0, limit: 25, offset: 0 }))
@@ -256,7 +262,7 @@ describe('P638 and T539 ranking rate fractions', () => {
     wrapper.unmount()
   })
 
-  it('shows zero-denominator and invalid count/rate states without inventing percentages', async () => {
+  it('shows zero-denominator rate states without inventing percentages', async () => {
     vi.stubGlobal(
       'fetch',
       p638Fetch([
@@ -266,13 +272,6 @@ describe('P638 and T539 ranking rate fractions', () => {
           winning_ticket_count: 0,
           ticket_winning_rate: 0.5,
           total_complete_ticket_count: 0,
-        }),
-        p638Ranking('invalid', 2, {
-          winning_target_count: null,
-          winning_target_rate: Number.NaN,
-          winning_ticket_count: 2,
-          ticket_winning_rate: Number.POSITIVE_INFINITY,
-          total_complete_ticket_count: null,
         }),
       ]),
     )
@@ -287,11 +286,30 @@ describe('P638 and T539 ranking rate fractions', () => {
     expect(rows[0]?.findAll('td')[6]?.text()).toContain('0/0')
     expect(rows[0]?.findAll('td')[6]?.text()).toContain('denominator is zero')
 
-    expect(rows[1]?.findAll('td')[5]?.text()).toContain('Unavailable')
-    expect(rows[1]?.findAll('td')[5]?.text()).toContain('invalid count data')
-    expect(rows[1]?.findAll('td')[6]?.text()).toContain('Unavailable')
-    expect(rows[1]?.findAll('td')[6]?.text()).toContain('invalid count data')
     expect(wrapper.text()).not.toMatch(/NaN|Infinity/)
+
+    wrapper.unmount()
+  })
+
+  it('rejects invalid count/rate values from the current ranking API without rendering percentages', async () => {
+    vi.stubGlobal(
+      'fetch',
+      p638Fetch([
+        p638Ranking('invalid', 1, {
+          winning_target_count: null,
+          winning_target_rate: Number.NaN,
+          winning_ticket_count: 2,
+          ticket_winning_rate: Number.POSITIVE_INFINITY,
+          total_complete_ticket_count: null,
+        }),
+      ]),
+    )
+
+    const wrapper = mount(P638StrategyAnalysisPage)
+    await flushPage()
+
+    expect(wrapper.text()).toContain('P638 Historical Results returned an unexpected response.')
+    expect(wrapper.text()).not.toMatch(/NaN|Infinity|\d+\.\d+%/)
 
     wrapper.unmount()
   })

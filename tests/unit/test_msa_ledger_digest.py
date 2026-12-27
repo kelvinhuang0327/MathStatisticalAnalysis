@@ -78,6 +78,9 @@ def test_digest_reports_only_changed_action_and_ci_failures() -> None:
     assert len(current["alerts"]) == 2
     assert current["handoff_7d"]["chains"] == 1
     assert current["tasks"][0]["pr_ci"] == "FAIL"
+    assert current["tasks"][0]["pr_ci_reason"] == "CHECK_FAILURE"
+    assert current["handoff_7d"]["pr_ci_counts"] == {"FAIL": 1}
+    assert current["handoff_7d"]["pr_ci_reason_counts"] == {"CHECK_FAILURE": 1}
     repeated = build_digest(
         chains, prs, [], now=now + timedelta(minutes=5), previous=current["state"], pr_stale=False
     )
@@ -111,8 +114,22 @@ def test_pr_staleness_does_not_create_ci_alert_and_unknown_resource_is_held() ->
 def test_hold_reason_counts_reconcile_without_changing_resource_eligibility() -> None:
     now = datetime(2026, 12, 26, 12, tzinfo=UTC)
     resources = [
-        {"code": "a", "path": "/a", "status": "HOLD", "reason": "重複路徑"},
-        {"code": "b", "path": "/b", "status": "HOLD", "reason": "重複路徑"},
+        {
+            "code": "a",
+            "path": "/a",
+            "status": "HOLD",
+            "reason": "重複路徑",
+            "reason_code": "DUPLICATE_INVENTORY_PATH",
+            "required_release_evidence": ["來源盤點列", "去重對帳"],
+        },
+        {
+            "code": "b",
+            "path": "/b",
+            "status": "HOLD",
+            "reason": "重複路徑",
+            "reason_code": "DUPLICATE_INVENTORY_PATH",
+            "required_release_evidence": ["來源盤點列", "去重對帳"],
+        },
         {"code": "c", "path": "/c", "status": "HOLD", "reason": "  "},
         {"code": "d", "path": "/d", "status": "UNKNOWN", "reason": "狀態未分類"},
         {"code": "e", "path": "/e", "status": "SAVE_FIRST", "reason": "需先保存"},
@@ -124,6 +141,28 @@ def test_hold_reason_counts_reconcile_without_changing_resource_eligibility() ->
 
     assert summary["hold_reason_counts"] == {"原因未知": 1, "狀態未分類": 1, "重複路徑": 2}
     assert sum(summary["hold_reason_counts"].values()) == summary["resource_counts"]["HOLD"] == 4
+    assert summary["hold_reason_breakdown"] == {
+        "denominator": 4,
+        "unclassified_count": 2,
+        "by_reason_code": {
+            "DUPLICATE_INVENTORY_PATH": {
+                "count": 2,
+                "ratio": 0.5,
+                "required_release_evidence": ["來源盤點列", "去重對帳"],
+            },
+            "UNCLASSIFIED_HOLD_REASON": {
+                "count": 2,
+                "ratio": 0.5,
+                "required_release_evidence": ["原始盤點列、精確路徑、任務身份與可追溯的解鎖證據"],
+            },
+        },
+    }
+    assert (
+        sum(item["count"] for item in summary["hold_reason_breakdown"]["by_reason_code"].values())
+        == summary["hold_reason_breakdown"]["denominator"]
+    )
+    assert digest["resources"][0]["reason_code"] == "DUPLICATE_INVENTORY_PATH"
+    assert digest["resources"][0]["required_release_evidence"] == ["來源盤點列", "去重對帳"]
     assert [resource["status"] for resource in digest["resources"]] == [
         "HOLD",
         "HOLD",
@@ -504,6 +543,97 @@ def test_ci_states_are_distinct_and_bound_to_the_current_head() -> None:
         )["tasks"][0]
         assert row["pr_ci"] == expected
         assert row["pr_ci_head_oid"] == expected_head
+
+
+def test_ci_reason_distinguishes_missing_stale_and_malformed_evidence() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    chains = [
+        {"code": "unlinked", "status": "IN_PROGRESS"},
+        {"code": "summary", "status": "IN_PROGRESS", "pr": 1},
+        {"code": "no-checks", "status": "IN_PROGRESS", "pr": 2},
+        {"code": "no-head", "status": "IN_PROGRESS", "pr": 3},
+        {"code": "bad-check", "status": "IN_PROGRESS", "pr": 4},
+        {"code": "head-mismatch", "status": "IN_PROGRESS", "pr": 5},
+        {"code": "stale", "status": "IN_PROGRESS", "pr": 6},
+    ]
+    prs: list[dict[str, object]] = [
+        {"number": 1, "state": "MERGED", "prDetailsStatus": "SUMMARY"},
+        {
+            "number": 2,
+            "state": "MERGED",
+            "headRefOid": "head-2",
+            "statusCheckRollup": [],
+        },
+        {"number": 3, "state": "MERGED", "statusCheckRollup": []},
+        {
+            "number": 4,
+            "state": "MERGED",
+            "headRefOid": "head-4",
+            "statusCheckRollup": [None],
+        },
+        {
+            "number": 5,
+            "state": "MERGED",
+            "headRefOid": "head-5",
+            "statusCheckRollup": [
+                {"status": "COMPLETED", "conclusion": "SUCCESS", "headRefOid": "old"}
+            ],
+        },
+        {
+            "number": 6,
+            "state": "MERGED",
+            "headRefOid": "head-6",
+            "statusCheckRollup": [
+                {"status": "COMPLETED", "conclusion": "SUCCESS", "headRefOid": "head-6"}
+            ],
+        },
+    ]
+    digest = build_digest(
+        chains,
+        prs,
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )
+    by_code = {row["code"]: row for row in digest["tasks"]}
+    assert by_code["unlinked"]["pr_ci_reason"] == "NO_LINKED_PR"
+    assert by_code["summary"]["pr_ci_reason"] == "SUMMARY_ONLY"
+    assert by_code["no-checks"]["pr_ci_reason"] == "NO_CHECKS"
+    assert by_code["no-head"]["pr_ci_reason"] == "HEAD_MISSING"
+    assert by_code["bad-check"]["pr_ci_reason"] == "MALFORMED_EVIDENCE"
+    assert by_code["head-mismatch"]["pr_ci_reason"] == "HEAD_MISMATCH"
+
+    stale = build_digest(
+        [chains[-1]],
+        prs[-1:],
+        [],
+        now=now,
+        previous={},
+        pr_stale=True,
+    )["tasks"][0]
+    assert stale["pr_ci"] == "UNKNOWN"
+    assert stale["pr_ci_reason"] == "STALE_EVIDENCE"
+
+
+def test_failure_is_not_hidden_by_pending_cancelled_or_skipped_checks() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    checks = [
+        {"status": "IN_PROGRESS", "conclusion": None},
+        {"status": "COMPLETED", "conclusion": "CANCELLED"},
+        {"status": "COMPLETED", "conclusion": "SKIPPED"},
+        {"status": "COMPLETED", "conclusion": "FAILURE"},
+    ]
+    digest = build_digest(
+        [{"code": "mixed", "status": "IN_PROGRESS", "pr": 20}],
+        [{"number": 20, "state": "OPEN", "headRefOid": "head-20", "statusCheckRollup": checks}],
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )
+    assert digest["tasks"][0]["pr_ci"] == "FAIL"
+    assert digest["tasks"][0]["pr_ci_reason"] == "CHECK_FAILURE"
 
 
 def test_duplicate_pr_numbers_and_three_way_branch_collisions_stay_unknown() -> None:

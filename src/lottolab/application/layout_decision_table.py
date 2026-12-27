@@ -7,7 +7,7 @@ One row per ticket count puts the numbers needed for a decision side by side:
 * whether that layout is proven optimal, or how far the certified ceiling is.
 
 Big Lotto has rows for 1-54 tickets. Daily 539 and Power Lotto have rows for
-1-20 tickets.
+1-25 tickets.
 
 "Win" is any official prize, Big Lotto 普獎 included. Under a fair draw only the
 overlap between tickets changes these chances, so any relabelling of the
@@ -32,6 +32,7 @@ from lottolab.application.biglotto_layout_catalog import (
 from lottolab.application.biglotto_searched_layouts_r3 import (
     BIG_LOTTO_LAYOUTS_R3,
 )
+from lottolab.application.biglotto_searched_layouts_r4 import BIG_LOTTO_LAYOUTS_R4
 from lottolab.application.layout_win_probability import (
     LOTTERIES,
     LayoutCeilingKind,
@@ -73,39 +74,39 @@ BIG_LOTTO_BEST_OUTCOMES: Final[Mapping[int, tuple[str, int]]] = MappingProxyType
         19: ("searched_exchange", 301_279_097),
         20: ("sealed_geometry", 313_263_888),
         21: ("searched_exchange_r2", 325256477),
-        22: ("search-r3", 336318976),
-        23: ("searched_exchange_r2", 347832373),
-        24: ("searched_exchange_r2", 359165184),
-        25: ("searched_exchange_r2", 369461057),
-        26: ("searched_exchange_r2", 378804531),
-        27: ("search-r3", 387880556),
-        28: ("searched_exchange_r2", 397297586),
-        29: ("searched_exchange_r2", 406290185),
-        30: ("searched_exchange_r2", 415226448),
-        31: ("search-r3", 423599610),
-        32: ("search-r3", 431939571),
-        33: ("search-r3", 439567212),
-        34: ("search-r3", 447303311),
-        35: ("search-r3", 453930113),
-        36: ("search-r3", 461044192),
-        37: ("search-r3", 467919823),
-        38: ("search-r3", 474541501),
-        39: ("search-r3", 481312594),
-        40: ("search-r3", 487543259),
+        22: ("search-r4", 336483938),
+        23: ("search-r4", 347974599),
+        24: ("search-r4", 359165205),
+        25: ("search-r4", 369522916),
+        26: ("search-r4", 378905219),
+        27: ("search-r4", 387932545),
+        28: ("search-r4", 397431965),
+        29: ("search-r4", 406424690),
+        30: ("search-r4", 415272585),
+        31: ("search-r4", 423984470),
+        32: ("search-r4", 432667459),
+        33: ("search-r4", 440480201),
+        34: ("search-r4", 447482189),
+        35: ("search-r4", 454660108),
+        36: ("search-r4", 461790602),
+        37: ("search-r4", 468172880),
+        38: ("search-r4", 474991685),
+        39: ("search-r4", 481812975),
+        40: ("search-r4", 488312930),
         41: ("search-r3", 493501582),
-        42: ("search-r3", 498600641),
-        43: ("search-r3", 504339920),
-        44: ("search-r3", 509038593),
-        45: ("search-r3", 514609991),
-        46: ("search-r3", 519529157),
-        47: ("search-r3", 524279903),
-        48: ("search-r3", 529114698),
+        42: ("search-r4", 499059827),
+        43: ("search-r4", 504780087),
+        44: ("search-r4", 510193810),
+        45: ("search-r4", 515021731),
+        46: ("search-r4", 519899555),
+        47: ("search-r4", 524322596),
+        48: ("search-r4", 529239732),
         49: ("search-r3", 533766513),
-        50: ("search-r3", 538219206),
-        51: ("search-r3", 541504607),
-        52: ("search-r3", 545241319),
-        53: ("search-r3", 548793315),
-        54: ("search-r3", 552444263),
+        50: ("search-r4", 538566049),
+        51: ("search-r4", 541604469),
+        52: ("search-r4", 545241823),
+        53: ("search-r4", 549006276),
+        54: ("search-r4", 552546799),
     }
 )
 
@@ -144,10 +145,11 @@ class LayoutDecisionRow:
 
 def _big_lotto_best(ticket_count: int) -> tuple[Fraction, str, tuple[DecisionTicket, ...]]:
     source, outcomes = BIG_LOTTO_BEST_OUTCOMES[ticket_count]
-    if source == "search-r3":
-        candidate = BIG_LOTTO_LAYOUTS_R3.get(ticket_count)
+    if source in ("search-r3", "search-r4"):
+        layouts = BIG_LOTTO_LAYOUTS_R4 if source == "search-r4" else BIG_LOTTO_LAYOUTS_R3
+        candidate = layouts.get(ticket_count)
         if candidate is None:
-            raise LookupError(f"no R3 Big Lotto layout for {ticket_count} tickets")
+            raise LookupError(f"no {source} Big Lotto layout for {ticket_count} tickets")
         tickets = candidate[0]
     else:
         tickets = next(
@@ -198,7 +200,7 @@ def layout_decision_table(lottery: LayoutLottery) -> tuple[LayoutDecisionRow, ..
     )
     for ticket_count in ticket_counts:
         probability, source, tickets = _best(lottery, ticket_count)
-        ceiling, kind = layout_ceiling(lottery, ticket_count)
+        ceiling, kind = layout_ceiling(lottery, ticket_count, best_known=probability)
         rows.append(
             LayoutDecisionRow(
                 lottery=lottery,

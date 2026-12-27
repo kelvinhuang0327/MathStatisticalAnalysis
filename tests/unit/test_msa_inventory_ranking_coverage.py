@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -713,10 +714,11 @@ def _cli_report(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
 def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     rows, _sha256 = coverage.load_exclusion_policy(POLICY_FILE)
     exclusions = coverage.parse_exclusions(rows)
-    excluded_ids = {item.strategy_id for item in exclusions}
+    excluded_ids = {item.strategy_id for item in exclusions if item.lottery_type == "BIG_LOTTO"}
     parents = {strategy_id for strategy_id in excluded_ids if not strategy_id.endswith("_layout")}
 
-    assert len(exclusions) == 21
+    assert len(exclusions) == 54
+    assert len(excluded_ids) == 24
     # Their ticket count depends on how much future data the source was given.
     assert parents >= {
         "legacy_biglotto__backtest_diversified_3bet__03acff1d1bf7",
@@ -747,13 +749,46 @@ def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     # The two non-causal ledgers are no longer bound, so they are already outside the
     # denominator; the policy still names them and must keep matching them.
     assert report["already_non_executable_account_count"] == 2
-    assert report["policy_excluded_count"] == 19
-    assert report["policy_denominator"] == len(dispositions) - 19
+    assert report["policy_excluded_count"] == 22
+    assert report["policy_denominator"] == len(dispositions) - 22
     assert {key for key, value in dispositions.items() if value == "POLICY_EXCLUDED"} == (
         excluded_ids - CAUSALITY_REJECTED.keys()
     )
     # The opt-in K5 research strategies are runnable, so they stay in the denominator.
     assert dispositions.keys() >= SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS
+
+
+def test_replaced_wrong_versions_leave_only_after_their_correction_is_registered() -> None:
+    rows, _sha256 = coverage.load_exclusion_policy(POLICY_FILE)
+    replaced = {
+        (item.lottery_type, item.strategy_id): item
+        for item in coverage.parse_exclusions(rows)
+        if "已由修正版" in item.reason
+    }
+    assert len(replaced) == 33
+
+    for lottery_type, expected in (("BIG_LOTTO", 3), ("POWER_LOTTO", 30)):
+        report = coverage._lottery_report(
+            lottery_type,
+            [],
+            False,
+            snapshot_sha256="a" * 64,
+            tool_revision="b" * 40,
+            all_exclusions=tuple(coverage.parse_exclusions(rows)),
+            include_identities=True,
+        )
+        dispositions = {
+            cast(str, row["strategy_id"]): row["disposition"]
+            for row in cast(list[dict[str, object]], report["identity_dispositions"])
+        }
+        leaving = {name for lottery, name in replaced if lottery == lottery_type}
+        assert len(leaving) == expected
+        for strategy_id in leaving:
+            match = re.search(r"已由修正版 (\S+) 取代", replaced[lottery_type, strategy_id].reason)
+            assert match is not None
+            assert dispositions[strategy_id] == "POLICY_EXCLUDED"
+            # The corrected version must stay in the denominator, or progress would be hidden.
+            assert dispositions[match.group(1)] != "POLICY_EXCLUDED"
 
 
 def test_excluded_strategy_that_gains_a_valid_rank_is_reported(

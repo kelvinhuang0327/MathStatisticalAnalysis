@@ -358,4 +358,4 @@ def test_lineage_schema_execute_is_an_owner_write_execution(
 def test_merge_has_no_direct_confirmation_input_calls() -> None:
     source = Path(msa_merge.__file__).read_text(encoding="utf-8")
     assert "input(" not in source
-    assert source.count("confirm_owner_write(") == 10
+    assert source.count("confirm_owner_write(") == 11

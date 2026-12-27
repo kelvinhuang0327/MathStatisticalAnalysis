@@ -314,16 +314,18 @@ def build_resources(
         if path in seen:
             continue
         for code in sorted(task_map):
+            # A missing row proves a missing path only when the inventory is
+            # trusted.  When the source is stale or otherwise unverified, the
+            # safe conclusion is that reconciliation cannot be completed.
+            reason = "已宣告暫存路徑不在回收盤點中" if trusted else "回收盤點來源未確認"
             rows.append(
                 {
                     "code": code,
                     "path": path,
                     "status": "HOLD",
-                    "reason": "已宣告暫存路徑不在回收盤點中",
-                    "reason_code": "DECLARED_PATH_NOT_IN_INVENTORY",
-                    "required_release_evidence": list(
-                        _REASON_DETAILS["已宣告暫存路徑不在回收盤點中"][1]
-                    ),
+                    "reason": reason,
+                    "reason_code": _reason_details(reason, "HOLD")[0],
+                    "required_release_evidence": _reason_details(reason, "HOLD")[1],
                     "logical_bytes": None,
                     "private_bytes": None,
                 }

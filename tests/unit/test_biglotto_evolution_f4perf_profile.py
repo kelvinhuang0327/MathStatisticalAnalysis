@@ -6,11 +6,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, timedelta
+from typing import cast
 
 import pytest
+from tools import profile_biglotto_evolution_f4perf as f4perf
 from tools.profile_biglotto_evolution_f4perf import (
     ProfiledAdapter,
     _CachedAnyPrizeDevelopmentEngine,
+    _run_group,
+    run_benchmark,
     synthetic_history,
 )
 
@@ -203,3 +207,196 @@ def test_expected_count_replay_tickets_and_future_target_share_only_exact_histor
         restarted_binding.strategy, first_history, target
     ) == first_tickets
     assert restart_fit_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("drift_field", "expected_difference"),
+    [
+        ("tickets", "warm[2].tickets"),
+        ("score_trace", "warm[2].profile.score_trace"),
+        ("development_failures", "warm[2].profile.development_failures"),
+        ("validation_failure_count", "warm[2].profile.validation_failure_count"),
+    ],
+)
+def test_every_cold_and_warm_repetition_is_checked(
+    monkeypatch: pytest.MonkeyPatch,
+    drift_field: str,
+    expected_difference: str,
+) -> None:
+    history = synthetic_history(551)
+    calls = 0
+
+    def timed_call(
+        adapter: ProfiledAdapter, _history: tuple[PrizeHistoryRow, ...]
+    ) -> dict[str, object]:
+        nonlocal calls
+        del adapter
+        calls += 1
+        profile: dict[str, object] = {
+            "fit_calls": 1,
+            "candidate_count": 1,
+            "validation_candidates": 1,
+            "score_trace": [[1, 0, "candidate"]],
+            "development_failures": {},
+            "validation_failure_count": 0,
+            "validation_prediction_calls_upper_bound": 50,
+            "development_seconds": 0.5,
+            "validation_seconds": 0.2,
+            "ticket_and_wrapper_seconds": 0.1,
+            "prototype_metric_cache_hits": 0,
+            "prototype_metric_cache_misses": 1,
+        }
+        tickets = ((1, 2, 3, 4, 5, 6),)
+        if calls == 6:
+            if drift_field == "tickets":
+                tickets = ((2, 3, 4, 5, 6, 7),)
+            else:
+                profile[drift_field] = (
+                    [[0, 0, "candidate"]]
+                    if drift_field == "score_trace"
+                    else {"PREDICTION_RuntimeError": 1}
+                    if drift_field == "development_failures"
+                    else 1
+                )
+        return {
+            "elapsed_seconds": 1.0,
+            "peak_traced_bytes": 10,
+            "tickets": tickets,
+            "profile": profile,
+        }
+
+    monkeypatch.setattr(f4perf, "_timed_call", timed_call)
+    result = _run_group(history, prototype=True, repeats=3)
+    assert calls == 6
+    assert result["ticket_equivalent"] is (drift_field != "tickets")
+    assert result["profile_equivalent"] is (drift_field == "tickets")
+    assert result["repetition_equivalent"] is False
+    assert result["first_repetition_difference"] == expected_difference
+
+
+def test_all_identical_repetitions_pass_and_keep_independent_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    history = synthetic_history(551)
+
+    def timed_call(
+        adapter: ProfiledAdapter, _history: tuple[PrizeHistoryRow, ...]
+    ) -> dict[str, object]:
+        del adapter
+        return {
+            "elapsed_seconds": 1.0,
+            "peak_traced_bytes": 10,
+            "tickets": ((1, 2, 3, 4, 5, 6),),
+            "profile": {
+                "fit_calls": 1,
+                "candidate_count": 1,
+                "validation_candidates": 1,
+                "score_trace": [[1, 0, "candidate"]],
+                "development_failures": {},
+                "validation_failure_count": 0,
+                "validation_prediction_calls_upper_bound": 50,
+                "development_seconds": 0.5,
+                "validation_seconds": 0.2,
+                "ticket_and_wrapper_seconds": 0.1,
+                "prototype_metric_cache_hits": 0,
+                "prototype_metric_cache_misses": 1,
+            },
+        }
+
+    monkeypatch.setattr(f4perf, "_timed_call", timed_call)
+    result = _run_group(history, prototype=True, repeats=3)
+    assert result["repetition_equivalent"] is True
+    cold = result["cold_repetitions"]
+    warm = result["warm_repetitions"]
+    assert isinstance(cold, list) and isinstance(warm, list)
+    cold_runs = cast(list[dict[str, object]], cold)
+    warm_runs = cast(list[dict[str, object]], warm)
+    assert len(cold_runs) == len(warm_runs) == 3
+    assert cold_runs[0] is not cold_runs[1]
+    assert warm_runs[0] is not warm_runs[1]
+
+
+@pytest.mark.parametrize("prefixes", [(551, 551, 601), (551, 601)])
+def test_run_benchmark_rejects_duplicate_or_too_few_prefixes_before_running(
+    monkeypatch: pytest.MonkeyPatch, prefixes: tuple[int, ...]
+) -> None:
+    def unexpected_group(
+        _history: tuple[PrizeHistoryRow, ...], *, prototype: bool, repeats: int
+    ) -> dict[str, object]:
+        del prototype, repeats
+        raise AssertionError("benchmark started before validation")
+
+    monkeypatch.setattr(
+        f4perf,
+        "_run_group",
+        unexpected_group,
+    )
+    with pytest.raises(ValueError, match=r"unique|three prefix"):
+        run_benchmark(prefixes, 3, synthetic_history(max(prefixes)))
+
+
+def test_baseline_mode_never_reports_equivalence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def baseline_group(
+        _history: tuple[PrizeHistoryRow, ...], *, prototype: bool, repeats: int
+    ) -> dict[str, object]:
+        del prototype, repeats
+        return {
+            "cold_development_median_seconds": 1.0,
+            "cold_validation_median_seconds": 1.0,
+            "cold_ticket_and_wrapper_median_seconds": 1.0,
+        }
+
+    monkeypatch.setattr(
+        f4perf,
+        "_run_group",
+        baseline_group,
+    )
+    result = run_benchmark((551, 601, 651), 3, synthetic_history(651), mode="baseline")
+    assert result["all_prefixes_bitwise_equivalent"] is None
+
+
+def test_compare_mode_rejects_late_prototype_repetition_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def repetition(score: int) -> dict[str, object]:
+        return {
+            "tickets": ((1, 2, 3, 4, 5, 6),),
+            "profile": {
+                "score_trace": [[score, 0, "candidate"]],
+                "development_failures": {},
+                "validation_failure_count": 0,
+            },
+        }
+
+    def group(*, prototype: bool) -> dict[str, object]:
+        cold = [repetition(1) for _ in range(3)]
+        warm = [repetition(1) for _ in range(3)]
+        if prototype:
+            warm[2] = repetition(0)
+        return {
+            "cold_median_seconds": 2.0 if not prototype else 1.0,
+            "warm_median_seconds": 2.0 if not prototype else 1.0,
+            "ticket_signature": [[1, 2, 3, 4, 5, 6]],
+            "score_trace": [[1, 0, "candidate"]],
+            "development_failures": {},
+            "repetition_equivalent": not prototype,
+            "cold_repetitions": cold,
+            "warm_repetitions": warm,
+        }
+
+    def run_group(
+        _history: tuple[PrizeHistoryRow, ...], *, prototype: bool, repeats: int
+    ) -> dict[str, object]:
+        assert repeats == 3
+        return group(prototype=prototype)
+
+    monkeypatch.setattr(f4perf, "_run_group", run_group)
+    result = run_benchmark((551, 601, 651), 3, synthetic_history(651), mode="compare")
+    assert result["all_prefixes_bitwise_equivalent"] is False
+    prefixes = cast(dict[str, dict[str, object]], result["prefix_results"])
+    assert prefixes["551"]["bitwise_equivalent"] is False
+    assert prefixes["551"]["first_equivalence_difference"] == (
+        "prototype.warm[2].profile.score_trace"
+    )

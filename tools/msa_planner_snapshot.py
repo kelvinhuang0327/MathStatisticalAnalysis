@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -406,11 +407,16 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
     for name in pending:
         result["fields"][name] = {"at": stamp(), "value": "UNKNOWN", "reason": "source timed out"}
     for proc, receive in jobs.values():
+        # A worker may have sent its result but still be finishing its own cleanup.
+        proc.join(timeout=0.1)
         if proc.is_alive():
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                proc.terminate()
+            except (ProcessLookupError, PermissionError):
+                # macOS can refuse a group signal even when our worker is ours.
+                # Stop only that worker and preserve all already collected fields.
+                with suppress(ProcessLookupError):
+                    proc.terminate()
         proc.join(timeout=0.1)
         receive.close()
     return result

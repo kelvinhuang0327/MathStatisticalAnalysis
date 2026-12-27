@@ -432,3 +432,26 @@ def test_real_ref_change_invalidates_cache(tmp_path: Path, monkeypatch: pytest.M
     ref.write_text(second + "\n", encoding="ascii")
     assert tool.snapshot(600, False)["main_commit"] == second
     assert calls == [first, second]
+
+
+def test_cleanup_group_permission_failure_preserves_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    tool = load_tool()
+    monkeypatch.setattr(tool, "SOURCES", {"good": lambda: 123})
+
+    def linger(name: str, connection: Any, read_end: Any, parent_pid: int) -> None:
+        os.setsid()
+        read_end.close()
+        connection.send({"at": "now", "value": 123})
+        time.sleep(10)
+
+    def denied(pid: int, sig: int) -> None:
+        raise PermissionError("simulated group signal denial")
+
+    monkeypatch.setattr(tool, "worker", linger)
+    monkeypatch.setattr(tool.os, "killpg", denied)
+    result = tool.compute("commit")
+    assert result["fields"]["good"]["value"] == 123

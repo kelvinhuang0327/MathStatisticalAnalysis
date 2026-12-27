@@ -81,6 +81,38 @@ def _all_test_files(treeish: str = "HEAD") -> list[str]:
     return sorted(path for path in paths.splitlines() if path.endswith(".py"))
 
 
+def _tests_mentioning(treeish: str, text: str) -> set[str]:
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(REPO_ROOT),
+            "grep",
+            "-I",
+            "-l",
+            "-F",
+            "-e",
+            text,
+            treeish,
+            "--",
+            "tests",
+        ],
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode == 1:
+        return set()
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git grep for test references failed: {detail}")
+    prefix = treeish.encode("utf-8") + b":"
+    return {
+        line.removeprefix(prefix).decode("utf-8")
+        for line in result.stdout.splitlines()
+        if line.startswith(prefix)
+    }
+
+
 def _fallback(
     reason: str, changed_paths: list[str], *, treeish: str = "HEAD"
 ) -> dict[str, Any]:
@@ -241,16 +273,10 @@ def select_tests(base: str, head: str, *, full_ci: bool = False) -> dict[str, An
             for source in python_changes:
                 module = source[:-3].replace("/", ".")
                 aliases = {module, Path(source).name, Path(source).stem}
-                matches: list[str] = []
-                for test in sorted(tests):
-                    try:
-                        text = _git("show", f"{head}:{test}").decode("utf-8")
-                    except (OSError, UnicodeError, RuntimeError) as error:
-                        return _fallback(
-                            f"cannot inspect test references: {error}", changed_paths, treeish=head
-                        )
-                    if any(alias and alias in text for alias in aliases):
-                        matches.append(test)
+                matches: set[str] = set()
+                for alias in aliases:
+                    if alias:
+                        matches.update(_tests_mentioning(head, alias))
                 for test in matches:
                     selected.setdefault(test, set()).add(
                         f"test source mentions changed module {source} (dynamic-load safeguard)"

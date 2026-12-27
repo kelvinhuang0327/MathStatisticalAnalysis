@@ -555,6 +555,7 @@ def test_inventory_keeps_status_dimensions_and_unavailable_cases_separate() -> N
         "research_biglotto__quick_ml_pattern_bounds_v1",
         "research_biglotto__k3_nonoverlap_optimizer_candidate_20261116",
         "research_biglotto__k3_nonoverlap_ecp_candidate_20261116",
+        "research_k5_switch_r9_orthogonal_quick_251",
     }
     assert all(
         item.execution_capability is ReplayExecutionCapability.EXECUTABLE

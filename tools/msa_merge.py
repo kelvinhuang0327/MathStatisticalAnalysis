@@ -1318,13 +1318,20 @@ def _announce_pre_confirmation_check() -> None:
     )
 
 
-def _prepare_import_target(target: Path) -> _ImportTargetSnapshot:
-    """Run the backup's quick_check and count rows before the owner confirms a write."""
+def _prepare_import_target(
+    target: Path, *, check_foreign_keys: bool = False
+) -> _ImportTargetSnapshot:
+    """Run stable integrity and foreign-key checks before the owner confirms a write."""
     if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing a hash-bound integrity snapshot")
     integrity = verify_database_integrity(target)
     with closing(_readonly(target)) as connection:
         connection.execute("BEGIN")
+        if (
+            check_foreign_keys
+            and connection.execute("PRAGMA foreign_key_check").fetchone() is not None
+        ):
+            raise ValueError("target has foreign-key violations before confirmation")
         rows = {table: _table_count(connection, table) for table in _MERGE_TABLES}
     if _sha256(target) != integrity.database_sha256:
         raise ValueError("target changed while preparing the import snapshot")
@@ -4191,7 +4198,9 @@ def _merge_and_activate_single_version_cohorts_impl(
     stage_run_ids = set(cast(list[str], manifest["run_ids"]))
     if execute:
         _announce_pre_confirmation_check()
-    prepared_target_snapshot = _prepare_import_target(target) if execute else None
+    prepared_target_snapshot = (
+        _prepare_import_target(target, check_foreign_keys=promote_preview) if execute else None
+    )
     if prepared_target_snapshot is None:
         with closing(_readonly(target)) as connection:
             connection.execute("BEGIN")

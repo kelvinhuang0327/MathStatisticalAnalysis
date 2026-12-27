@@ -354,6 +354,7 @@ def test_identity_or_lock_mismatch_refuses_without_changing_database(
         ("missing_manifest", "stored cell has no run manifest"),
         ("duplicate_cell", "multiple stored cells share a requested strategy and target"),
         ("malformed_payload", "Expecting value"),
+        ("non_object_payload", "stored cell payload is malformed"),
     ),
 )
 def test_existing_cell_rejections_remain_fail_closed(
@@ -408,9 +409,10 @@ def test_existing_cell_rejections_remain_fail_closed(
             duplicate,
         )
     else:
+        payload_json = "not-json" if mutation == "malformed_payload" else "[]"
         connection.execute(
-            "UPDATE replay_backfill_cells SET payload_json='not-json' WHERE cell_identity=?",
-            (cell_id,),
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+            (payload_json, cell_id),
         )
     connection.commit()
     connection.close()

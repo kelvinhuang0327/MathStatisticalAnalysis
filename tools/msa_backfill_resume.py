@@ -44,8 +44,12 @@ if __package__:
     from .msa_biglotto_selection_batches import SCHEDULING_EXCLUSION_REASONS
     from .msa_main_freshness import check_official_tool_version
 else:
-    from msa_biglotto_selection_batches import SCHEDULING_EXCLUSION_REASONS
-    from msa_main_freshness import check_official_tool_version
+    from msa_biglotto_selection_batches import (  # pyright: ignore[reportMissingTypeStubs]
+        SCHEDULING_EXCLUSION_REASONS,
+    )
+    from msa_main_freshness import (  # pyright: ignore[reportMissingTypeStubs]
+        check_official_tool_version,
+    )
 
 
 class ResumeError(ValueError):

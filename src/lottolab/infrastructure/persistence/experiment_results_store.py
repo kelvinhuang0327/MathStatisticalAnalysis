@@ -47,7 +47,12 @@ _EXCLUSION_SCHEMA = """CREATE TABLE IF NOT EXISTS ranking_exclusions (
     exclusion_reason TEXT NOT NULL, source_record_json TEXT NOT NULL, recorded_at TEXT NOT NULL,
     PRIMARY KEY (strategy_id, strategy_version, lottery_type, evaluation_window, run_id)
 )"""
-_EXCLUSION_REASONS = {"NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"}
+_EXCLUSION_REASONS = {
+    "NO_MANIFEST",
+    "CUTOFF_UNKNOWN",
+    "SOURCE_UNKNOWN",
+    "CONFIRMED_FUTURE_PARAMETERS",
+}
 
 
 def resolve_database_path(database: Path | None = None) -> Path:

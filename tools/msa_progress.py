@@ -50,7 +50,7 @@ Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 EXCLUSION_POLICY_SCHEMA = "msa-ranking-coverage-exclusions/1"
 INCOMPLETE_CELL_STATUSES = frozenset({"FAILED", "MISSING", "PARTIAL"})
-_FORMAL_COUNT_CACHE_VERSION = 1
+_FORMAL_COUNT_CACHE_VERSION = 2
 _SOURCE_SUFFIXES = (
     "__source_order_v1",
     "__source_parity_v1",
@@ -593,12 +593,14 @@ def read_bounded_cell_counts(
                             return counts
             except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
                 pass
-        totals = {
-            str(run_id): int(count)
-            for run_id, count in connection.execute(
-                "SELECT run_id,COUNT(*) FROM replay_backfill_run_cells GROUP BY run_id"
-            )
-        }
+        # This index-only scan reads run identifiers, not draw data. Python
+        # aggregates the total before subtracting the bounded overflow rows.
+        totals: dict[str, int] = {}
+        for (run_id,) in connection.execute(
+            "SELECT run_id FROM replay_backfill_run_cells"
+        ):
+            run_key = str(run_id)
+            totals[run_key] = totals.get(run_key, 0) + 1
         indexes = {
             str(row[1])
             for row in connection.execute("PRAGMA index_list(replay_backfill_cells)")
@@ -611,8 +613,8 @@ def read_bounded_cell_counts(
         overflow_by_run: dict[str, int] = {}
         for lottery in LOTTERY_ORDER:
             upper_bound = int(selection_ends[lottery])
-            for run_id, count in connection.execute(
-                "SELECT rc.run_id,COUNT(*) FROM replay_backfill_cells AS c"
+            for (run_id,) in connection.execute(
+                "SELECT rc.run_id FROM replay_backfill_cells AS c"
                 + index_hint
                 + " JOIN replay_backfill_run_cells AS rc "
                 "USING(cell_identity) WHERE c.lottery_type=? "
@@ -620,7 +622,7 @@ def read_bounded_cell_counts(
                 (lottery, upper_bound),
             ):
                 run_key = str(run_id)
-                overflow_by_run[run_key] = overflow_by_run.get(run_key, 0) + int(count)
+                overflow_by_run[run_key] = overflow_by_run.get(run_key, 0) + 1
         counts: dict[str, dict[str, int]] = {lottery: {} for lottery in LOTTERY_ORDER}
         for run_id, count in totals.items():
             bounded_count = count - overflow_by_run.get(run_id, 0)

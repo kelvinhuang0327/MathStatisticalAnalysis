@@ -553,7 +553,7 @@ def test_formal_cell_count_cache_serializes_concurrent_readers(tmp_path: Path) -
         local = sqlite3.connect(database)
         local.set_trace_callback(
             lambda sql: seen_run_counts.append(1)
-            if "SELECT run_id,COUNT(*) FROM replay_backfill_run_cells" in sql
+            if "SELECT run_id FROM replay_backfill_run_cells" in sql
             else None
         )
         try:
@@ -574,7 +574,7 @@ def test_formal_cell_count_cache_serializes_concurrent_readers(tmp_path: Path) -
     assert len(seen_run_counts) == 1
 
     plan = connection.execute(
-        "EXPLAIN QUERY PLAN SELECT rc.run_id,COUNT(*) "
+        "EXPLAIN QUERY PLAN SELECT rc.run_id "
         "FROM replay_backfill_cells AS c INDEXED BY replay_backfill_filter "
         "JOIN replay_backfill_run_cells AS rc USING(cell_identity) "
         "WHERE c.lottery_type=? AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?) "

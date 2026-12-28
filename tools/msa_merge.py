@@ -78,6 +78,7 @@ from lottolab.infrastructure.persistence.replay_stage_manifest import (
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
 from lottolab.interfaces.cli.heavy_slot_dispatch import (
     maybe_exec_under_slot,
+    require_space_before_queue,
 )
 from lottolab.interfaces.cli.power_status import owner_confirmation_power_reminder
 from lottolab.interfaces.cli.replay_backfill import (
@@ -1027,6 +1028,35 @@ def _repair_estimate(source: Path, target: Path, counts: Counter[str]) -> SpaceE
         floor_bytes=clone_space_requirement(source.stat().st_size),
         target_bytes=target.stat().st_size,
     )
+
+
+def _source_preflight_required_bytes(source: Path, clone_target: Path | None) -> int:
+    """Compute the read-only space threshold before a merge check joins the slot queue."""
+    root = canonical_project_root()
+    target = (
+        _registered_backfill_database()
+        if clone_target is None
+        else _validated_clone_target(clone_target, root)
+    )
+    resolved_source = _resolve_stage_source(source)
+    if resolved_source == target:
+        raise ValueError("stage and target must differ")
+    if _is_repair_delta_source(resolved_source):
+        manifest, _delta_hash, _manifest_hash, counts = _repair_delta_info(
+            resolved_source,
+            target=target,
+        )
+        if _sha256(target) != manifest["target_sha256"]:
+            raise ValueError("target changed after repair preflight")
+        estimate = _repair_estimate(resolved_source, target, counts)
+    else:
+        stage_size = resolved_source.stat().st_size
+        estimate = estimate_stage(
+            resolved_source,
+            target,
+            floor_bytes=clone_space_requirement(stage_size),
+        )
+    return estimate.required_bytes
 
 
 def _repair_preflight(source: Path) -> int:
@@ -4469,10 +4499,21 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
     if argv is None and args.check:
-        queued = maybe_exec_under_slot(
-            "msa-merge-check",
-            [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
-        )
+        required_gib = 3.0
+        if args.source is not None and args.source.expanduser().resolve(strict=False).is_file():
+            try:
+                required_gib = _source_preflight_required_bytes(
+                    args.source,
+                    args.clone_target,
+                ) / 1024**3
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                print(f"msa_merge: insufficient or unknown preflight space: {exc}", file=sys.stderr)
+                return 1
+        with require_space_before_queue(required_gib, failure_code=1):
+            queued = maybe_exec_under_slot(
+                "msa-merge-check",
+                [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+            )
         if queued is not None:
             return queued
     if args.clean_stale_previews:

@@ -262,7 +262,6 @@ def test_same_name_runs_once(launchd: Launchd, tmp_path: Path) -> None:
         (_python("pass"), "succeeded", 0, 0),
         (_python("raise SystemExit(7)"), "failed", 7, 7),
         (_python("import os, signal; os.kill(os.getpid(), signal.SIGKILL)"), "failed", -9, 137),
-        (["msa-no-such-executable"], "failed", 127, 127),
     ],
 )
 def test_reports_how_the_command_ended(
@@ -274,6 +273,15 @@ def test_reports_how_the_command_ended(
     assert (record["state"], record["exit_code"]) == (state, code)
     assert record["started_at"] and record["ended_at"]
     _until(lambda: launchd.loaded() == [])
+
+
+def test_rejects_missing_executable_before_creating_a_job_record(launchd: Launchd) -> None:
+    result = launchd.call(
+        *launchd.submit_args("missing-executable", "msa-no-such-executable")
+    )
+    assert result.returncode == 2
+    assert "first word is not an executable" in result.stderr
+    assert not launchd.record("missing-executable").exists()
 
 
 @pytest.mark.parametrize("item_removed", [True, False])

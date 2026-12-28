@@ -13,9 +13,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -37,8 +39,22 @@ LAUNCHCTL_NOT_FOUND = 113
 DEFAULT_ENVIRONMENT_NAMES = ("PATH", "PYTHONPATH")
 SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
 TERMINAL = {
-    "succeeded", "failed", "stopped", "disappeared", "time_limit", "stopped_resources"
+    "succeeded",
+    "failed",
+    "stopped",
+    "disappeared",
+    "time_limit",
+    "stopped_resources",
+    "condition_timeout",
 }
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.msa_heavy_conditions import (  # noqa: E402
+    ConditionChecker,
+    validate_command,
+)
 
 
 def _now() -> str:
@@ -235,9 +251,59 @@ def _submit(
     min_free_memory_percent: int | None = None,
     max_retries: int = 100,
     max_total_hours: float = 24,
+    conditions: dict[str, object] | None = None,
+    wait_for_conditions: bool = False,
+    condition_timeout_minutes: float = 24 * 60,
+    condition_poll_seconds: float = 5,
 ) -> int:
     _reject_command(command)
     environment = _job_environment(environment_names)
+    validate_command(command, environment, "command")
+    if conditions is not None and not conditions:
+        conditions = None
+    if wait_for_conditions and conditions is None:
+        raise ValueError("--wait-for-conditions requires at least one --require-* condition")
+    if (
+        not math.isfinite(condition_timeout_minutes)
+        or condition_timeout_minutes <= 0
+        or not math.isfinite(condition_poll_seconds)
+        or condition_poll_seconds <= 0
+    ):
+        raise ValueError("condition timeout and polling interval must be positive and finite")
+    safe_conditions: dict[str, object] | None = None
+    initial_condition_missing: tuple[str, ...] = ()
+    if conditions is not None:
+        raw_checks = conditions.get("checks", [])
+        if not isinstance(raw_checks, list):
+            raise ValueError("custom checks are malformed")
+        for check in cast(list[object], raw_checks):
+            if not isinstance(check, list) or not all(
+                isinstance(part, str) for part in cast(list[object], check)
+            ):
+                raise ValueError("custom check is malformed")
+            check_command = cast(list[str], check)
+            validate_command(check_command, environment, "custom check")
+        safe_conditions = cast(dict[str, object], json.loads(json.dumps(conditions)))
+        checker = ConditionChecker(
+            safe_conditions,
+            project_root=ROOT,
+            jobs_root=directory.parent.parent,
+            cwd=Path.cwd(),
+            environment=environment,
+            task_id=task_id,
+        )
+        initial = checker.check(force_space=True)
+        if not initial.satisfied:
+            initial_condition_missing = initial.missing
+            print("CONDITIONS_NOT_MET at submit:", file=sys.stderr)
+            for reason in initial.missing:
+                print(f"  - {reason}", file=sys.stderr)
+            if not wait_for_conditions:
+                print(
+                    "Not queued. Add --wait-for-conditions to keep the FIFO ticket and wait.",
+                    file=sys.stderr,
+                )
+                return 75
     if lock_directory:
         environment["MSA_HEAVY_SLOT_DIR"] = str(Path(lock_directory).resolve())
     label = _label(task_id, name)
@@ -276,6 +342,14 @@ def _submit(
             "max_total_hours": max_total_hours,
             "retry_count": 0,
         }
+        if safe_conditions is not None:
+            record.update(
+                conditions=safe_conditions,
+                condition_timeout_minutes=condition_timeout_minutes,
+                condition_poll_seconds=condition_poll_seconds,
+                condition_initial_missing=list(initial_condition_missing),
+                condition_last_missing=list(initial_condition_missing),
+            )
         _write(directory, record)
         log = str(directory / "output.log")
         job: dict[str, Any] = {
@@ -344,6 +418,30 @@ def _run(directory: Path) -> int:
         extra_slot_options.extend(
             ["--min-free-memory-percent", str(record["min_free_memory_percent"])]
         )
+    if record.get("conditions") is not None:
+        elapsed_from_submit = max(
+            0.0,
+            (
+                datetime.now(UTC) - datetime.fromisoformat(str(record["submitted_at"]))
+            ).total_seconds(),
+        )
+        total_condition_seconds = float(record["condition_timeout_minutes"]) * 60
+        initially_missing = bool(record.get("condition_initial_missing"))
+        initial_waited = (
+            min(total_condition_seconds, elapsed_from_submit) if initially_missing else 0.0
+        )
+        extra_slot_options.extend(
+            [
+                "--condition-directory",
+                str(directory),
+                "--condition-timeout-seconds",
+                str(total_condition_seconds),
+                "--initial-condition-unmet-seconds",
+                str(initial_waited),
+                "--condition-poll-seconds",
+                str(record["condition_poll_seconds"]),
+            ]
+        )
     while True:
         code = subprocess.run(
             [
@@ -366,6 +464,29 @@ def _run(directory: Path) -> int:
             env=environment,
             check=False,
         ).returncode
+        if code == 76 and record.get("conditions") is not None:
+            condition_state: dict[str, Any] | None = None
+            try:
+                loaded: object = json.loads(
+                    (directory / "condition-state.json").read_text(encoding="utf-8")
+                )
+                if isinstance(loaded, dict):
+                    condition_state = cast(dict[str, Any], loaded)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                pass
+            with _locked(directory):
+                record = _read(directory) or record
+                record.update(
+                    state="condition_timeout",
+                    ended_at=_now(),
+                    exit_code=76,
+                    condition_timeout_reason="conditions remained unsatisfied",
+                    condition_last_missing=(
+                        condition_state.get("missing", []) if condition_state else []
+                    ),
+                )
+                _write(directory, record)
+            break
         if code != 75 or not record.get("resumable"):
             break
         with _locked(directory):
@@ -524,6 +645,27 @@ def _parser() -> argparse.ArgumentParser:
             item.add_argument("--min-free-memory-percent", type=int, choices=range(1, 101))
             item.add_argument("--max-retries", type=int, default=100)
             item.add_argument("--max-total-hours", type=float, default=24)
+            item.add_argument("--require-free-gib", type=float)
+            item.add_argument("--require-main-current", action="store_true")
+            item.add_argument("--require-job-success", metavar="TASK_ID/NAME")
+            item.add_argument("--require-file", action="append", default=[], metavar="PATH")
+            item.add_argument(
+                "--require-check",
+                action="append",
+                default=[],
+                metavar="COMMAND",
+                help=(
+                    "quoted read-only command; its first word must be executable and "
+                    "it times out after 20s"
+                ),
+            )
+            item.add_argument(
+                "--wait-for-conditions",
+                action="store_true",
+                help="keep the FIFO ticket when submit-time conditions are not met",
+            )
+            item.add_argument("--condition-timeout-minutes", type=float, default=24 * 60)
+            item.add_argument("--condition-poll-seconds", type=float, default=5)
             item.add_argument("command", nargs=argparse.REMAINDER)
         if action == "wait":
             item.add_argument("--poll-seconds", type=float, default=2)
@@ -543,6 +685,38 @@ def main(argv: list[str] | None = None) -> int:
             command = args.command[1:] if args.command[:1] == ["--"] else args.command
             if not command:
                 raise ValueError("submit requires a command after --")
+            conditions: dict[str, object] = {}
+            if args.require_free_gib is not None:
+                if not math.isfinite(args.require_free_gib) or args.require_free_gib < 0:
+                    raise ValueError("--require-free-gib must be a finite non-negative number")
+                conditions["free_gib"] = args.require_free_gib
+            if args.require_main_current:
+                conditions["main_current"] = True
+            if args.require_job_success:
+                pair = args.require_job_success.split("/", 1)
+                if len(pair) != 2:
+                    raise ValueError("--require-job-success must be TASK_ID/NAME")
+                conditions["job_success"] = {
+                    "task_id": _task_name(pair[0]),
+                    "name": _job_name(pair[1]),
+                }
+            required_files: list[str] = []
+            for raw_path in args.require_file:
+                path = Path(raw_path)
+                if not path.is_absolute() or ".." in path.parts:
+                    raise ValueError("--require-file must be an absolute path without '..'")
+                required_files.append(str(path))
+            if required_files:
+                conditions["files"] = required_files
+            checks: list[list[str]] = []
+            for raw_command in args.require_check:
+                try:
+                    check_command = shlex.split(raw_command)
+                except ValueError as exc:
+                    raise ValueError(f"invalid --require-check command: {exc}") from exc
+                checks.append(check_command)
+            if checks:
+                conditions["checks"] = checks
             if (
                 args.max_retries < 0
                 or args.max_total_hours <= 0
@@ -565,6 +739,10 @@ def main(argv: list[str] | None = None) -> int:
                 min_free_gib=args.min_free_gib,
                 min_free_memory_percent=args.min_free_memory_percent,
                 max_retries=args.max_retries, max_total_hours=args.max_total_hours,
+                conditions=conditions or None,
+                wait_for_conditions=args.wait_for_conditions,
+                condition_timeout_minutes=args.condition_timeout_minutes,
+                condition_poll_seconds=args.condition_poll_seconds,
             )
         if args.action == "stop":
             return _stop(directory, task_id, name)

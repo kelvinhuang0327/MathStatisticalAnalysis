@@ -22,6 +22,7 @@ from typing import Any, cast
 
 # Import this checkout's modules, not those of the checkout the venv was installed from.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lottolab.interfaces.cli.memory_status import (
     MemoryStatus,
@@ -34,6 +35,15 @@ from lottolab.interfaces.cli.power_status import (
     read_power_status,
     wait_until_power_available,
 )
+from tools.msa_heavy_conditions import (
+    ConditionChecker,
+    ConditionResult,
+    load_job_checker,
+    project_main_root,
+    write_result,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_CAPACITY = 3
 DEFAULT_WAIT_SECONDS = 30 * 60
@@ -52,6 +62,14 @@ ATTEMPTED_ENVIRONMENT_VARIABLE = "MSA_HEAVY_SLOT_ATTEMPTED"
 
 class MemoryWaitExceeded(Exception):
     """Low memory held a waiter past its limit; the command must not run."""
+
+
+class ConditionWaitExpired(Exception):
+    """Declared preconditions stayed false for the configured total time."""
+
+    def __init__(self, missing: tuple[str, ...]) -> None:
+        super().__init__("; ".join(missing) or "condition check did not pass")
+        self.missing = missing
 
 
 @dataclass
@@ -236,7 +254,11 @@ def _allocate_ticket(directory: Path, label: str, *, short: bool) -> tuple[int, 
 
 
 def _active_waiters(
-    directory: Path, own_path: Path, *, own_lane: str | None = None
+    directory: Path,
+    own_path: Path,
+    *,
+    own_lane: str | None = None,
+    own_value: dict[str, Any] | None = None,
 ) -> list[tuple[Path, dict[str, Any]]]:
     active: list[tuple[Path, dict[str, Any]]] = []
     legacy_name = re.compile(r"wait-(\d{20})-(\d+)-([a-f0-9]+)\.lock")
@@ -257,7 +279,7 @@ def _active_waiters(
                 if current_match is not None
                 else own_lane or "unknown"
             )
-            active.append((path, {"ticket": ticket, "lane": lane}))
+            active.append((path, {**(own_value or {}), "ticket": ticket, "lane": lane}))
             continue
 
         try:
@@ -408,6 +430,11 @@ def wait_for_slot(
     sleeper: Callable[[float], None] = time.sleep,
     emit: Callable[[str], None] = print,
     short: bool = False,
+    condition_check: Callable[[bool], ConditionResult] | None = None,
+    condition_timeout_seconds: float | None = None,
+    condition_poll_seconds: float = 5,
+    initial_condition_unmet_seconds: float = 0,
+    condition_result_path: Path | None = None,
 ) -> SlotLease | None:
     """Wait FIFO for a slot, returning ``None`` after timeout or lock errors.
 
@@ -420,6 +447,10 @@ def wait_for_slot(
     selected_directory = directory or _lock_directory()
     if capacity < 1:
         raise ValueError("capacity must be positive")
+    if condition_timeout_seconds is not None and condition_timeout_seconds < 0:
+        raise ValueError("condition timeout must not be negative")
+    if condition_poll_seconds <= 0 or initial_condition_unmet_seconds < 0:
+        raise ValueError("condition polling must be positive and elapsed time non-negative")
     _prepare_directory(selected_directory)
     started = clock()
     last_power_check = started
@@ -433,7 +464,7 @@ def wait_for_slot(
         )
         last_power_check = clock()
     try:
-        _, waiter_descriptor, waiter_path = _allocate_ticket(
+        ticket, waiter_descriptor, waiter_path = _allocate_ticket(
             selected_directory, label, short=short
         )
     except OSError as exc:
@@ -444,6 +475,68 @@ def wait_for_slot(
         return None
 
     next_report = report_seconds
+    waiter_lane = "short" if short else "general"
+    waiter_value: dict[str, Any] = {
+        "label": label,
+        "pid": os.getpid(),
+        "ticket": ticket,
+        "lane": waiter_lane,
+        "eligible": True,
+    }
+    condition_result: ConditionResult | None = None
+    condition_waited = initial_condition_unmet_seconds
+    last_condition_check = clock()
+    next_condition_check = last_condition_check + condition_poll_seconds
+
+    def publish_condition(result: ConditionResult) -> None:
+        waiter_value["eligible"] = result.satisfied
+        waiter_value["condition_missing"] = list(result.missing)
+        _write_json(waiter_descriptor, waiter_value)
+        if condition_result_path is not None:
+            write_result(condition_result_path, result)
+
+    def check_conditions(force_space: bool) -> ConditionResult:
+        if condition_check is None:
+            return ConditionResult(True)
+        try:
+            return condition_check(force_space)
+        except Exception as exc:
+            return ConditionResult(
+                False,
+                (f"condition check failed: {type(exc).__name__}",),
+            )
+
+    def condition_expired(result: ConditionResult) -> bool:
+        return (
+            not result.satisfied
+            and condition_timeout_seconds is not None
+            and condition_waited >= condition_timeout_seconds
+        )
+
+    def expire_conditions(result: ConditionResult) -> None:
+        publish_condition(result)
+        _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
+        reasons = "; ".join(result.missing) or "condition check did not pass"
+        emit(
+            f"CONDITION_TIMEOUT label={label} waited={condition_waited:.1f}s "
+            f"last_missing={reasons}; command not run"
+        )
+        raise ConditionWaitExpired(result.missing)
+
+    if condition_check is not None:
+        check_started = clock()
+        condition_result = check_conditions(False)
+        check_finished = clock()
+        if condition_result.satisfied:
+            condition_waited = 0.0
+        else:
+            condition_waited += max(0.0, check_finished - check_started)
+        last_condition_check = check_finished
+        next_condition_check = check_finished + condition_poll_seconds
+        publish_condition(condition_result)
+        if condition_expired(condition_result):
+            expire_conditions(condition_result)
+
     memory = MemoryStatus()
     memory_read_at: float | None = None
     memory_note_printed = False
@@ -474,18 +567,56 @@ def wait_for_slot(
                 memory_read_at is None or clock() - memory_read_at >= memory_poll_seconds
             ):
                 read_memory()
+            condition_now = clock()
+            condition_deadline_reached = (
+                condition_result is not None
+                and not condition_result.satisfied
+                and condition_timeout_seconds is not None
+                and condition_waited + max(0.0, condition_now - last_condition_check)
+                >= condition_timeout_seconds
+            )
+            if condition_check is not None and (
+                condition_result is None
+                or condition_now >= next_condition_check
+                or condition_deadline_reached
+            ):
+                now_for_condition = clock()
+                if condition_result is not None and not condition_result.satisfied:
+                    condition_waited += max(0.0, now_for_condition - last_condition_check)
+                check_started = clock()
+                previous_result = condition_result
+                condition_result = check_conditions(False)
+                check_finished = clock()
+                if not condition_result.satisfied:
+                    condition_waited += max(0.0, check_finished - check_started)
+                last_condition_check = check_finished
+                next_condition_check = check_finished + condition_poll_seconds
+                publish_condition(condition_result)
+                if condition_result != previous_result:
+                    if condition_result.satisfied:
+                        emit(f"CONDITIONS_MET label={label}; resuming original ticket")
+                    else:
+                        reasons = "; ".join(condition_result.missing) or "condition check failed"
+                        emit(f"CONDITION_BLOCKED label={label} missing={reasons}")
+                if condition_expired(condition_result):
+                    expire_conditions(condition_result)
             lease: SlotLease | None = None
             others: list[str] = []
             # Ticket creation and removal remain serialized. Polling only reads
             # waiter records and probes slot locks nonblocking, so a large queue
             # cannot hold queue.guard for an O(n) scan every poll.
-            lane = "short" if short else "general"
             waiting = [
                 (path, value)
                 for path, value in _active_waiters(
-                    selected_directory, waiter_path, own_lane=lane
+                    selected_directory,
+                    waiter_path,
+                    own_lane=waiter_lane,
+                    own_value=waiter_value,
                 )
-                if value.get("lane") == lane
+                if value.get("lane") == waiter_lane
+            ]
+            eligible_waiting = [
+                (path, value) for path, value in waiting if value.get("eligible", True) is not False
             ]
             # Read busy slots before taking one: probing our own slot would unlock it.
             if memory.is_low:
@@ -493,50 +624,80 @@ def wait_for_slot(
                     selected_directory, SHORT_CAPACITY, "short"
                 )
             memory_blocked = memory.is_critical or (memory.is_low and bool(others))
-            if waiting and waiting[0][0] == waiter_path and not memory_blocked:
-                lanes = (
-                    [("short", SHORT_CAPACITY), ("general", capacity)]
-                    if short
-                    else [("general", capacity)]
-                )
-                for lane, lane_capacity in lanes:
-                    if lane == "general" and short:
-                        general_waiters = [
-                            (path, value)
-                            for path, value in _active_waiters(
-                                selected_directory, waiter_path, own_lane="short"
+            if eligible_waiting and eligible_waiting[0][0] == waiter_path and not memory_blocked:
+                if condition_check is not None:
+                    now_for_condition = clock()
+                    if condition_result is not None and not condition_result.satisfied:
+                        condition_waited += max(0.0, now_for_condition - last_condition_check)
+                    check_started = clock()
+                    previous_result = condition_result
+                    condition_result = check_conditions(True)
+                    check_finished = clock()
+                    if not condition_result.satisfied:
+                        condition_waited += max(0.0, check_finished - check_started)
+                    last_condition_check = check_finished
+                    next_condition_check = check_finished + condition_poll_seconds
+                    publish_condition(condition_result)
+                    if condition_result != previous_result:
+                        if condition_result.satisfied:
+                            emit(f"CONDITIONS_MET label={label}; resuming original ticket")
+                        else:
+                            reasons = "; ".join(condition_result.missing) or (
+                                "condition check failed"
                             )
-                            if value.get("lane") == "general"
-                        ]
-                        if general_waiters:
-                            continue
-                    for slot_number in range(1, lane_capacity + 1):
-                        lock_path = (
-                            selected_directory / f"slot-{slot_number}.lock"
-                            if lane == "general"
-                            else selected_directory / f"short-slot-{slot_number}.lock"
-                        )
-                        slot_descriptor = _open_lock_file(lock_path)
-                        if not _try_lock(slot_descriptor):
-                            os.close(slot_descriptor)
-                            continue
-                        try:
-                            _write_json(
-                                slot_descriptor,
-                                {
-                                    "label": label,
-                                    "pid": os.getpid(),
-                                    "ticket": waiting[0][1].get("ticket"),
-                                    "lane": lane,
-                                },
+                            emit(f"CONDITION_BLOCKED label={label} missing={reasons}")
+                    if condition_expired(condition_result):
+                        expire_conditions(condition_result)
+                if condition_result is not None and not condition_result.satisfied:
+                    lease = None
+                else:
+                    lanes = (
+                        [("short", SHORT_CAPACITY), ("general", capacity)]
+                        if short
+                        else [("general", capacity)]
+                    )
+                    for candidate_lane, lane_capacity in lanes:
+                        if candidate_lane == "general" and short:
+                            general_waiters = [
+                                (path, value)
+                                for path, value in _active_waiters(
+                                    selected_directory,
+                                    waiter_path,
+                                    own_lane="short",
+                                    own_value=waiter_value,
+                                )
+                                if value.get("lane") == "general"
+                                and value.get("eligible", True) is not False
+                            ]
+                            if general_waiters:
+                                continue
+                        for slot_number in range(1, lane_capacity + 1):
+                            lock_path = (
+                                selected_directory / f"slot-{slot_number}.lock"
+                                if candidate_lane == "general"
+                                else selected_directory / f"short-slot-{slot_number}.lock"
                             )
-                        except OSError:
-                            os.close(slot_descriptor)
-                            raise
-                        lease = SlotLease(slot_descriptor, slot_number, lane)
-                        break
-                    if lease is not None:
-                        break
+                            slot_descriptor = _open_lock_file(lock_path)
+                            if not _try_lock(slot_descriptor):
+                                os.close(slot_descriptor)
+                                continue
+                            try:
+                                _write_json(
+                                    slot_descriptor,
+                                    {
+                                        "label": label,
+                                        "pid": os.getpid(),
+                                        "ticket": eligible_waiting[0][1].get("ticket"),
+                                        "lane": candidate_lane,
+                                    },
+                                )
+                            except OSError:
+                                os.close(slot_descriptor)
+                                raise
+                            lease = SlotLease(slot_descriptor, slot_number, candidate_lane)
+                            break
+                        if lease is not None:
+                            break
             active = [] if lease is not None else (
                 _busy_slots(selected_directory, capacity)
                 + _busy_slots(selected_directory, SHORT_CAPACITY, "short")
@@ -896,6 +1057,15 @@ def _run_supervised(
     return code
 
 
+def _option_value(options: Sequence[str], name: str) -> str | None:
+    if name not in options:
+        return None
+    index = options.index(name)
+    if index + 1 >= len(options) or options[index + 1].startswith("--"):
+        raise ValueError(f"{name} requires a value")
+    return options[index + 1]
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if arguments is None else arguments)
     if args == ["status"]:
@@ -944,8 +1114,84 @@ def main(arguments: Sequence[str] | None = None) -> int:
     except (ValueError, IndexError):
         print("invalid resource threshold", file=sys.stderr)
         return 64
+    condition_checker: ConditionChecker | None = None
+    condition_directory_text: str | None = None
+    condition_result_path: Path | None = None
+    condition_timeout_seconds: float | None = None
+    condition_poll_seconds = 5.0
+    initial_condition_unmet_seconds = 0.0
+    try:
+        condition_directory_text = _option_value(options, "--condition-directory")
+        if condition_directory_text is not None:
+            condition_directory = Path(condition_directory_text)
+            condition_checker = load_job_checker(
+                condition_directory,
+                environment=os.environ,
+            )
+            condition_result_path = condition_directory / "condition-state.json"
+        require_free_text = _option_value(options, "--require-free-gib")
+        if require_free_text is not None:
+            require_free_gib = float(require_free_text)
+            if require_free_gib < 0:
+                raise ValueError("--require-free-gib must be non-negative")
+            if condition_checker is None:
+                condition_checker = ConditionChecker(
+                    {"free_gib": require_free_gib},
+                    project_root=ROOT,
+                    jobs_root=(
+                        project_main_root(ROOT)
+                        / ".task-data"
+                        / "_scratch"
+                        / "heavy-jobs"
+                    ),
+                    cwd=Path.cwd(),
+                    environment=os.environ,
+                    task_id=label,
+                )
+            else:
+                merged_conditions = dict(condition_checker.conditions)
+                existing_free = merged_conditions.get("free_gib")
+                merged_conditions["free_gib"] = max(
+                    require_free_gib,
+                    float(existing_free) if isinstance(existing_free, (int, float)) else 0.0,
+                )
+                condition_checker.conditions = merged_conditions
+        timeout_text = _option_value(options, "--condition-timeout-seconds")
+        if timeout_text is not None:
+            condition_timeout_seconds = float(timeout_text)
+        poll_text = _option_value(options, "--condition-poll-seconds")
+        if poll_text is not None:
+            condition_poll_seconds = float(poll_text)
+        initial_text = _option_value(options, "--initial-condition-unmet-seconds")
+        if initial_text is not None:
+            initial_condition_unmet_seconds = float(initial_text)
+        if (
+            condition_timeout_seconds is not None and condition_timeout_seconds < 0
+        ) or condition_poll_seconds <= 0 or initial_condition_unmet_seconds < 0:
+            raise ValueError("condition timeout/poll values are invalid")
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        print(f"invalid condition options: {exc}", file=sys.stderr)
+        return 64
+
+    condition_check: Callable[[bool], ConditionResult] | None = (
+        (
+            lambda force_space: condition_checker.check(force_space=force_space)
+        )
+        if condition_checker is not None
+        else None
+    )
     inherited_slot = os.environ.get(HELD_ENVIRONMENT_VARIABLE) == "1"
     if inherited_slot or os.environ.get(ATTEMPTED_ENVIRONMENT_VARIABLE) == "1":
+        if condition_check is not None:
+            result = condition_check(True)
+            if not result.satisfied:
+                print(
+                    "CONDITIONS_NOT_MET before nested command: "
+                    + "; ".join(result.missing)
+                    + "; command not run",
+                    file=sys.stderr,
+                )
+                return 75
         try:
             _exec_command(command, slot_held=inherited_slot)
         except OSError as exc:
@@ -953,6 +1199,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             return 127 if exc.errno == errno.ENOENT else 126
 
     if _ci_enabled(os.environ):
+        if condition_check is not None:
+            result = condition_check(True)
+            if not result.satisfied:
+                print(
+                    "CONDITIONS_NOT_MET before command: "
+                    + "; ".join(result.missing)
+                    + "; command not run",
+                    file=sys.stderr,
+                )
+                return 75
         print("MEMORY_GATE unavailable: running in CI; continuing without it", file=sys.stderr)
         sys.stderr.flush()
         try:
@@ -987,7 +1243,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
             memory_limit_seconds=None if wait_forever else DEFAULT_MEMORY_LIMIT_SECONDS,
             emit=_print_line,
             short=max_minutes is not None,
+            condition_check=condition_check,
+            condition_timeout_seconds=condition_timeout_seconds,
+            condition_poll_seconds=condition_poll_seconds,
+            initial_condition_unmet_seconds=initial_condition_unmet_seconds,
+            condition_result_path=condition_result_path,
         )
+    except ConditionWaitExpired:
+        return 76
     except MemoryWaitExceeded:
         return 75
     except OSError as exc:

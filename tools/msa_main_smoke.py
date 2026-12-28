@@ -420,9 +420,10 @@ def dependency_impact(
                     by_check[name].add(change.pr)
         for name, tool_path in TOOL_PATHS.items():
             if tool_path in affected:
-                changed_checks.add(name)
+                check_name = "msa_merge_status" if name == "msa_merge" else name
+                changed_checks.add(check_name)
                 if change.pr:
-                    by_check[name].add(change.pr)
+                    by_check[check_name].add(change.pr)
     return DependencyImpact(
         {name: tuple(sorted(prs, key=int)) for name, prs in by_check.items()},
         tuple(sorted(changed_checks)),
@@ -451,7 +452,7 @@ sys.path.insert(0, str(repo / "tools"))
 sys.path.insert(0, str(repo))
 
 archive_bytes = subprocess.run(
-    ["git", "archive", "--format=tar", revision, "src/lottolab", "tools"],
+    ["git", "archive", "--format=tar", revision, "src/lottolab", "tools", "config"],
     cwd=repo, check=True, capture_output=True,
 ).stdout
 historical_temp = tempfile.TemporaryDirectory(prefix="msa-historical-")
@@ -515,6 +516,8 @@ class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         if module.__spec__.submodule_search_locations is not None:
             module.__path__ = [str((historical_root / candidate).parent)]
         exec(compile(source, module.__file__, "exec"), module.__dict__)
+        if module.__name__ == "lottolab.infrastructure.persistence.project_database_paths":
+            module.PROJECT_ROOT = repo
 
     def get_resource_reader(self, fullname):
         module = sys.modules.get(fullname)
@@ -564,7 +567,7 @@ def _command(
             "--out",
             str(snapshot_path),
             "--lottery",
-            "BIG_LOTTO",
+            "POWER_LOTTO",
             "--window",
             "RECENT_50",
             "--strict",
@@ -863,6 +866,21 @@ def classify(
     if outcome.read_limit_hit:
         return STATUS_READ, "讀取量達到本項安全上限，已停止", []
     if outcome.timed_out:
+        if previous is not None and outcome.read_bytes is not None:
+            old_read = previous.get("read_bytes")
+            read_cfg = cast(Mapping[str, Any], thresholds["read"])
+            if isinstance(old_read, int) and _ratio_exceeded(
+                float(outcome.read_bytes),
+                float(old_read),
+                ratio=float(read_cfg["ratio"]),
+                minimum_delta=float(read_cfg["minimum_delta_bytes"]),
+            ):
+                return (
+                    STATUS_READ,
+                    f"讀取量 {old_read} → {outcome.read_bytes} bytes；"
+                    "到達時間上限前已跨過讀取量回歸門檻",
+                    [],
+                )
         return STATUS_SLOW, "達到本項時間上限，已停止", []
     if (
         outcome.output_limit_hit
@@ -1070,6 +1088,7 @@ def run_smoke(
     item_time_caps: Mapping[str, float] | None = None,
     item_read_caps: Mapping[str, int] | None = None,
     accept_note: str | None = None,
+    task_code: str | None = None,
     config_path: Path | None = None,
     usage_reader: Callable[[int], ProcessUsage | None] = _read_bytes_for_pid,
 ) -> dict[str, Any]:
@@ -1294,7 +1313,10 @@ def run_smoke(
                 max_read_bytes=effective_read,
                 max_output_bytes=int(limits["output_bytes"]),
                 env_overrides=(
-                    {"LOTTOLAB_REPLAY_BACKFILL_DB": str(ranking_db)}
+                    {
+                        "LOTTOLAB_REPLAY_BACKFILL_DB": str(ranking_db),
+                        **({"MSA_TASK_CODE": task_code} if task_code else {}),
+                    }
                     if check == "msa_progress" and ranking_db is not None
                     else None
                 ),
@@ -1560,6 +1582,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="run when code and inputs did not change"
     )
     parser.add_argument("--accept-current-baseline", metavar="NOTE")
+    parser.add_argument("--task-code", help="task code bound to the managed replay clone")
     parser.add_argument("--max-seconds", type=float)
     parser.add_argument("--max-read-bytes", type=int)
     parser.add_argument(
@@ -1627,6 +1650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             item_time_caps=cast(Mapping[str, float], item_time_caps),
             item_read_caps=cast(Mapping[str, int], item_read_caps),
             accept_note=args.accept_current_baseline,
+            task_code=args.task_code,
             config_path=config_path,
         )
     except (OSError, SmokeError, ValueError) as exc:

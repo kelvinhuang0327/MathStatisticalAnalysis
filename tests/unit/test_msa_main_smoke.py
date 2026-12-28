@@ -154,6 +154,12 @@ def test_cli_accepts_explicit_main_checkout_root() -> None:
     assert args.repo_root == Path("/tmp/main-checkout")
 
 
+def test_cli_accepts_managed_clone_task_code() -> None:
+    args = smoke.build_parser().parse_args(["--task-code", "pmc1-c3"])
+
+    assert args.task_code == "pmc1-c3"
+
+
 def test_merge_status_command_maps_to_official_merge_tool(
     tmp_path: Path,
 ) -> None:
@@ -169,6 +175,22 @@ def test_merge_status_command_maps_to_official_merge_tool(
 
     assert command is not None
     assert command[-2:] == ["tools/msa_merge.py", "--status"]
+
+
+def test_ranking_acceptance_uses_bounded_power_lotto_window(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    command = smoke._command(  # pyright: ignore[reportPrivateUsage]
+        "msa_ranking_acceptance",
+        repo,
+        stage_db=None,
+        ranking_db=repo / "ranking.sqlite3",
+        snapshot_path=repo / "snapshot.json",
+        tool_ref=None,
+    )
+
+    assert command is not None
+    assert command[command.index("--lottery") + 1] == "POWER_LOTTO"
+    assert command[command.index("--window") + 1] == "RECENT_50"
 
 
 @pytest.mark.parametrize(
@@ -292,6 +314,32 @@ def test_read_volume_and_cpu_thresholds_take_priority_over_output_diff() -> None
     assert "讀取" in detail
 
 
+def test_timed_out_read_regression_is_reported_as_read_too_much() -> None:
+    status, detail, _differences = smoke.classify(
+        "msa_progress",
+        _outcome(read_bytes=8_855_486_464, timed_out=True),
+        {"rankings": ["one"]},
+        _baseline(),
+        _config()["thresholds"],
+    )
+
+    assert status == smoke.STATUS_READ
+    assert "到達時間上限前" in detail
+
+
+def test_timed_out_run_without_read_regression_stays_slow() -> None:
+    status, detail, _differences = smoke.classify(
+        "msa_progress",
+        _outcome(read_bytes=100, timed_out=True),
+        {"rankings": ["one"]},
+        _baseline(),
+        _config()["thresholds"],
+    )
+
+    assert status == smoke.STATUS_SLOW
+    assert "時間上限" in detail
+
+
 def test_normalizer_removes_only_transient_fields() -> None:
     result = smoke._normalize_value(  # pyright: ignore[reportPrivateUsage]
         {
@@ -399,6 +447,50 @@ def test_dependency_map_attributes_a_merge_to_its_imported_tool(
     assert impact.by_check["msa_progress"] == ("1206",)
     assert impact.by_check["msa_merge_status"] == ()
     assert impact.changed_checks == ("msa_progress",)
+
+
+def test_dependency_map_attributes_merge_tool_changes_to_merge_status(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    merge_tool = repo / "tools" / "msa_merge.py"
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-b", "change-merge-tool")
+    merge_tool.write_text("VALUE = 2\n", encoding="utf-8")
+    _git(repo, "add", "tools/msa_merge.py")
+    _git(
+        repo,
+        "-c",
+        "user.name=Smoke Test",
+        "-c",
+        "user.email=smoke@example.invalid",
+        "commit",
+        "-m",
+        "change merge tool",
+    )
+    _git(repo, "checkout", "main")
+    _git(
+        repo,
+        "-c",
+        "user.name=Smoke Test",
+        "-c",
+        "user.email=smoke@example.invalid",
+        "merge",
+        "--no-ff",
+        "change-merge-tool",
+        "-m",
+        "Merge pull request #1272 from fixture/change-merge-tool",
+    )
+
+    impact = smoke.dependency_impact(
+        repo,
+        base,
+        _git(repo, "rev-parse", "HEAD"),
+        cache_dir=repo / ".task-data" / "_scratch" / "cache",
+    )
+
+    assert impact.by_check["msa_merge_status"] == ("1272",)
+    assert impact.changed_checks == ("msa_merge_status",)
 
 
 def test_historical_runner_loads_namespace_packages_from_git(

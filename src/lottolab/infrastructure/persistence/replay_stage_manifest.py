@@ -507,6 +507,26 @@ def validate_stage_merge_manifest(
         raise ValueError("stage manifest table row counts do not match stage database")
 
     version = manifest.get("manifest_version")
+    has_derived_slice = "derived_slice" in manifest
+    run_manifest_rows = connection.execute(
+        "SELECT run_id,manifest_json FROM replay_backfill_runs ORDER BY run_id"
+    ).fetchall()
+    inner_derived_markers: list[bool] = []
+    has_derived_run_identity = False
+    for raw_run_id, raw_run_manifest in run_manifest_rows:
+        if type(raw_run_id) is str and raw_run_id.startswith("derived-slice-v"):
+            has_derived_run_identity = True
+        try:
+            run_manifest = _json_object(json.loads(raw_run_manifest), "run manifest")
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise ValueError("stage run manifest is invalid JSON") from exc
+        inner_derived_markers.append("derived_slice" in run_manifest)
+    if has_derived_slice and (len(inner_derived_markers) != 1 or not all(inner_derived_markers)):
+        raise ValueError("derived outer proof requires exactly one matching inner run proof")
+    if not has_derived_slice and (any(inner_derived_markers) or has_derived_run_identity):
+        raise ValueError("derived run is missing its outer slice proof")
+    if has_derived_slice and version != STAGE_MANIFEST_VERSION:
+        raise ValueError("derived stage contract requires a current versioned manifest")
     if version == STAGE_MANIFEST_VERSION:
         if manifest.get("schema_checksum") != SCHEMA_CHECKSUM:
             raise ValueError("versioned stage manifest requires the matching schema checksum")
@@ -550,6 +570,12 @@ def validate_stage_merge_manifest(
         ]
         if normalized_strategies != expected_strategies:
             raise ValueError("stage manifest strategy rows do not match stage cells")
+        if has_derived_slice:
+            from lottolab.infrastructure.persistence.derived_replay_stage import (
+                validate_derived_slice_manifest,
+            )
+
+            validate_derived_slice_manifest(connection, manifest, db_sha256=db_sha256)
         return
 
     if version not in (None, 1):

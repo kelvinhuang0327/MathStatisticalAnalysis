@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +18,7 @@ from tools import msa_delete, msa_update_main
 from msa_tool_version_support import stub_official_tool_version
 
 ROOT = Path(__file__).resolve().parents[2]
-OLD_SECONDS = 3 * 24 * 60 * 60
+OLD_TIMESTAMP = 946684800  # 2000-01-01 UTC
 
 
 def git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> str:
@@ -88,7 +87,7 @@ class Repo:
 
 
 def _age(worktree: Path) -> None:
-    old_ns = time.time_ns() - OLD_SECONDS * 1_000_000_000
+    old_ns = OLD_TIMESTAMP * 1_000_000_000
     for current, directories, filenames in os.walk(worktree):
         directories[:] = [name for name in directories if name != ".git"]
         for filename in filenames:
@@ -122,8 +121,8 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
     (seed / "tools/protected_paths.txt").write_text("# none\n", encoding="utf-8")
     (seed / ".gitignore").write_text(".task-data/\n", encoding="utf-8")
     old = {
-        "GIT_AUTHOR_DATE": f"@{int(time.time()) - OLD_SECONDS}",
-        "GIT_COMMITTER_DATE": f"@{int(time.time()) - OLD_SECONDS}",
+        "GIT_AUTHOR_DATE": f"@{OLD_TIMESTAMP}",
+        "GIT_COMMITTER_DATE": f"@{OLD_TIMESTAMP}",
     }
     git("add", "-f", ".", cwd=seed)
     git("commit", "-m", "base", cwd=seed, env=old)

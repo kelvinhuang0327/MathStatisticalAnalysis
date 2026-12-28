@@ -23,8 +23,10 @@
 - 建新 worktree 使用 `tools/msa_worktree_new.py <名稱> --branch <分支>`（需要 detached 時用 `--detach`）；工具失敗時可改用 `git worktree add`。
 - 每個對話在自己的 worktree 與分支上工作，從最新的 origin/main 開出來。主 checkout `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis` 只跟隨 origin/main，不在上面改檔。
 - 官方工具一律用主 checkout 的版本執行。
+- 正式匯入預檢的相依檔若經 `tools/msa_main_freshness.py --since <提交>` 回報「沒變」，即使 main 前進，預檢仍有效，不必只因 main 前進重跑。
 - 查匯入進度用 `tools/msa_merge.py --status`。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
+- PR 沒有衝突就不要更新分支，也不要再併 main；每次更新都會讓進行中的 CI 作廢。
 - 推送被拒或遠端 PR 分支有新提交時，先跑 `tools/msa_branch_adopt.py`；只有 main 合併就接上續做，不結案、不等 Owner。
 - PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；沒有新提交時顯示「已是最新」並退出 0；需要確認時先送通知，只在互動終端詢問，預設最多等 10 分鐘（可用 --confirmation-timeout-seconds 調整），逾時等同拒絕；更新只會被實際使用本次變更檔案或無法判斷來源的程序擋下，僅使用虛擬環境或路徑的程序不擋。
@@ -39,7 +41,8 @@
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
-- 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。完成交付後執行 `msa_start --finish <代號> --result <PR 號或輸出路徑>`；`--continue-of` 只在原任務閒置 30 分鐘以上時通過。
+- 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表這個任務登記過，處理方式見下一條，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。完成交付後執行 `msa_start --finish <代號> --result <PR 號或輸出路徑>`；`--continue-of` 只在原任務閒置 30 分鐘以上時通過。
+- `msa_start` 退出 3 時不要直接結束，先執行 `.venv/bin/python -B tools/msa_duplicate_state.py <代號或它印出的路徑>`，照 `DO` 處理：已完成就回報既有結果；有其他對話在做就不重做；中斷或未完成就用 `COMMAND` 登記接續，從原工作樹、分支與 `progress.md` 停下的地方做完；剛停下就等 `RETRY_AFTER_MINUTES` 後再查一次。稿子只寫「3 代表重複，回報後停止」時，以本條為準。只印 `SIMILAR` 代表目標文字相近，先比對是不是同一題；不是就加 `--distinct-from <原目標>` 重新登記。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
 - 改動成功率或排行的 PR，須使用 `tools/msa_scratch_clone_guard.py` 建立正式庫 APFS 複本，唯讀執行一次真實資料驗收。
 

@@ -4,7 +4,6 @@ from collections.abc import Iterator
 from fractions import Fraction
 from math import comb
 from types import SimpleNamespace
-from typing import cast
 
 import pytest
 
@@ -106,15 +105,11 @@ def test_replay_uses_class_kernel_at_the_routing_ceiling(
     monkeypatch.setattr(ranking, "geometry_class_composition_count", composition_at_ceiling)
     monkeypatch.setattr(ranking, "geometry_class_expectations", expected_at_ceiling)
 
-    def unexpected_evaluation(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("small class spaces must use the grouped kernel")
-
-    monkeypatch.setattr(ranking, "evaluate_portfolio", unexpected_evaluation)
     result = ranking.compute_geometry_expectations(key, 1)
     assert (result.rule_o, result.current) == expected
 
 
-def test_replay_keeps_complete_draw_fallback_above_the_routing_ceiling(
+def test_replay_uses_bitparallel_kernel_above_the_routing_ceiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     key = ((0, 43), (1, 6))
@@ -127,15 +122,11 @@ def test_replay_keeps_complete_draw_fallback_above_the_routing_ceiling(
     ) -> int:
         return ranking.GEOMETRY_CLASS_COMPOSITION_MAX + 1
 
-    def placeholder_draws() -> ranking.DrawMasks:
-        return cast(ranking.DrawMasks, object())
-
-    def fallback_evaluation(*_args: object, **_kwargs: object) -> SimpleNamespace:
+    def bitparallel_evaluation(*_args: object, **_kwargs: object) -> SimpleNamespace:
         return expected
 
     monkeypatch.setattr(ranking, "geometry_class_composition_count", composition_above_ceiling)
-    monkeypatch.setattr(ranking, "ranking_draws", placeholder_draws)
-    monkeypatch.setattr(ranking, "evaluate_portfolio", fallback_evaluation)
+    monkeypatch.setattr(ranking, "evaluate_big_lotto_bitparallel", bitparallel_evaluation)
 
     result = ranking.compute_geometry_expectations(key, 1)
     assert (result.rule_o, result.current) == (

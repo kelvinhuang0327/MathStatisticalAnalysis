@@ -71,6 +71,7 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
+   多份來源可用 `tools/msa_import_queue.py run --source <暫存 DB> --source <暫存 DB> ...` 列出清單，由 Owner 在終端機輸入一次 `y` 核准清單上的各份匯入及列出的舊備份清除。每份仍分別預覽、備份、寫入與驗證；成功後呼叫 `tools/msa_backup_retention.py` 清除舊備份，始終只保留最新備份。
    使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。

@@ -21,7 +21,12 @@ class RankingExclusionImportRecord(BaseModel):
     lottery_type: str
     evaluation_window: str
     run_id: str
-    exclusion_reason: Literal["NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"]
+    exclusion_reason: Literal[
+        "NO_MANIFEST",
+        "CUTOFF_UNKNOWN",
+        "SOURCE_UNKNOWN",
+        "CONFIRMED_FUTURE_PARAMETERS",
+    ]
 
 
 class RankingExclusionImportRequest(BaseModel):

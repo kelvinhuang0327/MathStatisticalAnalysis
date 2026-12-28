@@ -21,7 +21,10 @@ from lottolab.infrastructure.persistence.project_database_paths import (
 )
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 from lottolab.infrastructure.persistence.replay_official_ranking_reads import official_ranking_data
-from lottolab.interfaces.cli.heavy_slot_dispatch import maybe_exec_under_slot
+from lottolab.interfaces.cli.heavy_slot_dispatch import (
+    maybe_exec_under_slot,
+    require_space_before_queue,
+)
 
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 WINDOWS = ("FULL", "RECENT_750", "RECENT_300", "RECENT_50")
@@ -455,7 +458,12 @@ def _stage_detail(
     reasons = _stage_reasons(targets, strategy_cells)
     if not standings["FULL"]["ranked"] and not reasons:
         explanations = sorted(
-            {str(row["unknown_reason"]) for row in matching["FULL"] if row.get("unknown_reason")}
+            {
+                str(value)
+                for row in matching["FULL"]
+                for value in (row.get("unknown_reason"), row.get("ranking_exclusion_reason"))
+                if value
+            }
         )
         reasons.append(
             {
@@ -708,10 +716,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.include_recount_reference and not args.json:
         parser.error("--include-recount-reference requires --json")
     if argv is None:
-        queued = maybe_exec_under_slot(
-            "stage-rank-preview",
-            [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
-        )
+        with require_space_before_queue(3.0, failure_code=2):
+            queued = maybe_exec_under_slot(
+                "stage-rank-preview",
+                [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+            )
         if queued is not None:
             return queued
 

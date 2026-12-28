@@ -82,7 +82,8 @@
       "excluded_by_reason": {
         "NO_MANIFEST": 0,
         "CUTOFF_UNKNOWN": 0,
-        "SOURCE_UNKNOWN": 1
+        "SOURCE_UNKNOWN": 1,
+        "CONFIRMED_FUTURE_PARAMETERS": 0
       }
     },
     "parameter_source_summary": {
@@ -265,7 +266,8 @@
       "excluded_by_reason": {
         "NO_MANIFEST": 0,
         "CUTOFF_UNKNOWN": 0,
-        "SOURCE_UNKNOWN": 1
+        "SOURCE_UNKNOWN": 1,
+        "CONFIRMED_FUTURE_PARAMETERS": 0
       }
     },
     "parameter_source_summary": {
@@ -448,7 +450,8 @@
       "excluded_by_reason": {
         "NO_MANIFEST": 0,
         "CUTOFF_UNKNOWN": 0,
-        "SOURCE_UNKNOWN": 1
+        "SOURCE_UNKNOWN": 1,
+        "CONFIRMED_FUTURE_PARAMETERS": 0
       }
     },
     "parameter_source_summary": {
@@ -622,7 +625,8 @@
       "excluded_by_reason": {
         "NO_MANIFEST": 0,
         "CUTOFF_UNKNOWN": 0,
-        "SOURCE_UNKNOWN": 1
+        "SOURCE_UNKNOWN": 1,
+        "CONFIRMED_FUTURE_PARAMETERS": 0
       }
     },
     "parameter_source_summary": {
@@ -805,7 +809,8 @@
       "excluded_by_reason": {
         "NO_MANIFEST": 0,
         "CUTOFF_UNKNOWN": 0,
-        "SOURCE_UNKNOWN": 1
+        "SOURCE_UNKNOWN": 1,
+        "CONFIRMED_FUTURE_PARAMETERS": 0
       }
     },
     "parameter_source_summary": {
@@ -988,7 +993,8 @@
       "excluded_by_reason": {
         "NO_MANIFEST": 0,
         "CUTOFF_UNKNOWN": 0,
-        "SOURCE_UNKNOWN": 1
+        "SOURCE_UNKNOWN": 1,
+        "CONFIRMED_FUTURE_PARAMETERS": 0
       }
     },
     "parameter_source_summary": {
@@ -1171,7 +1177,8 @@
       "excluded_by_reason": {
         "NO_MANIFEST": 0,
         "CUTOFF_UNKNOWN": 0,
-        "SOURCE_UNKNOWN": 1
+        "SOURCE_UNKNOWN": 1,
+        "CONFIRMED_FUTURE_PARAMETERS": 0
       }
     },
     "parameter_source_summary": {

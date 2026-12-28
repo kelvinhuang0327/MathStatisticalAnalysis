@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
-from tools import msa_merge
+from tools import msa_merge, msa_merge_runtime
 
 
 def _db(path: Path, rows: tuple[tuple[int, str], ...]) -> None:
@@ -186,9 +186,32 @@ def test_post_merge_integrity_rejects_foreign_key_violation(tmp_path: Path) -> N
         msa_merge._verify_target_integrity(target)
 
 
-def test_post_merge_integrity_runs_integrity_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_post_merge_integrity_rejects_index_that_disagrees_with_table(tmp_path: Path) -> None:
+    target = tmp_path / "target.sqlite3"
+    _db(target, tuple((number, f"needle-{number}") for number in range(1, 9)))
+    with sqlite3.connect(target) as connection:
+        connection.execute("CREATE INDEX sample_value ON sample(value)")
+    connection.close()
+    content = bytearray(target.read_bytes())
+    position = content.rfind(b"needle-7")
+    content[position : position + 8] = b"needle-X"
+    target.write_bytes(content)
+
+    with pytest.raises(ValueError, match="integrity_check failed"):
+        msa_merge._verify_target_integrity(target)
+
+
+@pytest.mark.parametrize(
+    ("available_bytes", "cache_kib"),
+    [(4 * 1024**3, 512 * 1024), (1024**3, 128 * 1024)],
+)
+def test_post_merge_integrity_sets_cache_then_runs_both_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    available_bytes: int,
+    cache_kib: int,
 ) -> None:
+    monkeypatch.setattr(msa_merge_runtime, "available_memory_bytes", lambda: available_bytes)
     target = tmp_path / "target.sqlite3"
     _db(target, ((1, "ok"),))
     executed: list[str] = []
@@ -212,4 +235,8 @@ def test_post_merge_integrity_runs_integrity_check(
 
     msa_merge._verify_target_integrity(target)
 
-    assert executed == ["PRAGMA foreign_key_check", "PRAGMA integrity_check"]
+    assert executed == [
+        f"PRAGMA cache_size=-{cache_kib}",
+        "PRAGMA foreign_key_check",
+        "PRAGMA integrity_check",
+    ]

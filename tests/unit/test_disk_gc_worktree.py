@@ -586,6 +586,13 @@ def test_exported_delete_list_is_accepted_by_msa_delete_preview(
 
     monkeypatch.setattr(msa_delete, "check_main_freshness", freshness_success)
 
+    def no_worktree_entries(
+        _manager: msa_delete.DeleteManager,
+    ) -> list[dict[str, str]]:
+        return []
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_worktree_entries", no_worktree_entries)
+
     def no_recent_use(
         _manager: msa_delete.DeleteManager,
         _target: str,

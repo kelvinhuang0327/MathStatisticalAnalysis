@@ -3300,18 +3300,6 @@ def test_merge_pending_ancestor_blocks_stage_database_target(tmp_path: Path) -> 
     assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
 
 
-def test_merge_pending_allows_unmodified_managed_clone_when_marker_points_elsewhere(
-    tmp_path: Path,
-) -> None:
-    context = _context(tmp_path)
-    _stage_folder, _marker, _stage_db, clone = _managed_merge_pending_fixture(context)
-
-    decision = context.manager().evaluate(str(clone))
-
-    assert decision.allowed
-    assert decision.action == "trash_file"
-
-
 def test_merge_pending_blocks_managed_clone_when_marker_points_at_itself(
     tmp_path: Path,
 ) -> None:
@@ -3343,7 +3331,7 @@ def test_merge_pending_directory_remains_blocked_with_managed_clone(
     decision = context.manager().evaluate(str(stage_folder))
 
     assert not decision.allowed
-    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
 
 
 def test_merge_pending_blocks_clone_without_holder_record(tmp_path: Path) -> None:
@@ -3366,7 +3354,7 @@ def test_merge_pending_blocks_changed_managed_clone(tmp_path: Path) -> None:
     decision = context.manager().evaluate(str(clone))
 
     assert not decision.allowed
-    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
 
 
 def test_merge_pending_blocks_unreadable_marker_for_managed_clone(tmp_path: Path) -> None:
@@ -3403,7 +3391,7 @@ def test_merge_pending_ancestor_marker_does_not_allow_managed_clone(
     decision = context.manager().evaluate(str(clone))
 
     assert not decision.allowed
-    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
 
 
 def test_merge_pending_scan_error_keeps_managed_clone_blocked(

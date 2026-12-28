@@ -19302,6 +19302,9 @@
             "type": "string",
             "title": "Strategy Version"
           },
+          "source_parity": {
+            "$ref": "#/components/schemas/OfficialRankingSourceParity"
+          },
           "parameter_source_category": {
             "type": "string",
             "enum": [
@@ -19813,6 +19816,7 @@
           "strategy_name",
           "registered",
           "strategy_version",
+          "source_parity",
           "parameter_source_category",
           "parameter_lookahead_status",
           "parameter_source_text",
@@ -19901,6 +19905,77 @@
           "matrix_reason"
         ],
         "title": "OfficialRankingRunDiagnostic"
+      },
+      "OfficialRankingSourceParity": {
+        "properties": {
+          "conclusion": {
+            "type": "string",
+            "enum": [
+              "SAME",
+              "TIE_ONLY",
+              "DIFFERENT",
+              "UNSEEDED",
+              "UNRESOLVED",
+              "NOT_CHECKED",
+              "UNAVAILABLE"
+            ],
+            "title": "Conclusion"
+          },
+          "compared_periods": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compared Periods"
+          },
+          "different_periods": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Different Periods"
+          },
+          "repaired_strategy_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repaired Strategy Id"
+          },
+          "repaired_strategy_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repaired Strategy Enabled"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "conclusion",
+          "compared_periods",
+          "different_periods",
+          "repaired_strategy_id",
+          "repaired_strategy_enabled"
+        ],
+        "title": "OfficialRankingSourceParity"
       },
       "OverviewPrefixCount": {
         "type": "integer",

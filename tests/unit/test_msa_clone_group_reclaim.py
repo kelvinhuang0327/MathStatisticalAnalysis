@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -439,7 +439,7 @@ def test_released_clone_with_unknown_extents_is_not_deletable(tmp_path: Path) ->
         [candidate],
         output_dir,
         extent_files=[reclaim.ExtentFile(str(clone), 1, 5, None, "extent unavailable")],
-        now=datetime.now(UTC) + timedelta(hours=49),
+        now=datetime(2100, 1, 1, tzinfo=UTC),
         open_status=closed,
     )
 

@@ -17,6 +17,13 @@ function rankingRow(overrides: Record<string, unknown> = {}) {
     strategy_name: 'Strategy A',
     registered: true,
     strategy_version: 'v3',
+    source_parity: {
+      conclusion: 'DIFFERENT',
+      compared_periods: 100,
+      different_periods: 7,
+      repaired_strategy_id: 'strategy-a-fixed',
+      repaired_strategy_enabled: false,
+    },
     execution_version: 'exec-v4',
     dataset_identity: 'dataset-2',
     run_id: 'run-7',
@@ -170,6 +177,9 @@ describe('ranking row direct history links', () => {
         : rowLinks[0]
       expect(link?.element.tagName).toBe('A')
       expect(link?.attributes('href')).toContain('#/replay-history')
+      const historySearch = new URL(link?.attributes('href') ?? '', 'http://localhost').searchParams
+      expect(historySearch.get('replay_source_parity')).toBe('DIFFERENT')
+      expect(historySearch.get('replay_source_different_periods')).toBe('7')
       const href = link?.attributes('href')
       expect(href).toBeTruthy()
       let clickObserved = false
@@ -403,6 +413,8 @@ describe('ranking row direct history links', () => {
     ranking.unmount()
     const history = mount(ReplayHistoryPage)
     await flushPromises()
+      expect(history.get('[data-testid="replay-history-source-parity"]').text()).toContain('和原始程式不同票：7 期')
+      expect(history.get('[data-testid="replay-history-source-parity"]').text()).toContain('修正版尚未啟用：strategy-a-fixed')
     history.unmount()
     window.history.back()
     await vi.waitFor(() => expect(window.location.href).toContain(initialUrl), { timeout: 2_000 })

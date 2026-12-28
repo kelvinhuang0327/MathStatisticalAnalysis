@@ -32,6 +32,11 @@ from lottolab.domain.historical_replay import (
 )
 from lottolab.interfaces.cli.replay_backfill import build_adapter, execution_source_identity
 
+try:
+    from .msa_job_inputs_check import CheckResult, JobInputChecker
+except ImportError:
+    from msa_job_inputs_check import CheckResult, JobInputChecker
+
 StrategyKey = tuple[str, str, str]
 CellKey = tuple[str, str, str, str]
 SampleGenerator = Callable[
@@ -714,7 +719,7 @@ def analyze_stage_databases(
     return cast(dict[str, object], json.loads(json.dumps(report_object)))
 
 
-def head_matches_origin_main(root: Path) -> tuple[bool, str]:
+def local_head_and_origin_main(root: Path) -> tuple[str, str] | None:
     command = ["git", "-C", str(root), "rev-parse", "HEAD", "refs/remotes/origin/main"]
     try:
         environment = os.environ.copy()
@@ -728,28 +733,42 @@ def head_matches_origin_main(root: Path) -> tuple[bool, str]:
             timeout=10,
             env=environment,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, f"could not read Git refs: {exc}"
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if result.returncode != 0:
-        detail = result.stderr.strip() or "HEAD or origin/main is unavailable"
-        return False, detail
+        return None
     values = result.stdout.splitlines()
-    if len(values) != 2 or values[0] != values[1]:
-        if len(values) == 2:
-            return (
-                False,
-                f"working commit {values[0]} does not equal locally observed "
-                f"origin/main {values[1]}",
-            )
-        return False, "could not parse HEAD and locally observed origin/main refs"
-    return True, values[0]
+    return (values[0], values[1]) if len(values) == 2 else None
+
+
+def head_matches_origin_main(root: Path) -> tuple[bool, str]:
+    commits = local_head_and_origin_main(root)
+    if commits is None:
+        return False, "could not read HEAD and locally observed origin/main commits"
+    working_commit, origin_main_commit = commits
+    if working_commit != origin_main_commit:
+        return (
+            False,
+            f"working commit {working_commit} does not equal locally observed "
+            f"origin/main {origin_main_commit}",
+        )
+    return True, origin_main_commit
+
+
+def check_stage_tool_inputs(root: Path, computed_at: str, compared_to: str) -> CheckResult:
+    return JobInputChecker(root).check(
+        computed_at,
+        compared_to,
+        ["tools/msa_stage_rerun_check.py"],
+    )
 
 
 def _format_text(report: dict[str, object]) -> str:
     summary = cast(dict[str, object], report["summary"])
     lines = [
         "回放暫存庫重跑檢查",
-        f"origin/main commit: {report.get('origin_main_commit', 'unknown')}",
+        f"計算提交: {report.get('computed_at_commit', 'unknown')}",
+        f"比對提交: {report.get('compared_to_commit', 'unknown')}",
         (
             f"策略: 不必重跑 {summary['no_rerun']}、要重跑 {summary['rerun']}、"
             f"無法判斷 {summary['unknown']}"
@@ -762,6 +781,9 @@ def _format_text(report: dict[str, object]) -> str:
         f"抽樣規則: {report['sample_policy']}",
     ]
     gaps = cast(list[dict[str, object]], report["coverage_gaps"])
+    input_check_value = report.get("job_input_check")
+    if isinstance(input_check_value, dict):
+        lines.append("主線已前進。沿用原計算版本 (UNAFFECTED).")
     for gap in gaps:
         ids = cast(list[str], gap["missing_draw_ids"])
         lines.append(
@@ -803,22 +825,55 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     current, commit_or_error = head_matches_origin_main(root)
+    working_commit: str | None = None
+    comparison_commit: str | None = None
+    input_check: CheckResult | None = None
     if not current:
-        report: dict[str, object] = {
-            "tool": "msa_stage_rerun_check",
-            "summary": {"no_rerun": 0, "rerun": 0, "unknown": 1},
-            "error": commit_or_error,
-            "exit_code": 2,
-        }
-        print(
-            json.dumps(report, ensure_ascii=False, indent=2)
-            if args.json
-            else f"無法判斷: {commit_or_error}"
-        )
-        return 2
+        commits = local_head_and_origin_main(root)
+        if commits is None:
+            report: dict[str, object] = {
+                "tool": "msa_stage_rerun_check",
+                "summary": {"no_rerun": 0, "rerun": 0, "unknown": 1},
+                "error": commit_or_error,
+                "exit_code": 2,
+            }
+            print(
+                json.dumps(report, ensure_ascii=False, indent=2)
+                if args.json
+                else f"無法判斷: {commit_or_error}"
+            )
+            return 2
+        working_commit, comparison_commit = commits
+        input_check = check_stage_tool_inputs(root, working_commit, comparison_commit)
+        if input_check.exit_code != 0:
+            report = {
+                "tool": "msa_stage_rerun_check",
+                "summary": {"no_rerun": 0, "rerun": 0, "unknown": 1},
+                "computed_at_commit": working_commit,
+                "compared_to_commit": comparison_commit,
+                "job_input_check": input_check.as_json(),
+                "error": (
+                    "stage rerun checker inputs changed or could not be proven unchanged; "
+                    f"{commit_or_error}"
+                ),
+                "exit_code": 2,
+            }
+            print(
+                json.dumps(report, ensure_ascii=False, indent=2)
+                if args.json
+                else f"無法判斷: {report['error']}"
+            )
+            return 2
+    else:
+        working_commit = commit_or_error
+        comparison_commit = commit_or_error
     try:
         report = analyze_stage_databases(args.databases)
-        report["origin_main_commit"] = commit_or_error
+        report["origin_main_commit"] = comparison_commit
+        report["computed_at_commit"] = working_commit
+        report["compared_to_commit"] = comparison_commit
+        if input_check is not None:
+            report["job_input_check"] = input_check.as_json()
     except Exception as exc:
         report = {
             "tool": "msa_stage_rerun_check",

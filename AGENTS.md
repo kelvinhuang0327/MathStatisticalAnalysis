@@ -27,6 +27,7 @@
 - 每個對話在自己的 worktree 與分支上工作，從最新的 origin/main 開出來。主 checkout `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis` 只跟隨 origin/main，不在上面改檔。
 - 官方工具一律用主 checkout 的版本執行。
 - 正式匯入預檢的相依檔若經 `tools/msa_main_freshness.py --since <提交>` 回報「沒變」，即使 main 前進，預檢仍有效，不必只因 main 前進重跑。
+- 匯入期間的唯讀驗收可在 `msa_scratch_clone_guard.py` 的 `clone`、`check` 或 `msa_acceptance_on_clone.py` 加上 `--allow-pre-import-backup`，使用已核對的匯入前備份；需要匯入後結果的工作仍要等匯入完成。
 - 查匯入進度用 `tools/msa_merge.py --status`。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
 - PR 沒有衝突就不要更新分支，也不要再併 main；每次更新都會讓進行中的 CI 作廢。

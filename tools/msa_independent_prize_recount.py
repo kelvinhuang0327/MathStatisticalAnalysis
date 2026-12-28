@@ -31,7 +31,6 @@ LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 WINDOWS = ("FULL", "RECENT_50")
 BIG_LOTTO_RULE_O_END = 103000080
 BIG_LOTTO_CURRENT_START = 103000081
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CANONICAL_MAIN_ROOT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 
 # Frozen prize signatures, deliberately independent from product scoring.
@@ -231,20 +230,12 @@ def _sqlite_readonly(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _selection_bounds(path: Path) -> dict[str, int]:
-    try:
-        raw_payload: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RecountError("cannot read selection boundary configuration") from exc
-    if type(raw_payload) is not dict:
-        raise RecountError("selection boundary configuration is invalid")
-    payload = cast(dict[str, object], raw_payload)
+def _experiment_bounds() -> dict[str, int]:
     result: dict[str, int] = {}
     for lottery in LOTTERIES:
-        entry = payload.get(lottery)
-        entry_map = cast(dict[str, object], entry) if type(entry) is dict else {}
-        raw = entry_map.get("selection_end")
-        _, value = _draw_id(raw, sys.maxsize)
+        value = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+        if type(value) is not int or value <= 0:
+            raise RecountError(f"experiment selection bound is unavailable for {lottery}")
         result[lottery] = value
     return result
 
@@ -728,12 +719,11 @@ def recount(
     replay_db: Path,
     draw_db: Path,
     snapshot_path: Path,
-    boundaries_path: Path,
     output_dir: Path,
     holder: str,
 ) -> int:
     started = time.perf_counter()
-    bounds = _selection_bounds(boundaries_path)
+    bounds = _experiment_bounds()
     replay_clone = validate_managed_clone(
         replay_db, CANONICAL_MAIN_ROOT / "data/databases/replay-backfill.sqlite3", holder
     )
@@ -894,9 +884,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replay-db", type=Path, required=True)
     parser.add_argument("--draw-db", type=Path, required=True)
     parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument(
-        "--boundaries", type=Path, default=PROJECT_ROOT / "config/holdout_boundaries.json"
-    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--holder", required=True)
     args = parser.parse_args(argv)
@@ -905,7 +892,6 @@ def main(argv: list[str] | None = None) -> int:
             args.replay_db,
             args.draw_db,
             args.snapshot,
-            args.boundaries,
             args.output_dir,
             args.holder,
         )

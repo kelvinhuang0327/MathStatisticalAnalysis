@@ -16,7 +16,6 @@ FixtureRecord = tuple[
 @pytest.fixture
 def isolated_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     root = tmp_path / "project"
-    monkeypatch.setattr(recount, "PROJECT_ROOT", root)
     monkeypatch.setattr(recount, "CANONICAL_MAIN_ROOT", root)
 
     selection_ends = {
@@ -33,7 +32,7 @@ def isolated_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return root
 
 
-def _fixture(isolated_roots: Path, *, mutation: str | None = None) -> tuple[Path, Path, Path, Path]:
+def _fixture(isolated_roots: Path, *, mutation: str | None = None) -> tuple[Path, Path, Path]:
     data_dir = isolated_roots / "data" / "databases"
     scratch = isolated_roots / ".task-data" / "_scratch" / "dtw1-test"
     data_dir.mkdir(parents=True)
@@ -265,17 +264,6 @@ def _fixture(isolated_roots: Path, *, mutation: str | None = None) -> tuple[Path
         ),
         encoding="utf-8",
     )
-    boundary_path = isolated_roots / "boundaries.json"
-    boundary_path.write_text(
-        json.dumps(
-            {
-                "BIG_LOTTO": {"selection_end": "103000081"},
-                "DAILY_539": {"selection_end": "115000102"},
-                "POWER_LOTTO": {"selection_end": "114000065"},
-            }
-        ),
-        encoding="utf-8",
-    )
     import shutil
 
     shutil.copyfile(replay_source, replay_clone)
@@ -292,11 +280,11 @@ def _fixture(isolated_roots: Path, *, mutation: str | None = None) -> tuple[Path
             ),
             encoding="utf-8",
         )
-    return replay_clone, draws_clone, snapshot_path, boundary_path
+    return replay_clone, draws_clone, snapshot_path
 
 
-def _run(root: Path, args: tuple[Path, Path, Path, Path], out: str = "output") -> int:
-    replay_db, draw_db, snapshot, boundaries = args
+def _run(root: Path, args: tuple[Path, Path, Path], out: str = "output") -> int:
+    replay_db, draw_db, snapshot = args
     return recount.main(
         [
             "--replay-db",
@@ -305,8 +293,6 @@ def _run(root: Path, args: tuple[Path, Path, Path, Path], out: str = "output") -
             str(draw_db),
             "--snapshot",
             str(snapshot),
-            "--boundaries",
-            str(boundaries),
             "--output-dir",
             str(root / out),
             "--holder",
@@ -427,7 +413,7 @@ def test_injected_prize_zone_missing_and_duplicate_errors_fail(
 def test_after_selection_boundary_is_rejected_before_database_access(
     isolated_roots: Path,
 ) -> None:
-    replay_db, draw_db, snapshot, boundaries = _fixture(isolated_roots)
+    replay_db, draw_db, snapshot = _fixture(isolated_roots)
     payload = json.loads(snapshot.read_text(encoding="utf-8"))
     payload["rankings"]["BIG_LOTTO/FULL"][0]["target_ids"] = ["103000082"]
     snapshot.write_text(json.dumps(payload), encoding="utf-8")
@@ -440,8 +426,6 @@ def test_after_selection_boundary_is_rejected_before_database_access(
                 str(draw_db),
                 "--snapshot",
                 str(snapshot),
-                "--boundaries",
-                str(boundaries),
                 "--output-dir",
                 str(isolated_roots / "late"),
                 "--holder",

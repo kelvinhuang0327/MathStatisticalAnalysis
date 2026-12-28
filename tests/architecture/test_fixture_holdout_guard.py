@@ -261,6 +261,10 @@ LEGACY_HOLDOUT_FIXTURE_ALLOWLIST: dict[str, tuple[str, str]] = {
         '525b2fbb75b32b0e74224175c3c77a7b55614d0b41b806531a30289ca0bbdedf',
         'Historical regression fixture; do not read for research.',
     ),
+    'tests/fixtures/powerlotto_pwa3_source_review.json': (
+        'b81c23ea44c3e8538061fe4341d04542cbffb9cbfeb4d450d1d3f588fa80655f',
+        'Reviewed PWA3 research sample; selection cutoff is 114000065.',
+    ),
     (
         'tests/fixtures/ranking_two_columns/daily_539_baseline.json'
     ): (

@@ -15,12 +15,15 @@ _SCANNED = ("src/lottolab", "tools")
 _PATTERN = re.compile(r"holdout_boundaries|holdout_draw_ids|\bload_boundaries\b")
 
 # The gate itself, the repository read guard that calls it, and the
-# Owner-run promotion tool that reads the retention draws by design.
+# Owner-run promotion tool that reads the retention draws by design. The
+# freshness tool names the config as an import dependency but never reads its
+# contents; actual reads still go through the repository read guard.
 _ALLOWED = frozenset(
     {
         "src/lottolab/application/holdout/promotion.py",
         "src/lottolab/infrastructure/persistence/repositories.py",
         "tools/msa_promote.py",
+        "tools/msa_main_freshness.py",
     }
 )
 

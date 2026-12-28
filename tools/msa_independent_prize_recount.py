@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
 
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 WINDOWS = ("FULL", "RECENT_50")
 BIG_LOTTO_RULE_O_END = 103000080
@@ -349,6 +351,11 @@ def _read_evidence(
     upper_bound: int,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     lottery = row["lottery"]
+    experiment_upper_bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+    if experiment_upper_bound is None or experiment_upper_bound != upper_bound:
+        raise RecountError(
+            "evidence query bound differs from the configured experiment selection end"
+        )
     ids: list[str] = row["evaluation_ids"]
     cell_rows: dict[str, dict[str, Any]] = defaultdict(dict)
     for chunk in _chunks(ids):
@@ -369,7 +376,7 @@ def _read_evidence(
             row["strategy_version"],
             row["execution_version"],
             row["dataset_identity"],
-            upper_bound,
+            experiment_upper_bound,
             *chunk,
         )
         for record in replay.execute(query, params):
@@ -387,7 +394,9 @@ def _read_evidence(
             "WHERE run_id=? AND lottery_type=? AND CAST(target_draw_id AS INTEGER) BETWEEN 1 AND ? "
             f"AND target_draw_id IN ({placeholders}) ORDER BY CAST(target_draw_id AS INTEGER)"
         )
-        for record in replay.execute(query, (row["run_id"], lottery, upper_bound, *chunk)):
+        for record in replay.execute(
+            query, (row["run_id"], lottery, experiment_upper_bound, *chunk)
+        ):
             draw_id = str(record["target_draw_id"])
             if draw_id in target_rows:
                 raise RecountError("duplicate replay target draw evidence")
@@ -400,7 +409,7 @@ def _read_evidence(
             "WHERE lottery_type=? AND CAST(draw_number AS INTEGER) BETWEEN 1 AND ? "
             f"AND draw_number IN ({placeholders}) ORDER BY CAST(draw_number AS INTEGER)"
         )
-        for record in draws.execute(query, (lottery, upper_bound, *chunk)):
+        for record in draws.execute(query, (lottery, experiment_upper_bound, *chunk)):
             draw_id = str(record["draw_number"])
             if draw_id in official_rows:
                 raise RecountError("duplicate official draw evidence")

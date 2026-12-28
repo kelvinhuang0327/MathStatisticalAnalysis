@@ -18,6 +18,18 @@ def isolated_roots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     root = tmp_path / "project"
     monkeypatch.setattr(recount, "PROJECT_ROOT", root)
     monkeypatch.setattr(recount, "CANONICAL_MAIN_ROOT", root)
+
+    selection_ends = {
+        "BIG_LOTTO": 103000081,
+        "DAILY_539": 115000102,
+        "POWER_LOTTO": 114000065,
+    }
+
+    def experiment_bound(lottery: str, mode: recount.DrawReadMode) -> int:
+        assert mode is recount.DrawReadMode.EXPERIMENT
+        return selection_ends[lottery]
+
+    monkeypatch.setattr(recount, "draw_upper_bound", experiment_bound)
     return root
 
 
@@ -439,3 +451,21 @@ def test_after_selection_boundary_is_rejected_before_database_access(
         == 2
     )
     assert not (isolated_roots / "late" / "recount.csv").exists()
+
+
+def test_evidence_read_refuses_a_bound_above_experiment_selection_end(
+    isolated_roots: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = _fixture(isolated_roots)
+
+    def shorter_experiment_bound(lottery: str, mode: recount.DrawReadMode) -> int:
+        assert mode is recount.DrawReadMode.EXPERIMENT
+        return {
+            "BIG_LOTTO": 103000080,
+            "DAILY_539": 115000102,
+            "POWER_LOTTO": 114000065,
+        }[lottery]
+
+    monkeypatch.setattr(recount, "draw_upper_bound", shorter_experiment_bound)
+    assert _run(isolated_roots, inputs, "bound-mismatch") == 2
+    assert not (isolated_roots / "bound-mismatch" / "recount.csv").exists()

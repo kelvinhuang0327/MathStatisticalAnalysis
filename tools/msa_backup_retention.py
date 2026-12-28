@@ -38,7 +38,9 @@ from typing import Literal, Protocol, TextIO, cast
 
 if __package__:
     from .msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -53,7 +55,9 @@ if __package__:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -792,6 +796,12 @@ def print_plan(plan: Plan, output: TextIO) -> None:
         "（私有大小只是估計：幾份 clone 彼此共用的區塊，要全部刪掉才會釋放。）\n"
         "（clone 的建立時間沿用原檔，不是備份時間；排序只看 changelog 時間。）\n"
     )
+    if known <= NEAR_ZERO_RECLAIM_BYTES and unknown == 0 and plan.deletions:
+        output.write(
+            "備份私有大小合計接近 0；複本共用區塊可能要和其他舊複本整組刪除才會釋出，請執行：\n"
+            f"cd {CANONICAL_REPO} && {CANONICAL_REPO}/.venv/bin/python -B "
+            "tools/msa_clone_group_reclaim.py\n"
+        )
 
 
 def _append_log(path: Path, record: dict[str, object]) -> None:

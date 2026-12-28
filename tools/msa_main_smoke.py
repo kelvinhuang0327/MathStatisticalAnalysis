@@ -39,6 +39,7 @@ STATUS_NORMAL = "正常"
 STATUS_SLOW = "變慢"
 STATUS_READ = "讀太多"
 STATUS_DIFFERENT = "結果不同"
+STATUS_INPUT_CHANGED = "資料輸入已變"
 STATUS_UNKNOWN = "無法判斷"
 STATUS_DEFERRED = "延後"
 STATUSES = {
@@ -46,6 +47,7 @@ STATUSES = {
     STATUS_SLOW,
     STATUS_READ,
     STATUS_DIFFERENT,
+    STATUS_INPUT_CHANGED,
     STATUS_UNKNOWN,
     STATUS_DEFERRED,
 }
@@ -848,6 +850,7 @@ def classify(
     summary: object,
     previous: Mapping[str, object] | None,
     thresholds: Mapping[str, Any],
+    input_fingerprint: Mapping[str, object] | None = None,
 ) -> tuple[str, str, list[dict[str, str]]]:
     if outcome.stop_reason == "interrupted":
         return STATUS_UNKNOWN, "主程序收到中斷訊號；子程序已停止", []
@@ -908,6 +911,17 @@ def classify(
             f"經過時間 {old_elapsed} → {outcome.elapsed_seconds} 秒"
             "；讀取量與 CPU 未達變慢門檻"
         ), []
+    previous_fingerprint = previous.get("input_fingerprint")
+    if (
+        input_fingerprint is not None
+        and isinstance(previous_fingerprint, dict)
+        and previous_fingerprint != input_fingerprint
+    ):
+        return (
+            STATUS_INPUT_CHANGED,
+            "資料庫或其他宣告輸入的指紋已變；本次結果不能直接和舊基準判為工具變壞或正常",
+            [],
+        )
     old_summary = previous.get("summary")
     differences = field_differences(
         old_summary,
@@ -964,6 +978,7 @@ def _result_status(results: Sequence[Mapping[str, object]]) -> str:
         STATUS_READ,
         STATUS_SLOW,
         STATUS_DIFFERENT,
+        STATUS_INPUT_CHANGED,
         STATUS_DEFERRED,
         STATUS_UNKNOWN,
     )
@@ -1011,6 +1026,12 @@ def _conclusion(results: Sequence[Mapping[str, object]]) -> str:
         first = cast(list[dict[str, str]], item.get("differences", []))
         field_text = first[0]["field"] if first else "退出碼"
         return f"結果不同：{item.get('check')}，第一個差異欄位是 {field_text}；請由人判斷。"
+    if status == STATUS_INPUT_CHANGED:
+        item = next(item for item in results if item.get("status") == STATUS_INPUT_CHANGED)
+        return (
+            f"資料輸入已變：{item.get('check')}，"
+            f"{item.get('detail', '需以相同資料重跑後比較工具結果')}。"
+        )
     if status == STATUS_UNKNOWN:
         item = next(item for item in results if item.get("status") == STATUS_UNKNOWN)
         return f"無法判斷：{item.get('check')}，{item.get('detail', '缺少基準或計量')}。"
@@ -1289,6 +1310,7 @@ def run_smoke(
                 summary,
                 old_for_classification,
                 thresholds,
+                input_fingerprint,
             )
             if (
                 status == STATUS_NORMAL

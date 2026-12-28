@@ -197,6 +197,40 @@ def test_output_and_exit_changes_are_reported(
         assert any("rankings" in item["field"] for item in differences)
 
 
+def test_changed_database_input_is_not_reported_as_normal_or_tool_regression() -> None:
+    prior = _baseline()
+    prior["input_fingerprint"] = {"db": {"size": 100, "mtime_ns": 10}}
+    status, detail, differences = smoke.classify(
+        "msa_progress",
+        _outcome(),
+        {"rankings": ["one", "two"]},
+        prior,
+        _config()["thresholds"],
+        {"db": {"size": 100, "mtime_ns": 11}},
+    )
+
+    assert status == smoke.STATUS_INPUT_CHANGED
+    assert "指紋已變" in detail
+    assert differences == []
+
+
+def test_changed_tool_output_with_same_database_is_still_detected() -> None:
+    prior = _baseline()
+    prior["input_fingerprint"] = {"db": {"size": 100, "mtime_ns": 10}}
+    status, detail, differences = smoke.classify(
+        "msa_progress",
+        _outcome(),
+        {"rankings": ["one", "different"]},
+        prior,
+        _config()["thresholds"],
+        {"db": {"size": 100, "mtime_ns": 10}},
+    )
+
+    assert status == smoke.STATUS_DIFFERENT
+    assert "輸出有" in detail
+    assert any(item["field"].startswith("rankings") for item in differences)
+
+
 def test_crash_cannot_be_normal() -> None:
     status, _detail, _differences = smoke.classify(
         "msa_progress",

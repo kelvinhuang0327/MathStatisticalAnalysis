@@ -542,12 +542,11 @@ def _command(
     snapshot_path: Path,
     tool_ref: str | None,
 ) -> list[str] | None:
-    script_name = TOOL_PATHS[check]
+    script_name = "tools/msa_merge.py" if check == "msa_merge_status" else TOOL_PATHS[check]
     arguments: list[str]
     if check == "msa_progress":
         arguments = ["--json"]
     elif check == "msa_merge_status":
-        script_name = "tools/msa_merge.py"
         arguments = ["--status"]
     elif check in {"msa_stage_rerun_check", "msa_stage_rank_preview"}:
         if stage_db is None:

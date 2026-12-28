@@ -154,6 +154,23 @@ def test_cli_accepts_explicit_main_checkout_root() -> None:
     assert args.repo_root == Path("/tmp/main-checkout")
 
 
+def test_merge_status_command_maps_to_official_merge_tool(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    command = smoke._command(  # pyright: ignore[reportPrivateUsage]
+        "msa_merge_status",
+        repo,
+        stage_db=None,
+        ranking_db=None,
+        snapshot_path=repo / "snapshot.json",
+        tool_ref=_git(repo, "rev-parse", "HEAD"),
+    )
+
+    assert command is not None
+    assert command[-2:] == ["tools/msa_merge.py", "--status"]
+
+
 @pytest.mark.parametrize(
     ("current", "expected"),
     [

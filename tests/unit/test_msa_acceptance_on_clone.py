@@ -4,6 +4,8 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -550,3 +552,202 @@ def test_space_failure_stops_before_report(
     with pytest.raises(guard.InsufficientScratchSpaceError, match="insufficient scratch space"):
         cli.run(args(scratch / "out"), root=root)
     assert not list((scratch / "out").glob(".msa-apfs-clone-*"))
+
+
+@pytest.fixture
+def pre_import(
+    setup_project: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path, Path]:
+    _, source, scratch = setup_project
+    lease = source.parent / "locks" / f"{source.name}.lease.json"
+    lease.write_text(json.dumps({"mode": "WRITE", "creator_pid": os.getpid()}))
+    backup = source.parent / "backups" / f"{source.name}.20261228T120000Z.abc.sqlite3"
+    backup.parent.mkdir()
+    shutil.copyfile(source, backup)
+    log = source.parent / "MERGE_CHANGELOG.jsonl"
+    log.write_text(
+        json.dumps({"after_sha256": "0" * 64}) + "\n"
+        + json.dumps({"target": str(source), "after_sha256": _digest(backup)}) + "\n"
+    )
+    with sqlite3.connect(source) as db:
+        db.execute("UPDATE sample SET value='latest'")
+    assert _digest(source) != _digest(backup)
+    if sys.platform != "darwin":
+        def no_writer(_: Path) -> None:
+            pass
+
+        monkeypatch.setattr(guard, "_require_closed_for_writes", no_writer)
+    return source, scratch, lease, backup
+
+
+def _digest(database: Path) -> str:
+    return hashlib.sha256(database.read_bytes()).hexdigest()
+
+
+def test_pre_import_clone_check_release(
+    pre_import: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, scratch, _, backup = pre_import
+    destination = scratch / "read only.db"
+    options = ["--allow-pre-import-backup"]
+    check = ["check", "--source", str(source), "--dest", str(scratch)]
+    clone = ["clone", "--source", str(source), "--dest", str(destination), "--holder", "test"]
+    for command, rc in ((check, 1), (clone, 2)):
+        assert guard.main(command) == rc
+        assert shlex.split(capsys.readouterr().err.splitlines()[-1])[3:] == command + options
+        assert not list(scratch.iterdir())
+    digest = _digest(backup)
+    assert guard.main(check + options) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["allowed"] and not result["modes"]["backup"]["allowed"]
+    assert result["source_sha256"] == digest
+    assert backup.name in result["pre_import_backup"]
+    assert guard.main(clone + options) == 0
+    report = json.loads(capsys.readouterr().out)
+    holder = json.loads(Path(report["holder_path"]).read_text())
+    assert holder == report["holder"]
+    assert holder["source_path"] == str(backup)
+    assert holder["source_sha256"] == digest
+    assert "內容是匯入前的狀態" in holder["pre_import_backup"]
+    assert backup.name in holder["pre_import_backup"] and digest in holder["pre_import_backup"]
+    assert _digest(destination) == digest
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o444
+    backup.unlink()
+    with sqlite3.connect(f"{destination.as_uri()}?mode=ro&immutable=1", uri=True) as db:
+        assert db.execute("SELECT value FROM sample").fetchone() == ("synthetic",)
+        with pytest.raises(sqlite3.OperationalError):
+            db.execute("DELETE FROM sample")
+    db.close()
+
+    def closed(paths: list[Path], _: Path) -> dict[Path, tuple[bool, None]]:
+        return {item: (False, None) for item in paths}
+
+    if sys.platform != "darwin":
+        monkeypatch.setattr(guard, "lsof_status", closed)
+    assert guard.main(["release", "--clone", str(destination), "--holder", "test"]) == 0
+    assert not list(scratch.iterdir())
+
+
+def test_pre_import_without_lease_uses_latest(
+    pre_import: tuple[Path, Path, Path, Path],
+) -> None:
+    source, scratch, lease, backup = pre_import
+    lease_object = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch, allow_pre_import_backup=True
+    )
+    with lease_object as clone:
+        assert _digest(clone) == _digest(backup)
+    lease.unlink()
+    with lease_object as clone:
+        assert _digest(clone) == _digest(source)
+        assert lease_object.backup is None
+        assert "pre_import_backup" not in Path(f"{clone}.holder.json").read_text()
+    assert not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["digest", "hash-error", "partial", "wal", "journal", "symlink", "directory-link",
+     "replace", "late-wal", "lease-change", "log-change", "truncated-log", "invalid-digest",
+     "dead-lease", "hardlink", "newer-mismatch"],
+)
+def test_pre_import_rejected_without_residue(
+    pre_import: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    source, scratch, lease, backup = pre_import
+    log = source.parent / "MERGE_CHANGELOG.jsonl"
+    if case == "digest":
+        log.write_text(log.read_text() + json.dumps({"after_sha256": "1" * 64}) + "\n")
+    elif case == "hash-error":
+        def fail_hash(_: Path) -> str:
+            raise OSError("cannot hash")
+
+        monkeypatch.setattr(guard, "_sha256_file", fail_hash)
+    elif case == "partial":
+        backup.write_bytes(backup.read_bytes()[:1024])
+    elif case in {"wal", "journal"}:
+        Path(f"{backup}-{case}").touch()
+    elif case == "symlink":
+        backup.symlink_to(backup.rename(backup.with_suffix(".other")))
+    elif case == "directory-link":
+        backup.parent.symlink_to(backup.parent.rename(backup.parent.with_name("elsewhere")))
+    elif case == "hardlink":
+        os.link(backup, backup.parent / "alias")
+    elif case == "truncated-log":
+        log.write_text(log.read_text() + "{")
+    elif case == "invalid-digest":
+        log.write_text('{"after_sha256":"?"}\n')
+    elif case == "dead-lease":
+        def dead(_: int) -> bool:
+            return False
+
+        monkeypatch.setattr(guard, "_pid_alive", dead)
+    elif case == "newer-mismatch":
+        shutil.copyfile(source, backup.with_name(backup.name.replace("120000", "130000")))
+
+    def changing_clone(src: Path, dst: Path) -> None:
+        shutil.copyfile(src, dst)
+        if case == "late-wal":
+            Path(f"{backup}-wal").touch()
+        if case in {"replace", "lease-change", "log-change"}:
+            item = {"replace": backup, "lease-change": lease, "log-change": log}[case]
+            shutil.copyfile(item.rename(item.with_suffix(".old")), item)
+
+    monkeypatch.setattr(guard, "_clonefile", changing_clone)
+    with (
+        pytest.raises((ValueError, OSError, RuntimeError)),
+        guard.TemporaryApfsReadonlyScratchDbClone(source, scratch, allow_pre_import_backup=True),
+    ):
+        pytest.fail("unsafe backup accepted")
+    assert not list(scratch.iterdir())
+    assert not any(p.is_file() for p in scratch.parent.rglob("*"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS lsof writer detection")
+def test_pre_import_open_writer_blocked(pre_import: tuple[Path, Path, Path, Path]) -> None:
+    source, scratch, _, backup = pre_import
+    with (
+        backup.open("r+b"),
+        pytest.raises(ValueError, match="open for writing"),
+        guard.TemporaryApfsReadonlyScratchDbClone(source, scratch, allow_pre_import_backup=True),
+    ):
+        pytest.fail("writer must block even before its first write")
+    assert not list(scratch.iterdir())
+
+
+def test_pre_import_acceptance_while_locked(
+    pre_import: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, scratch, _, backup = pre_import
+    root = source.parents[2]
+    lock = source.parent / "locks" / f"{source.name}.writer.lock"
+    out = scratch / "report output"
+    monkeypatch.setattr(cli, "canonical_project_root", lambda: root)
+    def registry(_: object) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(source)}
+
+    monkeypatch.setattr(project_database_paths, "canonical_project_root", lambda: root)
+    monkeypatch.setattr(project_database_paths, "project_database_environment", registry)
+
+    def snapshot(store: Any, _lotteries: object, _windows: object) -> dict[str, object]:
+        assert store.database != backup
+        assert _digest(store.database) == _digest(backup)
+        return {"rankings": {}}
+
+    monkeypatch.setattr(cli.msa_ranking_acceptance, "take_snapshot", snapshot)
+    command = ["--out-dir", str(out), "--skip-structural"]
+    with lock.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert cli.main(command) == 2
+        assert not out.exists()
+        retry = shlex.split(capsys.readouterr().err.splitlines()[-1])[3:]
+        assert retry == [*command, "--allow-pre-import-backup"]
+        assert cli.main(retry) == 0
+    notice = json.loads((out / "snapshot.json").read_text())["pre_import_backup"]
+    assert notice in (out / "report.md").read_text() and notice in capsys.readouterr().out
+    assert "內容是匯入前的狀態" in notice and _digest(backup) in notice and backup.name in notice
+    assert not list(out.glob(".msa-apfs-clone-*"))

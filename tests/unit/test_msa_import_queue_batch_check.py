@@ -317,7 +317,7 @@ def test_k3_sigkill_blocks_new_imports_and_complete_batch_check_recovers(
     # Run a real subprocess that writes item 1 (or all 3 items) and pauses to be SIGKILLed.
     target_stop_count = 1 if crash_point == "between_items" else 3
     child_code = f"""
-import contextlib, json, os, sys, time, types
+import contextlib, json, os, shutil, sys, time, types
 from pathlib import Path
 from unittest.mock import patch
 
@@ -326,7 +326,8 @@ sys.path.insert(0, {str(repo_root / 'src')!r})
 
 from lottolab.infrastructure.persistence import project_database_paths, replay_backfill_store
 from tools import msa_backup_retention, msa_import_queue as queue, msa_merge as merge
-from tools import msa_merge_lineage_takeover as takeover, msa_space_lease
+from tools import msa_merge_lineage_takeover as takeover, msa_merge_safety as safety
+from tools import msa_space_lease
 
 tmp_root = Path({str(tmp_path)!r})
 target = Path({str(target)!r})
@@ -367,6 +368,8 @@ with contextlib.ExitStack() as stack:
         (merge, "_resolve_stage_source", lambda p: p),
         (merge, "validate_database_path", lambda p: p),
         (merge, "_validated_clone_target", lambda p, _r: p),
+        (merge, "_clonefile", lambda src, dst: shutil.copy2(src, dst)),
+        (safety, "_clonefile", lambda src, dst: shutil.copy2(src, dst)),
         (merge, "check_official_tool_version", ok),
         (merge, "check_main_freshness", ok),
         (merge, "_post_merge_reclaim_hint", lambda _r: None),

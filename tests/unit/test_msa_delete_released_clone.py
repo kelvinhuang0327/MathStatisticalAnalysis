@@ -18,8 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.msa_tool_version_support import stub_official_tool_version
 from tests.unit.test_msa_delete import Context, FakeInput, _context
-from tests.unit.tool_version_stub import stub_official_tool_version
 from tools import msa_delete
 
 _guard = msa_delete.msa_scratch_clone_guard

@@ -2081,6 +2081,14 @@ def test_import_refuses_when_measured_requirement_does_not_fit_or_is_unknown(
     before = case.target.read_bytes()
     if fault == "measured-requirement":
         monkeypatch.setattr(msa_merge_space, "MARGIN_BYTES", 100 * _SPACE_GIB)
+        run_lease_command = msa_merge_space._run_lease_command  # pyright: ignore[reportPrivateUsage]
+
+        def timeout_wait(root: Path, arguments: list[str]) -> tuple[int, str]:
+            if arguments[0] == "wait":
+                return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+            return run_lease_command(root, arguments)
+
+        monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
     else:
 
         def unreadable(_source: Path) -> tuple[int, int]:

@@ -973,7 +973,7 @@ def test_target_changed_after_its_check_is_refused_without_import(
         ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
     ) == 1
 
-    assert "target, stage or manifest changed while waiting for import space" in (
+    assert "target, stage or manifest changed while waiting for space" in (
         capsys.readouterr().err
     )
     assert _sha256(target) == changed[0]

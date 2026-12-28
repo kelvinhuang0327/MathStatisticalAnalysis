@@ -179,7 +179,7 @@ if __package__:
     from .msa_merge_space import (
         SpaceEstimate,
         completion_note,
-        ensure_import_space,
+    ensure_import_space,
         estimate_space,
         estimate_stage,
         import_space_lease,
@@ -1082,8 +1082,8 @@ def _merge_repair_delta(source: Path) -> int:
     )
     lease_paths = (backup, Path(f"{target}-journal"))
     with import_space_lease(
-        estimate, space_root, paths=lease_paths, wait_on_capacity=True
-    ) as space_code:
+            estimate, space_root, paths=lease_paths, wait_on_capacity=True
+        ) as space_code:
         print(
             f"Target: {target}\nRepair delta: {source}\nRows: {json.dumps(dict(counts))}\n"
             f"Target SHA-256: {manifest['target_sha256']}\nDelta SHA-256: {stage_hash}\n"
@@ -1140,6 +1140,7 @@ def _merge_repair_delta(source: Path) -> int:
                 own_code=space_code,
                 preview_passed=True,
                 paths=lease_paths,
+                wait_if_insufficient=False,
             )
             after_manifest, after_delta_hash, after_manifest_hash, after_counts = (
                 _repair_delta_info(source, target=target)
@@ -3804,7 +3805,7 @@ def _merge_and_activate_single_version_cohorts(
     allow_source_mismatch: tuple[str, ...] = (),
     backup_path: Path | None = None,
 ) -> int:
-    """Lease every execute run through its full preflight and write."""
+    """Preview without a lease, or lease the whole preflight and write."""
     if not execute:
         return _merge_and_activate_single_version_cohorts_impl(
             source_arg,
@@ -3917,14 +3918,6 @@ def _merge_and_activate_single_version_cohorts_impl(
     stage_size = source.stat().st_size
     estimate = estimate_stage(source, target, floor_bytes=clone_space_requirement(stage_size))
     space_root = lease_root(root)
-    lease_paths = tuple(
-        path
-        for path in (preview_path, backup_path, Path(f"{target}-journal"))
-        if path is not None
-    )
-    if execute:
-        _announce_pre_confirmation_check()
-    prepared_target_snapshot = _prepare_import_target(target) if execute else None
     _require_import_space(
         estimate,
         target,
@@ -3932,15 +3925,8 @@ def _merge_and_activate_single_version_cohorts_impl(
         label="APFS clone-backed preview",
         own_code=space_code,
         preview_passed=False,
-        paths=lease_paths,
+        paths=tuple(path for path in (preview_path, backup_path) if path is not None),
     )
-    if execute and (
-        source_database_hash(source) != stage_hash
-        or _sha256(manifest_path) != manifest_hash
-        or prepared_target_snapshot is None
-        or _sha256(target) != prepared_target_snapshot.sha256
-    ):
-        raise ValueError("target, stage or manifest changed while waiting for import space")
 
     overlap_summary = _check_target(target, source, allow_identical_overlap=allow_identical_overlap)
     activated_holds = _activated_holds(target, source)
@@ -3954,6 +3940,9 @@ def _merge_and_activate_single_version_cohorts_impl(
         else target.parent / "lineage-evidence"
     )
     stage_run_ids = set(cast(list[str], manifest["run_ids"]))
+    if execute:
+        _announce_pre_confirmation_check()
+    prepared_target_snapshot = _prepare_import_target(target) if execute else None
     if prepared_target_snapshot is None:
         with closing(_readonly(target)) as connection:
             connection.execute("BEGIN")
@@ -4012,7 +4001,7 @@ def _merge_and_activate_single_version_cohorts_impl(
             label="APFS clone-backed import",
             own_code=space_code,
             preview_passed=True,
-            paths=lease_paths,
+            paths=tuple(path for path in (preview_path, backup_path) if path is not None),
         )
         + "; APFS clonefile is required"
     )
@@ -4022,7 +4011,7 @@ def _merge_and_activate_single_version_cohorts_impl(
         or source_database_hash(source) != stage_hash
         or _sha256(manifest_path) != manifest_hash
     ):
-        raise ValueError("target, stage or manifest changed while waiting for import space")
+        raise ValueError("target, stage or manifest changed while waiting for space")
     backup_directory = (
         root / "data" / "databases" / "backups" if clone_target is None else target.parent
     )
@@ -4078,9 +4067,7 @@ def _merge_and_activate_single_version_cohorts_impl(
     write_space_lease = (
         nullcontext(space_code)
         if space_code is not None
-        else import_space_lease(
-            estimate, space_root, paths=lease_paths, wait_on_capacity=True
-        )
+        else import_space_lease(estimate, space_root)
     )
     with (
         _interrupt_to_exception(),
@@ -4123,7 +4110,6 @@ def _merge_and_activate_single_version_cohorts_impl(
             selection_bounds=bounds,
             stage_run_ids=stage_run_ids,
             target_before_rows=target_before_rows,
-            preview_path=preview_path,
         )
         locked_plan, locked_guard = _guard_source_parity_plan(
             raw_locked_plan,
@@ -4911,6 +4897,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                     own_code=space_code,
                     preview_passed=True,
                     paths=lease_paths,
+                    wait_if_insufficient=False,
                 )
                 if (
                     _sha256(target) != target_snapshot.sha256

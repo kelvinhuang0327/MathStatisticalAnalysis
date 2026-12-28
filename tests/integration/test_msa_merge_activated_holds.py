@@ -531,6 +531,7 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
     assert kept_line is not None
     kept_line = kept_line.group(0)
     assert output == (
+        f"ACQUIRED msa-merge-import-{os.getpid()} need_gib={need_gib}\n"
         f"Target: {world.target}\nStage: {stage}\n"
         f"Rows: {json.dumps(manifest['table_rows'])}\n"
         f"Backup: {backup.group(1)}\n"
@@ -541,12 +542,12 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
         f"{target_size} bytes * 2 = {msa_merge.full_copy_space_requirement(target_size)} bytes\n"
         f"Provenance: {json.dumps(manifest['strategies'], ensure_ascii=False)}\n"
         f"{estimate_line}\n"
-        f"Continue? [y/N] ACQUIRED msa-merge-import-{os.getpid()} need_gib={need_gib}\n"
+        "Continue? [y/N] "
         f"Merged successfully; backup: {backup.group(1)}; "
         f"added: {merged.group(1)}; skipped identical: {merged.group(2)}"
         f"; overlap: {log['overlap_summary']}\n"
-        f"RELEASED msa-merge-import-{os.getpid()}\n"
         f"{kept_line}\n"
         "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）\n"  # noqa: RUF001
+        f"RELEASED msa-merge-import-{os.getpid()}\n"
     )
     assert set(log) == PRE_EXISTING_LOG_KEYS

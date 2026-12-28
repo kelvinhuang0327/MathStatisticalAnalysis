@@ -843,6 +843,35 @@ def test_formal_cell_count_sql_steps_scale_linearly() -> None:
     assert steps_2000 / steps_1000 < 3
 
 
+def test_formal_cell_count_reads_with_a_cache_that_holds_the_identity_index(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database = tmp_path / "formal.sqlite3"
+    writer = sqlite3.connect(database)
+    writer.executescript(SCHEMA_SQL)
+    writer.execute(
+        "CREATE TABLE IF NOT EXISTS replay_backfill_execution_lineage("
+        "decision_type TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT)"
+    )
+    writer.commit()
+    writer.close()
+    cache_sizes: list[int] = []
+
+    def capture_cache_size(
+        connection: sqlite3.Connection, *_args: object, **_kwargs: object
+    ) -> dict[str, dict[str, int]]:
+        cache_sizes.append(cast(int, connection.execute("PRAGMA cache_size").fetchone()[0]))
+        return {lottery: {} for lottery in progress.LOTTERY_ORDER}
+
+    monkeypatch.setattr(progress, "read_bounded_cell_counts", capture_cache_size)
+    progress.read_formal_inventory(
+        database, tmp_path / "inactive.lease.json", progress.load_selection_ends()
+    )
+
+    # A negative value is a size in KiB; the default of 2,000 KiB reread the index per run.
+    assert cache_sizes == [-262144]
+
+
 def test_formal_cell_count_waiter_recovers_after_lock_holder_is_killed(
     tmp_path: Path,
 ) -> None:

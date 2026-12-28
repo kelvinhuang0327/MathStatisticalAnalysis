@@ -409,6 +409,9 @@ def read_formal_inventory(
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=1.0)
         connection.execute("PRAGMA query_only=ON")
+        # Each run looks its cells up across the whole identity index (about 200 MB).
+        # With SQLite's default 2 MB cache that index is read from disk again per run.
+        connection.execute("PRAGMA cache_size=-262144")
         tables = {
             str(row[0])
             for row in connection.execute(
@@ -447,22 +450,17 @@ def read_formal_inventory(
             upper_bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
             if upper_bound is None or upper_bound <= 0 or upper_bound != configured_end:
                 raise ProgressError(f"{lottery} 挑選期界線無效")
-            target_counts = {
-                str(run_id): int(target_count)
-                for run_id, target_count in connection.execute(
-                    "SELECT run_id,COUNT(*) FROM replay_backfill_targets "
-                    "WHERE lottery_type=? "
-                    "AND CAST(target_draw_id AS INTEGER) <= ? GROUP BY run_id",
-                    (lottery, upper_bound),
-                )
-            }
-            for run_id, target_draw_id in connection.execute(
+            # One scan both counts the targets and checks their draw identifiers.
+            target_counts: dict[str, int] = {}
+            for raw_run_id, target_draw_id in connection.execute(
                 "SELECT run_id,target_draw_id FROM replay_backfill_targets "
                 "WHERE lottery_type=? AND CAST(target_draw_id AS INTEGER) <= ?",
                 (lottery, upper_bound),
             ):
+                target_run_id = str(raw_run_id)
+                target_counts[target_run_id] = target_counts.get(target_run_id, 0) + 1
                 if not str(target_draw_id).isdigit():
-                    unknown_run_ids.add(str(run_id))
+                    unknown_run_ids.add(target_run_id)
             strategy_counts = {
                 str(run_id): int(strategy_count)
                 for run_id, strategy_count in connection.execute(

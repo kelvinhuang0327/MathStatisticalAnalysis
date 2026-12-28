@@ -1323,6 +1323,112 @@ it('shows all five parameter-source labels and filters to confirmed no-future ro
   expect(rankingRows(wrapper)[0]?.text()).toContain('rules')
 })
 
+it('shows CONFIRMED_FUTURE_PARAMETERS rows unranked while keeping metrics, filters, and sort working', async () => {
+  const rankedRow = comparisonRow('power_biglotto_high_prize_trend_7bet_layout', {
+    strategy_name: 'High Prize Trend 7bet Layout',
+    strategy_version: 'v0.1-p638-wave4+layout_v1',
+    ticket_count: 7,
+    rank: 1,
+    comparison_rank: 1,
+    comparison_group_id: 'grp-7',
+    comparison_group_size: 2,
+    successes: 120,
+    evaluated: 500,
+    rate: 0.24,
+    baseline: 0.20,
+    delta: 0.04,
+    exact_expectation: 0.21,
+    structural_gain: 0.01,
+    predictive_gain: 0.03,
+    predictive_gain_p_value: 0.0079,
+    comparison_p_holm: 0.0157,
+    parameter_source_category: 'RULES_OR_MATH',
+    parameter_lookahead_status: 'CONFIRMED_NO_FUTURE',
+    parameter_source_text: '參數：由遊戲規則或數學決定',
+    ranking_exclusion_reason: null,
+  })
+  const peerRow = comparisonRow('power_peer_7bet', {
+    strategy_name: 'Power Peer 7bet',
+    ticket_count: 7,
+    rank: 2,
+    comparison_rank: 2,
+    comparison_group_id: 'grp-7',
+    comparison_group_size: 2,
+    successes: 110,
+    evaluated: 500,
+    rate: 0.22,
+    baseline: 0.20,
+    delta: 0.02,
+    exact_expectation: 0.21,
+    structural_gain: 0.01,
+    predictive_gain: 0.01,
+    parameter_source_category: 'RULES_OR_MATH',
+    parameter_lookahead_status: 'CONFIRMED_NO_FUTURE',
+    parameter_source_text: '參數：由遊戲規則或數學決定',
+    ranking_exclusion_reason: null,
+  })
+  const futureRow = comparisonRow('power_biglotto_elite_7bet_layout', {
+    strategy_name: 'Elite 7bet Layout',
+    strategy_version: 'v0.1-p638-wave4+layout_v1',
+    ticket_count: 7,
+    rank: null,
+    comparison_rank: null,
+    comparison_group_id: null,
+    comparison_group_size: null,
+    comparison_note: 'NOT_RANKED',
+    successes: 130,
+    evaluated: 500,
+    rate: 0.26,
+    baseline: 0.20,
+    delta: 0.06,
+    exact_expectation: 0.21,
+    structural_gain: 0.01,
+    predictive_gain: 0.05,
+    predictive_gain_p_value: 0.3047,
+    comparison_p_holm: 0.3047,
+    parameter_source_category: 'BACKTEST_SELECTED',
+    parameter_lookahead_status: 'CONFIRMED_FUTURE',
+    parameter_source_text: '參數：按回測勝率挑選；確認用到未來資料，期別未記錄（沿用大樂透原策略）',
+    ranking_exclusion_reason: 'CONFIRMED_FUTURE_PARAMETERS',
+  })
+  const wrapper = await mountRows([rankedRow, peerRow], {
+    excluded_items: [futureRow],
+    eligibility_summary: {
+      strategy_versions: 3,
+      included: 2,
+      excluded: 1,
+      excluded_by_reason: {
+        NO_MANIFEST: 0,
+        CUTOFF_UNKNOWN: 0,
+        SOURCE_UNKNOWN: 0,
+        CONFIRMED_FUTURE_PARAMETERS: 1,
+      },
+    },
+  })
+
+  expect(rankingRows(wrapper)).toHaveLength(3)
+  expect(wrapper.get('[data-testid="ranking-eligibility-summary"]').text()).toContain('參數確認用到未來資料 1')
+  const futureTr = wrapper.get('[data-strategy-id="power_biglotto_elite_7bet_layout"]')
+  expect(futureTr.get('[data-testid="comparison-rank"]').text()).toBe('不列名次：參數確認用到未來資料')
+  expect(futureTr.text()).toContain('26.00%')
+  expect(futureTr.text()).toContain('500')
+
+  const leaderTr = wrapper.get('[data-strategy-id="power_biglotto_high_prize_trend_7bet_layout"]')
+  expect(leaderTr.get('[data-testid="comparison-rank"]').text()).toBe('第 1 名／共 2 個')
+  expect(wrapper.findAll('[data-testid="luck-line-row"]')).toHaveLength(1)
+
+  await wrapper.get('[data-testid="ranking-sort"]').setValue('rate')
+  expect(visibleStrategyIds(wrapper)).toEqual([
+    'power_biglotto_elite_7bet_layout',
+    'power_biglotto_high_prize_trend_7bet_layout',
+    'power_peer_7bet',
+  ])
+
+  await wrapper.get('[data-testid="parameter-source-filter"]').setValue('CONFIRMED_NO_FUTURE')
+  expect(rankingRows(wrapper)).toHaveLength(2)
+  expect(visibleStrategyIds(wrapper)).not.toContain('power_biglotto_elite_7bet_layout')
+})
+
 it('hides represented runs by default and reveals their representative', async () => {
   const items = [
     comparisonRow('same', { run_id: 'long' }),

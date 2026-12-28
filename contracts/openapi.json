@@ -19080,6 +19080,11 @@
           "SOURCE_UNKNOWN": {
             "type": "integer",
             "title": "Source Unknown"
+          },
+          "CONFIRMED_FUTURE_PARAMETERS": {
+            "type": "integer",
+            "title": "Confirmed Future Parameters",
+            "default": 0
           }
         },
         "type": "object",
@@ -19800,7 +19805,8 @@
                 "enum": [
                   "NO_MANIFEST",
                   "CUTOFF_UNKNOWN",
-                  "SOURCE_UNKNOWN"
+                  "SOURCE_UNKNOWN",
+                  "CONFIRMED_FUTURE_PARAMETERS"
                 ]
               },
               {
@@ -21268,7 +21274,8 @@
             "enum": [
               "NO_MANIFEST",
               "CUTOFF_UNKNOWN",
-              "SOURCE_UNKNOWN"
+              "SOURCE_UNKNOWN",
+              "CONFIRMED_FUTURE_PARAMETERS"
             ],
             "title": "Exclusion Reason"
           }

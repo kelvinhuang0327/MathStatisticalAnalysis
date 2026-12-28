@@ -665,6 +665,7 @@ class _GuardScan:
         self._claim_paths: dict[Path, list[Path]] = {}
         self._owner_paths: list[Path] | None = None
         self._path_by_code: dict[str, Path] | None = None
+        self._owner_alias_codes: dict[Path, str] = {}
 
     def _read_owner(self, path: Path) -> dict[str, object] | None:
         owner_path = path / "owner.json"
@@ -706,12 +707,25 @@ class _GuardScan:
         )
 
     def owner(self, path: Path) -> dict[str, object]:
+        alias_code = self._owner_alias_codes.get(path)
+        if alias_code is not None:
+            found = self.owner_by_code(alias_code)
+            return found[1] if found is not None else {}
         owner = self._read_owner(path)
         return owner if owner is not None else {}
 
     def owner_error(self, path: Path) -> str | None:
+        alias_code = self._owner_alias_codes.get(path)
+        if alias_code is not None:
+            found = self.owner_by_code(alias_code)
+            if found is None:
+                return "canonical owner metadata is unavailable"
+            path = found[0]
         self._read_owner(path)
         return self._owner_errors[path / "owner.json"]
+
+    def register_owner_alias(self, path: Path, code: str) -> None:
+        self._owner_alias_codes[path] = code
 
     def marker_exists(self, path: Path) -> bool:
         if path not in self._markers:
@@ -1099,6 +1113,105 @@ def _goal_raw_for_similarity(
 def _goal_records(
     roots: list[Path], scan: _GuardScan | None = None
 ) -> list[tuple[Path, Path]]:
+    if scan is not None:
+        owner_paths, owner_error = scan.owner_paths()
+        if owner_error is None:
+            grouped: dict[Path, list[tuple[Path, str]]] = {}
+            canonical_codes: set[str] = set()
+            for owner_path in owner_paths:
+                owner = scan.owner(owner_path)
+                code = owner.get("code")
+                normalized_goal = _owner_goal_normalized(owner)
+                if not isinstance(code, str):
+                    continue
+                canonical_codes.add(code)
+                if normalized_goal is None:
+                    continue
+                component_path = owner_path.parent / f"goal-{normalized_goal}"
+                if component_path.is_dir() and not component_path.is_symlink():
+                    grouped.setdefault(component_path, []).append((owner_path, code))
+
+            indexed_records: list[tuple[Path, Path]] = []
+            indexed_seen: set[tuple[Path, Path]] = set()
+
+            def add_indexed_record(claim_path: Path, component_path: Path) -> None:
+                pair = (claim_path, component_path)
+                if pair not in indexed_seen and not _entry_is_done(claim_path, roots, scan):
+                    indexed_seen.add(pair)
+                    indexed_records.append(pair)
+
+            for component_path, owner_rows in grouped.items():
+                codes_in_component = {code for _path, code in owner_rows}
+                unclaimed: list[tuple[Path, str]] = []
+                claims_root = component_path / "claims"
+                for owner_path, code in owner_rows:
+                    claim_path = claims_root / code
+                    if not os.path.lexists(claim_path):
+                        unclaimed.append((owner_path, code))
+                        continue
+                    if (
+                        claim_path.is_symlink()
+                        or not claim_path.is_dir()
+                        or (claim_path / "owner.json").is_symlink()
+                        or not (claim_path / "owner.json").is_file()
+                    ):
+                        for fallback_path in scan.component_claim_paths(component_path):
+                            add_indexed_record(fallback_path, component_path)
+                        unclaimed = []
+                        break
+                    scan.register_owner_alias(claim_path, code)
+                    if not scan.released(owner_path):
+                        add_indexed_record(claim_path, component_path)
+
+                direct_owner_file = component_path / "owner.json"
+                if unclaimed and direct_owner_file.is_file() and not direct_owner_file.is_symlink():
+                    if len(unclaimed) == 1:
+                        owner_path, code = unclaimed[0]
+                        scan.register_owner_alias(component_path, code)
+                        if not scan.released(owner_path):
+                            add_indexed_record(component_path, component_path)
+                    else:
+                        for fallback_path in scan.component_claim_paths(component_path):
+                            add_indexed_record(fallback_path, component_path)
+                elif direct_owner_file.is_file() and not direct_owner_file.is_symlink():
+                    direct_owner = scan.owner(component_path)
+                    direct_code = direct_owner.get("code")
+                    if isinstance(direct_code, str) and (
+                        direct_code not in canonical_codes
+                        or direct_code not in codes_in_component
+                    ):
+                        if direct_code in canonical_codes:
+                            scan.register_owner_alias(component_path, direct_code)
+                        add_indexed_record(component_path, component_path)
+
+                if claims_root.is_dir() and not claims_root.is_symlink():
+                    try:
+                        claim_entries = sorted(
+                            claims_root.iterdir(), key=lambda child: child.name
+                        )
+                    except OSError:
+                        claim_entries = []
+                    for claim_path in claim_entries:
+                        if claim_path.name in codes_in_component:
+                            continue
+                        if not claim_path.is_dir() or claim_path.is_symlink():
+                            for fallback_path in scan.component_claim_paths(component_path):
+                                add_indexed_record(fallback_path, component_path)
+                            break
+                        if not _entry_is_released(claim_path, roots, scan):
+                            add_indexed_record(claim_path, component_path)
+
+            root_order = {root: index for index, root in enumerate(roots)}
+            indexed_records.sort(
+                key=lambda item: (
+                    root_order.get(item[1].parent, len(roots)),
+                    item[1].name,
+                    0 if item[0] == item[1] else 1,
+                    item[0].name,
+                )
+            )
+            return indexed_records
+
     records: list[tuple[Path, Path]] = []
     for root in roots:
         if not root.is_dir():

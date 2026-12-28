@@ -223,6 +223,7 @@ def _ranking_partition_fixture() -> tuple[
             "NO_MANIFEST": 1,
             "CUTOFF_UNKNOWN": 1,
             "SOURCE_UNKNOWN": 1,
+            "CONFIRMED_FUTURE_PARAMETERS": 0,
         },
     }
     return snapshot_rows, api_items, api_excluded, eligibility_summary
@@ -291,6 +292,7 @@ def test_partitioned_acceptance_matches_all_exclusion_classes_and_version_summar
             "NO_MANIFEST": 1,
             "CUTOFF_UNKNOWN": 1,
             "SOURCE_UNKNOWN": 1,
+            "CONFIRMED_FUTURE_PARAMETERS": 0,
         },
     }
     assert result["comparisons"]["api_page"]["status"] == "PASS"

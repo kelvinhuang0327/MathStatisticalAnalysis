@@ -320,9 +320,15 @@ class OfficialRankingRow(BaseModel):
         default=None,
         description="Why a row was not compared, or was kept apart from a same-draw row.",
     )
-    ranking_exclusion_reason: Literal["NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN"] | None = (
-        None
-    )
+    ranking_exclusion_reason: (
+        Literal[
+            "NO_MANIFEST",
+            "CUTOFF_UNKNOWN",
+            "SOURCE_UNKNOWN",
+            "CONFIRMED_FUTURE_PARAMETERS",
+        ]
+        | None
+    ) = None
 
 
 class OfficialRankingRunDiagnostic(BaseModel):
@@ -376,6 +382,7 @@ class OfficialRankingExclusionCounts(BaseModel):
     NO_MANIFEST: int
     CUTOFF_UNKNOWN: int
     SOURCE_UNKNOWN: int
+    CONFIRMED_FUTURE_PARAMETERS: int = 0
 
 
 class OfficialRankingEligibilitySummary(BaseModel):
@@ -1301,7 +1308,16 @@ def create_replay_backfill_router(
             "parameter_source_summary": parameter_source_summary,
             **({"excluded_items": excluded_items} if include_excluded else {}),
             "run_diagnostics": run_diagnostics,
-            "family_verdict": family_verdict(items),
+            "family_verdict": family_verdict(
+                [
+                    *items,
+                    *(
+                        item
+                        for item in excluded_items
+                        if item["ranking_exclusion_reason"] == "CONFIRMED_FUTURE_PARAMETERS"
+                    ),
+                ]
+            ),
         }
 
     @router.get(

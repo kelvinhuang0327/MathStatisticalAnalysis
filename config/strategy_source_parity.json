@@ -1751,6 +1751,17 @@
       "repaired_strategy_id": "pp3_freqort_4bet__source_fft_v1_layout",
       "strategy_id": "pp3_freqort_4bet_layout",
       "strategy_version": "v0.1-p638-wave1+layout_v1"
+    },
+    {
+      "compared_periods": 9,
+      "conclusion": "UNRESOLVED",
+      "different_periods": null,
+      "evidence_path": ".task-data/_scratch/xfs1-selection-ledger-gaps-c2-20261228/diagnostic.json",
+      "lottery_type": "BIG_LOTTO",
+      "reason": "凍結來源程式在九個嚴格歷史前綴中，六個相鄰正常期各產生 12/12 個位置票；三個缺期各只產生 11/12，第一個少票子策略均為 Zonal Pruning：6 個 base 候選只有 1 個通過 4/5-zone 篩選，來源 fallback 只在零候選時啟用。來源本身少出，不補票、不改 union_a。150 是來源評估期數；1,999 是 wave50 原生帳本邊界，本診斷未讀帳本。FFT 票數由凍結來源迴圈確認為 2，但其票面未核對：主專案 Python 3.13 未安裝來源鎖定的 SciPy 1.12。",
+      "repaired_strategy_id": null,
+      "strategy_id": "legacy_biglotto__exhaustive_feature_sweep_v2__ff4096a9e7e5",
+      "strategy_version": "legacy-source-49a25effa62f-ff4096a9e7e5"
     }
   ],
   "schema_version": 1

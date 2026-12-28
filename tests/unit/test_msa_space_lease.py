@@ -683,6 +683,7 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
     write_lease(root, "second", 6)
     child_code = (
         "from pathlib import Path; import os; import tools.msa_space_lease as m; "
+        "m.check_official_tool_version=lambda *args: 0; "
         "m.WAIT_POLL_SECONDS=0.1; "
         "m._read_available_bytes=lambda: int(Path(os.environ['SPW_AVAILABLE_FILE']).read_text()); "
         "raise SystemExit(m.main(['wait','--code',os.environ['SPW_CODE'],"
@@ -722,8 +723,8 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
         assert (root / "first.json").exists()
         assert not (root / "second.json").exists()
         monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(root))
-        assert lease.main(["release", "--code", "first"]) == 0
         first.wait(timeout=5)
+        assert lease.main(["release", "--code", "first"]) == 0
         second.wait(timeout=5)
         assert first.returncode == second.returncode == 0
         assert (root / "second.json").exists()

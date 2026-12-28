@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from tools import msa_heavy_conditions as conditions
@@ -32,13 +32,17 @@ def space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(lease, "DEFAULT_ROOT", tmp_path / "guard" / "space-leases")
     monkeypatch.setattr(lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
     monkeypatch.setattr(lease, "_read_available_bytes", lambda: state["available"])
-    monkeypatch.setattr(
-        lease,
-        "_lease_states",
-        lambda leases, now, root, wake=None, snapshot=None: [
-            (item, lease.LeaseParticipation(True, "TEST", "ACTIVE")) for item in leases
-        ],
-    )
+    def _active_states(
+        leases: list[lease.Lease],
+        now: object,
+        lease_root: Path,
+        wake: object = None,
+        snapshot: object = None,
+    ) -> list[tuple[lease.Lease, lease.LeaseParticipation]]:
+        del now, lease_root, wake, snapshot
+        return [(item, lease.LeaseParticipation(True, "TEST", "ACTIVE")) for item in leases]
+
+    monkeypatch.setattr(lease, "_lease_states", _active_states)
     return state
 
 
@@ -281,7 +285,16 @@ def test_k4_yielding_job_does_not_block_later_waiters_and_keeps_fifo_order(
     )
 
     proc_a = subprocess.Popen(
-        [sys.executable, "-B", "-c", script_a, str(queue), str(allow_a), str(a_yielded), str(order_log)],
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            script_a,
+            str(queue),
+            str(allow_a),
+            str(a_yielded),
+            str(order_log),
+        ],
         env=env,
     )
     try:
@@ -300,7 +313,15 @@ def test_k4_yielding_job_does_not_block_later_waiters_and_keeps_fifo_order(
 
         # Hold slot 1 with blocker so C (ticket 4) queues behind A (ticket 1).
         proc_blocker = subprocess.Popen(
-            [sys.executable, "-B", "-c", script_blocker, str(queue), str(blocker_ready), str(release_blocker)],
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                script_blocker,
+                str(queue),
+                str(blocker_ready),
+                str(release_blocker),
+            ],
             env=env,
         )
         try:
@@ -349,16 +370,25 @@ def test_k4_yielding_job_does_not_block_later_waiters_and_keeps_fifo_order(
 
 
 def _run(on_cleanup: Any, argv: list[str]) -> int:
-    return heavy_slot._run_supervised(  # pyright: ignore[reportPrivateUsage]
-        argv,
-        None,
-        label="t",
-        max_minutes=None,
-        resumable=False,
-        min_free_gib=None,
-        min_free_memory_percent=None,
-        on_cleanup=on_cleanup,
-    )
+    saved_stdin, saved_stdout, saved_stderr = sys.stdin, sys.stdout, sys.stderr
+    with (
+        open(os.devnull, encoding="utf-8") as devnull_in,
+        open(os.devnull, "w", encoding="utf-8") as devnull_out,
+    ):
+        sys.stdin, sys.stdout, sys.stderr = devnull_in, devnull_out, devnull_out
+        try:
+            return heavy_slot._run_supervised(  # pyright: ignore[reportPrivateUsage]
+                argv,
+                None,
+                label="t",
+                max_minutes=None,
+                resumable=False,
+                min_free_gib=None,
+                min_free_memory_percent=None,
+                on_cleanup=on_cleanup,
+            )
+        finally:
+            sys.stdin, sys.stdout, sys.stderr = saved_stdin, saved_stdout, saved_stderr
 
 
 def test_k4_release_after_success_and_failure(space: dict[str, Any]) -> None:
@@ -386,10 +416,17 @@ def test_k4_release_after_stop_and_sigterm(
     assert not (root / "hj-x.job.json").exists()
 
     directory = tmp_path / "jobs" / "t" / "n"
-    record = _record(directory, root)
+    _record(directory, root)
     assert _spec(root, "hj-t.n", 3.0).acquire()[0]
-    monkeypatch.setattr(submit, "_query", lambda _label: ("running", None))
-    monkeypatch.setattr(submit, "_bootout", lambda _label: None)
+
+    def _query_running(_label: str) -> tuple[str, int | None]:
+        return "running", None
+
+    def _noop_bootout(_label: str) -> None:
+        return None
+
+    monkeypatch.setattr(submit, "_query", _query_running)
+    monkeypatch.setattr(submit, "_bootout", _noop_bootout)
     assert submit._stop(directory, "t", "n") == 0  # pyright: ignore[reportPrivateUsage]
     assert not (root / "hj-t.n.json").exists()
 
@@ -402,8 +439,15 @@ def test_k4_release_when_process_disappears_force_kill(
     record = _record(directory, root)
     assert conditions.space_lease_from_record(record) is not None
     assert _spec(root, "hj-t.n", 3.0).acquire()[0]
-    monkeypatch.setattr(submit, "_query", lambda _label: ("gone", None))
-    monkeypatch.setattr(submit, "_bootout", lambda _label: None)
+
+    def _query_gone(_label: str) -> tuple[str, int | None]:
+        return "gone", None
+
+    def _noop_bootout(_label: str) -> None:
+        return None
+
+    monkeypatch.setattr(submit, "_query", _query_gone)
+    monkeypatch.setattr(submit, "_bootout", _noop_bootout)
     with submit._locked(directory):  # pyright: ignore[reportPrivateUsage]
         refreshed = submit._refresh_locked(directory, record)  # pyright: ignore[reportPrivateUsage]
     assert refreshed["state"] == "disappeared"
@@ -496,9 +540,7 @@ def test_k6_one_hundred_waiters_with_space_lease_guard_hold_under_0_2s(
 
     guard_started: dict[int, float] = {}
     guard_elapsed: list[float] = []
-    original_locked_descriptor = cast(
-        Any, getattr(heavy_slot, "_locked_descriptor")
-    )
+    original_locked_descriptor = heavy_slot._locked_descriptor  # pyright: ignore[reportPrivateUsage]
     original_close = os.close
 
     def track_lock(directory: Path, name: str) -> int:
@@ -545,6 +587,7 @@ def test_k6_one_hundred_waiters_with_space_lease_guard_hold_under_0_2s(
         release.touch()
         child.wait(timeout=3)
     assert guard_elapsed
+    print(f"K6_SPACE_MAX_QUEUE_GUARD_HOLD_SECONDS={max(guard_elapsed):.9f}")
     assert max(guard_elapsed) <= 0.2, guard_elapsed
     assert child.returncode == 0, child.stderr.read() if child.stderr is not None else ""
 

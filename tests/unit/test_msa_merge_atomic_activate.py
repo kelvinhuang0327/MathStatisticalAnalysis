@@ -291,6 +291,13 @@ def _stage(
 def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     scratch = tmp_path / ".task-data" / "_scratch" / "atomic"
     scratch.mkdir(parents=True)
+    # The lease CLI validates every registered output path. Keep this synthetic
+    # test world inside its own temporary root without relying on the real repo.
+    monkeypatch.setattr(
+        msa_space_lease,
+        "_ALLOWED_PATH_ROOTS",
+        (*msa_space_lease._ALLOWED_PATH_ROOTS, tmp_path),
+    )
     target = scratch / "target.sqlite3"
     _create_database(target, lineage=True)
     source = _stage(tmp_path / "stage" / "stage.sqlite3")
@@ -1143,7 +1150,11 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
     )
 
     assert status == 1
-    assert "other-task" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "other-task" in captured.err
+    if moment in {"after-lock", "after-locked-preview"}:
+        assert "不等待或重試" in captured.err
+        assert "SPACE_WAIT" not in captured.out
     assert len(previews) == {
         "before-preview": 0,
         "before-prompt": 1,

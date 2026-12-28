@@ -78,6 +78,34 @@ fi
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 70
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd -P) || exit 70
 
+if [ "${MSA_PYTEST_EXPECTED_ROOT+x}" = x ]; then
+    if [ -z "$MSA_PYTEST_EXPECTED_ROOT" ]; then
+        printf 'error: MSA_PYTEST_EXPECTED_ROOT must name an existing absolute repository path\n' >&2
+        exit 73
+    fi
+    case "$MSA_PYTEST_EXPECTED_ROOT" in
+        /*) ;;
+        *)
+            printf 'error: MSA_PYTEST_EXPECTED_ROOT must be an absolute path: %s\n' \
+                "$MSA_PYTEST_EXPECTED_ROOT" >&2
+            exit 73
+            ;;
+    esac
+    if ! expected_root_real=$(CDPATH= cd -- "$MSA_PYTEST_EXPECTED_ROOT" 2>/dev/null && pwd -P); then
+        printf 'error: MSA_PYTEST_EXPECTED_ROOT is not an accessible directory: %s\n' \
+            "$MSA_PYTEST_EXPECTED_ROOT" >&2
+        exit 73
+    fi
+    if [ "$expected_root_real" != "$repo_root" ]; then
+        printf 'error: focused pytest repository root mismatch; expected %s, actual %s\n' \
+            "$expected_root_real" "$repo_root" >&2
+        exit 73
+    fi
+fi
+
+printf 'MSA_PYTEST_REPO_ROOT=%s\n' "$repo_root"
+unset MSA_PYTEST_EXPECTED_ROOT
+
 tmp_parent=${TMPDIR:-/tmp}
 if ! tmp_parent_real=$(CDPATH= cd -- "$tmp_parent" 2>/dev/null && pwd -P); then
     printf 'error: TMPDIR must name an existing directory: %s\n' "$tmp_parent" >&2

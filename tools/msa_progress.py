@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ruff: noqa: RUF001  (Traditional Chinese output uses full-width punctuation)
+# ruff: noqa: RUF001, E402 (Chinese output and script-local import path setup)
 """Report catalog, replay activation, and pending-import progress."""
 
 from __future__ import annotations
@@ -23,7 +23,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO_ROOT))
+sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from lottolab.application.holdout.promotion import (
     BOUNDARIES,

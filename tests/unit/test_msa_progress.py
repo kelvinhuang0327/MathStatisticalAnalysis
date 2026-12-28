@@ -1337,6 +1337,18 @@ def test_stale_checkout_allows_unrelated_change(tmp_path: Path) -> None:
     }
 
 
+def test_progress_cli_loads_input_checker_when_run_as_script() -> None:
+    result = subprocess.run(
+        [sys.executable, str(Path(progress.__file__).resolve()), "--help"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    assert "usage:" in result.stdout
+
+
 def test_replacement_pairs_use_only_documented_suffixes() -> None:
     identities = {
         ("BIG_LOTTO", "native-a", "v1"),

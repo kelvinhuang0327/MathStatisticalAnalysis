@@ -20,7 +20,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -377,6 +377,177 @@ def _state_path() -> Path:
     )
 
 
+def _run_state_path(run_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError("invalid import queue run id")
+    return _state_path().with_name("runs") / run_id / "state.json"
+
+
+def _process_start_token(pid: int) -> str | None:
+    """Return a stable OS start token so a reused PID is not called live."""
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = result.stdout.strip()
+    return value if result.returncode == 0 and value else None
+
+
+def _new_run_state(sources: list[Path]) -> dict[str, Any]:
+    """Create a unique status record without touching the previous queue result."""
+    root = _state_path().with_name("runs")
+    root.mkdir(parents=True, exist_ok=True)
+    run_id = ""
+    for _ in range(5):
+        candidate = uuid.uuid4().hex
+        try:
+            root.joinpath(candidate).mkdir()
+        except FileExistsError:
+            continue
+        run_id = candidate
+        break
+    if not run_id:
+        raise RuntimeError("could not reserve a unique import queue run id")
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    state: dict[str, Any] = {
+        "run_id": run_id,
+        "phase": "PREFLIGHT",
+        "created_at": now,
+        "updated_at": now,
+        "pid": os.getpid(),
+        "pid_start": _process_start_token(os.getpid()),
+        "sources": [str(source) for source in sources],
+        "items": [],
+        "reason": None,
+    }
+    _write_run_state(state)
+    return state
+
+
+def _write_run_state(state: dict[str, Any]) -> None:
+    run_id = state.get("run_id")
+    if not isinstance(run_id, str):
+        raise ValueError("missing import queue run id")
+    destination = _run_state_path(run_id)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    fd, name = tempfile.mkstemp(dir=destination.parent, prefix=".state-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _read_run_states() -> list[dict[str, Any]]:
+    root = _state_path().with_name("runs")
+    try:
+        paths = sorted(
+            root.glob("*/state.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True
+        )
+    except OSError:
+        return []
+    states: list[dict[str, Any]] = []
+    for path in paths[:100]:
+        run_id = path.parent.name
+        try:
+            if path.is_symlink() or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+                raise ValueError("invalid run state path")
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("run state is not an object")
+            state = cast(dict[str, Any], value)
+            if state.get("run_id") != run_id:
+                raise ValueError("run state identity mismatch")
+            phase = state.get("phase")
+            observed_phase = phase
+            if phase in {"PREFLIGHT", "WAITING_OWNER", "RUNNING"}:
+                pid = state.get("pid")
+                pid_start = state.get("pid_start")
+                if not isinstance(pid, int) or pid <= 0 or not isinstance(pid_start, str):
+                    observed_phase = "UNKNOWN"
+                    state["observed_reason"] = "missing process identity"
+                elif not _process_is_alive(pid):
+                    observed_phase = "INTERRUPTED"
+                    state["observed_reason"] = "recorded process is no longer alive"
+                elif _process_start_token(pid) != pid_start:
+                    observed_phase = "PID_REUSED"
+                    state["observed_reason"] = "recorded PID now belongs to another process"
+            state["observed_phase"] = observed_phase
+            states.append(state)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            states.append({
+                "run_id": run_id,
+                "phase": "UNKNOWN",
+                "observed_phase": "UNKNOWN",
+                "reason": f"unreadable run state: {type(exc).__name__}",
+            })
+    return states
+
+
+def _status_snapshot() -> dict[str, Any]:
+    latest: dict[str, Any] | None = None
+    latest_error: str | None = None
+    try:
+        value = json.loads(_state_path().read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("latest queue state is not an object")
+        latest = cast(dict[str, Any], value)
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        latest_error = f"{type(exc).__name__}: {exc}"
+
+    runs = _read_run_states()
+    active = [
+        run for run in runs
+        if run.get("observed_phase") in {"PREFLIGHT", "WAITING_OWNER", "RUNNING"}
+    ]
+    uncertain = [
+        run for run in runs if run.get("observed_phase") in {"UNKNOWN", "PID_REUSED"}
+    ]
+    current = active[0] if active else (uncertain[0] if uncertain else (runs[0] if runs else None))
+    if current is not None:
+        status = current.get("observed_phase", "UNKNOWN")
+    elif latest is not None:
+        latest_items = latest.get("items")
+        parsed_items = cast(list[Any], latest_items) if isinstance(latest_items, list) else None
+        status = "COMPLETED" if parsed_items and all(
+            isinstance(item, dict) and cast(dict[str, Any], item).get("state") == "完成"
+            for item in parsed_items
+        ) and latest.get("reason") is None else "LAST_RESULT"
+    elif latest_error is not None:
+        status = "UNKNOWN"
+    else:
+        status = "IDLE"
+    snapshot: dict[str, Any] = {
+        "items": latest.get("items", []) if latest is not None else [],
+        "reason": latest.get("reason") if latest is not None else latest_error,
+        "pid": latest.get("pid") if latest is not None else None,
+        "status": status,
+        "current_run": current,
+        "active_runs": active,
+        "uncertain_runs": uncertain,
+        "recent_runs": runs[:10],
+        "latest_result": latest,
+    }
+    if latest_error is not None:
+        snapshot["latest_result_error"] = latest_error
+    return snapshot
+
+
 def _write_state(state: dict[str, Any], *, summary: bool = False) -> None:
     destination = _state_path().with_name("summary.json") if summary else _state_path()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -430,14 +601,36 @@ def _low_battery() -> bool:
     return state.is_low_battery
 
 
-def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
+def _run(
+    items: list[Item],
+    target: Path,
+    clone_target: Path | None,
+    *,
+    run_state: dict[str, Any] | None = None,
+) -> int:
+    if run_state is None:
+        run_state = _new_run_state([item.source for item in items])
+    run_state["items"] = [
+        {"source": str(item.source), "backup": str(item.backup_path), "state": "未開始"}
+        for item in items
+    ]
+    run_state["phase"] = "WAITING_OWNER"
+    _write_run_state(run_state)
     if not _visible_terminal():
+        run_state["phase"] = "TERMINAL_MISMATCH"
+        run_state["reason"] = "a visible interactive terminal is required"
+        _write_run_state(run_state)
         print("a visible interactive terminal is required", file=sys.stderr)
         return 1
     if _low_battery():
+        run_state["phase"] = "PREFLIGHT_FAILED"
+        run_state["reason"] = "low battery: connect power before importing"
+        _write_run_state(run_state)
         print("low battery: connect power before importing", file=sys.stderr)
         return 1
     sys.stdout.flush()
+    run_state["phase"] = "WAITING_OWNER"
+    _write_run_state(run_state)
     send_macos_notification("匯入清單已顯示, 請回終端機確認。")
     if (
         confirm_owner_write(
@@ -446,6 +639,9 @@ def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
         != "y"
     ):
         print("Cancelled")
+        run_state["phase"] = "REJECTED"
+        run_state["reason"] = "Owner declined the import list"
+        _write_run_state(run_state)
         return 1
     lock_path = _state_path().with_name("queue.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -454,22 +650,17 @@ def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(lock_fd)
+        run_state["phase"] = "LOCK_CONFLICT"
+        run_state["reason"] = "another import queue is running"
+        _write_run_state(run_state)
         print("another import queue is running", file=sys.stderr)
         return 1
-    state: dict[str, Any] = {
-        "items": [
-            {
-                "source": str(item.source),
-                "backup": str(item.backup_path),
-                "state": "未開始",
-            }
-            for item in items
-        ],
-        "reason": None,
-        "pid": os.getpid(),
-    }
+    state = run_state
+    state["phase"] = "RUNNING"
+    state["reason"] = None
     result = 1
     try:
+        _write_run_state(state)
         _write_state(state)
         with merge._interrupt_to_exception():
             for index, item in enumerate(items):
@@ -484,6 +675,7 @@ def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
                 if errors:
                     raise ValueError(errors[0])
                 state["items"][index]["state"] = "進行中"
+                _write_run_state(state)
                 _write_state(state)
                 source = merge._resolve_stage_source(item.source)
                 manifest = source.parent / "MERGE_PENDING.json"
@@ -516,11 +708,13 @@ def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
                 if code:
                     raise ValueError(f"import failed for {item.source} (exit {code})")
                 state["items"][index]["state"] = "完成"
+                _write_run_state(state)
                 _write_state(state)
                 cleanup_code, cleanup_message, retained_signature = _cleanup_older_backups(
                     items, index, target, clone_target
                 )
                 state["items"][index]["backup_cleanup"] = cleanup_message
+                _write_run_state(state)
                 _write_state(state)
                 if cleanup_code:
                     raise ValueError(
@@ -531,8 +725,11 @@ def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
                     raise ValueError("backup retention did not preserve the approved newest backup")
                 item.retained_backup_signature = retained_signature
                 state["items"][index]["retained_backup_signature"] = retained_signature
+                _write_run_state(state)
         result = 0
+        state["phase"] = "COMPLETED"
     except BaseException as exc:
+        state["phase"] = "FAILED"
         state["reason"] = f"{type(exc).__name__}: {exc}"
         for item_state in state["items"]:
             if item_state["state"] == "進行中":
@@ -540,6 +737,7 @@ def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
         print(state["reason"], file=sys.stderr)
     finally:
         try:
+            _write_run_state(state)
             _write_state(state)
             _write_state(state, summary=True)
         finally:
@@ -642,26 +840,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--clone-target", type=Path)
     args = parser.parse_args(argv)
     if args.action == "status":
-        try:
-            state: dict[str, Any] = json.loads(_state_path().read_text(encoding="utf-8"))
-            if state.get("reason") is None and any(
-                item.get("state") == "進行中" for item in state.get("items", [])
-            ):
-                pid = state.get("pid")
-                if isinstance(pid, int) and not _process_is_alive(pid):
-                    state["reason"] = "執行程序已結束; 請先檢查匯入復原狀態。"
-            print(json.dumps(state, ensure_ascii=False, indent=2))
-            return 0
-        except (OSError, ValueError, TypeError, AttributeError) as exc:
-            print(f"status unavailable: {exc}", file=sys.stderr)
-            return 1
+        print(json.dumps(_status_snapshot(), ensure_ascii=False, indent=2))
+        return 0
     if len(args.source) < 2:
         parser.error("at least two --source paths are required")
     completed = False
+    run_state = _new_run_state(args.source) if args.action == "run" else None
     try:
         with merge._interrupt_to_exception():
             if args.action == "run":
                 if not _visible_terminal():
+                    if run_state is not None:
+                        run_state["phase"] = "TERMINAL_MISMATCH"
+                        run_state["reason"] = "a visible interactive terminal is required"
+                        _write_run_state(run_state)
                     print("a visible interactive terminal is required", file=sys.stderr)
                     return 1
                 official_tool = merge.canonical_project_root() / "tools" / "msa_import_queue.py"
@@ -685,8 +877,17 @@ def main(argv: list[str] | None = None) -> int:
                     repo_path=merge.canonical_project_root(),
                 )
                 if version or retention_version or freshness or retention_freshness:
-                    return version or retention_version or freshness or retention_freshness
+                    code = version or retention_version or freshness or retention_freshness
+                    if run_state is not None:
+                        run_state["phase"] = "PREFLIGHT_FAILED"
+                        run_state["reason"] = f"official freshness check returned {code}"
+                        _write_run_state(run_state)
+                    return code
                 if _low_battery():
+                    if run_state is not None:
+                        run_state["phase"] = "PREFLIGHT_FAILED"
+                        run_state["reason"] = "low battery: connect power before importing"
+                        _write_run_state(run_state)
                     print("low battery: connect power before importing", file=sys.stderr)
                     return 1
                 if not prevent_idle_sleep(os.getpid()):
@@ -701,12 +902,29 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             items, errors = _plan(args.source, target, clone_target=args.clone_target)
+            if run_state is not None:
+                run_state["items"] = [
+                    {"source": str(item.source), "backup": str(item.backup_path), "state": "未開始"}
+                    for item in items
+                ]
             if errors:
+                if run_state is not None:
+                    run_state["phase"] = "PREFLIGHT_FAILED"
+                    run_state["reason"] = "; ".join(errors)
+                    _write_run_state(run_state)
                 return 1
-            result = _run(items, target, args.clone_target) if args.action == "run" else 0
+            result = (
+                _run(items, target, args.clone_target, run_state=run_state)
+                if args.action == "run" else 0
+            )
             completed = result == 0
             return result
     except Exception as exc:
+        if run_state is not None:
+            phase = "PREFLIGHT_FAILED" if run_state.get("phase") == "PREFLIGHT" else "FAILED"
+            run_state["phase"] = phase
+            run_state["reason"] = f"{type(exc).__name__}: {exc}"
+            _write_run_state(run_state)
         print(f"msa_import_queue: {exc}", file=sys.stderr)
         return 1
     finally:

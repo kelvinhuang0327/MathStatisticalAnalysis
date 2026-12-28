@@ -249,6 +249,11 @@ def test_three_imports_match_single_imports(
 
     monkeypatch.setattr(sqlite3, "connect", fixed_connect)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 0
+    run_snapshot = queue._status_snapshot()
+    assert run_snapshot["status"] == "COMPLETED"
+    assert run_snapshot["current_run"]["phase"] == "COMPLETED"
+    assert all(item["state"] == "完成" for item in run_snapshot["items"])
+    assert run_snapshot["latest_result"]["run_id"] == run_snapshot["current_run"]["run_id"]
     queued = _rows(target)
     backups = list(target.parent.glob(f"{target.name}.*.sqlite3"))
     assert backups == [items[-1].backup_path]
@@ -327,6 +332,9 @@ def test_write_failure_rolls_back_second_import(
     assert calls == 2
     assert _hash(target) == first_hash
     assert items[1].backup_path is not None and items[1].backup_path.is_file()
+    failed = queue._status_snapshot()["current_run"]
+    assert failed["phase"] == "FAILED"
+    assert [item["state"] for item in failed["items"]] == ["完成", "停止", "未開始"]
 
 
 @pytest.mark.parametrize("answer", [b"n\n", b"\n"])
@@ -336,6 +344,68 @@ def test_other_terminal_answers_do_not_write(
     target, _, items = _prepare(tmp_path, monkeypatch)
     before = _hash(target)
     assert _run_with_answer(monkeypatch, target, items, answer) == 1
+    assert _hash(target) == before
+    assert queue._status_snapshot()["current_run"]["phase"] == "REJECTED"
+    assert not queue._state_path().exists()
+
+
+def test_waiting_owner_status_is_visible_before_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+    observed: list[str] = []
+
+    def refuse(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        observed.append(str(queue._status_snapshot()["status"]))
+        return "n"
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_low_battery", lambda: False)
+    monkeypatch.setattr(queue, "send_macos_notification", no_notification)
+    monkeypatch.setattr(queue, "confirm_owner_write", refuse)
+
+    assert queue._run(items, target, target) == 1
+    assert observed == ["WAITING_OWNER"]
+    assert queue._status_snapshot()["current_run"]["phase"] == "REJECTED"
+    assert _hash(target) == before
+    assert not queue._state_path().exists()
+
+
+def test_queue_lock_conflict_has_its_own_status_and_does_not_overwrite_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    previous = {"items": [{"source": "old.sqlite3", "state": "完成"}], "reason": None, "pid": 9}
+    queue._write_state(previous)
+    old_bytes = queue._state_path().read_bytes()
+    lock_path = queue._state_path().with_name("queue.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    before = _hash(target)
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    def approve(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        return "y"
+
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_low_battery", lambda: False)
+    monkeypatch.setattr(queue, "send_macos_notification", no_notification)
+    monkeypatch.setattr(queue, "confirm_owner_write", approve)
+
+    with lock_path.open("a+b") as lock_stream:
+        queue.fcntl.flock(lock_stream.fileno(), queue.fcntl.LOCK_EX | queue.fcntl.LOCK_NB)
+        assert queue._run(items, target, target) == 1
+
+    assert queue._status_snapshot()["current_run"]["phase"] == "LOCK_CONFLICT"
+    assert queue._status_snapshot()["latest_result"] == previous
+    assert queue._state_path().read_bytes() == old_bytes
     assert _hash(target) == before
 
 
@@ -368,6 +438,8 @@ def test_nonterminal_and_pipe_do_not_write(
     finally:
         os.close(master)
     assert _hash(target) == before
+    assert queue._status_snapshot()["current_run"]["phase"] == "TERMINAL_MISMATCH"
+    assert not queue._state_path().exists()
 
 
 def test_overlapping_sources_are_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -577,3 +649,115 @@ def test_unknown_power_source_is_refused(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(queue.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="power state"):
         power_guard()
+
+
+def test_status_is_read_only_without_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+
+    def fail_plan(*_args: object, **_kwargs: object) -> tuple[list[queue.Item], list[str]]:
+        raise AssertionError("status ran a preflight")
+
+    monkeypatch.setattr(
+        queue, "_plan", fail_plan
+    )
+
+    assert queue.main(["status"]) == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    assert snapshot["status"] == "IDLE"
+    assert snapshot["items"] == []
+    assert snapshot["latest_result"] is None
+    assert not state_path.exists()
+    assert not state_path.with_name("runs").exists()
+
+
+def test_status_lists_overlapping_preflight_runs_without_replacing_last_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    previous: dict[str, Any] = {
+        "items": [{"source": "prior.sqlite3", "state": "完成"}],
+        "reason": None,
+        "pid": 321,
+    }
+    queue._write_state(previous)
+    old_bytes = state_path.read_bytes()
+
+    first = queue._new_run_state([tmp_path / "one.sqlite3", tmp_path / "two.sqlite3"])
+    second = queue._new_run_state([tmp_path / "three.sqlite3", tmp_path / "four.sqlite3"])
+    first["phase"] = "WAITING_OWNER"
+    first["items"] = [{"source": "one.sqlite3", "state": "未開始"}]
+    second["phase"] = "PREFLIGHT"
+    queue._write_run_state(first)
+    queue._write_run_state(second)
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] in {"WAITING_OWNER", "PREFLIGHT"}
+    assert {run["run_id"] for run in snapshot["active_runs"]} == {
+        first["run_id"], second["run_id"]
+    }
+    assert snapshot["latest_result"] == previous
+    assert state_path.read_bytes() == old_bytes
+
+
+def test_status_marks_reused_pid_as_unknown_not_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    run = queue._new_run_state([])
+    run.update(pid=7654321, pid_start="old process start", phase="RUNNING")
+    queue._write_run_state(run)
+
+    def alive(_pid: int) -> bool:
+        return True
+
+    def different_start(_pid: int) -> str:
+        return "new process start"
+
+    monkeypatch.setattr(queue, "_process_is_alive", alive)
+    monkeypatch.setattr(queue, "_process_start_token", different_start)
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "PID_REUSED"
+    assert snapshot["active_runs"] == []
+    assert snapshot["uncertain_runs"][0]["observed_phase"] == "PID_REUSED"
+
+
+def test_status_marks_dead_preconfirmation_process_as_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    run = queue._new_run_state([])
+    run.update(pid=7654321, pid_start="old process start", phase="WAITING_OWNER")
+    queue._write_run_state(run)
+
+    def dead(_pid: int) -> bool:
+        return False
+
+    monkeypatch.setattr(queue, "_process_is_alive", dead)
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "INTERRUPTED"
+    assert snapshot["active_runs"] == []
+    assert snapshot["current_run"]["observed_phase"] == "INTERRUPTED"
+
+
+def test_status_exposes_corrupt_run_state_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    run_id = "a" * 32
+    run_path = state_path.with_name("runs") / run_id / "state.json"
+    run_path.parent.mkdir(parents=True)
+    run_path.write_text("{not json", encoding="utf-8")
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "UNKNOWN"
+    assert snapshot["current_run"]["run_id"] == run_id
+    assert snapshot["uncertain_runs"][0]["phase"] == "UNKNOWN"

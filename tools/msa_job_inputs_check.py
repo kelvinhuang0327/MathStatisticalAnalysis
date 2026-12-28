@@ -16,6 +16,16 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 PROJECT_ROOTS = ("src", "tools", "tests")
+TRACKED_INPUT_PATHS = (
+    *PROJECT_ROOTS,
+    "config",
+    "data",
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
+    "tox.ini",
+    "requirements.txt",
+)
 REPO_SENTINEL = Path("/__msa_repo__")
 READ_CALL_NAMES = {
     "connect",
@@ -101,7 +111,10 @@ def _resolve_commit(repository: Path, revision: str) -> str:
 
 
 def _tree(repository: Path, commit: str) -> dict[str, str]:
-    output = _git(repository, ["ls-tree", "-rz", "--full-tree", commit])
+    output = _git(
+        repository,
+        ["ls-tree", "-rz", "--full-tree", commit, "--", *TRACKED_INPUT_PATHS],
+    )
     result: dict[str, str] = {}
     for raw_entry in output.split(b"\0"):
         if not raw_entry:
@@ -117,6 +130,26 @@ def _tree(repository: Path, commit: str) -> dict[str, str]:
         if object_type == "blob" and mode != "120000":
             result[relative] = object_id
     return result
+
+
+def _tracked_blob(repository: Path, commit: str, relative: str) -> str | None:
+    output = _git(
+        repository,
+        ["ls-tree", "-rz", "--full-tree", commit, "--", f":(literal){relative}"],
+    )
+    for raw_entry in output.split(b"\0"):
+        if not raw_entry:
+            continue
+        metadata, separator, raw_path = raw_entry.partition(b"\t")
+        if not separator or raw_path.decode("utf-8", errors="replace") != relative:
+            continue
+        try:
+            mode, object_type, object_id = metadata.decode("ascii").split()
+        except (UnicodeError, ValueError):
+            return None
+        if object_type == "blob" and mode != "120000":
+            return object_id
+    return None
 
 
 def _cat_blobs(repository: Path, object_ids: set[str]) -> dict[str, bytes]:
@@ -263,6 +296,12 @@ class JobInputChecker:
             if not entries:
                 raise ValueError("at least one --entry-point is required")
             explicit = tuple(self._entry_path(value) for value in extra_inputs)
+            for relative in explicit:
+                for snapshot in (old, new):
+                    if relative not in snapshot.files:
+                        object_id = _tracked_blob(self.repository, snapshot.commit, relative)
+                        if object_id is not None:
+                            snapshot.files[relative] = object_id
         except (UnicodeError, ValueError) as exc:
             return CheckResult(
                 "UNKNOWN", str(computed_at), str(compared_to), (), (str(exc),), ()

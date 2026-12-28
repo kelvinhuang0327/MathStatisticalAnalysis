@@ -147,6 +147,20 @@ def test_docs_unrelated_tools_and_unrelated_tests_do_not_affect_job(
     assert result.exit_code == 0
 
 
+def test_explicit_input_outside_scoped_project_roots_is_checked(tmp_path: Path) -> None:
+    repository, base = _repository(tmp_path)
+    _write(repository, "docs/guide.md", "changed explicit input\n")
+    compared = _commit(repository, "change explicit input")
+
+    result = JobInputChecker(repository).check(
+        base, compared, [ENTRY], extra_inputs=["docs/guide.md"]
+    )
+
+    assert result.status == "AFFECTED"
+    assert result.exit_code == 3
+    assert result.changed_inputs == ("docs/guide.md",)
+
+
 def test_nonliteral_dynamic_import_is_unknown(tmp_path: Path) -> None:
     repository, _base = _repository(tmp_path)
     _write(

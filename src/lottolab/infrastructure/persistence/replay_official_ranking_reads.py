@@ -104,6 +104,23 @@ def _distinct_run_cell_run_ids(connection: sqlite3.Connection) -> list[str]:
     return found
 
 
+_MAX_CACHED_RUN_ROWIDS = 1_000_000
+
+
+def _all_lottery_run_ids(connection: sqlite3.Connection, lottery_type: str) -> list[str]:
+    """Return all run_ids whose manifest targets lottery_type (metadata only, no draw reads)."""
+    return [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT run_id FROM replay_backfill_runs "
+            "WHERE json_valid(manifest_json) "
+            "AND json_extract(manifest_json,'$.lottery_type')=? "
+            "ORDER BY run_id",
+            (lottery_type,),
+        )
+    ]
+
+
 def _unlinked_lottery_cell_rowids(
     connection: sqlite3.Connection,
     lottery_type: str,
@@ -111,6 +128,8 @@ def _unlinked_lottery_cell_rowids(
     cell_parameters: tuple[object, ...],
     own_run_ids: Sequence[str],
     all_run_cell_run_ids: Sequence[str] | None = None,
+    cached_run_rowids: dict[str, array[int]] | None = None,
+    cache_run_ids: set[str] | None = None,
 ) -> Generator[int]:
     """Yield ascending rowids of lottery cells not linked to any run, in bounded memory."""
     max_row = connection.execute(
@@ -155,20 +174,35 @@ def _unlinked_lottery_cell_rowids(
             remaining_count += 1
     if remaining_count == 0:
         return
+    cached_total = 0
     for run_id in own_run_ids:
+        should_cache = (
+            cached_run_rowids is not None
+            and cache_run_ids is not None
+            and run_id in cache_run_ids
+            and cached_total < _MAX_CACHED_RUN_ROWIDS
+        )
+        run_buffer: array[int] | None = array("q") if should_cache else None
         for (rowid,) in connection.execute(
             "SELECT c.rowid FROM replay_backfill_run_cells r "
             "JOIN replay_backfill_cells c ON c.cell_identity=r.cell_identity "
-            "WHERE r.run_id=?",
+            "WHERE r.run_id=? ORDER BY r.cell_identity",
             (run_id,),
         ):
             r = int(rowid)
+            if run_buffer is not None:
+                run_buffer.append(r)
+                cached_total += 1
+                if cached_total > _MAX_CACHED_RUN_ROWIDS:
+                    run_buffer = None
             if r <= max_rowid:
                 idx = r >> 3
                 mask = 1 << (r & 7)
                 if bits[idx] & mask:
                     bits[idx] &= ~mask
                     remaining_count -= 1
+        if run_buffer is not None and cached_run_rowids is not None:
+            cached_run_rowids[run_id] = run_buffer
         if remaining_count == 0:
             return
 
@@ -927,6 +961,7 @@ def _database_official_ranking_snapshot(
                 )
                 method_filter = ""
                 method_parameters: tuple[object, ...] = ()
+                cached_run_rowids: dict[str, array[int]] = {}
                 if version_filter is None:
                     all_run_cell_run_ids: list[str] | None = None
                     if safe_run_ids is None:
@@ -945,14 +980,19 @@ def _database_official_ranking_snapshot(
                             ):
                                 run_ids.add(safe_run_id)
                     run_ids.update(manifest_ids)
+                    all_own_runs = sorted(
+                        set(manifest_ids) | set(_all_lottery_run_ids(connection, lottery_type))
+                    )
                     unlinked_batch: list[int] = []
                     for unlinked_rowid in _unlinked_lottery_cell_rowids(
                         connection,
                         lottery_type,
                         cell_bound,
                         cell_parameters,
-                        sorted(manifest_ids),
+                        all_own_runs,
                         all_run_cell_run_ids,
+                        cached_run_rowids=cached_run_rowids,
+                        cache_run_ids=set(manifest_ids),
                     ):
                         unlinked_batch.append(unlinked_rowid)
                         if len(unlinked_batch) >= _ROWIDS_PER_STATEMENT:
@@ -1099,13 +1139,22 @@ def _database_official_ranking_snapshot(
                                     if chunk_index is not None:
                                         window_rowid_to_chunk[rowid] = chunk_index
                         non_manifest_rowids = array("q")
-                        for (rowid,) in connection.execute(
-                            "SELECT c.rowid FROM replay_backfill_run_cells r "
-                            "JOIN replay_backfill_cells c "
-                            "ON c.cell_identity=r.cell_identity "
-                            "WHERE r.run_id=? ORDER BY r.cell_identity",
-                            (run_id,),
-                        ):
+                        cached_rowids = cached_run_rowids.pop(run_id, None)
+                        run_rowid_iter = (
+                            iter(cached_rowids)
+                            if cached_rowids is not None
+                            else (
+                                int(row[0])
+                                for row in connection.execute(
+                                    "SELECT c.rowid FROM replay_backfill_run_cells r "
+                                    "JOIN replay_backfill_cells c "
+                                    "ON c.cell_identity=r.cell_identity "
+                                    "WHERE r.run_id=? ORDER BY r.cell_identity",
+                                    (run_id,),
+                                )
+                            )
+                        )
+                        for rowid in run_rowid_iter:
                             if rowid in in_manifest_rowids:
                                 chunk_index = window_rowid_to_chunk.get(rowid)
                                 if chunk_index is not None:

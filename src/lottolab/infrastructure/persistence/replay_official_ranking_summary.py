@@ -232,24 +232,18 @@ def _distinct_run_cell_run_ids(connection: sqlite3.Connection) -> list[str]:
 def _own_lottery_run_ids(
     connection: sqlite3.Connection, lottery_type: str, upper_bound: int | None
 ) -> list[str]:
-    """Return run_ids whose manifest belongs to lottery_type (within upper_bound if set)."""
-    if upper_bound is not None:
-        manifest_query, manifest_params = _safe_manifest_query(lottery_type, upper_bound)
-        return [str(row[0]) for row in connection.execute(manifest_query, manifest_params)]
-    found: list[str] = []
-    for (run_id, raw_manifest) in connection.execute(
-        "SELECT run_id,manifest_json FROM replay_backfill_runs ORDER BY run_id"
-    ):
-        try:
-            manifest_value: object = json.loads(raw_manifest)
-        except (TypeError, ValueError):
-            continue
-        if (
-            isinstance(manifest_value, dict)
-            and cast(dict[str, object], manifest_value).get("lottery_type") == lottery_type
-        ):
-            found.append(str(run_id))
-    return found
+    """Return all run_ids whose manifest targets lottery_type (metadata only)."""
+    _ = upper_bound
+    return [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT run_id FROM replay_backfill_runs "
+            "WHERE json_valid(manifest_json) "
+            "AND json_extract(manifest_json,'$.lottery_type')=? "
+            "ORDER BY run_id",
+            (lottery_type,),
+        )
+    ]
 
 
 def _strategy_ranges(strategies: list[str], max_blocks: int) -> list[tuple[str, str]]:

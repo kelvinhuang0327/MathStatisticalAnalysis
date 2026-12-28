@@ -409,6 +409,9 @@ def read_formal_inventory(
     try:
         connection = sqlite3.connect(uri, uri=True, timeout=1.0)
         connection.execute("PRAGMA query_only=ON")
+        # Each run looks its cells up across the whole identity index (about 200 MB).
+        # With SQLite's default 2 MB cache that index is read from disk again per run.
+        connection.execute("PRAGMA cache_size=-262144")
         tables = {
             str(row[0])
             for row in connection.execute(

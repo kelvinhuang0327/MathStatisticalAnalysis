@@ -4950,8 +4950,8 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                     source.unlink()
                     manifest_path.unlink()
                 print(
-                    "Merged successfully; "
-                    f"backup: {backup}; added: {json.dumps(result['added_rows'])}"
+                    f"Merged successfully; backup: {backup}; "
+                    f"added: {json.dumps(result['added_rows'])}"
                     f"; skipped identical: {json.dumps(result['skipped_rows'])}"
                     f"; overlap: {overlap_summary}"
                 )

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: RUF001 -- Traditional Chinese CLI output uses full-width punctuation.
 """Read-only, shared planning inventory with a crash-recoverable cache."""
 
 from __future__ import annotations
@@ -316,6 +317,13 @@ def collect_slots() -> dict[str, Any]:
     return {"capacity": capacity, "short_capacity": 1, "active": active, "waiting": waiting}
 
 
+def collect_forward_forecast() -> dict[str, Any]:
+    from tools import msa_forecast_due
+
+    root = Path(__file__).resolve().parents[1]
+    return msa_forecast_due.collect_progress_summary(root)
+
+
 SOURCES = {
     "claims": collect_claims,
     "tasks": collect_tasks,
@@ -324,6 +332,7 @@ SOURCES = {
     "space": collect_space,
     "checkout": collect_git,
     "heavy_slots": collect_slots,
+    "forward_forecast": collect_forward_forecast,
 }
 
 
@@ -514,6 +523,23 @@ def render(result: dict[str, Any]) -> str:
         json.dumps(fields["claims"], ensure_ascii=False),
         "需要 Owner 處理的急件",
     ]
+    forecast_field = fields["forward_forecast"]
+    forecast = forecast_field["value"]
+    if isinstance(forecast, dict):
+        lines.append("前瞻預測：")
+        for row in cast(list[dict[str, Any]], forecast["lotteries"]):
+            lines.append(
+                f"  {row['label']}：{row['status']}；下次期限 "
+                f"{row['next_deadline_taipei'] or '無每週期限'}；剩餘 "
+                f"{row['remaining'] or '—'}；未結算 {row['unsettled_count']} 筆；"
+                f"開獎資料落後 {row['draws_behind']} 期。"
+            )
+        commands = cast(dict[str, str], forecast["commands"])
+        lines.append("  預覽指令：" + commands["preview"])
+        lines.append("  Owner 登記指令：" + commands["write_owner_only"])
+    else:
+        reason = forecast_field.get("reason", "檢查失敗")
+        lines.append(f"前瞻預測：無法判斷（{reason}）")
     space = fields["space"]["value"]
     if isinstance(space, dict) and space["available_bytes"] < 5 * 1024**3:
         lines.append(f"可用空間低於 5 GiB: {space['available_bytes'] / 1024**3:.2f} GiB")

@@ -234,14 +234,149 @@ def _sidecar_paths(path: Path) -> tuple[Path, ...]:
     return direct
 
 
-def _sidecar_reason(path: Path) -> str | None:
+def _writer_lock_path(database: Path) -> Path:
+    """The persistent flock file that replay_backfill_store keeps next to a scratch DB."""
+    return Path(f"{database}.writer.lock")
+
+
+def _writer_lock_file_reason(info: os.stat_result) -> str | None:
+    """Why this lock file can never count as an unheld leftover, or None."""
+    if stat.S_ISLNK(info.st_mode):
+        return "寫入鎖 sidecar 是符號連結"
+    if not stat.S_ISREG(info.st_mode):
+        return "寫入鎖 sidecar 不是一般檔案"
+    if info.st_uid != os.getuid():
+        return "寫入鎖 sidecar 擁有者不是目前使用者"
+    if info.st_nlink != 1:
+        return f"寫入鎖 sidecar 硬連結數為 {info.st_nlink}"
+    if info.st_size != 0:
+        return f"寫入鎖 sidecar 不是 0 位元組(目前 {info.st_size:,} B)"
+    return None
+
+
+@dataclass(slots=True)
+class IdleWriterLock:
+    """A database's writer lock, held by us; version is None when no lock file exists."""
+
+    path: Path
+    version: FileVersion | None = None
+    descriptor: int = -1
+
+    def changed_reason(self) -> str | None:
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return None if self.version is None else "寫入鎖檔在處理期間消失"
+        except OSError as exc:
+            return f"無法檢查寫入鎖檔:{exc}"
+        if self.version is None:
+            return "寫入鎖檔在處理期間出現"
+        if FileVersion.from_stat(info) != self.version:
+            return "寫入鎖檔在處理期間被換掉或改變"
+        return None
+
+    def release(self) -> None:
+        if self.descriptor >= 0:
+            os.close(self.descriptor)  # closing the only descriptor drops the flock
+            self.descriptor = -1
+
+    def __enter__(self) -> IdleWriterLock:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+def _acquire_idle_writer_lock(database: Path, open_files: LsofSnapshot) -> IdleWriterLock:
+    """Take an existing, unheld writer lock and keep it until release().
+
+    ``open_files`` must be a snapshot that covered the lock file and was taken before this
+    call, so our own descriptor is not in it. The lock file is only read, never created,
+    written or removed. Anything that cannot be confirmed raises ValueError.
+    """
+    lock_path = _writer_lock_path(database)
+    try:
+        info = lock_path.lstat()
+    except FileNotFoundError:
+        return IdleWriterLock(lock_path)
+    except OSError as exc:
+        raise ValueError(f"無法檢查寫入鎖檔:{exc}") from exc
+    reason = _writer_lock_file_reason(info)
+    if reason is not None:
+        raise ValueError(reason)
+    version = FileVersion.from_stat(info)
+    try:
+        descriptor = os.open(
+            lock_path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        )
+    except OSError as exc:
+        raise ValueError(f"無法開啟寫入鎖檔:{exc}") from exc
+    held = IdleWriterLock(lock_path, version, descriptor)
+    try:
+        if FileVersion.from_stat(os.fstat(descriptor)) != version:
+            raise ValueError("寫入鎖檔在開啟時被換掉")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("寫入鎖正被其他程序持有(有人在寫)") from exc
+        except OSError as exc:
+            raise ValueError(f"無法取得寫入鎖:{exc}") from exc
+        if open_files.error is not None:
+            raise ValueError(f"無法確認寫入鎖檔是否被開啟:{open_files.error}")
+        if lock_path in open_files.writers or lock_path in open_files.readers:
+            raise ValueError("寫入鎖沒有被持有,但鎖檔被程序開啟")
+        changed = held.changed_reason()
+        if changed is not None:
+            raise ValueError(changed)
+    except BaseException:
+        held.release()
+        raise
+    return held
+
+
+def _lsof_targets(paths: Iterable[Path]) -> list[Path]:
+    """The databases plus each writer lock file that lsof also has to look at."""
+    targets: list[Path] = []
+    for path in paths:
+        targets.append(path)
+        lock_path = _writer_lock_path(path)
+        try:
+            info = lock_path.lstat()
+        except OSError:
+            continue  # absent, or reported by the lock checks themselves
+        if _writer_lock_file_reason(info) is None:
+            targets.append(lock_path)
+    return targets
+
+
+def _sidecar_reason(
+    path: Path, writer_lock: IdleWriterLock | None = None, *, screen_only: bool = False
+) -> str | None:
+    """Why a sidecar blocks this database.
+
+    Only ``<name>.writer.lock`` may be passed over: either because the caller holds it
+    (``writer_lock``), or, with ``screen_only``, as a first screen before acquiring it.
+    """
+    lock_path = _writer_lock_path(path)
+    if writer_lock is not None:
+        changed = writer_lock.changed_reason()
+        if changed is not None:
+            return changed
     for sidecar in _sidecar_paths(path):
         try:
-            os.lstat(sidecar)
+            info = os.lstat(sidecar)
         except FileNotFoundError:
             continue
         except OSError as exc:
             return f"無法檢查 sidecar {sidecar.name}:{exc}"
+        if sidecar == lock_path:
+            if writer_lock is not None:
+                continue  # verified by changed_reason() above
+            if screen_only:
+                reason = _writer_lock_file_reason(info)
+                if reason is not None:
+                    return reason
+                continue
         if sidecar.name.endswith("-wal"):
             return "存在 -wal sidecar"
         if sidecar.name.endswith("-journal"):
@@ -464,9 +599,14 @@ def candidate(
         return Candidate(path, False, logical, None, "超過 500 MiB")
     if info.st_mtime_ns >= now_ns - int(MIN_IDLE.total_seconds() * 1_000_000_000):
         return Candidate(path, False, logical, None, "最近 24 小時內有修改")
-    sidecar_reason = _sidecar_reason(path)
+    sidecar_reason = _sidecar_reason(path, screen_only=True)
     if sidecar_reason is not None:
         return Candidate(path, False, logical, None, sidecar_reason)
+    try:
+        with _acquire_idle_writer_lock(path, lsof) as writer_lock:
+            lock_note = "" if writer_lock.version is None else "; 寫入鎖檔無人持有"
+    except ValueError as exc:
+        return Candidate(path, False, logical, None, str(exc))
     compressed = compressed_probe(path)
     if compressed is True:
         return Candidate(path, False, logical, None, "已設定 UF_COMPRESSED")
@@ -498,7 +638,7 @@ def candidate(
     reader_note = (
         "; 目前使用者有唯讀 handle,替換後仍讀舊 inode" if path in lsof.readers else ""
     )
-    return Candidate(path, True, logical, private, f"可壓縮{reader_note}")
+    return Candidate(path, True, logical, private, f"可壓縮{lock_note}{reader_note}")
 
 
 def _format_bytes(value: int | None) -> str:
@@ -589,7 +729,7 @@ def report_candidates(
                     valid_for_lsof.append(safe)
             except OSError:
                 pass
-    snapshot = lsof or inspect_user_open_files(valid_for_lsof, log_dir)
+    snapshot = lsof or inspect_user_open_files(_lsof_targets(valid_for_lsof), log_dir)
     results: list[Candidate] = []
     seen: set[Path] = set()
     for raw in paths:
@@ -697,6 +837,7 @@ def compress_one(
     temporary: Path | None = None
     manifest: Path | None = None
     connection: sqlite3.Connection | None = None
+    writer_lock: IdleWriterLock | None = None
     before_private: int | None = None
     after_allocated: int | None = None
     before_sha: str | None = None
@@ -708,7 +849,7 @@ def compress_one(
         if safety_error is not None or safe_path is None:
             raise ValueError(safety_error or "path safety check failed")
         path = safe_path
-        current_lsof = lsof_probe([path], log_dir)
+        current_lsof = lsof_probe(_lsof_targets([path]), log_dir)
         if current_lsof.error is not None:
             raise ValueError(current_lsof.error)
         if path in current_lsof.writers:
@@ -725,8 +866,13 @@ def compress_one(
             raise ValueError("檔案已超過 500 MiB")
         if version.mtime_ns >= time.time_ns() - int(MIN_IDLE.total_seconds() * 1_000_000_000):
             raise ValueError("檔案最近 24 小時內有修改")
-        if _sidecar_reason(path) is not None:
-            raise ValueError(_sidecar_reason(path) or "sidecar appeared")
+        sidecar_reason = _sidecar_reason(path, screen_only=True)
+        if sidecar_reason is not None:
+            raise ValueError(sidecar_reason)
+        writer_lock = _acquire_idle_writer_lock(path, current_lsof)
+        sidecar_reason = _sidecar_reason(path, writer_lock)
+        if sidecar_reason is not None:
+            raise ValueError(sidecar_reason)
         if compressed_probe(path) is not False:
             raise ValueError("來源壓縮旗標無法確認或已壓縮")
         before_private = private_size(path)
@@ -788,8 +934,9 @@ def compress_one(
         current_sha = _sha256(path)
         if current_sha != before_sha:
             raise ValueError("替換前來源 SHA-256 改變")
-        if _sidecar_reason(path) is not None:
-            raise ValueError("替換前出現 SQLite sidecar 或寫入鎖")
+        sidecar_reason = _sidecar_reason(path, writer_lock)
+        if sidecar_reason is not None:
+            raise ValueError(f"替換前出現 SQLite sidecar 或寫入鎖:{sidecar_reason}")
         replace(temporary, path)
         temporary = None
         result_status = "COMPRESSED"
@@ -815,6 +962,8 @@ def compress_one(
                 manifest.unlink(missing_ok=True)
             except OSError as exc:
                 detail += f";無法清除本工具暫存記錄:{exc}"
+        if writer_lock is not None:
+            writer_lock.release()
     elapsed = time.monotonic() - started
     return CompressionResult(
         path=path,

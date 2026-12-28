@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""Plan or run a sequence of independently verified replay imports."""
+
+# pyright: reportPrivateUsage=false
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.interfaces.cli.power_status import parse_pmset_battery_output
+from tools import msa_backup_retention as backup_retention
+from tools import msa_merge as merge
+from tools.msa_merge_lineage_decisions import (
+    _RUN_LINKS_COHORT_SQL,
+    _declaring_runs,
+    _selection_manifest_filter,
+)
+from tools.msa_merge_runtime import (
+    _process_is_alive,
+    confirm_owner_write,
+    prevent_idle_sleep,
+    send_macos_notification,
+)
+from tools.msa_merge_safety import GIB, clone_space_requirement
+from tools.msa_merge_space import (
+    SpaceEstimate,
+    estimate_space,
+    estimate_stage,
+    lease_root,
+    reserved_by_others,
+)
+
+
+@dataclass
+class Item:
+    source: Path
+    estimate: SpaceEstimate
+    strategies: set[tuple[str, str, str]]
+    stage_sha256: str
+    manifest_sha256: str
+    projected_activation: list[object] | None = None
+    approval: dict[str, Any] | None = None
+    remaining: int = 0
+    backup_path: Path | None = None
+    backup_plan_signature: list[list[object]] | None = None
+    initial_backup_paths: tuple[Path, ...] = ()
+    initial_backup_reclaim_bytes: int = 0
+    initial_backup_unknown: int = 0
+    retained_backup_signature: list[object] | None = None
+
+
+def _project_activation(item: Item, target: Path) -> list[object]:
+    """Project source candidates from cohort identities, without cloning the target.
+
+    The merge's own full preview remains authoritative before any write.
+    """
+    with closing(merge._readonly(item.source)) as stage, closing(merge._readonly(target)) as live:
+        runs: list[tuple[object, object]] = []
+        for lottery in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO"):
+            bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+            if bound is None:
+                raise ValueError(f"missing selection boundary for {lottery}")
+            runs.extend(stage.execute(
+                "SELECT r.run_id,r.manifest_json FROM replay_backfill_runs r WHERE "
+                "CASE WHEN json_valid(r.manifest_json) THEN "
+                "json_extract(r.manifest_json,'$.lottery_type')=? ELSE 0 END"
+                + _selection_manifest_filter(), (lottery, bound, bound, bound)
+            ))
+        manifests = {str(run_id): str(raw) for run_id, raw in runs}
+        declarations = _declaring_runs(runs)
+        candidates: list[object] = []
+        for key in sorted(item.strategies):
+            versions = {
+                str(row[0]) for row in stage.execute(
+                    "SELECT DISTINCT execution_version FROM replay_backfill_cells "
+                    "WHERE lottery_type=? AND strategy_id=? AND strategy_version=?", key
+                )
+            }
+            versions.update(
+                str(row[0]) for row in live.execute(
+                    "SELECT DISTINCT execution_version FROM replay_backfill_cells "
+                    "WHERE lottery_type=? AND strategy_id=? AND strategy_version=?", key
+                )
+            )
+            if len(versions) != 1 or live.execute(
+                "SELECT 1 FROM replay_backfill_execution_lineage "
+                "WHERE lottery_type=? AND strategy_id=? AND strategy_version=? LIMIT 1", key
+            ).fetchone():
+                continue
+            version = next(iter(versions))
+            for run_id in declarations.get((*key, version), []):
+                if stage.execute(_RUN_LINKS_COHORT_SQL, (run_id, *key, version)).fetchone():
+                    digest = hashlib.sha256(manifests[run_id].encode("utf-8")).hexdigest()
+                    candidates.append([list(key), version, run_id, digest])
+                    break
+    return candidates
+
+
+def _bounded_source(source: Path) -> set[tuple[str, str, str]]:
+    """Refuse out-of-window rows before reading any stage results or run manifests."""
+    with closing(merge._readonly(source)) as connection:
+        for table in ("replay_backfill_cells", "replay_backfill_targets"):
+            for lottery, bound in (
+                (name, draw_upper_bound(name, DrawReadMode.EXPERIMENT))
+                for name in ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
+            ):
+                if bound is None:
+                    raise ValueError(f"missing selection boundary for {lottery}")
+                if connection.execute(
+                    f"SELECT 1 FROM {table} WHERE lottery_type=? AND "
+                    "(target_draw_id='' OR target_draw_id GLOB '*[^0-9]*' OR "
+                    "CAST(target_draw_id AS INTEGER)>?) LIMIT 1",
+                    (lottery, bound),
+                ).fetchone():
+                    raise ValueError(f"{source}: draw outside selection boundary")
+            if connection.execute(
+                f"SELECT 1 FROM {table} WHERE lottery_type NOT IN "
+                "('BIG_LOTTO','DAILY_539','POWER_LOTTO') LIMIT 1"
+            ).fetchone():
+                raise ValueError(f"{source}: unknown lottery")
+        merge.verify_stage_selection_bounds(connection)
+        return {
+            tuple(row)
+            for row in connection.execute(
+                "SELECT DISTINCT lottery_type,strategy_id,strategy_version "
+                "FROM replay_backfill_strategy_inventory"
+            )
+        }
+
+
+def _inventory(sources: list[Path], target: Path) -> list[Item]:
+    items: list[Item] = []
+    seen_sources: set[Path] = set()
+    seen_strategies: set[tuple[str, str]] = set()
+    for source_arg in sources:
+        source = merge._resolve_stage_source(source_arg)
+        if source in seen_sources:
+            raise ValueError(f"duplicate source: {source}")
+        seen_sources.add(source)
+        strategies = _bounded_source(source)
+        strategy_names = {(lottery, strategy) for lottery, strategy, _version in strategies}
+        overlap = seen_strategies & strategy_names
+        if overlap:
+            raise ValueError(f"sources contain overlapping strategies: {sorted(overlap)}")
+        seen_strategies.update(strategy_names)
+        manifest, stage_sha256, manifest_sha256 = merge._stage_info(
+            source, source.parent / "MERGE_PENDING.json"
+        )
+        merge._verify_store_commit(manifest["store_commit"])
+        merge._check_target(target, source)
+        if merge._activated_holds(target, source):
+            raise ValueError(f"{source}: import would hold previously activated cohorts")
+        initial = estimate_stage(
+            source, target, floor_bytes=clone_space_requirement(source.stat().st_size)
+        )
+        # Later imports can rewrite a larger target than exists at plan time.
+        # Do not cap the estimate by the original target's current size.
+        estimate = estimate_space(
+            initial.stage_bytes, initial.cells, initial.tickets, floor_bytes=initial.floor_bytes
+        )
+        items.append(Item(source, estimate, strategies, stage_sha256, manifest_sha256))
+        print(f"SOURCE_CHECK_OK {source}", flush=True)
+    items.sort(key=lambda item: (item.estimate.required_bytes, str(item.source)))
+    for index, item in enumerate(items):
+        with closing(merge._readonly(item.source)) as connection:
+            for other in items[index + 1 :]:
+                connection.execute(
+                    "ATTACH DATABASE ? AS other", (other.source.as_uri() + "?mode=ro",)
+                )
+                try:
+                    for table, key in (
+                        ("replay_backfill_runs", "run_id"),
+                        ("replay_backfill_cells", "cell_identity"),
+                    ):
+                        if connection.execute(
+                            f"SELECT 1 FROM main.{table} a CROSS JOIN other.{table} b "
+                            f"ON a.{key}=b.{key} LIMIT 1"
+                        ).fetchone():
+                            raise ValueError(
+                                f"sources overlap on {table}.{key}: "
+                                f"{item.source} and {other.source}"
+                            )
+                finally:
+                    connection.execute("DETACH DATABASE other")
+    return items
+
+
+def _retention_runtime(target: Path, clone_target: Path | None) -> backup_retention.Runtime:
+    if clone_target is None:
+        return backup_retention.default_runtime()
+    return backup_retention.Runtime(
+        root=target.parent,
+        private_size=backup_retention.private_size_for_path,
+        open_check=lambda _path: None,
+        freshness=lambda _args: 0,
+        free_bytes=lambda path: shutil.disk_usage(path).free,
+        now=lambda: datetime.now(UTC),
+        lock_check=lambda _root: None,
+        backups_override=target.parent,
+        changelog_override=target.parent / "clone-merge-changelog.jsonl",
+        log_override=target.parent / "queue-backup-retention.jsonl",
+    )
+
+
+def _row_identity(row: backup_retention.Row) -> list[object]:
+    return json.loads(json.dumps([
+        str(row.path),
+        row.logical_bytes,
+        row.mtime_ns,
+        row.inode,
+        row.device,
+        row.mode,
+        row.ctime_ns,
+        row.change_counter,
+        row.page_count,
+    ]))
+
+
+def _retention_signature(plan: backup_retention.Plan) -> list[list[object]]:
+    return json.loads(json.dumps([list(row) for row in plan.signature()]))
+
+
+def _planned_backup_path(target: Path, clone_target: Path | None) -> Path:
+    root = merge.canonical_project_root()
+    directory = root / "data" / "databases" / "backups" if clone_target is None else target.parent
+    return directory / (
+        f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
+    )
+
+
+def _space(
+    items: list[Item],
+    target: Path,
+    *,
+    backup_plan: backup_retention.Plan | None = None,
+) -> list[str]:
+    free = shutil.disk_usage(target.parent).free
+    reserved, _ = reserved_by_others(lease_root(merge.canonical_project_root()), free)
+    old_rows = (
+        tuple(row for row in backup_plan.rows if row.action in {"KEEP", "DELETE"})
+        if backup_plan is not None
+        else ()
+    )
+    old_backup_bytes = sum(row.private_bytes or 0 for row in old_rows)
+    baseline_free = free + old_backup_bytes
+    completed_permanent_bytes = 0
+    retained_backup_bytes = old_backup_bytes
+    errors: list[str] = []
+    for index, item in enumerate(items):
+        available = baseline_free - completed_permanent_bytes - retained_backup_bytes - reserved
+        short = max(0, item.estimate.required_bytes - available)
+        print(
+            f"SPACE_STEP {index + 1}/{len(items)} "
+            f"disk_free={free} completed_permanent={completed_permanent_bytes} "
+            f"old_backup_retained={retained_backup_bytes} reserved_by_others={reserved} "
+            f"available_for_peak={available} next_peak={item.estimate.required_bytes} short={short}"
+        )
+        if short:
+            errors.append(
+                f"insufficient space at step {index + 1} for {item.source}: "
+                f"need {item.estimate.required_bytes}, available {available}, short {short}"
+            )
+        completed_permanent_bytes += item.estimate.growth_bytes
+        retained_backup_bytes = item.estimate.rewrite_bytes
+        item.remaining = (
+            baseline_free - completed_permanent_bytes - retained_backup_bytes - reserved
+        )
+    return errors
+
+
+def _table(items: list[Item]) -> None:
+    print(
+        "source | strategies | cells | tickets | activations | required GiB | "
+        "after-cleanup GiB | planned backup"
+    )
+    if items:
+        print(
+            "  initial eligible old backup bytes "
+            f"{items[0].initial_backup_reclaim_bytes}; "
+            f"private-size unknown {items[0].initial_backup_unknown}"
+        )
+        for path in items[0].initial_backup_paths:
+            print(f"  DELETE_AFTER_FIRST_SUCCESS {path}")
+        print("  Each successful stage keeps its new backup until the next stage validates.")
+    for index, item in enumerate(items):
+        activation = f"{len(item.projected_activation or [])} (projected)"
+        print(
+            f"{item.source} | {len(item.strategies)} | {item.estimate.cells} | "
+            f"{item.estimate.tickets} | {activation} | "
+            f"{item.estimate.required_bytes / GIB:.2f} | "
+            f"{item.remaining / GIB:.2f} | {item.backup_path}"
+        )
+        if index + 1 < len(items):
+            print(f"  DELETE_AFTER_NEXT_SUCCESS {item.backup_path}")
+        print(f"  stage_sha256={item.stage_sha256} manifest_sha256={item.manifest_sha256}")
+        if item.approval is not None:
+            print(json.dumps(item.approval, ensure_ascii=False, sort_keys=True))
+        else:
+            print(
+                json.dumps({"projected_activation": item.projected_activation}, ensure_ascii=False)
+            )
+
+
+def _plan(
+    sources: list[Path],
+    target: Path,
+    *,
+    clone_target: Path | None = None,
+) -> tuple[list[Item], list[str]]:
+    root = merge.canonical_project_root()
+    registry = merge.verify_registry(root)
+    if registry.status != "OK":
+        raise ValueError(f"registry verification is {registry.status}")
+    merge.require_project_database_write_ready(target)
+    merge._prepare_import_target(target)
+    print("TARGET_INTEGRITY_OK", flush=True)
+    backup_runtime = _retention_runtime(target, clone_target)
+    backup_plan = backup_retention.build_plan(backup_runtime, keep=1)
+    backup_signature = _retention_signature(backup_plan)
+    initial_backup_rows = tuple(
+        row for row in backup_plan.rows if row.action in {"KEEP", "DELETE"}
+    )
+    initial_backup_paths = tuple(row.path for row in initial_backup_rows)
+    initial_backup_reclaim = sum(row.private_bytes or 0 for row in initial_backup_rows)
+    initial_backup_unknown = sum(row.private_bytes is None for row in initial_backup_rows)
+    items = _inventory(sources, target)
+    for item in items:
+        item.backup_path = _planned_backup_path(target, clone_target)
+        item.backup_plan_signature = backup_signature
+        item.initial_backup_paths = initial_backup_paths
+        item.initial_backup_reclaim_bytes = initial_backup_reclaim
+        item.initial_backup_unknown = initial_backup_unknown
+        item.projected_activation = _project_activation(item, target)
+        item.approval = json.loads(json.dumps({
+            "source": str(item.source),
+            "stage_sha256": item.stage_sha256,
+            "manifest_sha256": item.manifest_sha256,
+            "cells": item.estimate.cells,
+            "tickets": item.estimate.tickets,
+            "activation": item.projected_activation,
+            "backup_path": str(item.backup_path),
+        }, sort_keys=True))
+    errors = _space(items, target, backup_plan=backup_plan)
+    _table(items)
+    for error in errors:
+        print(error, file=sys.stderr)
+    return items, errors
+
+
+def _state_path() -> Path:
+    return (
+        merge.canonical_project_root()
+        / ".task-data"
+        / "_scratch"
+        / "msa-import-queue"
+        / "latest.json"
+    )
+
+
+def _write_state(state: dict[str, Any], *, summary: bool = False) -> None:
+    destination = _state_path().with_name("summary.json") if summary else _state_path()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=destination.parent, prefix=".queue-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _visible_terminal() -> bool:
+    """Require the list and the response to use the same terminal."""
+    try:
+        return (
+            sys.stdin.isatty()
+            and sys.stdout.isatty()
+            and os.ttyname(sys.stdin.fileno()) == os.ttyname(sys.stdout.fileno())
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _low_battery() -> bool:
+    """Refuse a write when macOS cannot establish its power source."""
+    if sys.platform != "darwin":
+        raise RuntimeError("cannot verify macOS power state on this platform")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/pmset", "-g", "batt"],
+            capture_output=True, text=True, check=False, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("cannot determine power state") from exc
+    source = re.search(r"Now drawing from ['\"]([^'\"]+)['\"]", result.stdout, re.IGNORECASE)
+    if result.returncode or source is None:
+        raise RuntimeError("cannot determine power state")
+    source_name = source.group(1).casefold()
+    if source_name == "ac power":
+        return False
+    if source_name != "battery power":
+        raise RuntimeError("unknown power source")
+    state = parse_pmset_battery_output(result.stdout)
+    if not state.on_battery or state.percentage is None:
+        raise RuntimeError("cannot determine battery percentage")
+    return state.is_low_battery
+
+
+def _run(items: list[Item], target: Path, clone_target: Path | None) -> int:
+    if not _visible_terminal():
+        print("a visible interactive terminal is required", file=sys.stderr)
+        return 1
+    if _low_battery():
+        print("low battery: connect power before importing", file=sys.stderr)
+        return 1
+    sys.stdout.flush()
+    send_macos_notification("匯入清單已顯示, 請回終端機確認。")
+    if (
+        confirm_owner_write(
+            "Import the listed files? [y/N] ", notification_message="請回終端機確認匯入清單。"
+        )
+        != "y"
+    ):
+        print("Cancelled")
+        return 1
+    lock_path = _state_path().with_name("queue.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock_fd)
+        print("another import queue is running", file=sys.stderr)
+        return 1
+    state: dict[str, Any] = {
+        "items": [
+            {
+                "source": str(item.source),
+                "backup": str(item.backup_path),
+                "state": "未開始",
+            }
+            for item in items
+        ],
+        "reason": None,
+        "pid": os.getpid(),
+    }
+    result = 1
+    try:
+        _write_state(state)
+        with merge._interrupt_to_exception():
+            for index, item in enumerate(items):
+                if _low_battery():
+                    raise ValueError("low battery: connect power before continuing")
+                backup_boundary_error = _backup_boundary_error(
+                    items, index, target, clone_target
+                )
+                if backup_boundary_error is not None:
+                    raise ValueError(backup_boundary_error)
+                errors = _space([item], target)
+                if errors:
+                    raise ValueError(errors[0])
+                state["items"][index]["state"] = "進行中"
+                _write_state(state)
+                source = merge._resolve_stage_source(item.source)
+                manifest = source.parent / "MERGE_PENDING.json"
+                if (
+                    source != item.source
+                    or manifest.is_symlink()
+                    or not manifest.is_file()
+                    or merge.source_database_hash(source) != item.stage_sha256
+                    or merge._sha256(manifest) != item.manifest_sha256
+                    or item.backup_path is None
+                    or item.backup_path.exists()
+                    or item.backup_path.is_symlink()
+                ):
+                    raise ValueError(f"approved source or manifest changed: {item.source}")
+
+                def confirm(value: dict[str, Any], *, expected: Item = item) -> bool:
+                    if value != expected.approval:
+                        raise ValueError(f"approved preview changed: {expected.source}")
+                    return True
+
+                code = merge._merge_and_activate_single_version_cohorts(
+                    item.source,
+                    execute=True,
+                    clone_target=clone_target,
+                    allow_identical_overlap=False,
+                    accept_activated_holds=False,
+                    confirmation=confirm,
+                    backup_path=item.backup_path,
+                )
+                if code:
+                    raise ValueError(f"import failed for {item.source} (exit {code})")
+                state["items"][index]["state"] = "完成"
+                _write_state(state)
+                cleanup_code, cleanup_message, retained_signature = _cleanup_older_backups(
+                    items, index, target, clone_target
+                )
+                state["items"][index]["backup_cleanup"] = cleanup_message
+                _write_state(state)
+                if cleanup_code:
+                    raise ValueError(
+                        f"backup retention refused after {item.source}; queue stopped"
+                    )
+                state["items"][index]["backup_cleanup"] = "完成"
+                if retained_signature is None:
+                    raise ValueError("backup retention did not preserve the approved newest backup")
+                item.retained_backup_signature = retained_signature
+                state["items"][index]["retained_backup_signature"] = retained_signature
+        result = 0
+    except BaseException as exc:
+        state["reason"] = f"{type(exc).__name__}: {exc}"
+        for item_state in state["items"]:
+            if item_state["state"] == "進行中":
+                item_state["state"] = "停止"
+        print(state["reason"], file=sys.stderr)
+    finally:
+        try:
+            _write_state(state)
+            _write_state(state, summary=True)
+        finally:
+            os.close(lock_fd)
+    return result
+
+
+def _cleanup_older_backups(
+    items: list[Item],
+    index: int,
+    target: Path,
+    clone_target: Path | None,
+) -> tuple[int, str, list[object] | None]:
+    item = items[index]
+    if item.backup_path is None or item.backup_plan_signature is None:
+        return 1, "missing approved backup identity", None
+    expected_delete = (
+        {str(path) for path in item.initial_backup_paths}
+        if index == 0
+        else {str(items[index - 1].backup_path)}
+    )
+    current_backup = str(item.backup_path)
+    expected_paths = expected_delete | {current_backup}
+    expected_existing: dict[str, list[object]] = {}
+    if index == 0:
+        for signature in item.backup_plan_signature:
+            if len(signature) != 10 or not isinstance(signature[1], str):
+                return 1, "invalid initial backup signature", None
+            path = signature[1]
+            expected_existing[path] = [path, *signature[2:]]
+    for previous in items[:index]:
+        if previous.backup_path is None or previous.retained_backup_signature is None:
+            return 1, "missing prior queue backup", None
+        expected_existing[str(previous.backup_path)] = previous.retained_backup_signature
+
+    captured: list[backup_retention.Plan] = []
+
+    def approve(plan: backup_retention.Plan) -> bool:
+        rows = [row for row in plan.rows if row.action in {"KEEP", "DELETE"}]
+        if {str(row.path) for row in rows} != expected_paths:
+            return False
+        if {str(row.path) for row in plan.deletions} != expected_delete:
+            return False
+        if len(plan.kept) != 1 or str(plan.kept[0].path) != current_backup:
+            return False
+        for row in rows:
+            path = str(row.path)
+            if path == current_backup:
+                if row.action != "KEEP":
+                    return False
+                continue
+            if expected_existing.get(path) != _row_identity(row):
+                return False
+        captured.append(plan)
+        return True
+
+    output = io.StringIO()
+    code = backup_retention.execute_approved_cleanup(
+        approve,
+        runtime=_retention_runtime(target, clone_target),
+        stdout=output,
+    )
+    details = output.getvalue()
+    print(details, end="" if details.endswith("\n") else "\n")
+    retained_signature = None
+    if code == 0 and captured:
+        retained_signature = _row_identity(captured[-1].kept[0])
+    return code, details.strip(), retained_signature
+
+
+def _backup_boundary_error(
+    items: list[Item], index: int, target: Path, clone_target: Path | None
+) -> str | None:
+    if not items or items[index].backup_plan_signature is None:
+        return "missing approved backup signature; queue stopped"
+    plan = backup_retention.build_plan(_retention_runtime(target, clone_target), keep=1)
+    if index == 0:
+        if _retention_signature(plan) != items[index].backup_plan_signature:
+            return "approved backup list changed after confirmation; queue stopped"
+        return None
+    previous = items[index - 1]
+    if previous.backup_path is None or previous.retained_backup_signature is None:
+        return "previous stage backup is not verified; queue stopped"
+    candidates = [row for row in plan.rows if row.action in {"KEEP", "DELETE"}]
+    if (
+        len(candidates) != 1
+        or plan.deletions
+        or len(plan.kept) != 1
+        or str(plan.kept[0].path) != str(previous.backup_path)
+        or _row_identity(plan.kept[0]) != previous.retained_backup_signature
+    ):
+        return "backup set changed between imports; queue stopped before the next stage"
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("plan", "run", "status"))
+    parser.add_argument("--source", action="append", type=Path, default=[])
+    parser.add_argument("--clone-target", type=Path)
+    args = parser.parse_args(argv)
+    if args.action == "status":
+        try:
+            state: dict[str, Any] = json.loads(_state_path().read_text(encoding="utf-8"))
+            if state.get("reason") is None and any(
+                item.get("state") == "進行中" for item in state.get("items", [])
+            ):
+                pid = state.get("pid")
+                if isinstance(pid, int) and not _process_is_alive(pid):
+                    state["reason"] = "執行程序已結束; 請先檢查匯入復原狀態。"
+            print(json.dumps(state, ensure_ascii=False, indent=2))
+            return 0
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            print(f"status unavailable: {exc}", file=sys.stderr)
+            return 1
+    if len(args.source) < 2:
+        parser.error("at least two --source paths are required")
+    completed = False
+    try:
+        with merge._interrupt_to_exception():
+            if args.action == "run":
+                if not _visible_terminal():
+                    print("a visible interactive terminal is required", file=sys.stderr)
+                    return 1
+                official_tool = merge.canonical_project_root() / "tools" / "msa_import_queue.py"
+                if (
+                    args.clone_target is None
+                    and Path(__file__).resolve() != official_tool.resolve()
+                ):
+                    raise ValueError("formal imports require the main checkout's queue tool")
+                version = merge.check_official_tool_version(
+                    "msa_merge", ["--execute"], tool_path=Path(merge.__file__)
+                )
+                retention_version = backup_retention.check_official_tool_version(
+                    backup_retention.TOOL_NAME,
+                    ["--execute"],
+                    tool_path=Path(backup_retention.__file__),
+                )
+                freshness = merge.check_main_freshness("msa_merge", ["--execute"])
+                retention_freshness = backup_retention.check_main_freshness(
+                    backup_retention.TOOL_NAME,
+                    ["--execute"],
+                    repo_path=merge.canonical_project_root(),
+                )
+                if version or retention_version or freshness or retention_freshness:
+                    return version or retention_version or freshness or retention_freshness
+                if _low_battery():
+                    print("low battery: connect power before importing", file=sys.stderr)
+                    return 1
+                if not prevent_idle_sleep(os.getpid()):
+                    raise RuntimeError("cannot prevent idle sleep; refusing to run")
+            elif sys.platform == "darwin" and not prevent_idle_sleep(os.getpid()):
+                raise RuntimeError("cannot prevent idle sleep; refusing to plan")
+            target = (
+                merge._registered_backfill_database()
+                if args.clone_target is None
+                else merge._validated_clone_target(
+                    args.clone_target, merge.canonical_project_root()
+                )
+            )
+            items, errors = _plan(args.source, target, clone_target=args.clone_target)
+            if errors:
+                return 1
+            result = _run(items, target, args.clone_target) if args.action == "run" else 0
+            completed = result == 0
+            return result
+    except Exception as exc:
+        print(f"msa_import_queue: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if args.action == "run":
+            send_macos_notification(
+                "匯入佇列完成。" if completed else "匯入佇列已停止, 請查看狀態。"
+            )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

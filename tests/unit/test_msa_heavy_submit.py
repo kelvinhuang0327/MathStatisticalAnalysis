@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools" / "msa_heavy_submit.py"
 SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"
 TASK = "test-task"
+TEST_NOW = datetime(2026, 12, 28, 12, 55, tzinfo=UTC)
 
 # Implements bootstrap, print, and bootout the way launchd treats a RunAtLoad job
 # without KeepAlive: a new process group, a clean environment, and only the main
@@ -377,7 +378,7 @@ def test_reboot_recovers_never_started_and_resumable_jobs_in_submit_order(
     launchd: Launchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launchd.directory.joinpath("bootstrap-only").touch()
-    boot_time = datetime.now(UTC).replace(microsecond=0)
+    boot_time = TEST_NOW
     submitted_at = boot_time - timedelta(hours=1)
     unchanged_names = ["done-0", "done-1", "done-2", "old-gone-0", "old-gone-1"]
     for index in range(10):
@@ -473,7 +474,7 @@ def test_five_simultaneous_triggers_bootstrap_each_recovered_job_once(
     launchd: Launchd, tmp_path: Path
 ) -> None:
     launchd.directory.joinpath("bootstrap-only").touch()
-    boot_time = datetime.now(UTC).replace(microsecond=0)
+    boot_time = TEST_NOW
     submitted_at = boot_time - timedelta(hours=1)
     for index in range(10):
         _seed_job(
@@ -531,7 +532,7 @@ def test_launchctl_query_failure_without_reboot_does_not_resubmit(
 ) -> None:
     launchd.directory.joinpath("bootstrap-only").touch()
     launchd.directory.joinpath("unknown-print").touch()
-    boot_time = datetime.now(UTC).replace(microsecond=0)
+    boot_time = TEST_NOW
     _seed_job(
         launchd,
         "no-reboot",
@@ -567,7 +568,7 @@ def test_missing_launchd_label_without_reboot_does_not_resubmit(
     launchd: Launchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launchd.directory.joinpath("bootstrap-only").touch()
-    boot_time = datetime.now(UTC).replace(microsecond=0)
+    boot_time = TEST_NOW
     _seed_job(
         launchd,
         "same-boot",
@@ -606,7 +607,7 @@ def test_reboot_does_not_resubmit_jobs_with_missing_inputs(
     missing: str,
 ) -> None:
     launchd.directory.joinpath("bootstrap-only").touch()
-    boot_time = datetime.now(UTC).replace(microsecond=0)
+    boot_time = TEST_NOW
     record = _seed_job(
         launchd,
         f"missing-{missing}",
@@ -674,7 +675,7 @@ def test_recovery_rebuilds_pythonpath_from_existing_project_cwd(
 def test_reboot_resume_runs_a_claimed_resumable_job_once(
     launchd: Launchd, tmp_path: Path
 ) -> None:
-    submitted_at = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2)
+    submitted_at = TEST_NOW - timedelta(hours=2)
     record = _seed_job(
         launchd,
         "claimed-resumable",
@@ -690,7 +691,7 @@ def test_reboot_resume_runs_a_claimed_resumable_job_once(
         str(marker),
     )
     record["reboot_resume_pending"] = True
-    record["reboot_recovery_boot_time"] = datetime.now(UTC).isoformat(timespec="seconds")
+    record["reboot_recovery_boot_time"] = TEST_NOW.isoformat(timespec="seconds")
     record["reboot_recovery_count"] = 1
     record_path = launchd.record("claimed-resumable")
     record_path.write_text(json.dumps(record), encoding="utf-8")

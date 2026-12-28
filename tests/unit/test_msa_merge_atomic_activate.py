@@ -710,6 +710,308 @@ def test_atomic_activation_execute_only_records_stage_run_and_reports_outside_ca
     assert recorded == [("DAILY_539", "atomic-strategy", "v1", "exec-1")]
 
 
+def test_promoted_preview_imports_once_and_keeps_verified_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import msa_merge_safety
+
+    target, source = _world(tmp_path, monkeypatch)
+    before = _sha256(target)
+    copies: list[Path] = []
+    confirmations: list[str] = []
+    original_copy = merge_module._copy_stage_rows
+
+    def count_copy(*args: Any, **kwargs: Any) -> tuple[int, int]:
+        copies.append(target)
+        return original_copy(*args, **kwargs)
+
+    def skip_sync(_path: Path) -> None:
+        pass
+
+    def exchange(first: Path, second: Path) -> None:
+        temporary = tmp_path / "exchange-temporary"
+        first.replace(temporary)
+        second.replace(first)
+        temporary.replace(second)
+
+    def rename_exclusive(first: Path, second: Path) -> None:
+        assert not second.exists()
+        first.rename(second)
+
+    def confirm(prompt: str, **_kwargs: object) -> str:
+        confirmations.append(prompt)
+        return "y"
+
+    monkeypatch.setattr(merge_module, "_copy_stage_rows", count_copy)
+    monkeypatch.setattr(msa_merge_safety, "sync_file_for_replacement", skip_sync)
+    monkeypatch.setattr(msa_merge_safety, "sync_directory", skip_sync)
+    monkeypatch.setattr(msa_merge_safety, "_exchange_files", exchange)
+    monkeypatch.setattr(msa_merge_safety, "_rename_exclusive", rename_exclusive)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 0
+    assert len(copies) == len(merge_module._MERGE_TABLES)
+    assert confirmations == ["Continue? [y/N] "]
+    record = json.loads((target.parent / "clone-merge-changelog.jsonl").read_text())
+    assert record["before_sha256"] == before
+    assert record["after_sha256"] == _sha256(target)
+    assert _sha256(Path(record["backup"])) == before
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        assert connection.execute(
+            "SELECT decision_type FROM replay_backfill_execution_lineage"
+        ).fetchall() == [("ACTIVATE",)]
+
+
+def test_promoted_preview_applies_source_parity_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tools import msa_merge_safety
+
+    target, _ = _world(tmp_path, monkeypatch)
+    source = _stage(
+        tmp_path / "stage-mixed" / "stage.sqlite3",
+        strategies=("safe-strategy", "different-strategy"),
+    )
+    registry_path = tmp_path / "strategy_source_parity.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "DAILY_539",
+                        "strategy_id": "different-strategy",
+                        "strategy_version": "v1",
+                        "conclusion": "DIFFERENT",
+                        "compared_periods": 40,
+                        "different_periods": 3,
+                        "reason": "audit found source behavior differences",
+                        "evidence_path": ".task-data/_scratch/parity/report.csv",
+                        "repaired_strategy_id": "different-strategy__source_v1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        merge_module,
+        "load_strategy_source_parity",
+        lambda: load_strategy_source_parity(registry_path),
+    )
+
+    def skip_sync(_path: Path) -> None:
+        pass
+
+    def exchange(first: Path, second: Path) -> None:
+        temporary = tmp_path / "exchange-temporary"
+        first.replace(temporary)
+        second.replace(first)
+        temporary.replace(second)
+
+    def rename_exclusive(first: Path, second: Path) -> None:
+        assert not second.exists()
+        first.rename(second)
+
+    monkeypatch.setattr(msa_merge_safety, "sync_file_for_replacement", skip_sync)
+    monkeypatch.setattr(msa_merge_safety, "sync_directory", skip_sync)
+    monkeypatch.setattr(msa_merge_safety, "_exchange_files", exchange)
+    monkeypatch.setattr(msa_merge_safety, "_rename_exclusive", rename_exclusive)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--promote-preview", "--execute",
+         "--clone-target", str(target)]
+    ) == 0
+    output = capsys.readouterr().out
+    assert "SKIPPED_SOURCE_PARITY DAILY_539|different-strategy|v1|DIFFERENT" in output
+    with sqlite3.connect(target) as connection:
+        assert connection.execute(
+            "SELECT strategy_id FROM replay_backfill_execution_lineage"
+        ).fetchall() == [("safe-strategy",)]
+    record = json.loads(
+        (target.parent / "clone-merge-changelog.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert record["source_parity_skipped"] == ["DAILY_539|different-strategy|v1"]
+    assert record["source_parity_allowed"] == []
+
+
+@pytest.mark.parametrize("changed", ["target", "source", "manifest", "registry"])
+def test_promoted_preview_rejects_inputs_changed_at_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    registry_changed = False
+    old_registry = merge_module.verify_registry
+
+    def registry(root: Path) -> Any:
+        if registry_changed:
+            return SimpleNamespace(status="OK", registry_sha256="changed")
+        return old_registry(root)
+
+    def confirm(_prompt: str, **_kwargs: object) -> str:
+        nonlocal registry_changed
+        if changed in ("target", "source"):
+            with sqlite3.connect(target if changed == "target" else source) as connection:
+                connection.execute("PRAGMA user_version=7")
+        elif changed == "manifest":
+            with (source.parent / "MERGE_PENDING.json").open("a", encoding="utf-8") as stream:
+                stream.write(" ")
+        else:
+            registry_changed = True
+        return "y"
+
+    monkeypatch.setattr(merge_module, "verify_registry", registry)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    before = _sha256(target)
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 1
+    if changed != "target":
+        assert _sha256(target) == before
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("changed", ["target", "source", "manifest", "registry"])
+def test_promoted_preview_rechecks_inputs_after_writer_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    changed: str,
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before = _sha256(target)
+    registry_changed = False
+    changed_target: list[str] = []
+    original_registry = merge_module.verify_registry
+    original_lock = merge_module._acquire_writer_lock
+
+    def registry(root: Path) -> Any:
+        if registry_changed:
+            return SimpleNamespace(status="OK", registry_sha256="changed")
+        return original_registry(root)
+
+    def accept_confirmation(_prompt: str, **_kwargs: object) -> str:
+        return "y"
+
+    @contextmanager
+    def mutate_after_lock(path: Path) -> Generator[None]:
+        nonlocal registry_changed
+        with original_lock(path):
+            if changed == "target":
+                with sqlite3.connect(target) as connection:
+                    connection.execute("PRAGMA user_version=7")
+                changed_target.append(_sha256(target))
+            elif changed == "source":
+                with sqlite3.connect(source) as connection:
+                    connection.execute("PRAGMA user_version=7")
+            elif changed == "manifest":
+                with (source.parent / "MERGE_PENDING.json").open("a", encoding="utf-8") as stream:
+                    stream.write(" ")
+            else:
+                registry_changed = True
+            yield
+
+    monkeypatch.setattr(merge_module, "verify_registry", registry)
+    monkeypatch.setattr(merge_module, "_acquire_writer_lock", mutate_after_lock)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", accept_confirmation)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 1
+
+    assert "changed after confirmation" in capsys.readouterr().err
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+    assert _sha256(target) == (changed_target[0] if changed == "target" else before)
+
+
+def test_recovery_check_reports_old_target_with_interrupted_backup_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, _source = _world(tmp_path, monkeypatch)
+    backup = target.parent / f"{target.name}.test.sqlite3"
+    os.link(target, backup)
+    before = _sha256(target)
+    marker = target.parent / f".{target.name}.promote-recovery.json"
+    marker.write_text(json.dumps({
+        "target": str(target), "backup": str(backup),
+        "preview": str(target.parent / f".{target.name}.atomic-preview-test.sqlite3"),
+        "before_sha256": before, "after_sha256": "b" * 64,
+    }), encoding="utf-8")
+    assert merge_module.main(["--recover-check", "--clone-target", str(target)]) == 0
+    output = capsys.readouterr().out
+    assert "target is the old database" in output
+    assert "Next:" in output
+    assert "--recover-preview-promotion" in output
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_recover_promotion_restores_or_finishes_backup_after_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: bool
+) -> None:
+    target, _source = _world(tmp_path, monkeypatch)
+    preview = target.parent / f".{target.name}.atomic-preview-{'a' * 32}.sqlite3"
+    backup = target.parent / f"{target.name}.test.sqlite3"
+    shutil.copyfile(target, preview)
+    before = _sha256(preview)
+    with sqlite3.connect(target) as connection:
+        connection.execute("PRAGMA user_version=7")
+    after = _sha256(target)
+    marker = merge_module._promotion_recovery_marker(target)
+    marker.write_text(json.dumps({
+        "target": str(target), "preview": str(preview), "backup": str(backup),
+        "before_sha256": before, "after_sha256": after,
+    }), encoding="utf-8")
+    log = target.parent / "clone-merge-changelog.jsonl"
+    if recorded:
+        log.write_text(json.dumps({
+            "target": str(target), "before_sha256": before, "after_sha256": after,
+        }) + "\n", encoding="utf-8")
+
+    def exchange(first: Path, second: Path) -> None:
+        temporary = tmp_path / "exchange-temporary"
+        first.replace(temporary)
+        second.replace(first)
+        temporary.replace(second)
+
+    def rename_exclusive(first: Path, second: Path) -> None:
+        assert not second.exists()
+        first.rename(second)
+
+    def skip_sync(_path: Path) -> None:
+        pass
+
+    monkeypatch.setattr(merge_module, "_exchange_files", exchange)
+    monkeypatch.setattr(merge_module, "_rename_exclusive", rename_exclusive)
+    monkeypatch.setattr(merge_module, "sync_directory", skip_sync)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    command = ["--recover-preview-promotion", "--clone-target", str(target)]
+    assert merge_module.main(command) == 0
+    assert _sha256(target) == after
+    assert merge_module.main([*command, "--execute"]) == 0
+    assert _sha256(target) == (after if recorded else before)
+    assert _sha256(backup if recorded else preview) == (before if recorded else after)
+    assert marker.exists()
 def test_atomic_import_skips_different_strategy_but_activates_same_strategy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -946,8 +1248,10 @@ def _after_preparation(
     """Run ``change`` on the target right after its pre-confirmation checks."""
     original = merge_module._prepare_import_target
 
-    def prepare_then_change(target: Path) -> Any:
-        snapshot = original(target)
+    def prepare_then_change(
+        target: Path, *, check_foreign_keys: bool = False
+    ) -> Any:
+        snapshot = original(target, check_foreign_keys=check_foreign_keys)
         change(target)
         return snapshot
 
@@ -1006,6 +1310,110 @@ def test_post_write_foreign_key_violation_restores_the_original_clone(
     assert "foreign-key violations" in capsys.readouterr().err
     assert target.read_bytes() == before_bytes
     assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_promoted_preview_refuses_a_target_changed_after_its_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    changed: list[str] = []
+    confirmation_calls: list[str] = []
+
+    def change(path: Path) -> None:
+        with sqlite3.connect(path) as connection:
+            connection.execute("PRAGMA user_version=7")
+        changed.append(_sha256(path))
+
+    def confirm(prompt: str, **_kwargs: object) -> str:
+        confirmation_calls.append(prompt)
+        return "y"
+
+    _after_preparation(monkeypatch, change)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 1
+
+    assert "target changed during preview" in capsys.readouterr().err
+    assert confirmation_calls == []
+    assert _sha256(target) == changed[0]
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_promoted_preview_foreign_key_violation_is_never_promoted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before_bytes = target.read_bytes()
+    original_readback = merge_module._readback
+    previews: list[Path] = []
+
+    def readback_then_orphan(*args: Any, **kwargs: Any) -> None:
+        original_readback(*args, **kwargs)
+        previews.append(args[1])
+        if len(previews) == 1:  # leave the pre-confirmation preview intact
+            return
+        with sqlite3.connect(args[1]) as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("CREATE TABLE orphan_parent (id INTEGER PRIMARY KEY)")
+            connection.execute("CREATE TABLE orphan (id INTEGER REFERENCES orphan_parent(id))")
+            connection.execute("INSERT INTO orphan VALUES (404)")
+
+    def confirm(_prompt: str, **_kwargs: object) -> str:
+        return "y"
+
+    monkeypatch.setattr(merge_module, "_readback", readback_then_orphan)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 1
+
+    assert len(previews) == 2
+    assert "foreign-key violations" in capsys.readouterr().err
+    assert target.read_bytes() == before_bytes
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_preconfirmation_foreign_key_violation_is_rejected_before_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    with sqlite3.connect(target) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("CREATE TABLE preflight_parent (id INTEGER PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE preflight_child (parent_id INTEGER REFERENCES preflight_parent(id))"
+        )
+        connection.execute("INSERT INTO preflight_child VALUES (404)")
+    before_bytes = target.read_bytes()
+    confirmation_calls: list[str] = []
+
+    def confirm(prompt: str, **_kwargs: object) -> str:
+        confirmation_calls.append(prompt)
+        return "y"
+
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 1
+
+    assert "foreign-key violations before confirmation" in capsys.readouterr().err
+    assert confirmation_calls == []
+    assert target.read_bytes() == before_bytes
 
 
 def test_combined_path_refuses_a_backup_that_differs_from_the_checked_hash(

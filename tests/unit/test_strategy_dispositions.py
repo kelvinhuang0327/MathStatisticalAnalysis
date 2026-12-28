@@ -120,6 +120,13 @@ def test_ranking_lists_a_duplicate_alias_once_and_without_rank(
                     strategy_version=str(row["strategy_version"]),
                 ),
                 "strategy_name": row["strategy_id"],
+                "source_parity": {
+                    "conclusion": "NOT_CHECKED",
+                    "compared_periods": None,
+                    "different_periods": None,
+                    "repaired_strategy_id": None,
+                    "repaired_strategy_enabled": None,
+                },
             }
         )
 

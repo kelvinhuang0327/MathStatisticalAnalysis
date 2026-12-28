@@ -12,6 +12,7 @@ from lottolab.interfaces.api.replay_backfill import (
     OfficialRankingParameterSourceSummary,
     OfficialRankingResponse,
     OfficialRankingRow,
+    OfficialRankingSourceParity,
 )
 
 OUTPUT = (
@@ -37,6 +38,13 @@ def row(*, pair: str, excluded: bool) -> OfficialRankingRow:
             strategy_name="Excluded synthetic strategy",
             registered=False,
             strategy_version="v1",
+            source_parity=OfficialRankingSourceParity(
+                conclusion="NOT_CHECKED",
+                compared_periods=None,
+                different_periods=None,
+                repaired_strategy_id=None,
+                repaired_strategy_enabled=None,
+            ),
             parameter_source_category="PENDING_AUDIT",
             parameter_lookahead_status="NOT_AUDITED",
             parameter_source_text="參數：尚未稽核",  # noqa: RUF001
@@ -72,6 +80,13 @@ def row(*, pair: str, excluded: bool) -> OfficialRankingRow:
         strategy_name="Included synthetic strategy",
         registered=True,
         strategy_version="v1",
+        source_parity=OfficialRankingSourceParity(
+            conclusion="SAME",
+            compared_periods=4,
+            different_periods=0,
+            repaired_strategy_id=None,
+            repaired_strategy_enabled=None,
+        ),
         parameter_source_category="SOURCE_UNKNOWN",
         parameter_lookahead_status="UNDETERMINED",
         parameter_source_text="參數：來源不明",  # noqa: RUF001

@@ -34,16 +34,20 @@
 - PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；沒有新提交時顯示「已是最新」並退出 0；需要確認時先送通知，只在互動終端詢問，預設最多等 10 分鐘（可用 --confirmation-timeout-seconds 調整），逾時等同拒絕；更新只會被實際使用本次變更檔案或無法判斷來源的程序擋下，僅使用虛擬環境或路徑的程序不擋。
 - main 更新後，以現存小型暫存庫和 tools/msa_scratch_clone_guard.py 建立的唯讀正式庫複本執行一次 .venv/bin/python -B tools/msa_main_smoke.py --stage-db <暫存庫> --ranking-db <唯讀複本>；首次由 Owner 確認基準時加 --accept-current-baseline <說明>，後續只有「正常」代表快檢通過。
+- PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；沒有新提交時顯示「已是最新」並退出 0；需要確認時先送通知，只在互動終端詢問，預設最多等 10 分鐘（可用 --confirmation-timeout-seconds 調整），逾時等同拒絕；更新只會被實際使用本次變更檔案或無法判斷來源的程序擋下，僅使用虛擬環境或路徑的程序不擋。Owner 要同時清掉已合併的工作樹時加 `--remove-merged`：更新後（沒有新提交時也會做）用 msa_delete 的安全判斷列出一次最多 25 棵（`--remove-limit` 可調），在互動終端輸入 `y` 才移除；非互動執行時忽略這個選項。
 - main 更新後先用 `tools/msa_stage_rerun_check.py` 檢查暫存庫；只重跑判定「要重跑」的策略，「無法判斷」先釐清原因。
+- 唯讀工作綁定某個提交；main 前進後先跑 `tools/msa_job_inputs_check.py`，回 0 就沿用結果，不重排，也不改判 NOT RUN。工作執行中不可更新它所用的工作樹。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
 - 回報進度一律執行 `.venv/bin/python -B tools/msa_progress.py`；需要機器可讀格式時加 `--json`。
 - App 重啟或回合中斷後自動續接不算停止；先讀 `progress.md` 與 git 狀態、看程序是否還在，再接著做，排隊也不是結案理由。續接後 30 分鐘內的未完成結案只有兩個出口：`--reason` 寫明 Owner 要求停止，或下一步只有 Owner 能做（`--reason` 加 `--next-by owner`，`--next` 寫出 Owner 要做的動作）。
-- 超過 2 分鐘的重工作用 `tools/msa_heavy_submit.py submit --task-id <任務代號> --name <工作名稱> -- <指令>` 送出（launchd 一次性工作，App 被強制結束仍會跑完、排隊號碼不變），之後用 `status`、`wait`、`logs`、`stop` 加同樣兩個參數接續；同名工作只執行一次，重開機後顯示 `disappeared`，要重跑請換工作名稱。只傳 `PATH`、`PYTHONPATH` 和用 `--env <名稱>` 列出的變數。
+- 超過 2 分鐘的重工作用 `tools/msa_heavy_submit.py submit --task-id <任務代號> --name <工作名稱> -- <指令>` 送出（launchd 一次性工作，App 被強制結束仍會跑完、排隊號碼不變），之後用 `status`、`wait`、`logs`、`stop` 加同樣兩個參數接續；重開機後第一次執行 `submit`、`status` 或 `wait` 時，從未開始的工作按提交順序用原名稱恢復，已開始且標記 `--resumable` 的工作沿用續跑方式恢復，其他已開始的工作維持 `disappeared` 且不自動重跑。只傳 `PATH`、`PYTHONPATH` 和用 `--env <名稱>` 列出的變數。
 - 5 分鐘內的檢查用 `--max-minutes`；可續跑的回放用 `--resumable`；不可用 `kill -STOP`。
 - 本機非 CI 的聚焦 pytest、`msa_merge --check`、`msa_stage_rank_preview` 與 replay-backfill 回放會自動共用 heavy-slot 隊列；使用電池且低於 40% 時，新的重工作等接上電源再開始。可用記憶體低於 20% 時，隊伍內沒有其他重工作才放行 1 個，低於 10% 不放行新的（已在跑的不停；沒有 `--wait-forever` 時因記憶體等超過 2 小時回傳 75；紀錄在隊伍資料夾的 `memory-events.jsonl`）。
 - 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`；代號用 `msa_start` 登記的完整代號。並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；只有最晚預約的任務因空間超額退出 5；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
+- PR 綠燈代表受影響的測試通過；整套測試結果看 main。
+- 開 PR 時必須在說明加入 `驗收狀態：K1=PASS K2=PASS` 格式的驗收狀態行；驗收結果改變時更新該行，非必過項可標為 `K3=NOT_RUN（非必過）`。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
 - 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表這個任務登記過，處理方式見下一條，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。完成交付後執行 `msa_start --finish <代號> --result <PR 號或輸出路徑>`；`--continue-of` 只在原任務閒置 30 分鐘以上時通過。
 - `msa_start` 退出 3 時不要直接結束，先執行 `.venv/bin/python -B tools/msa_duplicate_state.py <代號或它印出的路徑>`，照 `DO` 處理：已完成就回報既有結果；有其他對話在做就不重做；中斷或未完成就用 `COMMAND` 登記接續，從原工作樹、分支與 `progress.md` 停下的地方做完；剛停下就等 `RETRY_AFTER_MINUTES` 後再查一次。稿子只寫「3 代表重複，回報後停止」時，以本條為準。只印 `SIMILAR` 代表目標文字相近，先比對是不是同一題；不是就加 `--distinct-from <原目標>` 重新登記。

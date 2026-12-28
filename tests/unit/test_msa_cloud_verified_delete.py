@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -14,6 +16,7 @@ from typing import Any, cast
 
 import pytest
 import tools.msa_cloud_verified_delete as cloud_delete
+from tools import msa_backup_retention
 from tools.msa_cloud_verified_delete import (
     Decision,
     OpenCoverageProbe,
@@ -71,7 +74,7 @@ class FakeRunner:
                     return CompletedProcess(argv, 1, "", "missing")
                 return CompletedProcess(argv, 0, value, "")
         if argv[0].endswith("lsof") or argv[0] == "lsof":
-            if "-F0n" in argv:
+            if "-F0pcfn" in argv:
                 paths = argv[argv.index("--") + 1 :]
                 if self.lsof_response is not None:
                     code, stdout, stderr = self.lsof_response
@@ -96,7 +99,14 @@ class FakeRunner:
                                 handle_info.st_ino,
                             ):
                                 opened.add(handle)
-                    lsof_output = "".join(f"n{path}\0" for path in sorted(opened))
+                    lsof_output = ""
+                    if opened:
+                        lsof_output = (
+                            f"p{os.getpid()}\0\ncpytest\0\n"
+                            + "".join(
+                                f"f3r\0\nn{path}\0\n" for path in sorted(opened)
+                            )
+                        )
                     result = CompletedProcess(argv, 0 if opened else 1, lsof_output, "")
                 if self.after_lsof is not None:
                     self.after_lsof()
@@ -371,6 +381,159 @@ def _synthetic_file(tmp_path: Path, name: str = "candidate.sqlite3") -> Path:
     return path
 
 
+def test_lsof_parsers_accept_single_record_separator_and_report_processes() -> None:
+    backup_single = "p123\0\nf3\0n/tmp/one.sqlite3\0\n"
+    backup_two_processes = (
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/one.sqlite3\0\n"
+        "p456\0\ncmigrator\0\nf4r\0\nn/tmp/two.sqlite3\0\n"
+    )
+    backup_two_files = (
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/one.sqlite3\0\n"
+        "f4r\0\nn/tmp/two.sqlite3\0\n"
+    )
+    backup_single_records = msa_backup_retention._parse_lsof_names(  # pyright: ignore[reportPrivateUsage]
+        backup_single
+    )
+    assert backup_single_records is not None
+    assert backup_single_records == (
+        (123, None, "/tmp/one.sqlite3"),
+    )
+    assert "PID 123" in msa_backup_retention._format_lsof_open_reason(  # pyright: ignore[reportPrivateUsage]
+        backup_single_records
+    )
+    assert "worker" not in msa_backup_retention._format_lsof_open_reason(  # pyright: ignore[reportPrivateUsage]
+        backup_single_records
+    )
+    assert msa_backup_retention._parse_lsof_names(backup_two_processes) == (  # pyright: ignore[reportPrivateUsage]
+        (123, "worker", "/tmp/one.sqlite3"),
+        (456, "migrator", "/tmp/two.sqlite3"),
+    )
+    assert msa_backup_retention._parse_lsof_names(backup_two_files) == (  # pyright: ignore[reportPrivateUsage]
+        (123, "worker", "/tmp/one.sqlite3"),
+        (123, "worker", "/tmp/two.sqlite3"),
+    )
+
+    cloud_single = "p123\0\nf3\0n/tmp/one.sqlite3\0\n"
+    cloud_two_processes = (
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/one.sqlite3\0\n"
+        "p456\0\ncmigrator\0\nf4r\0\nn/tmp/two.sqlite3\0\n"
+    )
+    cloud_two_files = (
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/one.sqlite3\0\n"
+        "f4r\0\nn/tmp/two.sqlite3\0\n"
+    )
+    cloud_single_records = cloud_delete._parse_lsof_names(  # pyright: ignore[reportPrivateUsage]
+        cloud_single
+    )
+    assert cloud_single_records is not None
+    assert cloud_single_records == (
+        (123, None, "/tmp/one.sqlite3"),
+    )
+    assert "PID 123" in cloud_delete._format_lsof_open_reason(  # pyright: ignore[reportPrivateUsage]
+        cloud_single_records
+    )
+    assert "worker" not in cloud_delete._format_lsof_open_reason(  # pyright: ignore[reportPrivateUsage]
+        cloud_single_records
+    )
+    assert cloud_delete._parse_lsof_names(cloud_two_processes) == (  # pyright: ignore[reportPrivateUsage]
+        (123, "worker", "/tmp/one.sqlite3"),
+        (456, "migrator", "/tmp/two.sqlite3"),
+    )
+    assert cloud_delete._parse_lsof_names(cloud_two_files) == (  # pyright: ignore[reportPrivateUsage]
+        (123, "worker", "/tmp/one.sqlite3"),
+        (123, "worker", "/tmp/two.sqlite3"),
+    )
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/one.sqlite3",  # truncated
+        "cworker\0\nf3r\0\nn/tmp/one.sqlite3\0\n",  # no PID
+        "p123\0\ncworker\0\nn/tmp/one.sqlite3\0\n",  # no FD
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/name\ncontinued\0\n",
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/one.sqlite3\0\n\n",
+        "p123\0\nxunknown\0\nf3r\0\nn/tmp/one.sqlite3\0\n",
+    ],
+)
+def test_backup_lsof_parser_rejects_incomplete_or_unsafe_fields(output: str) -> None:
+    assert msa_backup_retention._parse_lsof_names(output) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "p123\0\ncworker\0\nf3r\0\nn/tmp/one.sqlite3",  # truncated
+        "cworker\0\nn/tmp/one.sqlite3\0\n",  # no PID
+        "p123\0\ncworker\0\n",  # no file name
+        "p123\0\ncworker\0\nn/tmp/name\ncontinued\0\n",
+        "p123\0\ncworker\0\nn/tmp/one.sqlite3\0\n\n",
+        "p123\0\nxunknown\0\nn/tmp/one.sqlite3\0\n",
+    ],
+)
+def test_cloud_lsof_parser_rejects_incomplete_or_unsafe_fields(output: str) -> None:
+    assert cloud_delete._parse_lsof_names(output) is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_real_lsof_parsers_report_current_pid_while_file_is_open(tmp_path: Path) -> None:
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        pytest.skip("lsof is not installed; real descriptor visibility cannot be checked")
+
+    path = _synthetic_file(tmp_path)
+    pid = os.getpid()
+    with path.open("rb"):
+        backup_result = subprocess.run(
+            [lsof, "-nP", "-F0pcfn", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        cloud_result = subprocess.run(
+            [lsof, "-nP", "-F0pcfn", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert backup_result.returncode == 0 and backup_result.stderr == ""
+        assert cloud_result.returncode == 0 and cloud_result.stderr == ""
+        backup_records = msa_backup_retention._parse_lsof_names(  # pyright: ignore[reportPrivateUsage]
+            backup_result.stdout
+        )
+        cloud_records = cloud_delete._parse_lsof_names(  # pyright: ignore[reportPrivateUsage]
+            cloud_result.stdout
+        )
+        assert backup_records is not None and any(
+            record[0] == pid and record[2] == str(path) for record in backup_records
+        )
+        assert cloud_records is not None and any(
+            record[0] == pid and record[2] == str(path) for record in cloud_records
+        )
+
+    backup_closed = subprocess.run(
+        [lsof, "-nP", "-F0pcfn", "--", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    cloud_closed = subprocess.run(
+        [lsof, "-nP", "-F0pcfn", "--", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert backup_closed.returncode == 1 and backup_closed.stderr == ""
+    assert cloud_closed.returncode == 1 and cloud_closed.stderr == ""
+    assert msa_backup_retention._parse_lsof_names(  # pyright: ignore[reportPrivateUsage]
+        backup_closed.stdout
+    ) == ()
+    assert cloud_delete._parse_lsof_names(cloud_closed.stdout) is None  # pyright: ignore[reportPrivateUsage]
+
+
 def _incomplete_coverage_probe(
     executable: str,
     paths: Sequence[Path],
@@ -469,8 +632,8 @@ def test_open_file_record_preserves_whitespace_newline_and_non_ascii(
 
     observation = _open_observations(runtime, [path])[str(path)]
 
-    assert observation.state == "OPEN"
-    assert "lsof 顯示" in observation.reason
+    assert observation.state == "UNKNOWN"
+    assert "格式無效" in observation.reason
 
 
 def test_hardlink_alias_is_classified_as_open(tmp_path: Path) -> None:
@@ -525,7 +688,7 @@ def test_occupancy_batching_keeps_each_256_path_boundary(tmp_path: Path) -> None
 
     observations = _open_observations(runtime, paths)
 
-    lsof_calls = [call for call in runner.calls if "-F0n" in call]
+    lsof_calls = [call for call in runner.calls if "-F0pcfn" in call]
     assert len(lsof_calls) == 2
     assert len(lsof_calls[0][lsof_calls[0].index("--") + 1 :]) == 256
     assert len(lsof_calls[1][lsof_calls[1].index("--") + 1 :]) == 2
@@ -545,6 +708,75 @@ def test_unknown_occupancy_never_moves_synthetic_candidate(tmp_path: Path) -> No
         runtime=runtime,
         input_stream=Prompt("y\n"),
         output=io.StringIO(),
+    )
+
+    assert result == 1
+    assert path.exists()
+    assert not runtime.trash.exists()
+
+
+def test_execute_reports_open_pid_and_does_not_move_candidate(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path, evidence = _candidate(tmp_path, runtime, runner)
+    runner.open_paths.add(str(path))
+    output = io.StringIO()
+
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("y\n"),
+        output=output,
+    )
+
+    assert result == 1
+    assert path.exists()
+    assert not runtime.trash.exists()
+    assert f"PID {os.getpid()}" in output.getvalue()
+    assert "pytest" in output.getvalue()
+    assert "等它結束後重跑" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "truncated",
+        "missing_pid",
+        "missing_fd",
+        "filename_newline",
+        "extra_newline",
+        "stderr",
+        "unknown_field",
+    ],
+)
+def test_execute_never_moves_candidate_when_lsof_is_incomplete(
+    tmp_path: Path, case: str
+) -> None:
+    runner = FakeRunner()
+    runtime = _runtime(tmp_path, runner)
+    path, evidence = _candidate(tmp_path, runtime, runner)
+    valid = f"p123\0\ncworker\0\nf3r\0\nn{path}\0\n"
+    outputs = {
+        "truncated": valid[:-2],
+        "missing_pid": f"cworker\0\nf3r\0\nn{path}\0\n",
+        "missing_fd": f"p123\0\ncworker\0\nn{path}\0\n",
+        "filename_newline": f"p123\0\ncworker\0\nf3r\0\nn{path}\ncontinued\0\n",
+        "extra_newline": f"p123\0\ncworker\0\nf3r\0\nn{path}\0\n\n",
+        "stderr": valid,
+        "unknown_field": f"p123\0\nxunknown\0\nf3r\0\nn{path}\0\n",
+    }
+    runner.lsof_response = (
+        0,
+        outputs[case],
+        "lsof: warning" if case == "stderr" else "",
+    )
+    output = io.StringIO()
+
+    result = main(
+        ["--evidence", str(evidence), "--category", "可回收", "--execute"],
+        runtime=runtime,
+        input_stream=Prompt("y\n"),
+        output=output,
     )
 
     assert result == 1
@@ -622,7 +854,9 @@ def test_preview_batches_lsof_for_selected_files(tmp_path: Path) -> None:
 
     decisions = _decisions(runtime, evidence, "可回收")
 
-    lsof_calls = [call for call in runner.calls if call[0].endswith("lsof") and "-F0n" in call]
+    lsof_calls = [
+        call for call in runner.calls if call[0].endswith("lsof") and "-F0pcfn" in call
+    ]
     assert len(decisions) == 2
     assert decisions[0].allowed is False
     assert "lsof 顯示" in decisions[0].reason

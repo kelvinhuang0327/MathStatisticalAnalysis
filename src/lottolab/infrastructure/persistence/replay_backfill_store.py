@@ -837,6 +837,27 @@ class SQLiteBackfillStore:
         with self._connect() as connection:
             return resolve_execution_lineage_groups(connection)
 
+    def active_execution_strategy_ids(
+        self, lottery_type: str, strategy_ids: frozenset[str]
+    ) -> frozenset[str]:
+        """Return requested IDs with a resolved active execution in this lottery."""
+        if not strategy_ids:
+            return frozenset()
+        from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+            resolve_execution_lineage_groups_for_strategies,
+        )
+
+        with self._connect() as connection:
+            resolutions = resolve_execution_lineage_groups_for_strategies(
+                connection, lottery_type, strategy_ids
+            )
+        return frozenset(
+            resolution.cohort_key[1]
+            for resolution in resolutions
+            if resolution.lineage_status == "RESOLVED"
+            and resolution.effective_execution_version is not None
+        )
+
     def prepare(self, manifest: JsonObject) -> None:
         if self.read_only:
             raise ValueError("read-only store")

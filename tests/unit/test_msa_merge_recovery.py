@@ -66,6 +66,7 @@ m.estimate_stage = lambda source, target, *, floor_bytes: m.estimate_space(
 from tools import msa_space_lease
 msa_space_lease._read_available_bytes = lambda: 1 << 50
 msa_space_lease.DEFAULT_ROOT = root / "scratch" / "space-leases"
+msa_space_lease._ALLOWED_PATH_ROOTS = (root,)
 store.project_database_directory = lambda: root / "data" / "databases"
 def interrupted_write(*args, **kwargs):
     with sqlite3.connect(target) as connection:

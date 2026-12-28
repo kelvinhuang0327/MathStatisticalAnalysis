@@ -391,6 +391,49 @@ def test_wait_does_not_release_on_one_eligible_check(
     assert (tmp_path / "stable.json").exists()
 
 
+def test_wait_report_includes_missing_bytes_and_active_holder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    elapsed = 0.0
+    write_lease(tmp_path, "holder", 2, pid=os.getpid())
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 3 * lease.GIB)
+    monkeypatch.setattr(lease.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(lease.time, "monotonic_ns", lambda: int(elapsed * 1_000_000_000))
+    monkeypatch.setattr(lease.time, "sleep", sleep)
+
+    assert (
+        lease.main(
+            [
+                "wait",
+                "--code",
+                "waiter",
+                "--need-gib",
+                "2",
+                "--floor-gib",
+                "1",
+                "--max-minutes",
+                "0.05",
+                "--poll-seconds",
+                "0.01",
+                "--report-seconds",
+                "0.01",
+            ]
+        )
+        == 4
+    )
+
+    output = capsys.readouterr().out
+    assert "shortfall_bytes=1073741824" in output
+    assert "holders=holder:2.000GiB" in output
+
+
 def test_wait_rechecks_reservations_added_during_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -490,6 +533,52 @@ def test_wait_requires_request_size_without_existing_lease(
     assert lease.main(["wait", "--code", "missing", "--path", str(path)]) == 1
     assert "--need-gib is required" in capsys.readouterr().err
     assert not (tmp_path / "missing.json").exists()
+
+
+def test_wait_admission_uses_remaining_usage_and_restores_full_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracked = allowed_scratch(tmp_path) / "import-preview.sqlite3"
+    tracked.parent.mkdir(parents=True, exist_ok=True)
+    tracked.write_bytes(b"preview")
+    path = write_lease(tmp_path, "importing", 4)
+    attach_paths(path, [tracked])
+    monkeypatch.setattr(lease, "_ALLOWED_PATH_ROOTS", (tracked.parent,))
+    monkeypatch.setattr(lease, "_allocated_bytes", fixed_allocated_bytes(2 * lease.GIB))
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(2.5 * lease.GIB))
+    monkeypatch.setattr(lease, "WAIT_POLL_SECONDS", 0)
+
+    def skip_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(lease.time, "sleep", skip_sleep)
+
+    assert (
+        lease.main(
+            [
+                "wait",
+                "--code",
+                "importing",
+                "--floor-gib",
+                "1",
+                "--max-minutes",
+                "1",
+            ]
+        )
+        == 0
+    )
+
+    restored = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    assert len(restored) == 1
+    assert restored[0]["need_gib"] == 4
+    assert restored[0].get("paths") == [str(tracked)]
+    decision = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        restored,
+        int(2.5 * lease.GIB),
+        0,
+        2,
+    )
+    assert decision.reserved_bytes == 2 * lease.GIB
 
 
 def test_light_wait_requires_space_but_does_not_create_a_lease(
@@ -594,6 +683,7 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
     write_lease(root, "second", 6)
     child_code = (
         "from pathlib import Path; import os; import tools.msa_space_lease as m; "
+        "m.check_official_tool_version=lambda *args: 0; "
         "m.WAIT_POLL_SECONDS=0.1; "
         "m._read_available_bytes=lambda: int(Path(os.environ['SPW_AVAILABLE_FILE']).read_text()); "
         "raise SystemExit(m.main(['wait','--code',os.environ['SPW_CODE'],"
@@ -624,6 +714,12 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
             output, _ = second.communicate()
             raise AssertionError(f"second waiter exited {second.returncode}: {output}")
         assert len(list(root.glob(".msa-wait-*.json"))) == 2
+        deadline = time.monotonic() + 5
+        while (
+            ((root / "first.json").exists() or (root / "second.json").exists())
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
         assert not (root / "first.json").exists()
         assert not (root / "second.json").exists()
         available_file.write_text(str(10 * lease.GIB), encoding="utf-8")
@@ -633,11 +729,14 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
         assert (root / "first.json").exists()
         assert not (root / "second.json").exists()
         monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(root))
-        assert lease.main(["release", "--code", "first"]) == 0
         first.wait(timeout=5)
+        assert lease.main(["release", "--code", "first"]) == 0
+        deadline = time.monotonic() + 60
+        while not (root / "second.json").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert (root / "second.json").exists()
         second.wait(timeout=5)
         assert first.returncode == second.returncode == 0
-        assert (root / "second.json").exists()
     finally:
         for process in (first, second):
             if process is not None and process.poll() is None:
@@ -677,6 +776,79 @@ def test_concurrent_acquisitions_cannot_oversubscribe() -> None:
         results = list(executor.map(run_job, range(8)))
     assert results.count(0) == 1
     assert results.count(4) == 7
+
+
+def test_twenty_process_acquire_check_release_never_oversubscribes(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "twenty-process-root"
+    root.mkdir()
+    guard_root = tmp_path / "twenty-process-guard-scratch"
+    guard_root.mkdir()
+    gate = tmp_path / "twenty-process-release"
+    child_code = """
+import os
+import time
+from pathlib import Path
+import tools.msa_space_lease as m
+root = Path(os.environ["MSA_SPACE_LEASE_ROOT"])
+m.DEFAULT_ROOT = Path(os.environ["MSA_GUARD_ROOT"]) / "space-leases"
+m._read_available_bytes = lambda: 10 * m.GIB
+code = os.environ["MSA_LEASE_CODE"]
+acquire_result = m.main(["acquire", "--code", code, "--need-gib", "2"])
+(root / f"{code}.result").write_text(str(acquire_result), encoding="utf-8")
+deadline = time.monotonic() + 30
+while not Path(os.environ["MSA_LEASE_GATE"]).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+check_result = m.main(["check", "--code", code])
+release_result = m.main(["release", "--code", code])
+expected_check = 0 if acquire_result == 0 else 2
+raise SystemExit(0 if check_result == expected_check and release_result == 0 else 1)
+"""
+    environment = os.environ.copy()
+    environment["MSA_SPACE_LEASE_ROOT"] = str(root)
+    environment["MSA_LEASE_GATE"] = str(gate)
+    environment["MSA_GUARD_ROOT"] = str(guard_root)
+    environment["PYTHONPATH"] = os.getcwd()
+    processes: list[subprocess.Popen[str]] = []
+    try:
+        for index in range(20):
+            process_env = dict(environment)
+            process_env["MSA_LEASE_CODE"] = f"process-{index:02d}"
+            processes.append(
+                subprocess.Popen(
+                    [sys.executable, "-B", "-c", child_code],
+                    env=process_env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            )
+        deadline = time.monotonic() + 30
+        while len(list(root.glob("process-*.result"))) < 20 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        result_paths = list(root.glob("process-*.result"))
+        assert len(result_paths) == 20
+        acquisition_results = [int(path.read_text(encoding="utf-8")) for path in result_paths]
+        assert acquisition_results.count(0) == 5
+        assert acquisition_results.count(4) == 15
+        leases = list(root.glob("process-*.json"))
+        assert len(leases) == 5
+        assert len({path.stem for path in leases}) == 5
+        reserved_gib = sum(
+            json.loads(path.read_text(encoding="utf-8"))["need_gib"] for path in leases
+        )
+        assert reserved_gib <= 10
+        gate.touch()
+        results = [process.communicate(timeout=10) for process in processes]
+        assert all(process.returncode == 0 for process in processes), results
+        assert list(root.glob("process-*.json")) == []
+    finally:
+        gate.touch()
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
 
 
 def test_two_waiters_racing_acquire_preserve_fifo_and_capacity(
@@ -1206,6 +1378,31 @@ def test_preview_path_argument_is_repeatable_and_rejects_invalid_scope(
     assert not (tmp_path / "outside-path.json").exists()
 
 
+@pytest.mark.parametrize("database_name", ["lottolab.db", "replay-backfill.sqlite3"])
+def test_database_usage_paths_are_limited_to_formal_merge_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_name: str
+) -> None:
+    monkeypatch.setattr(lease, "_PROJECT_ROOT", tmp_path)
+    database_root = tmp_path / "data" / "databases"
+    journal = database_root / f"{database_name}-journal"
+    backup = (
+        database_root
+        / "backups"
+        / f"{database_name}.20261227T193000Z.abcdef0123456789abcdef0123456789.sqlite3"
+    )
+
+    assert lease._validated_path(str(journal)) == journal  # pyright: ignore[reportPrivateUsage]
+    assert lease._validated_path(str(backup)) == backup  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match="merge journal/backup"):
+        lease._validated_path(  # pyright: ignore[reportPrivateUsage]
+            str(database_root / "other.db-journal")
+        )
+    with pytest.raises(ValueError, match="merge journal/backup"):
+        lease._validated_path(  # pyright: ignore[reportPrivateUsage]
+            str(database_root / "backups" / "unrelated.sqlite3")
+        )
+
+
 def test_acquire_with_output_folder_without_clone_still_reserves(
     tmp_path: Path,
 ) -> None:
@@ -1332,7 +1529,9 @@ def test_two_process_checks_choose_same_yield_set_without_changing_lease_files(
     tmp_path: Path,
 ) -> None:
     child_code = (
-        "from tools import msa_space_lease as lease; "
+        "import os; from pathlib import Path; from tools import msa_space_lease as lease; "
+        "lease.check_official_tool_version=lambda *args: 0; "
+        "lease.DEFAULT_ROOT=Path(os.environ['MSA_SPACE_LEASE_ROOT']); "
         "lease._read_available_bytes=lambda: int(2.6 * lease.GIB); "
         "raise SystemExit(lease.main(['check','--code',CODE]))"
     )
@@ -1504,6 +1703,241 @@ def test_check_reports_private_size_fallback_count(
     output = capsys.readouterr().out
     assert "FALLBACK_FILES=1" in output
     assert "OVERRUN" not in output and "LOW_SPACE" not in output
+
+
+def test_status_does_not_measure_uncounted_lease_by_default_but_can_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "expired-folder"
+    folder.mkdir()
+    path = write_lease(
+        tmp_path,
+        "expired-paths",
+        expires_at="2025-12-31T00:00:00+08:00",
+    )
+    attach_paths(path, [folder])
+    measured: list[list[str]] = []
+
+    def record_usage(item: lease.Lease) -> tuple[int, int]:
+        measured.append(item.get("paths", []))
+        return 0, 0
+
+    monkeypatch.setattr(lease, "_lease_usage", record_usage)
+
+    assert lease.main(["status"]) == 0
+    output = capsys.readouterr().out
+    assert "used_gib=UNMEASURED measurement=未量" in output
+    assert measured == []
+
+    assert lease.main(["status", "--measure-untracked"]) == 0
+    assert "used_gib=0.000" in capsys.readouterr().out
+    assert measured == [[str(folder)]]
+
+
+def test_status_path_scan_does_not_block_acquire_check_or_release(
+    tmp_path: Path,
+) -> None:
+    folder = allowed_scratch(tmp_path) / "delayed-folder"
+    folder.mkdir()
+    lease_path = write_lease(tmp_path, "delayed-active", pid=os.getpid())
+    attach_paths(lease_path, [folder])
+    started_path = tmp_path.parent / f"{tmp_path.name}-status-scan-started"
+    release_path = tmp_path.parent / f"{tmp_path.name}-status-scan-release"
+    status_code = """
+import os
+import time
+from pathlib import Path
+import tools.msa_space_lease as m
+root = Path(os.environ["MSA_SPACE_LEASE_ROOT"])
+m.DEFAULT_ROOT = Path(os.environ["MSA_GUARD_ROOT"]) / "space-leases"
+m._ALLOWED_PATH_ROOTS = (
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]),
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]).parent / "worktrees",
+)
+m.check_official_tool_version = lambda *args, **kwargs: 0
+original = m._lease_usage
+def blocked(item):
+    Path(os.environ["MSA_SCAN_STARTED"]).touch()
+    deadline = time.monotonic() + 30
+    while not Path(os.environ["MSA_SCAN_RELEASE"]).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return original(item)
+m._lease_usage = blocked
+raise SystemExit(m.main(["status"]))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.getcwd()
+    env["MSA_SPACE_LEASE_ROOT"] = str(tmp_path)
+    env["MSA_ALLOWED_SCRATCH_ROOT"] = str(allowed_scratch(tmp_path))
+    guard_root = tmp_path.parent / f"{tmp_path.name}-guard-scratch"
+    env["MSA_GUARD_ROOT"] = str(guard_root)
+    env["MSA_SCAN_STARTED"] = str(started_path)
+    env["MSA_SCAN_RELEASE"] = str(release_path)
+    status_started = time.monotonic()
+    status_process = subprocess.Popen(
+        [sys.executable, "-B", "-c", status_code],
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    operations_process: subprocess.Popen[str] | None = None
+    status_elapsed: float | None = None
+    try:
+        deadline = time.monotonic() + 15
+        while (
+            not started_path.exists()
+            and status_process.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        if not started_path.exists():
+            status_out, status_err = status_process.communicate(timeout=5)
+            raise AssertionError(
+                "status did not reach the delayed path scan; "
+                f"exit={status_process.returncode}; stdout={status_out!r}; "
+                f"stderr={status_err!r}"
+            )
+
+        operations_code = """
+import os
+from pathlib import Path
+import tools.msa_space_lease as m
+m.DEFAULT_ROOT = Path(os.environ["MSA_GUARD_ROOT"]) / "space-leases"
+m._ALLOWED_PATH_ROOTS = (
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]),
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]).parent / "worktrees",
+)
+m.check_official_tool_version = lambda *args, **kwargs: 0
+m._read_available_bytes = lambda: 10 * m.GIB
+assert m.main(["acquire", "--code", "fast", "--need-gib", "1"]) == 0
+assert m.main(["check", "--code", "fast"]) == 0
+assert m.main(["release", "--code", "fast"]) == 0
+"""
+        operations_process = subprocess.Popen(
+            [sys.executable, "-B", "-c", operations_code],
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        operations_out, operations_err = operations_process.communicate(timeout=35)
+        assert operations_process.returncode == 0, operations_out + operations_err
+        status_out, status_err = status_process.communicate(timeout=35)
+        status_elapsed = time.monotonic() - status_started
+        assert status_process.returncode == 0, status_out + status_err
+    finally:
+        release_path.touch()
+        if operations_process is not None and operations_process.poll() is None:
+            operations_process.wait(timeout=5)
+        if status_process.poll() is None:
+            status_process.wait(timeout=5)
+    assert status_process.returncode == 0, status_out + status_err
+    assert status_elapsed is not None and status_elapsed >= 29
+
+
+def test_acquire_rechecks_roster_after_usage_scan_changes_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured"
+    folder.mkdir()
+    old_path = write_lease(tmp_path, "old", 2)
+    attach_paths(old_path, [folder])
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 5 * lease.GIB)
+    original_usage = lease._lease_usage  # pyright: ignore[reportPrivateUsage]
+    changed = False
+
+    def add_reservation_during_scan(item: lease.Lease) -> tuple[int, int]:
+        nonlocal changed
+        if not changed:
+            changed = True
+            write_lease(tmp_path, "arrived", 2)
+        return original_usage(item)
+
+    monkeypatch.setattr(lease, "_lease_usage", add_reservation_during_scan)
+
+    assert acquire("new", "2") == 4
+    assert changed
+    output = capsys.readouterr().out
+    assert "reserved_gib=4.000" in output
+    assert "reason=INSUFFICIENT_SPACE" in output
+    assert not (tmp_path / "new.json").exists()
+
+
+def test_preview_rechecks_roster_after_usage_scan_changes_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured-preview"
+    folder.mkdir()
+    old_path = write_lease(tmp_path, "old-preview", 2)
+    attach_paths(old_path, [folder])
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 5 * lease.GIB)
+    original_usage = lease._lease_usage  # pyright: ignore[reportPrivateUsage]
+    changed = False
+
+    def add_reservation_during_scan(item: lease.Lease) -> tuple[int, int]:
+        nonlocal changed
+        if not changed:
+            changed = True
+            write_lease(tmp_path, "arrived-preview", 2)
+        return original_usage(item)
+
+    monkeypatch.setattr(lease, "_lease_usage", add_reservation_during_scan)
+
+    assert preview("new-preview", "3") == 4
+    output = capsys.readouterr().out
+    assert changed
+    expected_leases = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    expected = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        expected_leases, 5 * lease.GIB, 3, lease.MAX_HEAVY_LEASES
+    )
+    assert f"reserved_bytes={expected.reserved_bytes}" in output
+    assert f"remaining_bytes={expected.remaining_bytes}" in output
+    assert "reason=INSUFFICIENT_SPACE" in output
+
+
+def test_check_rechecks_roster_after_usage_scan_changes_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = allowed_scratch(tmp_path) / "measured-check"
+    folder.mkdir()
+    target_path = write_lease(tmp_path, "checked", 2)
+    attach_paths(target_path, [folder])
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 3 * lease.GIB)
+    original_usage = lease._lease_usage  # pyright: ignore[reportPrivateUsage]
+    changed = False
+
+    def add_reservation_during_scan(item: lease.Lease) -> tuple[int, int]:
+        nonlocal changed
+        if not changed:
+            changed = True
+            write_lease(
+                tmp_path,
+                "arrived-check",
+                2,
+                created_at="2024-01-01T00:00:00+08:00",
+            )
+        return original_usage(item)
+
+    monkeypatch.setattr(lease, "_lease_usage", add_reservation_during_scan)
+
+    assert check("checked") == 5
+    output = capsys.readouterr().out
+    assert changed
+    assert "REACTIVATION_BLOCKED code=checked reason=INSUFFICIENT_SPACE" in output
+    expected_leases = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    expected = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        expected_leases, 3 * lease.GIB, 0, lease.MAX_HEAVY_LEASES + 1
+    )
+    assert f"reserved_gib={expected.reserved_gib:.3f}" in output
 
 
 def test_check_still_overruns_when_private_size_is_large(
@@ -2186,7 +2620,8 @@ def test_unavailable_wake_keeps_lease_status_output_and_exit_code(
     assert result == 0
     assert captured.out == (
         f"IGNORED sleep-no-wake need_gib=1 pid=None expires_at=2030-01-01T00:00:00+08:00 "
-        f"owner=sleep-no-wake owner_match=code\n"
+        f"owner=sleep-no-wake owner_match=code "
+        f"used_bytes=UNMEASURED used_gib=UNMEASURED measurement=未量\n"
         f"IGNORED sleep-no-wake basis=IDLE_TIMEOUT_30M evidence={claim_path}\n"
     )
     assert captured.err == ""

@@ -48,6 +48,7 @@ from lottolab.application.strategy_parameter_sources import (
     parameter_source_counts,
     source_fields_for_row,
 )
+from lottolab.application.strategy_source_parity import load_strategy_source_parity
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import (
     ReplayCellStatus,
@@ -160,11 +161,30 @@ class ReplayBackfillErrorResponse(BaseModel):
     error_code: str
 
 
+class OfficialRankingSourceParity(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    conclusion: Literal[
+        "SAME",
+        "TIE_ONLY",
+        "DIFFERENT",
+        "UNSEEDED",
+        "UNRESOLVED",
+        "NOT_CHECKED",
+        "UNAVAILABLE",
+    ]
+    compared_periods: int | None
+    different_periods: int | None
+    repaired_strategy_id: str | None
+    repaired_strategy_enabled: bool | None
+
+
 class OfficialRankingRow(BaseModel):
     strategy_id: str
     strategy_name: str
     registered: bool
     strategy_version: str
+    source_parity: OfficialRankingSourceParity
     parameter_source_category: Literal[
         "RULES_OR_MATH", "BACKTEST_SELECTED", "PORTED_ONLY", "SOURCE_UNKNOWN", "PENDING_AUDIT"
     ]
@@ -385,6 +405,98 @@ class OfficialRankingResponse(BaseModel):
         default_factory=lambda: cast(list[OfficialRankingRunDiagnostic], [])
     )
     family_verdict: OfficialRankingFamilyVerdict | None = None
+
+
+def _unavailable_source_parity() -> JsonObject:
+    return {
+        "conclusion": "UNAVAILABLE",
+        "compared_periods": None,
+        "different_periods": None,
+        "repaired_strategy_id": None,
+        "repaired_strategy_enabled": None,
+    }
+
+
+def add_source_parity(
+    response: JsonObject,
+    selected_store: SQLiteBackfillStore,
+    lottery_type: str,
+) -> JsonObject:
+    """Annotate a copied, cached response without changing the ranking cache payload."""
+    try:
+        registry = load_strategy_source_parity()
+    except Exception:
+        registry = None
+
+    active_repair_ids: frozenset[str] | None = frozenset()
+    if registry is not None:
+        repair_ids = frozenset(
+            entry.repaired_strategy_id
+            for entry in registry.entries.values()
+            if entry.lottery_type == lottery_type and entry.repaired_strategy_id is not None
+        )
+        if repair_ids:
+            active_reader = getattr(selected_store, "active_execution_strategy_ids", None)
+            if not callable(active_reader):
+                active_repair_ids = None
+            else:
+                try:
+                    typed_active_reader = cast(
+                        Callable[[str, frozenset[str]], frozenset[str]], active_reader
+                    )
+                    active_repair_ids = typed_active_reader(lottery_type, repair_ids)
+                except Exception:
+                    active_repair_ids = None
+
+    def annotate_rows(raw_rows: object) -> list[object]:
+        if not isinstance(raw_rows, list):
+            return []
+        annotated: list[object] = []
+        for raw_row in cast(list[object], raw_rows):
+            if not isinstance(raw_row, dict):
+                annotated.append(raw_row)
+                continue
+            row = dict(cast(dict[str, object], raw_row))
+            if registry is None:
+                row["source_parity"] = _unavailable_source_parity()
+                annotated.append(row)
+                continue
+            strategy_id = row.get("strategy_id")
+            strategy_version = row.get("strategy_version")
+            entry = (
+                registry.resolve(lottery_type, strategy_id, strategy_version)
+                if isinstance(strategy_id, str) and isinstance(strategy_version, str)
+                else None
+            )
+            if entry is None:
+                row["source_parity"] = {
+                    "conclusion": "NOT_CHECKED",
+                    "compared_periods": None,
+                    "different_periods": None,
+                    "repaired_strategy_id": None,
+                    "repaired_strategy_enabled": None,
+                }
+            else:
+                row["source_parity"] = {
+                    "conclusion": entry.conclusion,
+                    "compared_periods": entry.compared_periods,
+                    "different_periods": entry.different_periods,
+                    "repaired_strategy_id": entry.repaired_strategy_id,
+                    "repaired_strategy_enabled": (
+                        entry.repaired_strategy_id in active_repair_ids
+                        if entry.repaired_strategy_id is not None
+                        and active_repair_ids is not None
+                        else None
+                    ),
+                }
+            annotated.append(row)
+        return annotated
+
+    annotated_response = dict(response)
+    annotated_response["items"] = annotate_rows(response.get("items"))
+    if "excluded_items" in response:
+        annotated_response["excluded_items"] = annotate_rows(response.get("excluded_items"))
+    return annotated_response
 
 
 class ReplayBackfillBindingSourceView(BaseModel):
@@ -1113,13 +1225,14 @@ def create_replay_backfill_router(
                         )
                         _official_ranking_cache = selected_cache
             selected_store = store
-            return selected_cache.get_or_compute(
+            cached_response = selected_cache.get_or_compute(
                 store.database.resolve(),
                 lottery_type.value,
                 window,
                 include_excluded,
                 lambda: ranking_response(selected_store, lottery_type, window, include_excluded),
             )
+            return add_source_parity(cached_response, selected_store, lottery_type.value)
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
@@ -1222,7 +1335,10 @@ def create_replay_backfill_router(
             if validate_database_path(database) != database:
                 return _error(503, "REPLAY_BACKFILL_PREVIEW_DATABASE_INVALID")
             read_only_preview_store.assert_immutable_database_identity()
-            return ranking_response(read_only_preview_store, lottery_type, window, include_excluded)
+            response = ranking_response(
+                read_only_preview_store, lottery_type, window, include_excluded
+            )
+            return add_source_parity(response, read_only_preview_store, lottery_type.value)
         except Exception:
             return _error(503, "REPLAY_BACKFILL_PREVIEW_UNAVAILABLE")
 

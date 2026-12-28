@@ -7,6 +7,7 @@ import json
 import mmap
 import os
 import plistlib
+import sqlite3
 import subprocess
 import time
 from collections.abc import Callable
@@ -2134,6 +2135,8 @@ def test_private_size_preview_log_and_hardlink_deduplication(
     text = output.getvalue()
     assert "邏輯大小合計 8 B" in text
     assert "APFS 私有大小合計 4 B" in text
+    assert "批次私有大小合計接近 0" in text
+    assert "tools/msa_clone_group_reclaim.py" in text
     assert "複本之間共用的區塊不在私有大小內，實際回收以執行後的 df 差值為準。" in text
     records = _log_records(context)
     assert len(records) == 2
@@ -3015,6 +3018,45 @@ def _merge_pending_fixture(
     return stage_folder, marker, stage_db
 
 
+def _managed_merge_pending_fixture(
+    context: Context,
+    *,
+    include_holder: bool = True,
+    clone_folder: Path | None = None,
+) -> tuple[Path, Path, Path, Path]:
+    stage_folder, marker, stage_db = _merge_pending_fixture(context)
+    destination = clone_folder or stage_folder
+    destination.mkdir(parents=True, exist_ok=True)
+
+    source_db = context.repo / "source.sqlite3"
+    with sqlite3.connect(source_db) as connection:
+        connection.execute("CREATE TABLE source_data (value INTEGER NOT NULL)")
+        connection.execute("INSERT INTO source_data VALUES (1)")
+
+    clone = destination / "managed-clone.sqlite3"
+    clone.write_bytes(source_db.read_bytes())
+    created_at = _HOLDER_TEST_NOW
+    unchanged_mtime_ns = int((created_at - timedelta(minutes=1)).timestamp() * 1_000_000_000)
+    os.utime(clone, ns=(unchanged_mtime_ns, unchanged_mtime_ns))
+
+    if include_holder:
+        version = msa_delete.msa_scratch_clone_guard._sqlite_header_version(  # pyright: ignore[reportPrivateUsage]
+            clone
+        )
+        record: dict[str, object] = {
+            "holder": "released-merge-test",
+            "created_at": created_at.isoformat(),
+            "released_at": created_at.isoformat(),
+            "source_path": str(source_db),
+            "pid": 2_000_000_000,
+            "source_change_counter": version[0],
+            "source_page_count": version[1],
+            "source_size_bytes": version[2],
+        }
+        Path(f"{clone}.holder.json").write_text(json.dumps(record), encoding="utf-8")
+    return stage_folder, marker, stage_db, clone
+
+
 def _pytest_temp_fixture(
     context: Context,
     tmp_path: Path,
@@ -3256,6 +3298,257 @@ def test_merge_pending_ancestor_blocks_stage_database_target(tmp_path: Path) -> 
 
     assert not decision.allowed
     assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+
+
+def test_merge_pending_blocks_managed_clone_when_marker_points_at_itself(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    marker.write_text(
+        json.dumps(
+            {
+                "status": "MERGE_PENDING",
+                "db_path": str(clone),
+                "db_sha256": hashlib.sha256(clone.read_bytes()).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert "含待合併暫存庫" in decision.reason
+
+
+def test_merge_pending_directory_remains_blocked_with_managed_clone(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    stage_folder, marker, _stage_db, _clone = _managed_merge_pending_fixture(context)
+
+    decision = context.manager().evaluate(str(stage_folder))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_clone_without_holder_record(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(
+        context, include_holder=False
+    )
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert decision.reason == f"含待合併暫存庫：{marker.resolve()}"
+
+
+def test_merge_pending_blocks_changed_managed_clone(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    clone.write_bytes(clone.read_bytes() + b"changed")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_unreadable_marker_for_managed_clone(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    marker.write_text("{broken", encoding="utf-8")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert "含待合併暫存庫" in decision.reason
+
+
+def test_merge_pending_marker_itself_remains_blocked(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db = _merge_pending_fixture(context)
+
+    decision = context.manager().evaluate(str(marker))
+
+    assert not decision.allowed
+    assert "含待合併暫存庫" in decision.reason
+
+
+def test_merge_pending_ancestor_marker_does_not_allow_managed_clone(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    stage_folder = (context.main_checkout or context.repo) / ".task-data/_scratch/pending-stage"
+    nested_folder = stage_folder / "nested"
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(
+        context, clone_folder=nested_folder
+    )
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_scan_error_keeps_managed_clone_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+
+    def incomplete_scan(
+        _target: Path, _scratch_root: Path, *, stop_after_first: bool
+    ) -> tuple[list[Path], str]:
+        del stop_after_first
+        return [marker], "synthetic incomplete scan"
+
+    monkeypatch.setattr(msa_delete, "_find_merge_pending_markers", incomplete_scan)
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert "含待合併暫存庫" in decision.reason
+
+
+def test_merge_pending_blocks_managed_clone_with_invalid_holder_record(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    _stage_folder, _marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    Path(f"{clone}.holder.json").write_text("{broken", encoding="utf-8")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+
+
+def test_merge_pending_blocks_managed_clone_with_sqlite_sidecar(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    Path(f"{clone}-wal").write_bytes(b"pending write")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_managed_clone_with_changed_header_and_original_mtime(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    original = clone.stat()
+    content = bytearray(clone.read_bytes())
+    content[27] ^= 1
+    clone.write_bytes(content)
+    os.utime(clone, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_managed_clone_with_changed_mtime_and_original_header(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    original_mtime_ns = clone.stat().st_mtime_ns
+    content = bytearray(clone.read_bytes())
+    content[-1] ^= 1
+    clone.write_bytes(content)
+    changed_mtime_ns = int((_HOLDER_TEST_NOW + timedelta(seconds=2)).timestamp() * 1_000_000_000)
+    os.utime(clone, ns=(changed_mtime_ns, changed_mtime_ns))
+    assert clone.stat().st_mtime_ns != original_mtime_ns
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_managed_clone_when_holder_source_is_target(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    holder_path = Path(f"{clone}.holder.json")
+    record = json.loads(json.dumps(json.loads(holder_path.read_text(encoding="utf-8"))))
+    record["source_path"] = str(clone)
+    holder_path.write_text(json.dumps(record), encoding="utf-8")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_managed_clone_when_holder_source_aliases_target(
+    tmp_path: Path,
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    source_alias = clone.with_name("source-alias.sqlite3")
+    source_alias.symlink_to(clone)
+    holder_path = Path(f"{clone}.holder.json")
+    record = json.loads(json.dumps(json.loads(holder_path.read_text(encoding="utf-8"))))
+    record["source_path"] = str(source_alias)
+    holder_path.write_text(json.dumps(record), encoding="utf-8")
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_managed_clone_when_holder_changes_during_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    holder_path = Path(f"{clone}.holder.json")
+    original_shape_check = msa_delete.msa_scratch_clone_guard._clone_shape_issue  # pyright: ignore[reportPrivateUsage]
+
+    def mutate_holder(path: Path) -> str | None:
+        record = json.loads(json.dumps(json.loads(holder_path.read_text(encoding="utf-8"))))
+        record["holder"] = "changed during check"
+        holder_path.write_text(json.dumps(record), encoding="utf-8")
+        return original_shape_check(path)
+
+    monkeypatch.setattr(msa_delete.msa_scratch_clone_guard, "_clone_shape_issue", mutate_holder)
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
+
+
+def test_merge_pending_blocks_managed_clone_when_target_changes_during_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    _stage_folder, marker, _stage_db, clone = _managed_merge_pending_fixture(context)
+    original_header_check = msa_delete.msa_scratch_clone_guard._sqlite_header_version  # pyright: ignore[reportPrivateUsage]
+    original_mtime_ns = clone.stat().st_mtime_ns
+
+    def mutate_target(path: Path) -> tuple[int, int, int]:
+        version = original_header_check(path)
+        content = bytearray(clone.read_bytes())
+        content[-1] ^= 1
+        clone.write_bytes(content)
+        os.utime(clone, ns=(original_mtime_ns, original_mtime_ns))
+        return version
+
+    monkeypatch.setattr(msa_delete.msa_scratch_clone_guard, "_sqlite_header_version", mutate_target)
+
+    decision = context.manager().evaluate(str(clone))
+
+    assert not decision.allowed
+    assert str(decision.reason).startswith(f"含待合併暫存庫：{marker.resolve()}")
 
 
 def test_matching_merge_pending_audit_preserves_original_delete_decision(

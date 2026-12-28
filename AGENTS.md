@@ -1,5 +1,7 @@
 # MathStatisticalAnalysis 專案規則（v2，2026-12-09 起）
 
+- 新策略優先登記在 `src/lottolab/application/strategy_descriptors/`，讓新增策略不必同步改多份測試中的全域清單。
+
 ## 唯一目標
 
 - 策略好壞只看歷史回測成功率。資料要正確，每一期都不能用到未來資料，否則成功率無效。理論、模擬、CI 只能當輔助。

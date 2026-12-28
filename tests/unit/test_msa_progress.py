@@ -1163,7 +1163,10 @@ def test_stale_checkout_with_unchanged_inputs_is_allowed(
         return subprocess.CompletedProcess(args=args, returncode=0, stdout="a" * 40, stderr="")
 
     monkeypatch.setattr(progress.subprocess, "run", git_run)
-    def check_unaffected(*_args: object, **_kwargs: object) -> SimpleNamespace:
+    calls: list[tuple[object, dict[str, object]]] = []
+
+    def check_unaffected(*args: object, **kwargs: object) -> SimpleNamespace:
+        calls.append((args, kwargs))
         return SimpleNamespace(status="UNAFFECTED", changed_inputs=(), unknown_reasons=())
 
     monkeypatch.setattr(progress, "check_job_inputs", check_unaffected)
@@ -1176,6 +1179,13 @@ def test_stale_checkout_with_unchanged_inputs_is_allowed(
         "compared_to_commit": "c" * 40,
         "behind_commits": 3,
     }
+    assert calls[0][1]["entry_points"] == ["tools/msa_progress.py"]
+    assert calls[0][1]["extra_inputs"] == [
+        "config/ranking_coverage_exclusions.json",
+        "config/strategy_source_parity.json",
+        "config/holdout_boundaries.json",
+        "config/holdout_legacy_strategies.json",
+    ]
 
 
 @pytest.mark.parametrize(

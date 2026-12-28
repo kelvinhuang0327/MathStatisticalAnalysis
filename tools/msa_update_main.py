@@ -901,25 +901,45 @@ def _remove_merged_locked(
     manager._batch_cache_enabled = True
     names = [str(path) for path in candidates]
     manager._superseded_batch = list(candidates)
-    manager.prepare_recent_conversation_paths(names)
     targets: list[str] = []
     decisions: list[Any] = []
     blocked = 0
-    for path, size in _ranked_by_private_size(msa_delete, candidates):
-        if len(targets) >= limit:
-            break
-        target = str(path)
-        manager.cache_recent_use_assessment(target, msa_delete.assess_recent_use(manager, target))
-        decision = manager.evaluate(target)
-        manager.private_sizes[target] = size
-        if manager.record(decision, "PREVIEW_ONLY" if decision.allowed else "BLOCKED") == 2:
-            print("WARN: 刪除紀錄寫入失敗; 沒有移除任何工作樹", file=sys.stderr)
-            return
-        if decision.allowed:
-            targets.append(target)
-            decisions.append(decision)
-        else:
-            blocked += 1
+    # These scans only read, and none of them removes anything, so they run
+    # side by side. The recheck after the confirmation stays one at a time.
+    with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
+        manager.prepare_recent_conversation_paths(names)
+        assessments = executor.map(
+            lambda name: msa_delete.assess_recent_use(manager, name), names
+        )
+        idle: list[Path] = []
+        for path, name, assessment in zip(candidates, names, assessments, strict=True):
+            manager.cache_recent_use_assessment(name, assessment)
+            # Recently used ones are certain to be blocked: do not measure them.
+            if assessment.recent or assessment.error:
+                blocked += 1
+            else:
+                idle.append(path)
+        ranked = _ranked_by_private_size(msa_delete, idle)
+        manager._collect_protections()
+        for start in range(0, len(ranked), REMOVE_SCAN_WORKERS):
+            if len(targets) >= limit:
+                break
+            group = ranked[start : start + REMOVE_SCAN_WORKERS]
+            judged = executor.map(lambda item: manager.evaluate(str(item[0])), group)
+            for (path, size), decision in zip(group, judged, strict=True):
+                if len(targets) >= limit:
+                    break
+                target = str(path)
+                manager.private_sizes[target] = size
+                result = "PREVIEW_ONLY" if decision.allowed else "BLOCKED"
+                if manager.record(decision, result) == 2:
+                    print("WARN: 刪除紀錄寫入失敗; 沒有移除任何工作樹", file=sys.stderr)
+                    return
+                if decision.allowed:
+                    targets.append(target)
+                    decisions.append(decision)
+                else:
+                    blocked += 1
 
     if not targets:
         print(f"沒有可移除的工作樹 (安全判斷擋下 {blocked} 棵)。", file=stdout)

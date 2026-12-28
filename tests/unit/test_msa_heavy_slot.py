@@ -1325,6 +1325,130 @@ def test_status_reports_active_owner_and_fifo_waiter(tmp_path: Path) -> None:
             waiter.wait()
 
 
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "expected"),
+    [
+        ("STATE=MERGED\n", 0, "已合併"),
+        ("STATE=INTERRUPTED\n", 0, "沒有人在做"),
+        ("STATE=IN_PROGRESS\n", 0, "進行中"),
+        ("STATE=UNKNOWN\n", 2, "不明"),
+        ("STATE=IN_PROGRESS\nCONTINUED=old-task -> new-task\n", 0, "進行中 (已被接續)"),
+    ],
+)
+def test_task_status_classifies_task_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, returncode: int, expected: str
+) -> None:
+    module = _load_module()
+
+    def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(stdout=stdout, returncode=returncode)
+
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        fake_run,
+    )
+
+    result = module._classify_task("sample-task", 1000.0)
+
+    assert result[1] == expected
+
+
+def test_task_status_reports_ended_chat_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_module()
+
+    def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            stdout=(
+                "STATE=INTERRUPTED\n"
+                "EVIDENCE=files_idle_minutes=90 chat=ended chat_idle_minutes=17\n"
+            ),
+            returncode=0,
+        )
+
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        fake_run,
+    )
+
+    assert module._classify_task("sample-task", 1000.0) == (1000.0, "沒有人在做", 17)
+
+
+def test_stop_command_requires_matching_live_pid_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _load_module()
+    record = {
+        "task_id": "sample-task",
+        "name": "job-one",
+        "label": "com.msa.heavyjob.sample-task.job-one",
+        "pid": 123,
+        "pid_start": "verified-start",
+        "state": "running",
+    }
+    def verified_start(_pid: int) -> str:
+        return "verified-start"
+
+    def reused_start(_pid: int) -> str:
+        return "reused-pid"
+
+    monkeypatch.setattr(module, "_process_start", verified_start)
+
+    command = module._safe_stop_command(record, tmp_path)
+    assert command is not None
+    assert "--task-id sample-task --name job-one" in command
+    monkeypatch.setattr(module, "_process_start", reused_start)
+    assert module._safe_stop_command(record, tmp_path) is None
+    monkeypatch.setattr(module, "_process_start", verified_start)
+    assert module._safe_stop_command({**record, "pid_start": None}, tmp_path) is None
+    assert module._safe_stop_command({**record, "state": "succeeded"}, tmp_path) is None
+
+
+def test_ambiguous_task_label_does_not_choose_a_job_to_stop(tmp_path: Path) -> None:
+    module = _load_module()
+    jobs = tmp_path / "heavy-jobs" / "same-task"
+    jobs.mkdir(parents=True)
+    for name in ("one", "two"):
+        (jobs / name).mkdir()
+        (jobs / name / "job.json").write_text(
+            json.dumps({"task_id": "same-task", "name": name, "state": "running"}),
+            encoding="utf-8",
+        )
+
+    assert module._jobs_by_label(tmp_path / "heavy-jobs", ["same-task"]) == {}
+
+
+def test_same_task_stop_command_resolves_to_pid_parent_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = _load_module()
+    root = tmp_path / "heavy-jobs"
+    for name, pid in (("first", 100), ("second", 200)):
+        path = root / "same-task" / name
+        path.mkdir(parents=True)
+        (path / "job.json").write_text(
+            json.dumps(
+                {
+                    "task_id": "same-task",
+                    "name": name,
+                    "label": f"com.msa.heavyjob.same-task.{name}",
+                    "pid": pid,
+                    "state": "running",
+                }
+            ),
+            encoding="utf-8",
+        )
+    def parent(pid: int) -> int | None:
+        return {300: 200}.get(pid)
+
+    monkeypatch.setattr(module, "_process_parent", parent)
+
+    job = module._job_for_process(root, "same-task", 300)
+
+    assert job is not None and job["name"] == "second"
+
+
 def test_read_only_lock_directory_falls_back_to_command_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

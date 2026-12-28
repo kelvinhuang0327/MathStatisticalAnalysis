@@ -703,7 +703,7 @@ def test_formal_cell_count_cache_rejects_version_three(tmp_path: Path) -> None:
     connection = sqlite3.connect(":memory:")
     connection.executescript(
         "CREATE TABLE replay_backfill_cells("
-        "cell_identity TEXT, lottery_type TEXT, strategy_id TEXT, target_draw_id TEXT);"
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
         "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
         "INSERT INTO replay_backfill_cells VALUES('one','BIG_LOTTO','1');"
         "INSERT INTO replay_backfill_run_cells VALUES('run','one');"
@@ -779,7 +779,7 @@ def test_formal_cell_counts_use_cell_lottery_and_mark_dangling_and_mixed_runs(
     )
 
     assert counts["DAILY_539"] == {"unlisted-run": 1}
-    assert counts["BIG_LOTTO"] == {"mixed-run": 1}
+    assert counts["BIG_LOTTO"] == {"mixed-run": 1, "duplicate-replacement": 2}
     assert counts["POWER_LOTTO"] == {"mixed-run": 1}
     assert "many-overflow" not in counts["BIG_LOTTO"]
     assert unknown == {"mixed-run", "dangling-run", "duplicate-replacement"}

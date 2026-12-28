@@ -44,12 +44,20 @@ from typing import TextIO, TypeGuard, cast
 
 if __package__:
     from . import msa_scratch_clone_guard, msa_stage_superseded
-    from .msa_main_freshness import check_main_freshness, check_official_tool_version
+    from .msa_main_freshness import (
+        check_main_freshness,
+        check_official_tool_version,
+        tool_dependency_change_report,
+    )
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools import msa_scratch_clone_guard, msa_stage_superseded
-    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
+    from tools.msa_main_freshness import (
+        check_main_freshness,
+        check_official_tool_version,
+        tool_dependency_change_report,
+    )
     from tools.msa_space_snapshot import private_size_for_path
 
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
@@ -525,10 +533,27 @@ def _recheck_execution_guard(
         reasons.append("tools/protected_paths.txt 的 SHA-256 在確認期間改變")
 
     origin_head = _runtime_git_revision(runtime, runtime.origin_ref)
+    # A checkout strictly behind origin is acceptable only when every delete-tool
+    # dependency is unchanged since the preview. Local commits never are.
+    origin_accepted = False
     if current.main_head is None or origin_head is None:
         reasons.append(f"無法確認主 checkout HEAD 與 {runtime.origin_ref}")
-    elif current.main_head != origin_head:
+    elif current.main_head == origin_head:
+        origin_accepted = True
+    elif not _runtime_git_is_ancestor(runtime, current.main_head, origin_head):
         reasons.append(f"主 checkout HEAD 不等於 {runtime.origin_ref}")
+    else:
+        report = (
+            tool_dependency_change_report(main_checkout, "msa_delete", since=initial.main_head)
+            if initial.main_head is not None
+            else None
+        )
+        if report is None:
+            reasons.append("無法判斷刪除工具的相依檔是否改變")
+        elif report[1]:
+            reasons.append(f"刪除工具的相依檔有變：{'、'.join(report[1])}")
+        else:
+            origin_accepted = True
 
     if freshness_status != 0:
         reasons.append("重新 freshness 檢查未通過")
@@ -546,15 +571,12 @@ def _recheck_execution_guard(
             reasons.append("目前 HEAD 不是預覽時 HEAD 的後代")
         elif ancestor_status is None:
             reasons.append("無法確認目前 HEAD 是否為預覽時 HEAD 的後代")
-        if current.main_head != origin_head:
-            # The origin mismatch above already states the failed condition.
-            pass
         if freshness_status != 0:
             # The freshness failure above already states the failed condition.
             pass
         if not (
             ancestor_status is True
-            and current.main_head == origin_head
+            and origin_accepted
             and freshness_status == 0
             and delete_script_hashes_match
             and clone_guard_hashes_match
@@ -3713,6 +3735,7 @@ def _write_confirmation_summary(
     )
     output.write(
         "確認期間若主 checkout 快轉至 origin/main，會依新 HEAD 逐項重查；"
+        "origin/main 前進但刪除工具的相依檔沒變時照常執行；"
         "其他安全檢查變動仍會整批取消。\n"
     )
     output.write("==================================\n")

@@ -219,18 +219,21 @@ class Runtime:
     free_bytes: Callable[[Path], int]
     now: Callable[[], datetime]
     lock_check: Callable[[Path], str | None] | None = None
+    backups_override: Path | None = None
+    changelog_override: Path | None = None
+    log_override: Path | None = None
 
     @property
     def backups_dir(self) -> Path:
-        return self.root / BACKUPS_RELATIVE_PATH
+        return self.backups_override or self.root / BACKUPS_RELATIVE_PATH
 
     @property
     def changelog_path(self) -> Path:
-        return self.root / CHANGELOG_RELATIVE_PATH
+        return self.changelog_override or self.root / CHANGELOG_RELATIVE_PATH
 
     @property
     def log_path(self) -> Path:
-        return self.root / LOG_RELATIVE_PATH
+        return self.log_override or self.root / LOG_RELATIVE_PATH
 
 
 @dataclass(frozen=True)
@@ -1187,27 +1190,37 @@ def _execute(
     keep: int,
     input_stream: TextIO,
     output: TextIO,
+    *,
+    approval: Callable[[Plan], bool] | None = None,
 ) -> int:
-    if not _is_interactive(input_stream):
+    if approval is None and not _is_interactive(input_stream):
         output.write("--execute 拒絕：stdin 不是互動終端，無法確認。\n")
         return 1
     plan = build_plan(runtime, keep)
     print_plan(plan, output)
+    if approval is not None and not approval(plan):
+        output.write("佇列核准的備份清單已改變；沒有刪除任何檔案。\n")
+        _log_result(runtime, "APPROVED_PLAN_REJECTED", plan, "no file deleted")
+        return 1
     if not plan.deletions:
         output.write("沒有可刪的備份；沒有變更任何檔案。\n")
         return 0
 
-    output.write("刪除後無法復原。\n請輸入小寫 y 確認執行：")
-    output.flush()
-    confirmation = _read_confirmation(input_stream)
-    if confirmation is None:
-        output.write(f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；沒有刪除任何檔案。\n")
-        _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
-        return 1
-    if confirmation.strip() != "y":
-        output.write("未輸入小寫 y；沒有刪除任何檔案。\n")
-        _log_result(runtime, "CONFIRMATION_DECLINED", plan, "no file deleted")
-        return 1
+    if approval is None:
+        output.write("刪除後無法復原。\n請輸入小寫 y 確認執行：")
+        output.flush()
+        confirmation = _read_confirmation(input_stream)
+        if confirmation is None:
+            output.write(
+                f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；"
+                "沒有刪除任何檔案。\n"
+            )
+            _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
+            return 1
+        if confirmation.strip() != "y":
+            output.write("未輸入小寫 y；沒有刪除任何檔案。\n")
+            _log_result(runtime, "CONFIRMATION_DECLINED", plan, "no file deleted")
+            return 1
 
     # The preview may have sat on screen for a while: re-check freshness and rebuild the list.
     freshness_status = runtime.freshness(args)
@@ -1304,6 +1317,7 @@ def main(
     runtime: Runtime | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
+    approval: Callable[[Plan], bool] | None = None,
 ) -> int:
     action_args = list(sys.argv[1:] if argv is None else argv)
     output = stdout or sys.stdout
@@ -1337,7 +1351,14 @@ def main(
         if freshness_status != 0:
             return freshness_status
         if parsed.execute:
-            return _execute(action_args, active, parsed.keep, input_stream, output)
+            return _execute(
+                action_args,
+                active,
+                parsed.keep,
+                input_stream,
+                output,
+                approval=approval,
+            )
         plan = build_plan(active, parsed.keep)
     except (RetentionError, OSError, ValueError) as exc:
         errors = sys.stderr if parsed.json else output
@@ -1350,6 +1371,16 @@ def main(
     print_plan(plan, output)
     output.write("要刪除請加 --execute，由 Owner 在終端機輸入 y 確認。\n")
     return 0
+
+
+def execute_approved_cleanup(
+    approval: Callable[[Plan], bool],
+    *,
+    runtime: Runtime | None = None,
+    stdout: TextIO | None = None,
+) -> int:
+    """Execute the official retention workflow after a caller's bound approval."""
+    return main(["--execute"], runtime=runtime, stdout=stdout, approval=approval)
 
 
 if __name__ == "__main__":

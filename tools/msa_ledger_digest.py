@@ -30,15 +30,25 @@ def _full_text(value: object, fallback: str = "") -> str:
 
 
 def _ci_head_oid(pr: dict[str, Any] | None, *, stale: bool) -> str | None:
+    head, reason = _ci_head_assessment(pr, stale=stale)
+    return head if reason is None else None
+
+
+def _ci_head_assessment(pr: dict[str, Any] | None, *, stale: bool) -> tuple[str | None, str | None]:
     if stale or pr is None:
-        return None
+        return None, "STALE_EVIDENCE" if stale else "HEAD_MISSING"
     head = pr.get("headRefOid")
-    if not isinstance(head, str) or not head.strip():
-        return None
+    if head is None or (isinstance(head, str) and not head.strip()):
+        return None, "HEAD_MISSING"
+    if not isinstance(head, str):
+        return None, "MALFORMED_EVIDENCE"
     checks_head = pr.get("checksHeadOid")
-    if isinstance(checks_head, str) and checks_head != head:
-        return None
-    return head
+    if checks_head is not None:
+        if not isinstance(checks_head, str) or not checks_head.strip():
+            return None, "MALFORMED_EVIDENCE"
+        if checks_head != head:
+            return None, "HEAD_MISMATCH"
+    return head, None
 
 
 def _ci_assessment(pr: dict[str, Any] | None, *, stale: bool, linked: bool) -> tuple[str, str]:
@@ -48,11 +58,15 @@ def _ci_assessment(pr: dict[str, Any] | None, *, stale: bool, linked: bool) -> t
         return "UNKNOWN", "PR_NOT_RESOLVED" if linked else "NO_LINKED_PR"
     if pr.get("prDetailsStatus") == "SUMMARY":
         return "UNKNOWN", "SUMMARY_ONLY"
-    head = _ci_head_oid(pr, stale=False)
+    head, head_error = _ci_head_assessment(pr, stale=False)
     if head is None:
-        return "UNKNOWN", "HEAD_MISMATCH" if pr.get("checksHeadOid") else "HEAD_MISSING"
+        return "UNKNOWN", head_error or "HEAD_MISSING"
+    if "statusCheckRollup" not in pr or pr.get("statusCheckRollup") is None:
+        return "MISSING", "NO_CHECKS"
     checks = pr.get("statusCheckRollup")
-    if not isinstance(checks, list) or not checks:
+    if not isinstance(checks, list):
+        return "UNKNOWN", "MALFORMED_EVIDENCE"
+    if not checks:
         return "MISSING", "NO_CHECKS"
     typed_checks: list[dict[str, Any]] = []
     for check in cast(list[object], checks):
@@ -60,9 +74,22 @@ def _ci_assessment(pr: dict[str, Any] | None, *, stale: bool, linked: bool) -> t
             return "UNKNOWN", "MALFORMED_EVIDENCE"
         typed_checks.append(cast(dict[str, Any], check))
     for check in typed_checks:
-        check_head = check.get("headRefOid", check.get("headSha"))
-        if isinstance(check_head, str) and check_head != head:
+        check_heads: list[str] = []
+        for field in ("headRefOid", "headSha"):
+            check_head = check.get(field)
+            if check_head is None:
+                continue
+            if not isinstance(check_head, str) or not check_head.strip():
+                return "UNKNOWN", "MALFORMED_EVIDENCE"
+            check_heads.append(check_head)
+        if len(set(check_heads)) > 1 or any(check_head != head for check_head in check_heads):
             return "UNKNOWN", "HEAD_MISMATCH"
+        status = check.get("status")
+        if not isinstance(status, str) or not status.strip():
+            return "UNKNOWN", "MALFORMED_EVIDENCE"
+        conclusion = check.get("conclusion")
+        if conclusion is not None and not isinstance(conclusion, str):
+            return "UNKNOWN", "MALFORMED_EVIDENCE"
     conclusions = {check.get("conclusion") for check in typed_checks}
     if "FAILURE" in conclusions or "TIMED_OUT" in conclusions:
         return "FAIL", "CHECK_FAILURE"

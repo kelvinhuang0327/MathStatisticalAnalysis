@@ -777,7 +777,7 @@ class _GuardScan:
             for entry in entries:
                 if entry.is_symlink():
                     return [], entry
-                if not entry.is_dir():
+                if not entry.is_dir() or entry.name.startswith(self._INDEX_PREFIXES):
                     continue
                 owner_file = entry / "owner.json"
                 if not os.path.lexists(owner_file):
@@ -794,8 +794,6 @@ class _GuardScan:
                     safe_code = _single_component(code, "owner code")
                 except ValueError:
                     return [], owner_file
-                if entry.name.startswith(self._INDEX_PREFIXES) and safe_code != entry.name:
-                    continue
                 if safe_code != entry.name:
                     return [], owner_file
                 if safe_code in seen:
@@ -1403,11 +1401,95 @@ def _shared_key_conflict(
     if unknown_path is not None:
         return unknown_path, None, "UNKNOWN"
 
-    records: list[tuple[Path, dict[str, object], str, int | None, str | None]] = []
-    branches_by_pr: dict[int, set[str]] = {}
-    prs_by_branch: dict[str, set[int]] = {}
+    owners_by_code: dict[str, tuple[Path, dict[str, object]]] = {}
+
+    def add_owner(path: Path, owner: dict[str, object]) -> Path | None:
+        code = owner.get("code")
+        if not isinstance(code, str):
+            return path / "owner.json"
+        try:
+            if _single_component(code, "owner code") != code:
+                return path / "owner.json"
+        except ValueError:
+            return path / "owner.json"
+        owner_pr, bad_pr = _owner_pr(owner)
+        owner_branch, bad_branch = _owner_branch_component(owner)
+        if bad_pr or bad_branch:
+            return path / "owner.json"
+        existing = owners_by_code.get(code)
+        if existing is not None:
+            existing_pr, existing_bad_pr = _owner_pr(existing[1])
+            existing_branch, existing_bad_branch = _owner_branch_component(existing[1])
+            if (
+                existing_bad_pr
+                or existing_bad_branch
+                or existing_pr != owner_pr
+                or existing_branch != owner_branch
+            ):
+                return path / "owner.json"
+            return None
+        owners_by_code[code] = (path, owner)
+        return None
+
     for path in owner_paths:
         owner = scan.owner(path)
+        if not owner:
+            return path / "owner.json", None, "UNKNOWN"
+        malformed_path = add_owner(path, owner)
+        if malformed_path is not None:
+            return malformed_path, None, "UNKNOWN"
+
+    def add_component_owners(component: str) -> Path | None:
+        for root in scan.roots:
+            for path in scan.component_claim_paths(root / component):
+                owner = scan.owner(path)
+                if not owner:
+                    return path / "owner.json"
+                malformed_path = add_owner(path, owner)
+                if malformed_path is not None:
+                    return malformed_path
+        return None
+
+    initial_components: list[str] = []
+    if pull_request is not None:
+        initial_components.append(f"pr-{pull_request}")
+    if branch_component is not None:
+        initial_components.append(f"branch-{branch_component}")
+    for component in initial_components:
+        malformed = add_component_owners(component)
+        if malformed is not None:
+            return malformed, None, "UNKNOWN"
+
+    branches_by_pr: dict[int, set[str]] = {}
+    prs_by_branch: dict[str, set[int]] = {}
+    for path, owner in owners_by_code.values():
+        pr, bad_pr = _owner_pr(owner)
+        branch, bad_branch = _owner_branch_component(owner)
+        if bad_pr or bad_branch:
+            return path / "owner.json", None, "UNKNOWN"
+        if pr is not None and branch is not None:
+            branches_by_pr.setdefault(pr, set()).add(branch)
+            prs_by_branch.setdefault(branch, set()).add(pr)
+
+    related_components: set[str] = set()
+    if pull_request is not None:
+        related_components.update(
+            f"branch-{branch}" for branch in branches_by_pr.get(pull_request, set())
+        )
+    if branch_component is not None:
+        related_components.update(
+            f"pr-{pr}" for pr in prs_by_branch.get(branch_component, set())
+        )
+    for component in sorted(related_components):
+        if component not in initial_components:
+            malformed = add_component_owners(component)
+            if malformed is not None:
+                return malformed, None, "UNKNOWN"
+
+    records: list[tuple[Path, dict[str, object], str, int | None, str | None]] = []
+    branches_by_pr.clear()
+    prs_by_branch.clear()
+    for path, owner in owners_by_code.values():
         code = owner.get("code")
         if not isinstance(code, str):
             return path / "owner.json", None, "UNKNOWN"
@@ -1418,9 +1500,7 @@ def _shared_key_conflict(
         if pr is not None and branch is not None:
             branches_by_pr.setdefault(pr, set()).add(branch)
             prs_by_branch.setdefault(branch, set()).add(pr)
-        if scan.released(path):
-            continue
-        if scan.done(path):
+        if scan.released(path) or scan.done(path):
             continue
         records.append((path, owner, code, pr, branch))
 

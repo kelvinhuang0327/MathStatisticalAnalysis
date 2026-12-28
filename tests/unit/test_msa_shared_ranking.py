@@ -310,15 +310,16 @@ def _fake_launcher_tree(tmp_path: Path, *, attempt_future_read: bool = False) ->
     driver = tmp_path / "tools/driver.py"
     driver.parent.mkdir()
     driver.write_text(
-        "import argparse, subprocess, sys\nfrom pathlib import Path\n"
+        "import argparse, os, subprocess\nfrom pathlib import Path\n"
         "def take_strict_snapshot():\n"
         "    return {'provenance':{}, 'rankings':{'BIG_LOTTO/FULL':["
         "{'strategy_id':'a','strategy_version':'v'}]}}\n"
         "def main():\n"
+        "    assert os.environ['LOTTOLAB_OFFICIAL_RANKING_SUMMARY_DISABLE'] == '1'\n"
         "    p=argparse.ArgumentParser(); p.add_argument('--db')\n"
         "    p.add_argument('--out',type=Path)\n"
-        "    subprocess.run([sys.executable, '-c', 'pass'], stdout=subprocess.DEVNULL, "
-        "stderr=subprocess.DEVNULL, check=True)\n"
+        "    subprocess.run(['git', 'check-ignore', '-q', '--', '/nonexistent'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)\n"
         "    take_strict_snapshot(); p.parse_args().out.write_text('12345')\n"
         "    return 0\n",
         encoding="utf-8",
@@ -432,6 +433,34 @@ def test_snapshot_launcher_rejects_post_selection_execution_version(tmp_path: Pa
     )
     assert result.returncode != 0
     assert b"execution lineage depends on post-selection records" in result.stderr
+
+
+def test_snapshot_launcher_rejects_unguarded_child_process(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    driver, source = _fake_launcher_tree(tmp_path)
+    driver.write_text(
+        "import subprocess, sys\n"
+        "def take_strict_snapshot(): return {}\n"
+        "def main():\n"
+        "    subprocess.run([sys.executable, '-c', 'pass'], check=True)\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / ".task-data/_scratch/output.json"
+    output.parent.mkdir(parents=True)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", shared.snapshot_launcher(), str(tmp_path), "100",
+         str(driver), str(driver), "--db", str(output.parent / "clone.sqlite3"),
+         "--out", str(output)],
+        capture_output=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(source),
+             "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB": str(tmp_path / "cache.db")},
+    )
+    assert result.returncode != 0
+    assert b"unverified child process" in result.stderr
 
 
 def test_shared_ranking_fails_closed_until_selection_isolation_is_proven(tmp_path: Path) -> None:

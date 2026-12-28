@@ -1627,3 +1627,5 @@ def test_capture_volume_snapshot_fails_closed_on_system_query_timeout(
     errors = cast(list[str], result["errors"])
     timeout_errors = [error for error in errors if "timed out" in error]
     assert len(timeout_errors) == 3
+
+# K3 test PR marker (do not merge)

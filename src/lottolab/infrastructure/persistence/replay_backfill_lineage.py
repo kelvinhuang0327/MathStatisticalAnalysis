@@ -465,15 +465,45 @@ def resolve_execution_lineage_groups(
     This is only a cohort identity selector. It does not define a Run target universe,
     denominator, completeness, provenance, score, or ranking result.
     """
+    return _resolve_execution_lineage_groups(connection)
+
+
+def resolve_execution_lineage_groups_for_strategies(
+    connection: sqlite3.Connection,
+    lottery_type: str,
+    strategy_ids: frozenset[str],
+) -> tuple[ExecutionLineageResolution, ...]:
+    """Resolve only the requested strategy identities for lightweight status reads."""
+    if not strategy_ids:
+        return ()
+    return _resolve_execution_lineage_groups(connection, lottery_type, strategy_ids)
+
+
+def _resolve_execution_lineage_groups(
+    connection: sqlite3.Connection,
+    lottery_type: str | None = None,
+    strategy_ids: frozenset[str] | None = None,
+) -> tuple[ExecutionLineageResolution, ...]:
     owns_transaction = not connection.in_transaction
     if owns_transaction:
         connection.execute("BEGIN")
     try:
         verify_execution_lineage_schema(connection)
+        filters: list[str] = []
+        parameters: list[str] = []
+        if lottery_type is not None:
+            filters.append("lottery_type=?")
+            parameters.append(lottery_type)
+        if strategy_ids is not None:
+            filters.append(f"strategy_id IN ({','.join('?' for _ in strategy_ids)})")
+            parameters.extend(sorted(strategy_ids))
+        filter_sql = f" WHERE {' AND '.join(filters)}" if filters else ""
+
         observed: dict[ExecutionCohortKey, set[str]] = {}
         for row in connection.execute(
             "SELECT lottery_type,strategy_id,strategy_version,execution_version "
-            "FROM replay_backfill_cells"
+            f"FROM replay_backfill_cells{filter_sql}",
+            parameters,
         ):
             key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[:3]))
             observed.setdefault(key, set()).add(cast(str, row[3]))
@@ -483,7 +513,8 @@ def resolve_execution_lineage_groups(
             "SELECT decision_type,execution_version,replacement_execution_version,"
             "decision_actor,decision_basis,source_locator,source_sha256,"
             "lottery_type,strategy_id,strategy_version "
-            "FROM replay_backfill_execution_lineage"
+            f"FROM replay_backfill_execution_lineage{filter_sql}",
+            parameters,
         ):
             key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[7:10]))
             raw_decision: RawExecutionDecisionRow = tuple(row[:7])

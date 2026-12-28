@@ -551,6 +551,7 @@ def classify_task_status(
     has_followup: bool,
     merged_pr: bool,
     pr_unknown: bool,
+    open_pr: bool = False,
 ) -> str:
     if task.get("record_issue"):
         return "查不到"
@@ -564,6 +565,8 @@ def classify_task_status(
         return "PR 已合併但沒結案"
     if has_followup:
         return "已由後續代號接手"
+    if open_pr:
+        return _status(task)
     if pr_unknown or activity_unknown or last_write is None:
         return "查不到"
     current = now.astimezone(UTC)
@@ -731,6 +734,12 @@ def apply_live_statuses(
             and pr is not None
             and (pr.get("state") == "MERGED" or bool(pr.get("mergedAt")))
         )
+        open_pr = (
+            not pr_unknown
+            and pr is not None
+            and pr.get("state") == "OPEN"
+            and not bool(pr.get("mergedAt"))
+        )
         quick_write, quick_unknown = _quick_task_write(task, scratch_root)
         quick_active = (
             not quick_unknown
@@ -748,6 +757,7 @@ def apply_live_statuses(
             and not task.get("record_issue")
             and not pr_unknown
             and not merged_pr
+            and not open_pr
             and not quick_active
         ):
             branches.add(branch)
@@ -798,6 +808,12 @@ def apply_live_statuses(
             and pr is not None
             and (pr.get("state") == "MERGED" or bool(pr.get("mergedAt")))
         )
+        open_pr = (
+            not pr_unknown
+            and pr is not None
+            and pr.get("state") == "OPEN"
+            and not bool(pr.get("mergedAt"))
+        )
         has_followup = code in successor_codes
         last_write: datetime | None = None
         activity_unknown = False
@@ -808,6 +824,7 @@ def apply_live_statuses(
             and not task.get("record_issue")
             and not has_followup
             and not merged_pr
+            and not open_pr
             and not pr_unknown
         ):
             last_write, activity_unknown = read_task_activity(
@@ -827,10 +844,16 @@ def apply_live_statuses(
             has_followup=has_followup,
             merged_pr=merged_pr,
             pr_unknown=pr_unknown,
+            open_pr=open_pr,
         )
         chain["live_status"] = live
         if merged_pr and pr is not None:
             chain["merged_pr_number"] = pr.get("number")
+        chain.pop("open_pr_number", None)
+        if open_pr and pr is not None:
+            open_pr_number = pr.get("number")
+            if isinstance(open_pr_number, int) and not isinstance(open_pr_number, bool):
+                chain["open_pr_number"] = open_pr_number
         chain["last_write"] = _stamp(last_write) if last_write is not None else None
         chain["interrupted_unclaimed"] = False
         created = _parse_time(owner.get("created_at")) or _parse_time(task.get("root_day"))
@@ -848,6 +871,7 @@ def apply_live_statuses(
             and not task.get("record_issue")
             and not has_followup
             and not merged_pr
+            and not open_pr
             and can_verify_pr
             and not activity_unknown
             and stale_write
@@ -1878,6 +1902,13 @@ def _pr_text(
     task: JsonObject, by_number: dict[int, JsonObject], by_branch: dict[str, JsonObject]
 ) -> str:
     number = task.get("pr")
+    linked_open_number = task.get("open_pr_number")
+    if (
+        number is None
+        and isinstance(linked_open_number, int)
+        and not isinstance(linked_open_number, bool)
+    ):
+        number = linked_open_number
     pr: JsonObject | None = (
         by_number.get(number) if isinstance(number, int) and not isinstance(number, bool) else None
     )
@@ -2362,6 +2393,46 @@ def render_page(
             lines.append(f"- 另有 {len(owner_actions) - 12} 筆 Owner 下一步。")
     else:
         lines.append("- Owner 下一步：0 筆。")
+
+    blocked_rows = [
+        row
+        for row in records
+        if isinstance(row.get("status"), str)
+        and cast(str, row["status"]).strip().casefold() == "blocked"
+    ]
+    if blocked_rows:
+        lines.append("**BLOCKED 負責人與下一步**")
+        for row in blocked_rows[:12]:
+            next_by = row.get("next_by")
+            if isinstance(next_by, str) and next_by.strip():
+                normalized_next_by = next_by.strip().casefold()
+                if normalized_next_by == "owner":
+                    responsible = "Owner"
+                elif normalized_next_by == "agent":
+                    responsible = "Agent"
+                elif normalized_next_by in {"unassigned", "none"}:
+                    responsible = "未指派"
+                else:
+                    responsible = _clean_text(next_by, limit=32)
+            else:
+                responsible = "UNKNOWN（未指定）"
+
+            next_step = row.get("next_step")
+            if not isinstance(next_step, str) or not next_step.strip():
+                next_step_text = "UNKNOWN（未提供下一步）"
+            elif next_step.strip().casefold() == "未填下一步":
+                next_step_text = "缺少可執行下一步（原值：未填下一步）"
+            elif next_step.strip().casefold() == "查不到":
+                next_step_text = "UNKNOWN（來源查不清）"
+            else:
+                next_step_text = _clean_text(next_step, limit=100)
+            lines.append(
+                f"- `{_md(row.get('code'), limit=72)}`：負責 `{responsible}`；"
+                f"下一步：{_md(next_step_text)}。"
+            )
+        if len(blocked_rows) > 12:
+            lines.append(f"- 另有 {len(blocked_rows) - 12} 筆 BLOCKED 診斷。")
+
     if ready_prs:
         lines.append("**可合併 PR**")
         for pr in ready_prs[:12]:

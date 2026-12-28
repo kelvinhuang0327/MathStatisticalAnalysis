@@ -163,7 +163,7 @@ def test_lease_refusal_lists_the_holder(tmp_path: Path, monkeypatch: pytest.Monk
 
     with (
         pytest.raises(msa_merge_space.SpaceEstimateError, match="preview has not started"),
-        msa_merge_space.import_space_lease(_estimate(), root),
+        msa_merge_space.import_space_lease(_estimate(), root, wait_on_capacity=True),
     ):
         pytest.fail("the lease must be refused")
     assert [path.name for path in root.glob("*.json")] == ["other-task.json"]

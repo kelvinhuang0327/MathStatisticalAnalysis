@@ -261,15 +261,8 @@ def _validated_path(value: str) -> Path:
         raise ValueError(f"cannot resolve path: {value}") from exc
     if any(root in resolved.parents for root in allowed_roots):
         return resolved
-
-    # msa_merge leases may account for only its own lottolab rollback journal
-    # and backup. The database itself is intentionally not accepted as a usage
-    # path because its pre-existing allocation would be counted twice.
-    database_roots = (
-        (_PROJECT_ROOT / "data" / "databases").resolve(strict=False),
-        (DEFAULT_ROOT.parents[2] / "data" / "databases").resolve(strict=False),
-    )
-    for database_root in database_roots:
+    for project_root in (_PROJECT_ROOT, DEFAULT_ROOT.parents[2]):
+        database_root = (project_root / "data" / "databases").resolve(strict=False)
         backup_root = (database_root / "backups").resolve(strict=False)
         formal_database = database_root / "lottolab.db"
         if resolved == Path(f"{formal_database}-journal") or (
@@ -278,7 +271,6 @@ def _validated_path(value: str) -> Path:
             and resolved.suffix == ".sqlite3"
         ):
             return resolved
-
     if not any(root in resolved.parents for root in allowed_roots):
         raise ValueError(
             "path must be beneath project scratch/worktrees, or be a merge journal/backup"
@@ -1103,14 +1095,12 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                     math.ceil(args.floor_gib * GIB) - available if not floor_ok else 0,
                 )
                 holders = ",".join(
-                    f"{lease['code']}:{lease['need_gib']:.3f}GiB"
-                    for lease in active
+                    f"{lease['code']}:{lease['need_gib']:.3f}GiB" for lease in active
                 ) or "none"
                 print(
                     f"WAITING {args.code} reason={reason} "
                     f"available_gib={available / GIB:.3f} shortfall_gib={shortfall:.3f} "
-                    f"shortfall_bytes={shortfall_bytes} "
-                    f"holders={holders} ahead={position} "
+                    f"shortfall_bytes={shortfall_bytes} holders={holders} ahead={position} "
                     f"waited_minutes={(elapsed - started) / 60:.1f}",
                     flush=True,
                 )

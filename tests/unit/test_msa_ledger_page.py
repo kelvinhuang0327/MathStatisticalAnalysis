@@ -773,10 +773,10 @@ def test_task_activity_missing_folder_and_read_failure_are_unknown(tmp_path: Pat
     )
 
 
-def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> None:
+def test_interrupted_list_excludes_successors_merged_and_open_prs(tmp_path: Path) -> None:
     now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
     scratch = tmp_path / "_scratch"
-    codes = ("stopped", "followed", "merged")
+    codes = ("stopped", "followed", "merged", "open", "physical-done", "released")
     chains: list[dict[str, object]] = []
     for index, code in enumerate(codes):
         owner: dict[str, object] = {
@@ -784,13 +784,24 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
             "created_at": (now - timedelta(hours=2)).isoformat(),
             "goal": f"goal {code}",
         }
-        if code == "merged":
-            owner["pr"] = 123
+        if code in {"merged", "open"}:
+            owner["pr"] = 123 if code == "merged" else 124
+        done: dict[str, object] | None = None
+        released = code == "released"
+        if code == "physical-done":
+            done = {
+                "code": code,
+                "finished_at": now.isoformat(),
+                "outcome": "COMPLETED",
+                "next_by": "owner",
+                "next_step": "review final evidence",
+            }
         task: dict[str, object] = {
             "code": code,
             "task_path": str(scratch / f"run-guard-{index}" / code),
             "owner": owner,
-            "done": None,
+            "done": done,
+            "released": released,
             "root_day": now.isoformat(),
         }
         chains.append({"code": code, "members": [task], "status": "進行中"})
@@ -833,6 +844,7 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
         scratch_root=scratch,
         prs=[
             {"number": 123, "state": "MERGED", "mergedAt": now.isoformat()},
+            {"number": 124, "state": "OPEN", "mergedAt": None},
             {"number": 983, "state": "MERGED", "mergedAt": now.isoformat()},
         ],
         pr_stale=False,
@@ -849,6 +861,15 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
     assert handoffs == [{"from": "followed", "to": ["followed-child"]}]
     assert by_code["merged"]["live_status"] == "PR 已合併但沒結案"
     assert by_code["merged"]["interrupted_unclaimed"] is False
+    assert by_code["open"]["live_status"] == "進行中"
+    assert by_code["open"]["interrupted_unclaimed"] is False
+    assert by_code["open"]["status"] == "進行中"
+    open_member = cast(list[dict[str, object]], by_code["open"]["members"])[0]
+    assert cast(dict[str, object], open_member["owner"])["pr"] == 124
+    assert by_code["physical-done"]["live_status"] == "COMPLETED"
+    assert by_code["physical-done"]["interrupted_unclaimed"] is False
+    assert by_code["released"]["live_status"] == "已釋放"
+    assert by_code["released"]["interrupted_unclaimed"] is False
     assert by_code["clr2"]["live_status"] == "PR 已合併但沒結案"
     assert by_code["clr2"]["merged_pr_number"] == 983
     assert by_code["clr2"]["interrupted_unclaimed"] is False
@@ -861,6 +882,7 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
         scan_issues=[],
         prs=[
             {"number": 123, "state": "MERGED", "mergedAt": now.isoformat()},
+            {"number": 124, "state": "OPEN", "mergedAt": None},
             {"number": 983, "state": "MERGED", "mergedAt": now.isoformat()},
         ],
         pr_snapshot_at=now,
@@ -872,6 +894,63 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
     assert "## PR 已合併但沒結案" in page
     assert "`merged`" in page and "PR #123 已合併" in page
     assert "`clr2`" in page and "PR #983 已合併" in page
+    assert "| open |" in page and "#124 OPEN" in page
+    assert "`--continue-of open`" not in page
+
+
+def test_blocked_diagnostics_show_responsible_party_and_missing_next_step(
+    tmp_path: Path,
+) -> None:
+    records: list[dict[str, object]] = [
+        {
+            "code": "blocked-owner",
+            "status": "BLOCKED",
+            "next_by": "owner",
+            "next_step": "核對正式授權來源",
+        },
+        {
+            "code": "blocked-agent",
+            "status": "BLOCKED",
+            "next_by": "agent",
+            "next_step": "重核精確 PR head",
+        },
+        {
+            "code": "blocked-unassigned",
+            "status": "BLOCKED",
+            "next_by": "unassigned",
+            "next_step": "未填下一步",
+        },
+        {
+            "code": "blocked-unknown",
+            "status": "BLOCKED",
+            "next_by": None,
+            "next_step": "查不到",
+        },
+    ]
+
+    page = ledger.render_page(
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+        free_bytes=20 * ledger.GIB,
+        records=records,
+        task_count=len(records),
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=None,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / "ledger",
+    )
+
+    assert "**BLOCKED 負責人與下一步**" in page
+    assert "`blocked-owner`：負責 `Owner`；下一步：核對正式授權來源。" in page  # noqa: RUF001
+    assert "`blocked-agent`：負責 `Agent`；下一步：重核精確 PR head。" in page  # noqa: RUF001
+    assert (
+        "`blocked-unassigned`：負責 `未指派`；下一步：缺少可執行下一步（原值：未填下一步）。"  # noqa: RUF001
+        in page
+    )
+    assert "`blocked-unknown`：負責 `UNKNOWN（未指定）`；下一步：UNKNOWN（來源查不清）。" in page  # noqa: RUF001
 
 
 def test_recent_sections_fit_without_truncating_interrupted_tasks(tmp_path: Path) -> None:

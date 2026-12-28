@@ -44,8 +44,12 @@ if __package__:
     from .msa_biglotto_selection_batches import SCHEDULING_EXCLUSION_REASONS
     from .msa_main_freshness import check_official_tool_version
 else:
-    from msa_biglotto_selection_batches import SCHEDULING_EXCLUSION_REASONS
-    from msa_main_freshness import check_official_tool_version
+    from msa_biglotto_selection_batches import (  # pyright: ignore[reportMissingTypeStubs]
+        SCHEDULING_EXCLUSION_REASONS,
+    )
+    from msa_main_freshness import (  # pyright: ignore[reportMissingTypeStubs]
+        check_official_tool_version,
+    )
 
 
 class ResumeError(ValueError):
@@ -386,6 +390,7 @@ def _load_existing_cells(context: ResumeContext) -> dict[tuple[str, str], Existi
         context.targets[offset : offset + 400] for offset in range(0, len(context.targets), 400)
     )
     found: dict[tuple[str, str], ExistingCell] = {}
+    cells_by_identity: dict[str, ExistingCell] = {}
     with store.read_connection() as connection:
         for binding in context.bindings:
             strategy_id = binding.strategy.strategy_id
@@ -397,48 +402,28 @@ def _load_existing_cells(context: ResumeContext) -> dict[tuple[str, str], Existi
                 rows = connection.execute(
                     "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
                     "c.execution_version,c.dataset_identity,c.target_draw_id,"
-                    "c.execution_status,c.payload_json,rc.run_id,r.manifest_json "
+                    "c.execution_status,c.payload_json "
                     "FROM replay_backfill_cells AS c "
-                    "LEFT JOIN replay_backfill_run_cells AS rc ON rc.cell_identity=c.cell_identity "
-                    "LEFT JOIN replay_backfill_runs AS r ON r.run_id=rc.run_id "
                     "WHERE c.lottery_type=? AND c.strategy_id=? "
                     f"AND c.target_draw_id IN ({placeholders})",
                     (context.lottery_type.value, strategy_id, *draw_ids),
                 ).fetchall()
-                pending: dict[str, dict[str, object]] = {}
-                manifests: dict[str, list[dict[str, object]]] = {}
                 for row in rows:
                     cell_id = str(row[0])
-                    pending[cell_id] = {
-                        "cell_identity": cell_id,
-                        "strategy_id": str(row[1]),
-                        "strategy_version": str(row[2]),
-                        "execution_version": str(row[3]),
-                        "dataset_identity": str(row[4]),
-                        "target_draw_id": str(row[5]),
-                        "execution_status": str(row[6]),
-                        "payload": json.loads(str(row[7])),
-                    }
-                    if row[9] is not None:
-                        decoded = json.loads(str(row[9]))
-                        if isinstance(decoded, dict):
-                            manifests.setdefault(cell_id, []).append(
-                                cast(dict[str, object], decoded)
-                            )
-                for cell_id, raw_cell in pending.items():
-                    payload_value = raw_cell["payload"]
+                    payload_value = json.loads(str(row[7]))
                     if not isinstance(payload_value, dict):
                         raise ResumeError(f"stored cell payload is malformed: {cell_id}")
+                    payload_object = cast(dict[str, object], payload_value)
                     existing = ExistingCell(
                         cell_id,
-                        str(raw_cell["strategy_id"]),
-                        str(raw_cell["strategy_version"]),
-                        str(raw_cell["execution_version"]),
-                        str(raw_cell["dataset_identity"]),
-                        str(raw_cell["target_draw_id"]),
-                        str(raw_cell["execution_status"]),
-                        cast(dict[str, object], payload_value),
-                        tuple(manifests.get(cell_id, [])),
+                        str(row[1]),
+                        str(row[2]),
+                        str(row[3]),
+                        str(row[4]),
+                        str(row[5]),
+                        str(row[6]),
+                        {"strategy_fingerprint": payload_object.get("strategy_fingerprint")},
+                        (),
                     )
                     key = (strategy_id, existing.target_draw_id)
                     previous = found.get(key)
@@ -449,7 +434,88 @@ def _load_existing_cells(context: ResumeContext) -> dict[tuple[str, str], Existi
                             f"target_draw_id={existing.target_draw_id!r}"
                         )
                     found[key] = existing
+                    cells_by_identity[cell_id] = existing
+
+        if cells_by_identity:
+            wanted_cell_ids = set(cells_by_identity)
+            run_ids_by_cell: dict[str, list[str]] = {}
+            # The table primary key starts with run_id, so join-by-cell would
+            # scan it once per requested cell. Stream it once and retain only
+            # the run IDs for cells selected above.
+            for raw_run_id, raw_cell_id in connection.execute(
+                "SELECT run_id,cell_identity FROM replay_backfill_run_cells"
+            ):
+                cell_id = str(raw_cell_id)
+                if cell_id in wanted_cell_ids:
+                    run_ids_by_cell.setdefault(cell_id, []).append(str(raw_run_id))
+
+            manifests_by_run: dict[str, dict[str, object]] = {}
+            requested_strategy_ids = {
+                binding.strategy.strategy_id for binding in context.bindings
+            }
+            run_ids = sorted({run_id for ids in run_ids_by_cell.values() for run_id in ids})
+            for offset in range(0, len(run_ids), 400):
+                run_chunk = run_ids[offset : offset + 400]
+                placeholders = ",".join("?" for _ in run_chunk)
+                manifest_rows = connection.execute(
+                    "SELECT run_id,manifest_json FROM replay_backfill_runs "
+                    f"WHERE run_id IN ({placeholders})",
+                    run_chunk,
+                )
+                for raw_run_id, raw_manifest in manifest_rows:
+                    decoded = json.loads(str(raw_manifest))
+                    if isinstance(decoded, dict):
+                        manifests_by_run[str(raw_run_id)] = _compact_manifest_identity(
+                            cast(dict[str, object], decoded), requested_strategy_ids
+                        )
+
+            for key, existing in tuple(found.items()):
+                manifests = tuple(
+                    manifests_by_run[run_id]
+                    for run_id in run_ids_by_cell.get(existing.cell_identity, ())
+                    if run_id in manifests_by_run
+                )
+                found[key] = ExistingCell(
+                    existing.cell_identity,
+                    existing.strategy_id,
+                    existing.strategy_version,
+                    existing.execution_version,
+                    existing.dataset_identity,
+                    existing.target_draw_id,
+                    existing.execution_status,
+                    existing.payload,
+                    manifests,
+                )
     return found
+
+
+def _compact_manifest_identity(
+    manifest: dict[str, object], requested_strategy_ids: set[str]
+) -> dict[str, object]:
+    """Keep only fields read by existing-cell identity validation."""
+    raw_strategies = manifest.get("strategies")
+    compact_strategies: list[dict[str, object]] = []
+    if isinstance(raw_strategies, list):
+        for raw_strategy in cast(list[object], raw_strategies):
+            if not isinstance(raw_strategy, dict):
+                continue
+            strategy = cast(dict[str, object], raw_strategy)
+            strategy_id = strategy.get("strategy_id")
+            if isinstance(strategy_id, str) and strategy_id in requested_strategy_ids:
+                compact_strategies.append(
+                    {
+                        "strategy_id": strategy_id,
+                        "strategy_version": strategy.get("strategy_version"),
+                        "fingerprint": strategy.get("fingerprint"),
+                    }
+                )
+    return {
+        "execution_version": manifest.get("execution_version"),
+        "source_hash": manifest.get("source_hash"),
+        "source_locator": manifest.get("source_locator"),
+        "dataset_identity": manifest.get("dataset_identity"),
+        "strategies": compact_strategies,
+    }
 
 
 def _manifest_strategy(
@@ -535,67 +601,65 @@ def _validate_existing_run_manifests(context: ResumeContext) -> None:
     target_ids = {draw.draw_number for draw in context.targets}
     bindings = {binding.strategy.strategy_id: binding for binding in context.bindings}
     with store.read_connection() as connection:
-        rows = connection.execute(
-            "SELECT manifest_json FROM replay_backfill_runs"
-        ).fetchall()
-    for (raw_manifest,) in rows:
-        decoded = json.loads(str(raw_manifest))
-        if not isinstance(decoded, dict):
-            raise ResumeError("stored run manifest is malformed")
-        manifest = cast(dict[str, object], decoded)
-        if manifest.get("lottery_type") != context.lottery_type.value:
-            continue
-        raw_targets = manifest.get("target_draw_ids")
-        stored_target_ids: set[str] = set()
-        if isinstance(raw_targets, list):
-            for raw_draw_id in cast(list[object], raw_targets):
-                if isinstance(raw_draw_id, str):
-                    stored_target_ids.add(raw_draw_id)
-        else:
-            targets = manifest.get("targets")
-            if isinstance(targets, list):
-                for raw_target in cast(list[object], targets):
-                    if isinstance(raw_target, dict):
-                        target = cast(dict[str, object], raw_target)
-                        draw_id = target.get("draw_number")
-                        if isinstance(draw_id, str):
-                            stored_target_ids.add(draw_id)
-        if not target_ids.intersection(stored_target_ids):
-            continue
-        strategies = manifest.get("strategies")
-        if not isinstance(strategies, list):
-            continue
-        for raw_strategy in cast(list[object], strategies):
-            if not isinstance(raw_strategy, dict):
+        rows = connection.execute("SELECT manifest_json FROM replay_backfill_runs")
+        for (raw_manifest,) in rows:
+            decoded = json.loads(str(raw_manifest))
+            if not isinstance(decoded, dict):
+                raise ResumeError("stored run manifest is malformed")
+            manifest = cast(dict[str, object], decoded)
+            if manifest.get("lottery_type") != context.lottery_type.value:
                 continue
-            stored_strategy = cast(dict[str, object], raw_strategy)
-            strategy_id = stored_strategy.get("strategy_id")
-            if not isinstance(strategy_id, str) or strategy_id not in bindings:
+            raw_targets = manifest.get("target_draw_ids")
+            stored_target_ids: set[str] = set()
+            if isinstance(raw_targets, list):
+                for raw_draw_id in cast(list[object], raw_targets):
+                    if isinstance(raw_draw_id, str):
+                        stored_target_ids.add(raw_draw_id)
+            else:
+                targets = manifest.get("targets")
+                if isinstance(targets, list):
+                    for raw_target in cast(list[object], targets):
+                        if isinstance(raw_target, dict):
+                            target = cast(dict[str, object], raw_target)
+                            draw_id = target.get("draw_number")
+                            if isinstance(draw_id, str):
+                                stored_target_ids.add(draw_id)
+            if not target_ids.intersection(stored_target_ids):
                 continue
-            strategy = bindings[strategy_id].strategy
-            if manifest.get("execution_version") != context.execution_version:
-                raise ResumeError(
-                    "program identity mismatch in overlapping stored run manifest for "
-                    f"{strategy_id}"
-                )
-            if (
-                manifest.get("source_hash") != context.source_hash
-                or manifest.get("source_locator") != context.source_identity
-                or manifest.get("dataset_identity") != context.worker.dataset_identity
-            ):
-                raise ResumeError(
-                    "source data identity mismatch in overlapping stored run manifest for "
-                    f"{strategy_id}"
-                )
-            if (
-                stored_strategy.get("strategy_version") != strategy.strategy_version
-                or stored_strategy.get("fingerprint") != strategy.fingerprint
-            ):
-                raise ResumeError(
-                    "strategy version mismatch or fingerprint mismatch in overlapping stored "
-                    "run manifest for "
-                    f"{strategy_id}"
-                )
+            strategies = manifest.get("strategies")
+            if not isinstance(strategies, list):
+                continue
+            for raw_strategy in cast(list[object], strategies):
+                if not isinstance(raw_strategy, dict):
+                    continue
+                stored_strategy = cast(dict[str, object], raw_strategy)
+                strategy_id = stored_strategy.get("strategy_id")
+                if not isinstance(strategy_id, str) or strategy_id not in bindings:
+                    continue
+                strategy = bindings[strategy_id].strategy
+                if manifest.get("execution_version") != context.execution_version:
+                    raise ResumeError(
+                        "program identity mismatch in overlapping stored run manifest for "
+                        f"{strategy_id}"
+                    )
+                if (
+                    manifest.get("source_hash") != context.source_hash
+                    or manifest.get("source_locator") != context.source_identity
+                    or manifest.get("dataset_identity") != context.worker.dataset_identity
+                ):
+                    raise ResumeError(
+                        "source data identity mismatch in overlapping stored run manifest for "
+                        f"{strategy_id}"
+                    )
+                if (
+                    stored_strategy.get("strategy_version") != strategy.strategy_version
+                    or stored_strategy.get("fingerprint") != strategy.fingerprint
+                ):
+                    raise ResumeError(
+                        "strategy version mismatch or fingerprint mismatch in overlapping stored "
+                        "run manifest for "
+                        f"{strategy_id}"
+                    )
 
 
 def _command_for_segment(

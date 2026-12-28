@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
@@ -16,6 +18,7 @@ def _manifest(
     strategies: list[str],
     *,
     complete: bool = True,
+    lottery_type: str = "BIG_LOTTO",
 ) -> progress.StageSummary:
     expected = {"cells": len(strategies), "targets": 1, "strategies": len(strategies)}
     observed = dict(expected)
@@ -30,7 +33,7 @@ def _manifest(
                 "runs": [
                     {
                         "run_id": run_id,
-                        "lottery_type": "BIG_LOTTO",
+                        "lottery_type": lottery_type,
                         "expected_counts": expected,
                         "observed_counts": observed,
                         "status_counts": {"OK": observed["cells"]},
@@ -89,6 +92,389 @@ def test_pending_files_dedupe_and_report_outside_strategy_and_missing_exclusion(
     assert report["uncovered_count"] == 1
 
 
+def test_pending_file_union_is_order_independent_and_keeps_version_identity(tmp_path: Path) -> None:
+    first_run = "run-first"
+    second_run = "run-second"
+    first_path = tmp_path / "first.json"
+    second_path = tmp_path / "second.json"
+    first_identities = {
+        ("BIG_LOTTO", "same-name", "v1"),
+        ("BIG_LOTTO", "same-name", "v2"),
+        ("BIG_LOTTO", "other", "v1"),
+    }
+    second_identities = {
+        ("BIG_LOTTO", "same-name", "v2"),
+        ("BIG_LOTTO", "other", "v1"),
+    }
+    first = progress.StageSummary(
+        first_path,
+        "待匯入",
+        frozenset({first_run}),
+        frozenset(first_identities),
+        {first_run: frozenset(first_identities)},
+        created_at="2026-01-01T00:00:00Z",
+    )
+    second = progress.StageSummary(
+        second_path,
+        "待匯入",
+        frozenset({second_run}),
+        frozenset(second_identities),
+        {second_run: frozenset(second_identities)},
+        created_at="2026-01-02T00:00:00Z",
+    )
+    source_statuses = {
+        ("BIG_LOTTO", "same-name", "v1"): "DIFFERENT",
+        ("BIG_LOTTO", "same-name", "v2"): "UNRESOLVED",
+    }
+
+    def build(summaries: list[progress.StageSummary]) -> dict[str, object]:
+        return progress.build_report(
+            main_commit="a" * 40,
+            executable=first_identities,
+            exclusions=set(),
+            exclusion_entry_count=0,
+            enabled_from_database={("BIG_LOTTO", "other", "v1")},
+            imported_run_ids=set(),
+            stage_summaries=summaries,
+            source_statuses=source_statuses,
+        )
+
+    forward = build([first, second])
+    reverse = build([second, first])
+
+    forward_rows = cast(list[dict[str, object]], forward["pending_files"])
+    reverse_rows = cast(list[dict[str, object]], reverse["pending_files"])
+    assert [row["new_strategy_count"] for row in forward_rows] == [2, 0]
+    assert [row["already_enabled_count"] for row in forward_rows] == [1, 1]
+    assert [row["already_pending_count"] for row in forward_rows] == [0, 2]
+    assert forward_rows == reverse_rows
+    assert forward_rows[0]["source_status_counts"] == {
+        "SAME": 0,
+        "DIFFERENT": 1,
+        "UNRESOLVED": 1,
+        "UNREGISTERED": 1,
+    }
+
+
+def test_imported_same_stage_keeps_identity_evidence_without_activation(tmp_path: Path) -> None:
+    identities = [f"power-{index}" for index in range(16)]
+    stage = _manifest(
+        tmp_path / "pwa4.json", "pwa4-run", identities, lottery_type="POWER_LOTTO"
+    )
+    stage = progress.inspect_stage_manifest(stage.path, imported_run_ids={"pwa4-run"})
+    expected = {
+        ("POWER_LOTTO", strategy_id, "v1") for strategy_id in identities
+    }
+    report = progress.build_report(
+        main_commit="b" * 40,
+        executable=expected,
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids={"pwa4-run"},
+        stage_summaries=[stage],
+        imported_identities_by_run={"pwa4-run": frozenset(expected)},
+    )
+
+    assert stage.status == "已匯入"
+    assert not stage.identities
+    row = cast(list[dict[str, object]], report["pending_files"])[0]
+    assert row["imported_strategy_count"] == 16
+    assert row["imported_enabled_count"] == 0
+    assert row["imported_not_enabled_count"] == 16
+    assert row["partial_import_count"] == 0
+
+
+def test_partial_import_and_unknown_or_unregistered_source_stay_visible(tmp_path: Path) -> None:
+    stage = _manifest(
+        tmp_path / "partial.json", "partial-run", ["known", "missing"], complete=False
+    )
+    imported = {("BIG_LOTTO", "known", "v1")}
+    report = progress.build_report(
+        main_commit="c" * 40,
+        executable=imported | {("BIG_LOTTO", "missing", "v1")},
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids={"partial-run"},
+        stage_summaries=[stage],
+        imported_identities_by_run={"partial-run": frozenset(imported)},
+        partial_run_ids={"partial-run"},
+        source_statuses={("BIG_LOTTO", "known", "v1"): "UNRESOLVED"},
+    )
+
+    row = cast(list[dict[str, object]], report["pending_files"])[0]
+    assert stage.status == "回放未完成"
+    assert row["partial_import_count"] == 1
+    assert row["partial_import_run_count"] == 1
+    assert row["partial_import_not_enabled_count"] == 1
+    assert row["source_status_counts"] == {
+        "SAME": 0,
+        "DIFFERENT": 0,
+        "UNRESOLVED": 1,
+        "UNREGISTERED": 1,
+    }
+
+
+def test_file_with_imported_and_pending_runs_separates_mixed_from_partial_run(
+    tmp_path: Path,
+) -> None:
+    imported_run = "already-imported"
+    pending_run = "not-yet-imported"
+    imported_identity = ("BIG_LOTTO", "imported", "v1")
+    pending_identity = ("BIG_LOTTO", "pending", "v1")
+    stage = progress.StageSummary(
+        tmp_path / "mixed-runs.json",
+        "待匯入",
+        frozenset({imported_run, pending_run}),
+        frozenset({imported_identity, pending_identity}),
+        {
+            imported_run: frozenset({imported_identity}),
+            pending_run: frozenset({pending_identity}),
+        },
+    )
+
+    report = progress.build_report(
+        main_commit="f" * 40,
+        executable={imported_identity, pending_identity},
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids={imported_run},
+        stage_summaries=[stage],
+        imported_identities_by_run={imported_run: frozenset({imported_identity})},
+    )
+
+    row = cast(list[dict[str, object]], report["pending_files"])[0]
+    assert row["new_strategy_count"] == 1
+    assert row["imported_strategy_count"] == 1
+    assert row["file_mixed_import_state"] is True
+    assert row["partial_import_run_count"] == 0
+    assert row["partial_import_count"] == 0
+
+
+def test_official_full_ranking_reader_uses_registered_bounded_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, str, object]] = []
+    database = tmp_path / "formal.sqlite3"
+    database.write_bytes(b"unchanged")
+
+    class FakeStore:
+        def __init__(self, database: Path, *, read_only: bool, ranking_read_mode: object) -> None:
+            assert database == tmp_path / "formal.sqlite3"
+            assert read_only is True
+            assert ranking_read_mode is progress.DrawReadMode.EXPERIMENT
+
+        @contextmanager
+        def official_ranking_snapshot(
+            self, lottery: str, window: str, *, selection_projection: object
+        ) -> Generator[
+            tuple[
+                list[dict[str, object]],
+                Iterator[dict[str, object]],
+                tuple[object, ...],
+            ]
+        ]:
+            calls.append((lottery, window, selection_projection))
+            yield ([{"target_draw_id": "100000001"}], iter([]), ())
+
+    def project_database(_environment: dict[str, str]) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(database)}
+
+    def selection_ends() -> dict[str, str]:
+        return {lottery: "115000084" for lottery in progress.LOTTERY_ORDER}
+
+    def fake_aggregate(
+        lottery: str,
+        _window: str,
+        _targets: object,
+        _cells: object,
+        _names: object,
+        **_kwargs: object,
+    ) -> list[dict[str, object]]:
+        return [
+            {"strategy_id": f"{lottery.lower()}-ranked", "strategy_version": "v1", "rank": 1},
+            {"strategy_id": f"{lottery.lower()}-unknown", "strategy_version": "v1", "rank": None},
+        ]
+
+    monkeypatch.setattr(progress, "project_database_environment", project_database)
+    monkeypatch.setattr(progress, "load_selection_ends", selection_ends)
+    monkeypatch.setattr(progress, "SQLiteBackfillStore", FakeStore)
+    monkeypatch.setattr(
+        progress,
+        "load_replay_strategy_inventory",
+        lambda: type("I", (), {"items": []})(),
+    )
+    monkeypatch.setattr(progress, "aggregate_ranking", fake_aggregate)
+
+    snapshot = progress.read_official_full_ranked_identities(
+        database,
+        main_commit="d" * 40,
+    )
+
+    assert snapshot is not None
+    assert snapshot["window"] == "FULL"
+    assert snapshot["main_commit"] == "d" * 40
+    assert snapshot["lineage_verified"] is True
+    assert snapshot["ui_comparable"] is False
+    assert len(cast(str, snapshot["identity_sha256"])) == 64
+    assert set(cast(dict[str, float], snapshot["ranking_seconds_by_lottery"])) == set(
+        progress.LOTTERY_ORDER
+    )
+    assert "peak_rss_delta_mib" in snapshot
+    candidate_ids = cast(list[object], snapshot["selection_bounded_ranked_identities"])
+    assert len(candidate_ids) == 3
+    assert [call[0:2] for call in calls] == [
+        (lottery, "FULL") for lottery in progress.LOTTERY_ORDER
+    ]
+    candidates = {
+        (progress.LOTTERY_ORDER[index], f"{lottery.lower()}-ranked", "v1")
+        for index, lottery in enumerate(progress.LOTTERY_ORDER)
+    }
+    report = progress.build_report(
+        main_commit="d" * 40,
+        executable=candidates,
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids=set(),
+        stage_summaries=[],
+        ranking_snapshot=snapshot,
+    )
+    ranking = cast(dict[str, object], report["ranking_snapshot"])
+    preview = cast(dict[str, object], ranking["selection_bounded_preview"])
+    assert ranking["ranked"] is None
+    assert preview["count"] == 3
+    assert preview["by_lottery"] == {
+        lottery: 1 for lottery in progress.LOTTERY_ORDER
+    }
+    source = cast(dict[str, object], ranking["source"])
+    assert source["identity_sha256"] == snapshot["identity_sha256"]
+    assert "ranking_elapsed_seconds" in source
+    rendered = progress.render_text(report)
+    assert "挑選期界線內 FULL 預覽 3 組" in rendered
+    assert "計時秒數大樂透" in rendered
+    assert "RSS 峰值差" in rendered
+
+
+def test_official_full_ranking_reader_rejects_database_change_during_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    database = tmp_path / "formal.sqlite3"
+    database.write_bytes(b"snapshot-before")
+
+    class FakeStore:
+        def __init__(
+            self,
+            _database: Path,
+            *,
+            read_only: bool,
+            ranking_read_mode: object,
+        ) -> None:
+            assert read_only is True
+            assert ranking_read_mode is progress.DrawReadMode.EXPERIMENT
+
+        @contextmanager
+        def official_ranking_snapshot(
+            self, _lottery: str, _window: str, *, selection_projection: object
+        ) -> Generator[
+            tuple[
+                list[dict[str, object]],
+                Iterator[dict[str, object]],
+                tuple[object, ...],
+            ]
+        ]:
+            yield ([], iter([]), ())
+            database.write_bytes(b"snapshot changed while ranking was read")
+
+    def project_database(_environment: dict[str, str]) -> dict[str, str]:
+        return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(database)}
+
+    def selection_ends() -> dict[str, str]:
+        return {lottery: "115000084" for lottery in progress.LOTTERY_ORDER}
+
+    def empty_aggregate(
+        _lottery: str,
+        _window: str,
+        _targets: object,
+        _cells: object,
+        _names: object,
+        **_kwargs: object,
+    ) -> list[dict[str, object]]:
+        return []
+
+    monkeypatch.setattr(progress, "project_database_environment", project_database)
+    monkeypatch.setattr(progress, "load_selection_ends", selection_ends)
+    monkeypatch.setattr(progress, "SQLiteBackfillStore", FakeStore)
+    monkeypatch.setattr(
+        progress,
+        "load_replay_strategy_inventory",
+        lambda: type("I", (), {"items": []})(),
+    )
+    monkeypatch.setattr(progress, "aggregate_ranking", empty_aggregate)
+
+    with pytest.raises(progress.ProgressError, match="讀取期間有變動"):
+        progress.read_official_full_ranked_identities(database, main_commit="e" * 40)
+
+
+def test_scratch_clone_must_be_guarded_for_the_current_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    main_root = tmp_path / "project"
+    scratch = main_root / ".task-data" / "_scratch" / "pgc2"
+    scratch.mkdir(parents=True)
+    source = main_root / "data" / "databases" / "replay-backfill.sqlite3"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"same database bytes")
+    clone = scratch / "replay-backfill.sqlite3"
+    clone.write_bytes(source.read_bytes())
+    sidecar = Path(f"{clone}.holder.json")
+    sidecar.write_text(
+        json.dumps(
+            {
+                "holder": "pgc2-progress-states",
+                "source_path": str(source.resolve()),
+                "source_size_bytes": source.stat().st_size,
+            }
+        ),
+        encoding="utf-8",
+    )
+    def fake_main_root(_root: Path) -> Path:
+        return main_root
+
+    monkeypatch.setattr(progress, "resolve_main_checkout_root", fake_main_root)
+    monkeypatch.setenv("MSA_TASK_CODE", "pgc2-progress-states")
+
+    assert progress.is_task_owned_formal_clone(clone, source) is True
+    monkeypatch.setenv("MSA_TASK_CODE", "another-task")
+    assert progress.is_task_owned_formal_clone(clone, source) is False
+
+
+def test_expired_ranking_snapshot_is_unknown_instead_of_using_enabled_count() -> None:
+    identity = ("BIG_LOTTO", "native-a", "v1")
+    report = progress.build_report(
+        main_commit="e" * 40,
+        executable={identity},
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database={identity},
+        imported_run_ids=set(),
+        stage_summaries=[],
+        ranking_snapshot={
+            "ranked_identities": [[*identity]],
+            "window": "FULL",
+            "main_commit": "f" * 40,
+            "lineage_verified": True,
+            "ui_comparable": True,
+        },
+    )
+
+    snapshot = cast(dict[str, object], report["ranking_snapshot"])
+    assert str(snapshot["status"]).startswith("UNKNOWN")
+    assert snapshot["ranked"] is None
+
+
 def test_malformed_and_incomplete_manifests_are_reported(tmp_path: Path) -> None:
     broken_path = tmp_path / "broken.json"
     broken_path.write_text("{broken", encoding="utf-8")
@@ -119,7 +505,7 @@ def test_discovery_finds_nested_manifest_without_a_name_allowlist(tmp_path: Path
     assert progress.discover_manifests(tmp_path) == [marker]
 
 
-def test_imported_manifest_run_is_skipped_after_reading_run_ids(tmp_path: Path) -> None:
+def test_imported_manifest_run_uses_formal_inventory_for_identity_evidence(tmp_path: Path) -> None:
     stage = _manifest(tmp_path / "imported.json", "already-imported", ["native-a"])
     imported = progress.inspect_stage_manifest(
         stage.path,
@@ -128,6 +514,7 @@ def test_imported_manifest_run_is_skipped_after_reading_run_ids(tmp_path: Path) 
 
     assert imported.status == "已匯入"
     assert not imported.identities
+    assert not imported.identities_by_run
 
 
 def test_active_import_lease_stops_before_database_open(tmp_path: Path) -> None:
@@ -136,7 +523,11 @@ def test_active_import_lease_stops_before_database_open(tmp_path: Path) -> None:
     lease.write_text("{}", encoding="utf-8")
 
     with pytest.raises(progress.ImportInProgressError, match="未讀取正式庫"):
-        progress.read_formal_inventory(database, lease)
+        progress.read_formal_inventory(
+            database,
+            lease,
+            progress.load_selection_ends(),
+        )
     assert not database.exists()
 
 
@@ -147,7 +538,13 @@ def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:
     connection.executescript(
         "CREATE TABLE replay_backfill_execution_lineage("
         "decision_type TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
-        "CREATE TABLE replay_backfill_runs(run_id TEXT);"
+        "CREATE TABLE replay_backfill_runs(run_id TEXT, expected_cells INTEGER);"
+        "CREATE TABLE replay_backfill_targets(run_id TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE TABLE replay_backfill_strategy_inventory("
+        "run_id TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
     )
     connection.executemany(
         "INSERT INTO replay_backfill_execution_lineage VALUES(?,?,?,?)",
@@ -158,17 +555,151 @@ def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:
             ("ACTIVATE", "POWER_LOTTO", "native-c", "v2"),
         ],
     )
-    connection.execute("INSERT INTO replay_backfill_runs VALUES('imported-run')")
+    connection.execute("INSERT INTO replay_backfill_runs VALUES('imported-run', 1)")
+    connection.execute(
+        "INSERT INTO replay_backfill_targets VALUES(?,?,?)",
+        ("imported-run", "BIG_LOTTO", "1"),
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_cells VALUES(?,?,?)", ("cell-1", "BIG_LOTTO", "1")
+    )
+    connection.execute("INSERT INTO replay_backfill_run_cells VALUES('imported-run', 'cell-1')")
+    connection.execute(
+        "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?)",
+        ("imported-run", "BIG_LOTTO", "native-a", "v1"),
+    )
     connection.commit()
     connection.close()
 
-    activated, imported, _before_stat = progress.read_formal_inventory(database, lease)
+    formal = progress.read_formal_inventory(
+        database,
+        lease,
+        progress.load_selection_ends(),
+    )
 
-    assert activated == {
+    assert formal.activated == {
         ("BIG_LOTTO", "native-a", "v1"),
         ("POWER_LOTTO", "native-c", "v2"),
     }
-    assert imported == {"imported-run"}
+    assert formal.imported_run_ids == {"imported-run"}
+    assert formal.imported_identities_by_run == {
+        "imported-run": frozenset({("BIG_LOTTO", "native-a", "v1")})
+    }
+    assert formal.partial_run_ids == set()
+
+
+def test_formal_inventory_uses_same_selection_scope_for_expected_and_actual_cells(
+    tmp_path: Path,
+) -> None:
+    selection_ends = progress.load_selection_ends()
+    upper_bound = int(selection_ends["BIG_LOTTO"])
+    database = tmp_path / "formal.sqlite3"
+    lease = tmp_path / "inactive.lease.json"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        "CREATE TABLE replay_backfill_execution_lineage("
+        "decision_type TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
+        "CREATE TABLE replay_backfill_runs(run_id TEXT, expected_cells INTEGER);"
+        "CREATE TABLE replay_backfill_targets(run_id TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE TABLE replay_backfill_strategy_inventory("
+        "run_id TEXT, lottery_type TEXT, strategy_id TEXT, strategy_version TEXT);"
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_runs VALUES(?,?)",
+        [("complete", 4), ("partial", 2), ("outside", 1), ("orphan", 1)],
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_targets VALUES(?,?,?)",
+        [
+            ("complete", "BIG_LOTTO", str(upper_bound - 1)),
+            ("complete", "BIG_LOTTO", str(upper_bound + 1)),
+            ("partial", "BIG_LOTTO", str(upper_bound - 2)),
+            ("partial", "BIG_LOTTO", str(upper_bound)),
+            ("outside", "BIG_LOTTO", str(upper_bound + 1)),
+        ],
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?)",
+        [
+            ("complete", "BIG_LOTTO", "complete-a", "v1"),
+            ("complete", "BIG_LOTTO", "complete-b", "v1"),
+            ("partial", "BIG_LOTTO", "partial-a", "v1"),
+            ("outside", "BIG_LOTTO", "outside-a", "v1"),
+        ],
+    )
+    cell_rows = [
+        ("complete-in-a", "BIG_LOTTO", str(upper_bound - 1)),
+        ("complete-in-b", "BIG_LOTTO", str(upper_bound - 1)),
+        ("complete-out-a", "BIG_LOTTO", str(upper_bound + 1)),
+        ("complete-out-b", "BIG_LOTTO", str(upper_bound + 1)),
+        ("partial-in", "BIG_LOTTO", str(upper_bound - 2)),
+        ("outside-out", "BIG_LOTTO", str(upper_bound + 1)),
+        ("orphan-in", "BIG_LOTTO", str(upper_bound)),
+    ]
+    connection.executemany(
+        "INSERT INTO replay_backfill_cells VALUES(?,?,?)", cell_rows
+    )
+    connection.executemany(
+        "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
+        [
+            ("complete", "complete-in-a"),
+            ("complete", "complete-in-b"),
+            ("complete", "complete-out-a"),
+            ("complete", "complete-out-b"),
+            ("partial", "partial-in"),
+            ("outside", "outside-out"),
+            ("orphan", "orphan-in"),
+        ],
+    )
+    connection.commit()
+    connection.close()
+
+    formal = progress.read_formal_inventory(
+        database,
+        lease,
+        selection_ends,
+    )
+
+    assert formal.imported_run_ids == {"complete", "partial"}
+    assert formal.partial_run_ids == {"partial"}
+    assert formal.unknown_run_ids == {"orphan"}
+    assert formal.imported_identities_by_run == {
+        "complete": frozenset(
+            {
+                ("BIG_LOTTO", "complete-a", "v1"),
+                ("BIG_LOTTO", "complete-b", "v1"),
+            }
+        ),
+        "partial": frozenset({("BIG_LOTTO", "partial-a", "v1")}),
+    }
+
+
+def test_unknown_formal_run_is_not_reported_pending_or_complete(tmp_path: Path) -> None:
+    identity = ("BIG_LOTTO", "orphan-strategy", "v1")
+    stage = _manifest(tmp_path / "orphan.json", "orphan-run", [identity[1]])
+    report = progress.build_report(
+        main_commit="d" * 40,
+        executable={identity},
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids=set(),
+        stage_summaries=[stage],
+        unknown_run_ids={"orphan-run"},
+    )
+
+    row = cast(list[dict[str, object]], report["pending_files"])[0]
+    assert row["new_strategy_count"] == 0
+    assert row["run_count_pending"] == 0
+    assert row["import_state_unknown_run_count"] == 1
+    issues = cast(list[dict[str, object]], report["issues"])
+    assert any(
+        isinstance(status := item.get("status"), str) and status.startswith("UNKNOWN")
+        for item in issues
+    )
 
 
 def test_stale_checkout_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -2450,6 +2450,7 @@ def test_default_official_ranking_excludes_unverifiable_versions_and_reports_rea
             "NO_MANIFEST": 0,
             "CUTOFF_UNKNOWN": 0,
             "SOURCE_UNKNOWN": 1,
+            "CONFIRMED_FUTURE_PARAMETERS": 0,
         },
     }
     assert payload["excluded_items"] is None
@@ -2631,3 +2632,80 @@ def test_experiment_writes_leave_official_ranking_bytes_unchanged(
     rows = experiment_client.get("/api/experiment-results").json()["items"]
     assert len(rows) == 3
     assert all(row["result_kind"] == "EXPERIMENT" for row in rows)
+
+
+def test_official_ranking_api_excludes_confirmed_future_and_preserves_holm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lottolab.application import strategy_parameter_sources
+
+    database = tmp_path / "confirmed-future-api.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(SCHEMA_SQL)
+        connection.execute(
+            "INSERT INTO replay_backfill_schema VALUES (?,?)", (SCHEMA_VERSION, SCHEMA_CHECKSUM)
+        )
+        _insert_ranking_run(
+            connection,
+            "run-cf",
+            [("future-s", "v1"), ("clean-s", "v1")],
+            ["1"],
+        )
+        _insert_ranking_cell(connection, "run-cf", "future-s", "v1", "1")
+        _insert_ranking_cell(connection, "run-cf", "clean-s", "v1", "1")
+
+    registry_path = tmp_path / "sources.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "BIG_LOTTO",
+                        "strategy_id": "future-s",
+                        "strategy_version": "v1",
+                        "category": "BACKTEST_SELECTED",
+                        "lookahead_status": "CONFIRMED_FUTURE",
+                        "display_text": "參數：確認用到未來資料",  # noqa: RUF001
+                    },
+                    {
+                        "lottery_type": "BIG_LOTTO",
+                        "strategy_id": "clean-s",
+                        "strategy_version": "v1",
+                        "category": "RULES_OR_MATH",
+                        "lookahead_status": "CONFIRMED_NO_FUTURE",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        api_module,
+        "load_strategy_parameter_sources",
+        lambda: strategy_parameter_sources.load_strategy_parameter_sources(registry_path),
+    )
+    monkeypatch.setattr(
+        strategy_parameter_sources, "DEFAULT_PARAMETER_SOURCE_PATH", registry_path
+    )
+    client = _ranking_client(database, monkeypatch)
+
+    resp = client.get(
+        "/api/v1/replay-backfill/official-ranking",
+        params={"lottery_type": "BIG_LOTTO", "window": "FULL", "include_excluded": "true"},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()
+    assert [row["strategy_id"] for row in payload["items"]] == ["clean-s"]
+    assert payload["items"][0]["rank"] == 1
+    assert payload["items"][0]["comparison_rank"] is None
+    assert payload["items"][0]["comparison_group_size"] == 1
+    assert payload["eligibility_summary"]["excluded_by_reason"]["CONFIRMED_FUTURE_PARAMETERS"] == 1
+    assert len(payload["excluded_items"]) == 1
+    excluded = payload["excluded_items"][0]
+    assert excluded["strategy_id"] == "future-s"
+    assert excluded["rank"] is None
+    assert excluded["comparison_rank"] is None
+    assert excluded["ranking_exclusion_reason"] == "CONFIRMED_FUTURE_PARAMETERS"
+    assert payload["family_verdict"]["ranked"] == 1
+    assert payload["family_verdict"]["tested"] <= 1

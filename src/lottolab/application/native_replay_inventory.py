@@ -216,6 +216,11 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES: dict[str, tuple[str, ...]] = {
         "src/lottolab/application/biglotto_layout_replay.py",
         *_LAYOUT_SOURCES,
     ),
+    "fixed_reference": (
+        "src/lottolab/application/fixed_layout_flr6_r3_control_registration.py",
+        "src/lottolab/application/strategy_descriptors/flr6_r3_controls.py",
+        "src/lottolab/strategies/adapters/base.py",
+    ),
     "rank30": (
         "src/lottolab/application/biglotto_rank30_k5.py",
         "src/lottolab/strategies/adapters/base.py",
@@ -426,6 +431,7 @@ def _native_implementation_fingerprint(
         "bhy1",
         "ehg4",
         "k5_switch_r9",
+        "fixed_reference",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""

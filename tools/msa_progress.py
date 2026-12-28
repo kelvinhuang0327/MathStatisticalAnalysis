@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import mmap
@@ -13,6 +14,7 @@ import resource
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -48,6 +50,7 @@ Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 EXCLUSION_POLICY_SCHEMA = "msa-ranking-coverage-exclusions/1"
 INCOMPLETE_CELL_STATUSES = frozenset({"FAILED", "MISSING", "PARTIAL"})
+_FORMAL_COUNT_CACHE_VERSION = 1
 _SOURCE_SUFFIXES = (
     "__source_order_v1",
     "__source_parity_v1",
@@ -379,6 +382,8 @@ def read_formal_inventory(
     database: Path,
     lease_path: Path,
     selection_ends: Mapping[str, str],
+    *,
+    cache_root: Path | None = None,
 ) -> FormalInventory:
     """Read import state using target and cell counts bounded by selection end."""
     if lease_path.exists():
@@ -422,6 +427,7 @@ def read_formal_inventory(
         if set(selection_ends) != set(LOTTERY_ORDER):
             raise ProgressError("挑選期界線不完整，無法限制正式庫匯入統計")
         expected_cells_by_run: dict[str, int] = {}
+        lottery_by_run: dict[str, str] = {}
         actual_cells_by_run: dict[str, int] = {}
         unknown_run_ids: set[str] = set()
         for lottery in LOTTERY_ORDER:
@@ -441,6 +447,13 @@ def read_formal_inventory(
                     (lottery, upper_bound),
                 )
             }
+            for run_id, target_draw_id in connection.execute(
+                "SELECT run_id,target_draw_id FROM replay_backfill_targets "
+                "WHERE lottery_type=? AND CAST(target_draw_id AS INTEGER) <= ?",
+                (lottery, upper_bound),
+            ):
+                if not str(target_draw_id).isdigit():
+                    unknown_run_ids.add(str(run_id))
             strategy_counts = {
                 str(run_id): int(strategy_count)
                 for run_id, strategy_count in connection.execute(
@@ -458,13 +471,12 @@ def read_formal_inventory(
                     unknown_run_ids.add(run_id)
                     continue
                 expected_cells_by_run[run_id] = target_count * strategy_count
-            for run_id, cell_count in connection.execute(
-                "SELECT rc.run_id,COUNT(*) FROM replay_backfill_run_cells AS rc "
-                "JOIN replay_backfill_cells AS c USING(cell_identity) "
-                "WHERE c.lottery_type=? "
-                "AND CAST(c.target_draw_id AS INTEGER) <= ? GROUP BY rc.run_id",
-                (lottery, upper_bound),
-            ):
+                lottery_by_run[run_id] = lottery
+        actual_counts = read_bounded_cell_counts(
+            connection, before, selection_ends, lottery_by_run, cache_root
+        )
+        for _lottery, counts in actual_counts.items():
+            for run_id, cell_count in counts.items():
                 run_key = str(run_id)
                 if run_key in actual_cells_by_run:
                     unknown_run_ids.add(run_key)
@@ -530,6 +542,105 @@ def read_formal_inventory(
         unknown_run_ids=unknown_run_ids,
         database_stat=before,
     )
+
+
+def read_bounded_cell_counts(
+    connection: sqlite3.Connection,
+    database_stat: tuple[int, int, int, int],
+    selection_ends: Mapping[str, str],
+    lottery_by_run: Mapping[str, str],
+    cache_root: Path | None,
+) -> dict[str, dict[str, int]]:
+    """Count selected cells from the run index, subtracting indexed overflow."""
+    key_data = {
+        "cache_version": _FORMAL_COUNT_CACHE_VERSION,
+        "database_stat": list(database_stat),
+        "selection_ends": dict(selection_ends),
+    }
+    cache_key = hashlib.sha256(
+        json.dumps(key_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    cache_path = cache_root / "msa-progress-formal-counts.json" if cache_root else None
+    lock_path = cache_root / "msa-progress-formal-counts.lock" if cache_root else None
+    if cache_root is not None:
+        cache_root.mkdir(parents=True, exist_ok=True)
+    lock_stream = lock_path.open("a+b") if lock_path is not None else None
+    try:
+        if lock_stream is not None:
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+        if cache_path is not None:
+            try:
+                raw: object = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    cache_document = cast(dict[str, object], raw)
+                    raw_counts = cache_document.get("counts")
+                    if cache_document.get("key") == cache_key and isinstance(raw_counts, dict):
+                        counts: dict[str, dict[str, int]] = {}
+                        for lottery, raw_values in cast(dict[str, object], raw_counts).items():
+                            if not isinstance(raw_values, dict):
+                                raise ValueError("invalid cached count map")
+                            count_values = cast(dict[str, object], raw_values)
+                            parsed: dict[str, int] = {}
+                            for run_id, count in count_values.items():
+                                if not isinstance(count, (int, str)):
+                                    raise ValueError("invalid cached count")
+                                parsed_count = int(count)
+                                if parsed_count < 0:
+                                    raise ValueError("invalid cached count")
+                                parsed[str(run_id)] = parsed_count
+                            counts[str(lottery)] = parsed
+                        if set(counts) == set(LOTTERY_ORDER):
+                            return counts
+            except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+        totals = {
+            str(run_id): int(count)
+            for run_id, count in connection.execute(
+                "SELECT run_id,COUNT(*) FROM replay_backfill_run_cells GROUP BY run_id"
+            )
+        }
+        indexes = {
+            str(row[1])
+            for row in connection.execute("PRAGMA index_list(replay_backfill_cells)")
+        }
+        index_hint = (
+            " INDEXED BY replay_backfill_filter"
+            if "replay_backfill_filter" in indexes
+            else ""
+        )
+        overflow_by_run: dict[str, int] = {}
+        for lottery in LOTTERY_ORDER:
+            upper_bound = int(selection_ends[lottery])
+            for run_id, count in connection.execute(
+                "SELECT rc.run_id,COUNT(*) FROM replay_backfill_cells AS c"
+                + index_hint
+                + " JOIN replay_backfill_run_cells AS rc "
+                "USING(cell_identity) WHERE c.lottery_type=? "
+                "AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?) GROUP BY rc.run_id",
+                (lottery, upper_bound),
+            ):
+                run_key = str(run_id)
+                overflow_by_run[run_key] = overflow_by_run.get(run_key, 0) + int(count)
+        counts: dict[str, dict[str, int]] = {lottery: {} for lottery in LOTTERY_ORDER}
+        for run_id, count in totals.items():
+            bounded_count = count - overflow_by_run.get(run_id, 0)
+            lottery = lottery_by_run.get(run_id, LOTTERY_ORDER[0])
+            if bounded_count > 0:
+                counts[lottery][run_id] = bounded_count
+        if cache_path is not None:
+            serialized = json.loads(json.dumps(counts))
+            cache_document = {"key": cache_key, "counts": serialized}
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=cache_root, delete=False
+            ) as temporary:
+                json.dump(cache_document, temporary, sort_keys=True, separators=(",", ":"))
+                temp_name = temporary.name
+            os.replace(temp_name, cache_path)
+        return counts
+    finally:
+        if lock_stream is not None:
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+            lock_stream.close()
 
 
 def _skip_json_value(text: str, position: int, decoder: json.JSONDecoder) -> int:
@@ -1603,7 +1714,12 @@ def collect_report(repo_root: Path) -> dict[str, object]:
     if database != source_database and not is_task_owned_formal_clone(database, source_database):
         raise ProgressError("指定回放庫不是正式庫或本任務受管 APFS 複本")
     selection_ends = load_selection_ends()
-    formal = read_formal_inventory(database, lease, selection_ends)
+    formal = read_formal_inventory(
+        database,
+        lease,
+        selection_ends,
+        cache_root=main_root / ".task-data" / "_scratch" / "msa-progress-cache",
+    )
     source_statuses = load_source_statuses(repo_root / "config" / "strategy_source_parity.json")
     scratch_root = main_root / ".task-data" / "_scratch"
     manifest_paths = discover_manifests(scratch_root)

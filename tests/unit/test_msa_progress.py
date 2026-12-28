@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 from collections.abc import Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
@@ -531,6 +532,87 @@ def test_active_import_lease_stops_before_database_open(tmp_path: Path) -> None:
     assert not database.exists()
 
 
+def test_formal_cell_count_cache_serializes_concurrent_readers(tmp_path: Path) -> None:
+    database = tmp_path / "counts.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE INDEX replay_backfill_filter ON replay_backfill_cells(lottery_type,target_draw_id);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
+        "CREATE INDEX replay_run_cells_by_run ON replay_backfill_run_cells(run_id,cell_identity);"
+        "INSERT INTO replay_backfill_cells VALUES"
+        "('inside','BIG_LOTTO','1'),('outside','BIG_LOTTO','2');"
+        "INSERT INTO replay_backfill_run_cells VALUES('run','inside'),('run','outside');"
+    )
+    selection = {"BIG_LOTTO": "1", "DAILY_539": "1", "POWER_LOTTO": "1"}
+    seen_run_counts: list[int] = []
+
+    def query() -> dict[str, dict[str, int]]:
+        local = sqlite3.connect(database)
+        local.set_trace_callback(
+            lambda sql: seen_run_counts.append(1)
+            if "SELECT run_id,COUNT(*) FROM replay_backfill_run_cells" in sql
+            else None
+        )
+        try:
+                return progress.read_bounded_cell_counts(
+                local, (1, 2, 3, 4), selection, {"run": "BIG_LOTTO"}, tmp_path / "cache"
+            )
+        finally:
+            local.close()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        def run_query(_: int) -> dict[str, dict[str, int]]:
+            return query()
+
+        results = list(pool.map(run_query, range(5)))
+
+    assert results == [results[0]] * 5
+    assert results[0]["BIG_LOTTO"] == {"run": 1}
+    assert len(seen_run_counts) == 1
+
+    plan = connection.execute(
+        "EXPLAIN QUERY PLAN SELECT rc.run_id,COUNT(*) "
+        "FROM replay_backfill_cells AS c INDEXED BY replay_backfill_filter "
+        "JOIN replay_backfill_run_cells AS rc USING(cell_identity) "
+        "WHERE c.lottery_type=? AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?) "
+        "GROUP BY rc.run_id",
+        ("BIG_LOTTO", 1),
+    ).fetchall()
+    assert any("COVERING INDEX replay_backfill_filter" in str(row) for row in plan)
+
+
+def test_formal_cell_count_cache_recomputes_for_new_database_version(tmp_path: Path) -> None:
+    database = tmp_path / "counts.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE INDEX replay_backfill_filter ON replay_backfill_cells(lottery_type,target_draw_id);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
+        "INSERT INTO replay_backfill_cells VALUES('inside','BIG_LOTTO','1');"
+        "INSERT INTO replay_backfill_run_cells VALUES('run','inside');"
+    )
+    selection = {"BIG_LOTTO": "1", "DAILY_539": "1", "POWER_LOTTO": "1"}
+    cache_root = tmp_path / "cache"
+    counts = progress.read_bounded_cell_counts(
+        connection, (1, 2, 3, 4), selection, {"run": "BIG_LOTTO"}, cache_root
+    )
+    connection.execute(
+        "INSERT INTO replay_backfill_cells VALUES('second','BIG_LOTTO','1')"
+    )
+    connection.execute("INSERT INTO replay_backfill_run_cells VALUES('run','second')")
+    connection.commit()
+    refreshed = progress.read_bounded_cell_counts(
+        connection, (1, 2, 3, 5), selection, {"run": "BIG_LOTTO"}, cache_root
+    )
+    connection.close()
+
+    assert counts["BIG_LOTTO"] == {"run": 1}
+    assert refreshed["BIG_LOTTO"] == {"run": 2}
+
+
 def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:
     database = tmp_path / "formal.sqlite3"
     lease = tmp_path / "inactive.lease.json"
@@ -619,6 +701,7 @@ def test_formal_inventory_uses_same_selection_scope_for_expected_and_actual_cell
             ("partial", "BIG_LOTTO", str(upper_bound - 2)),
             ("partial", "BIG_LOTTO", str(upper_bound)),
             ("outside", "BIG_LOTTO", str(upper_bound + 1)),
+            ("malformed", "BIG_LOTTO", "not-an-integer"),
         ],
     )
     connection.executemany(
@@ -628,6 +711,7 @@ def test_formal_inventory_uses_same_selection_scope_for_expected_and_actual_cell
             ("complete", "BIG_LOTTO", "complete-b", "v1"),
             ("partial", "BIG_LOTTO", "partial-a", "v1"),
             ("outside", "BIG_LOTTO", "outside-a", "v1"),
+            ("malformed", "BIG_LOTTO", "malformed-a", "v1"),
         ],
     )
     cell_rows = [
@@ -665,7 +749,7 @@ def test_formal_inventory_uses_same_selection_scope_for_expected_and_actual_cell
 
     assert formal.imported_run_ids == {"complete", "partial"}
     assert formal.partial_run_ids == {"partial"}
-    assert formal.unknown_run_ids == {"orphan"}
+    assert formal.unknown_run_ids == {"orphan", "malformed"}
     assert formal.imported_identities_by_run == {
         "complete": frozenset(
             {

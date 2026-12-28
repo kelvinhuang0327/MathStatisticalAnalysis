@@ -26,6 +26,70 @@ ACCEPT_ACTIVATED_HOLDS_FLAG = "--accept-activated-holds"
 TAKE_OVER_LINEAGE_FLAG = "--take-over-lineage"
 
 
+def _archived_source_restore_command(source: Path) -> str | None:
+    """Return a pinned restore command when a missing stage has a safe local archive."""
+    if source.exists() or source.is_symlink():
+        return None
+    archive = Path(f"{source}.zst")
+    metadata_path = Path(f"{source}.archived.json")
+    if (
+        archive.is_symlink()
+        or metadata_path.is_symlink()
+        or not archive.is_file()
+        or not metadata_path.is_file()
+    ):
+        return None
+    if any(parent.is_symlink() for parent in (archive.parent, *archive.parent.parents)):
+        return None
+    manifest_path = source.parent / "MERGE_PENDING.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return None
+    try:
+        parsed: object = json.loads(metadata_path.read_text(encoding="utf-8"))
+        parsed_manifest: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed_manifest, dict):
+        return None
+    metadata = cast(dict[str, object], parsed)
+    manifest = cast(dict[str, object], parsed_manifest)
+    archive_sha = metadata.get("archive_sha256")
+    original_sha = metadata.get("original_sha256")
+    if (
+        metadata.get("original_path") != str(source)
+        or metadata.get("archive_path") != str(archive)
+        or manifest.get("db_sha256") != original_sha
+        or not isinstance(original_sha, str)
+        or len(original_sha) != 64
+        or not isinstance(archive_sha, str)
+        or len(archive_sha) != 64
+        or metadata.get("archive_size") != archive.stat().st_size
+        or archive.stat().st_nlink != 1
+    ):
+        return None
+    digest = hashlib.sha256()
+    try:
+        with archive.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    if digest.hexdigest() != archive_sha:
+        return None
+    command = metadata.get("restore_command")
+    expected_command = shlex.join(
+        [
+            "python",
+            "-B",
+            "tools/msa_stage_archive.py",
+            "restore",
+            "--from-list",
+            str(archive),
+        ]
+    )
+    return command if isinstance(command, str) and command == expected_command else None
+
+
 class RegistryResult(Protocol):
     @property
     def status(self) -> str: ...
@@ -424,8 +488,8 @@ def inspect_held_version_evidence(
                 current_identity = identity
                 current_cell = cell
                 current_run_links = set()
-                current_dataset_identity_valid = (
-                    isinstance(dataset_identity, str) and bool(dataset_identity)
+                current_dataset_identity_valid = isinstance(dataset_identity, str) and bool(
+                    dataset_identity
                 )
                 has_current_cell = True
             elif current_cell != cell:
@@ -738,7 +802,12 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
             )
         )
     except Exception as exc:
-        checks.append(_Check("manifest", False, str(exc)))
+        detail = str(exc)
+        if source is not None:
+            restore_command = _archived_source_restore_command(source)
+            if restore_command is not None:
+                detail += f"; archived stage restore command: {restore_command}"
+        checks.append(_Check("manifest", False, detail))
     finally:
         finish_step("manifest", step_started)
 

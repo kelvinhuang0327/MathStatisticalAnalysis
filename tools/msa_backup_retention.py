@@ -6,9 +6,10 @@ blocks alive, so this tool keeps the newest ``--keep`` clone(s) and lists the re
 
 The default run only previews. ``--execute`` needs an interactive terminal and a lowercase
 ``y``; deleted files cannot be recovered. Recorded candidates must be APFS clones with
-matching backup names. Unlisted timed replay backups additionally require an older SQLite
-header than each retained backup, no sidecars or open handles, and no active merge lock or
-lease. Everything else is listed with the reason it is kept.
+matching backup names. Unlisted timed replay backups require an older SQLite change counter,
+or the same counter and page count plus an identical full-file SHA-256. They also require no
+sidecars or open handles and no active merge lock or lease. Everything else is listed with the
+reason it is kept.
 """
 
 # ruff: noqa: RUF001
@@ -23,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -243,6 +245,9 @@ class Row:
     ctime_ns: int | None = None
     change_counter: int | None = None
     page_count: int | None = None
+    content_sha256: str | None = None
+    retained_path: Path | None = None
+    retained_sha256: str | None = None
 
     def as_log(self) -> dict[str, object]:
         return {
@@ -260,6 +265,9 @@ class Row:
             "ctime_ns": self.ctime_ns,
             "change_counter": self.change_counter,
             "page_count": self.page_count,
+            "content_sha256": self.content_sha256,
+            "retained_path": str(self.retained_path) if self.retained_path is not None else None,
+            "retained_sha256": self.retained_sha256,
         }
 
 
@@ -292,6 +300,9 @@ class Plan:
             int | None,
             int | None,
             int | None,
+            str | None,
+            str | None,
+            str | None,
         ],
         ...,
     ]:
@@ -308,6 +319,9 @@ class Plan:
                 row.ctime_ns,
                 row.change_counter,
                 row.page_count,
+                row.content_sha256,
+                str(row.retained_path) if row.retained_path is not None else None,
+                row.retained_sha256,
             )
             for row in self.rows
             if row.action != "SKIP"
@@ -470,6 +484,15 @@ def _lstat(path: Path) -> os.stat_result | None:
         return None
 
 
+def _sha256_file(path: Path) -> str:
+    """Hash a file without loading a full backup into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _classify_changelog_entry(entry: _ChangelogBackup, runtime: Runtime) -> tuple[Row, bool]:
     """Return the row and whether it is an eligible candidate (before ranking)."""
     path = Path(entry.path)
@@ -567,21 +590,21 @@ def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
     if not retained:
         return skip("沒有可比較的 changelog 保留備份")
     try:
-        retained_stamps: list[datetime] = []
-        retained_counters: list[int] = []
+        retained_headers: list[tuple[Row, datetime, int, int]] = []
         for row in retained:
             kept_match = _ORPHAN_NAME.fullmatch(row.path.name)
             if kept_match is None:
                 return skip("保留備份檔名不是可比較的時間格式")
             kept_stamp = datetime.strptime(kept_match.group(1), "%Y%m%dT%H%M%SZ")
-            retained_stamps.append(kept_stamp.replace(tzinfo=UTC))
-            retained_counters.append(_sqlite_header_version(row.path)[0])
-        if stamp >= min(retained_stamps):
+            kept_counter, kept_pages, _ = _sqlite_header_version(row.path)
+            retained_headers.append((row, kept_stamp.replace(tzinfo=UTC), kept_counter, kept_pages))
+        if stamp >= min(item[1] for item in retained_headers):
             return skip("檔名時間不早於保留備份")
         counter, pages, _ = _sqlite_header_version(path)
     except (OSError, ValueError) as exc:
         return skip(f"無法讀取有效 SQLite 檔頭或保留備份時間（{exc}）")
-    if counter >= min(retained_counters):
+    minimum_retained_counter = min(item[2] for item in retained_headers)
+    if counter > minimum_retained_counter:
         return skip("檔頭變更計數不小於保留備份")
     for suffix in ("-wal", "-journal", "-shm"):
         if os.path.lexists(str(path) + suffix):
@@ -592,8 +615,54 @@ def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
     lock_reason = (runtime.lock_check or _merge_lock_reason)(runtime.root)
     if lock_reason is not None:
         return skip(lock_reason)
-    row = _row(path, "DELETE", "中斷的 merge 留下的未登記備份", runtime, info=info)
-    return replace(row, change_counter=counter, page_count=pages)
+
+    content_sha256: str | None = None
+    retained_path: Path | None = None
+    retained_sha256: str | None = None
+    if counter == minimum_retained_counter:
+        same_header = [
+            row
+            for row, _, kept_counter, kept_pages in retained_headers
+            if kept_counter == counter and kept_pages == pages
+        ]
+        if not same_header:
+            return skip("檔頭變更計數不小於保留備份且頁數不同")
+        candidate_identity = _FileIdentity.from_stat(info)
+        try:
+            if not _identity_is_unchanged(path, candidate_identity):
+                return skip("計算 SHA-256 前檔案身分已改變")
+            candidate_sha256 = _sha256_file(path)
+            if not _identity_is_unchanged(path, candidate_identity):
+                return skip("計算 SHA-256 時檔案身分已改變")
+            for kept_row in same_header:
+                kept_info = kept_row.path.lstat()
+                if not _row_identity_is_unchanged(kept_info, kept_row):
+                    return skip("計算 SHA-256 前保留備份身分已改變")
+                kept_sha256 = _sha256_file(kept_row.path)
+                if not _row_identity_is_unchanged(kept_row.path.lstat(), kept_row):
+                    return skip("計算 SHA-256 時保留備份身分已改變")
+                if candidate_sha256 == kept_sha256:
+                    content_sha256 = candidate_sha256
+                    retained_path = kept_row.path
+                    retained_sha256 = kept_sha256
+                    break
+        except OSError as exc:
+            return skip(f"無法計算完整 SHA-256（{exc}）")
+        if content_sha256 is None:
+            return skip("檔頭變更計數和頁數相同，但完整 SHA-256 不同")
+
+    reason = "中斷的 merge 留下的未登記備份"
+    if content_sha256 is not None:
+        reason = f"內容和保留備份完全相同；SHA-256 {content_sha256}"
+    row = _row(path, "DELETE", reason, runtime, info=info)
+    return replace(
+        row,
+        change_counter=counter,
+        page_count=pages,
+        content_sha256=content_sha256,
+        retained_path=retained_path,
+        retained_sha256=retained_sha256,
+    )
 
 
 def build_plan(runtime: Runtime, keep: int) -> Plan:
@@ -941,6 +1010,41 @@ def _row_identity_is_unchanged(info: os.stat_result, row: Row) -> bool:
     )
 
 
+def _readonly_sqlite_open_reason(row: Row) -> str | None:
+    """Confirm a retained backup still has its previewed identity and opens read-only."""
+    try:
+        if not _row_identity_is_unchanged(row.path.lstat(), row):
+            return "保留備份不存在或身分已改變"
+    except OSError:
+        return "保留備份不存在或身分已改變"
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(f"{row.path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+        connection.execute("PRAGMA schema_version").fetchone()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return f"保留備份無法唯讀開啟（{exc}）"
+    finally:
+        if connection is not None:
+            connection.close()
+
+    try:
+        if not _row_identity_is_unchanged(row.path.lstat(), row):
+            return "唯讀開啟期間保留備份身分已改變"
+    except OSError:
+        return "唯讀開啟後保留備份已不存在"
+    return None
+
+
+def _retained_readonly_reason(plan: Plan, deletion: Row) -> str | None:
+    if deletion.retained_path is None:
+        return None
+    retained = next((row for row in plan.kept if row.path == deletion.retained_path), None)
+    if retained is None:
+        return "找不到對應的保留備份"
+    return _readonly_sqlite_open_reason(retained)
+
+
 def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = None) -> str | None:
     """Return None only for a positively covered no-open observation.
 
@@ -1109,6 +1213,16 @@ def _execute(
         _log_result(runtime, "PLAN_CHANGED", plan, "no file deleted")
         return 1
 
+    for row in current.deletions:
+        retained_reason = _retained_readonly_reason(current, row)
+        if retained_reason is not None:
+            output.write(
+                f"保留備份狀態不安全（{row.retained_path}：{retained_reason}）；"
+                "整批取消，沒有刪除任何檔案。\n"
+            )
+            _log_result(runtime, "PLAN_CHANGED", plan, "no file deleted")
+            return 1
+
     free_before = runtime.free_bytes(runtime.backups_dir)
     _log_result(
         runtime,
@@ -1132,6 +1246,9 @@ def _execute(
             info = row.path.lstat()
             if not _row_identity_is_unchanged(info, row):
                 raise OSError("占用檢查期間檔案身分或內容狀態改變")
+            retained_reason = _retained_readonly_reason(current, row)
+            if retained_reason is not None:
+                raise OSError(f"刪除前保留備份狀態不安全：{retained_reason}")
             os.unlink(row.path)
         except OSError as exc:
             failure = f"{row.path}: {exc}"
@@ -1140,6 +1257,11 @@ def _execute(
         deleted.append(str(row.path))
         _log_result(runtime, "FILE_DELETED", current, "unlinked", **row.as_log())
         output.write(f"已刪除 {row.path}\n")
+        retained_reason = _retained_readonly_reason(current, row)
+        if retained_reason is not None:
+            failure = f"{row.retained_path}: 刪除後保留備份狀態不安全：{retained_reason}"
+            _log_result(runtime, "FILE_FAILED", current, failure, path=str(row.retained_path))
+            break
 
     free_after = runtime.free_bytes(runtime.backups_dir)
     try:

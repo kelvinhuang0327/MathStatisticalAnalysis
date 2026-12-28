@@ -96,6 +96,40 @@ def advance_origin(tmp_path: Path, origin: Path, filename: str = "remote.txt") -
     return git("rev-parse", "HEAD", cwd=clone)
 
 
+def init_merge_dependency_repo(tmp_path: Path) -> tuple[Path, Path]:
+    primary, origin = init_repo(tmp_path)
+    (primary / "tools" / "msa_merge.py").write_text(
+        "from tools.helper import check\n", encoding="utf-8"
+    )
+    (primary / "tools" / "msa_main_freshness.py").write_text("pass\n", encoding="utf-8")
+    (primary / "tools" / "helper.py").write_text("def check(): return None\n", encoding="utf-8")
+    config = primary / "config" / "strategy_source_parity.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"schema_version":1,"entries":[]}\n', encoding="utf-8")
+    (config.parent / "holdout_boundaries.json").write_text("{}\n", encoding="utf-8")
+    git(
+        "add",
+        "tools/msa_merge.py",
+        "tools/msa_main_freshness.py",
+        "tools/helper.py",
+        "config",
+        cwd=primary,
+    )
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "add synthetic merge dependencies",
+        cwd=primary,
+    )
+    git("push", "origin", "HEAD:refs/heads/main", cwd=primary)
+    git("fetch", "origin", cwd=primary)
+    return primary, origin
+
+
 def update_script(repo: Path) -> Path:
     return repo / "tools" / "msa_update_main.py"
 
@@ -328,6 +362,10 @@ def test_stale_read_only_source_preflight_runs_and_reports_dependency_status(
     )
     (primary / "tools" / "msa_main_freshness.py").write_text("pass\n", encoding="utf-8")
     (primary / "tools" / "helper.py").write_text("def check(): ...\n", encoding="utf-8")
+    config = primary / "config" / "strategy_source_parity.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"schema_version":1,"entries":[]}\n', encoding="utf-8")
+    (config.parent / "holdout_boundaries.json").write_text("{}\n", encoding="utf-8")
     git("add", ".", cwd=primary)
     git(
         "-c",
@@ -352,6 +390,196 @@ def test_stale_read_only_source_preflight_runs_and_reports_dependency_status(
     assert "msa_merge dependency files: 沒變" in captured.out
     assert "cannot be used as an intake basis" not in captured.out
     assert "refusing write" not in captured.err
+
+
+def test_stale_main_allows_merge_when_only_unrelated_files_changed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    advance_origin(tmp_path, origin, filename="README.md")
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 0
+    assert "main 落後 1 個提交" in captured.out
+    assert "相依檔 5 個; 沒變" in captured.out
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("dependency", ["tools/helper.py", "config/strategy_source_parity.json"])
+def test_stale_main_still_refuses_when_a_merge_dependency_changed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], dependency: str
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    advance_origin(tmp_path, origin, filename=dependency)
+    git("fetch", "origin", cwd=primary)
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "refusing write because the main checkout is outdated" in captured.err
+    assert "相依檔" not in captured.out
+
+
+def test_stale_main_refuses_merge_with_uncommitted_tracked_changes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    advance_origin(tmp_path, origin, filename="README.md")
+    git("fetch", "origin", cwd=primary)
+    (primary / "tracked.txt").write_text("locally changed\n", encoding="utf-8")
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    assert result == 2
+    assert "refusing write because the main checkout is outdated" in capsys.readouterr().err
+
+
+def test_stale_main_refuses_merge_when_local_checkout_has_extra_commit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    advance_origin(tmp_path, origin, filename="README.md")
+    git("fetch", "origin", cwd=primary)
+    (primary / "local-only.txt").write_text("local commit\n", encoding="utf-8")
+    git("add", "local-only.txt", cwd=primary)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "local-only commit",
+        cwd=primary,
+    )
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    assert result == 2
+    assert "local ahead by 1" in capsys.readouterr().err
+
+
+def test_stale_main_refuses_merge_when_fetch_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    advance_origin(tmp_path, origin, filename="README.md")
+    git("fetch", "origin", cwd=primary)
+    original_git = msa_main_freshness._git  # pyright: ignore[reportPrivateUsage]
+
+    def fail_fetch(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if args == ["fetch", "origin"]:
+            return subprocess.CompletedProcess(["git", *args], 1, "", "offline")
+        return original_git(args, cwd)
+
+    monkeypatch.setattr(msa_main_freshness, "_git", fail_fetch)  # pyright: ignore[reportPrivateUsage]
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    captured = capsys.readouterr()
+    assert result == 2
+    assert "git fetch origin failed" in captured.err
+    assert "refusing write because the main checkout is outdated" in captured.err
+
+
+def test_stale_main_refuses_merge_when_dependency_python_has_syntax_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    writer = tmp_path / "remote-writer-syntax"
+    git("clone", str(origin), str(writer), cwd=tmp_path)
+    (writer / "tools" / "helper.py").write_text("def broken(:\n", encoding="utf-8")
+    git("add", "tools/helper.py", cwd=writer)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "break dependency syntax",
+        cwd=writer,
+    )
+    git("push", "origin", "HEAD:refs/heads/main", cwd=writer)
+    git("fetch", "origin", cwd=primary)
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    assert result == 2
+    assert "refusing write because the main checkout is outdated" in capsys.readouterr().err
+
+
+def test_untracked_file_does_not_block_unrelated_stale_merge(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    advance_origin(tmp_path, origin, filename="README.md")
+    (primary / "local-untracked.txt").write_text("keep\n", encoding="utf-8")
+
+    result = msa_main_freshness.check_main_freshness(
+        "msa_merge", ["--source", str(tmp_path / "stage.sqlite3")], repo_path=primary
+    )
+
+    assert result == 0
+    assert "沒變" in capsys.readouterr().out
+
+
+def test_dependency_since_cli_reports_changed_files_and_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, origin = init_merge_dependency_repo(tmp_path)
+    base = git("rev-parse", "HEAD", cwd=primary)
+    advance_origin(tmp_path, origin, filename="README.md")
+    git("fetch", "origin", cwd=primary)
+
+    unchanged = msa_main_freshness.main(["--since", base], repo_path=primary)
+    unchanged_output = capsys.readouterr()
+    assert unchanged == 0
+    assert "狀態: 沒變" in unchanged_output.out
+
+    writer = tmp_path / "remote-writer-config"
+    git("clone", str(origin), str(writer), cwd=tmp_path)
+    (writer / "config" / "strategy_source_parity.json").write_text(
+        '{"schema_version":1,"entries":[{}]}\n', encoding="utf-8"
+    )
+    git("add", "config/strategy_source_parity.json", cwd=writer)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-m",
+        "change dependency data",
+        cwd=writer,
+    )
+    git("push", "origin", "HEAD:refs/heads/main", cwd=writer)
+    git("fetch", "origin", cwd=primary)
+
+    changed = msa_main_freshness.main(["--since", base], repo_path=primary)
+    changed_output = capsys.readouterr()
+    assert changed == 3
+    assert "狀態: 有變" in changed_output.out
+    assert "config/strategy_source_parity.json" in changed_output.out
+
+    unknown = msa_main_freshness.main(["--since", "not-a-commit"], repo_path=primary)
+    unknown_output = capsys.readouterr()
+    assert unknown == 2
+    assert "cannot determine" in unknown_output.err
 
 
 @pytest.mark.parametrize("failure", ["unreadable", "syntax"])
@@ -382,6 +610,10 @@ def test_dependency_git_failure_is_reported_as_unknown(
     tools.mkdir()
     (tools / "msa_merge.py").write_text("pass\n", encoding="utf-8")
     (tools / "msa_main_freshness.py").write_text("pass\n", encoding="utf-8")
+    config = tmp_path / "config" / "strategy_source_parity.json"
+    config.parent.mkdir()
+    config.write_text('{"schema_version":1,"entries":[]}\n', encoding="utf-8")
+    (config.parent / "holdout_boundaries.json").write_text("{}\n", encoding="utf-8")
     def failed_git(
         _args: Sequence[str], _cwd: Path
     ) -> subprocess.CompletedProcess[str]:

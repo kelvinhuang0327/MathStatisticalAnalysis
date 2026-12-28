@@ -21,6 +21,12 @@ import {
   withinGroupOnlyWarningRows,
   type LuckLine,
 } from './rankingComparison'
+import {
+  buildSameTicketAliasIndex,
+  sameTicketRowIdentity,
+  type SameTicketAliasEvidence,
+  type SameTicketAliasMember,
+} from './sameTicketAliases'
 
 const LOTTERY_VALUES: LotteryType[] = ['BIG_LOTTO', 'POWER_LOTTO', 'DAILY_539']
 const WINDOW_VALUES: RankingWindow[] = ['FULL', 'RECENT_750', 'RECENT_300', 'RECENT_50']
@@ -183,6 +189,30 @@ const matchedRows = computed(() => rows.value.filter(row =>
   && (showReplacedOriginals.value || !row.structural_variant_id)
   && (showRepresentedRuns.value || !row.represented_by_run_id)
   && `${row.strategy_name} ${row.strategy_id}`.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())))
+const sameTicketAliasIndex = computed(() => buildSameTicketAliasIndex(rows.value, {
+  lottery: lottery.value,
+  window: windowSize.value,
+}))
+const visibleSameTicketGroups = computed(() => {
+  const visibleIdentities = new Set(matchedRows.value.map(sameTicketRowIdentity))
+  const groups = new Map<string, {
+    members: SameTicketAliasMember[]
+    hiddenCount: number
+  }>()
+  for (const row of matchedRows.value) {
+    const identity = sameTicketRowIdentity(row)
+    const evidence = sameTicketAliasIndex.value.get(identity)
+    if (evidence?.kind !== 'verified' || groups.has(evidence.groupKey)) continue
+    const members = evidence.members.filter((member) => visibleIdentities.has(member.identity))
+    groups.set(evidence.groupKey, {
+      members,
+      hiddenCount: evidence.members.length - members.length,
+    })
+  }
+  return groups
+})
+const expandedSameTicketGroups = ref<Set<string>>(new Set())
+watch([lottery, windowSize], () => { expandedSameTicketGroups.value = new Set() })
 const defaultSortedRows = computed(() => matchedRows.value.slice().sort((a, b) =>
   (a.ticket_count ?? Number.MAX_SAFE_INTEGER) - (b.ticket_count ?? Number.MAX_SAFE_INTEGER)
   || Number(!a.comparison_group_id) - Number(!b.comparison_group_id)
@@ -310,6 +340,59 @@ function comparisonNoteText(row: OfficialRankingRow): string {
     default: return ''
   }
 }
+function sameTicketEvidence(row: OfficialRankingRow): SameTicketAliasEvidence {
+  return sameTicketAliasIndex.value.get(sameTicketRowIdentity(row)) ?? { kind: 'none' }
+}
+function sameTicketGroup(row: OfficialRankingRow): {
+  members: SameTicketAliasMember[]
+  hiddenCount: number
+} | null {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' ? visibleSameTicketGroups.value.get(evidence.groupKey) ?? null : null
+}
+function sameTicketGroupSize(row: OfficialRankingRow): number {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' ? evidence.members.length : 0
+}
+function sameTicketCompanions(row: OfficialRankingRow): SameTicketAliasMember[] {
+  const identity = sameTicketRowIdentity(row)
+  return (sameTicketGroup(row)?.members ?? []).filter((member) => member.identity !== identity)
+}
+function isSameTicketGroupLeader(row: OfficialRankingRow): boolean {
+  return sameTicketGroup(row)?.members[0]?.identity === sameTicketRowIdentity(row)
+}
+function sameTicketGroupDomId(row: OfficialRankingRow): string {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' ? `same-ticket-group-${encodeURIComponent(evidence.groupKey)}` : ''
+}
+function isSameTicketGroupExpanded(row: OfficialRankingRow): boolean {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' && expandedSameTicketGroups.value.has(evidence.groupKey)
+}
+function toggleSameTicketGroup(row: OfficialRankingRow): void {
+  const evidence = sameTicketEvidence(row)
+  if (evidence.kind !== 'verified') return
+  const next = new Set(expandedSameTicketGroups.value)
+  if (next.has(evidence.groupKey)) next.delete(evidence.groupKey)
+  else next.add(evidence.groupKey)
+  expandedSameTicketGroups.value = next
+}
+function sameTicketGroupSummary(row: OfficialRankingRow): string {
+  const evidence = sameTicketEvidence(row)
+  if (evidence.kind !== 'verified') return ''
+  const strategies = new Set(evidence.members.map((member) => member.row.strategy_id)).size
+  const replayRows = evidence.members.length - strategies
+  return `查看同票組（${evidence.members.length} 列；${strategies} 個策略；${replayRows} 列為同策略回放）`
+}
+function sameTicketMemberLabel(member: SameTicketAliasMember): string {
+  return `${member.row.strategy_name} (${member.row.strategy_id})；策略版本 ${member.row.strategy_version}；執行版本 ${member.row.execution_version}；資料 ${member.row.dataset_identity}；Run ${member.row.run_id}`
+}
+function sameTicketCompanionLabel(member: SameTicketAliasMember): string {
+  if (member.replay) {
+    return `同策略另一回放：策略版本 ${member.row.strategy_version}；執行版本 ${member.row.execution_version}；資料 ${member.row.dataset_identity}；Run ${member.row.run_id}`
+  }
+  return `與 ${member.row.strategy_name} (${member.row.strategy_id}) 同票`
+}
 const rowsWithoutExact = computed(() => visibleRows.value.filter(row => row.evaluated > 0 && (row.exact_expectation ?? null) === null).length)
 const groupOnlyWarningRows = computed(() => withinGroupOnlyWarningRows(rows.value))
 const groupLuckLines = computed(() => {
@@ -413,7 +496,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
           </td>
           <td>
             <a :href="replayHistoryHref(row)">{{ row.strategy_name }} ({{ row.strategy_id }})</a>
-            <span v-if="row.same_tickets_as" data-testid="same-tickets">與 {{ row.same_tickets_as }} 同票</span>
+            <template v-if="sameTicketEvidence(row).kind === 'unverified'"><span data-testid="same-ticket-unverified">同票資料無法核對</span></template> <template v-else-if="sameTicketGroupSize(row) === 2"><span v-for="member in sameTicketCompanions(row)" :key="member.identity" data-testid="same-tickets">{{ sameTicketCompanionLabel(member) }}</span><span v-if="sameTicketGroup(row)?.hiddenCount" data-testid="same-ticket-hidden-count">{{ sameTicketGroup(row)?.hiddenCount }} 列同票同伴被目前篩選隱藏</span></template> <template v-else-if="sameTicketGroupSize(row) >= 3 && isSameTicketGroupLeader(row)"><button type="button" data-testid="same-ticket-group-toggle" :aria-expanded="isSameTicketGroupExpanded(row)" :aria-controls="sameTicketGroupDomId(row)" @click="toggleSameTicketGroup(row)">{{ sameTicketGroupSummary(row) }}</button><ul v-if="isSameTicketGroupExpanded(row)" :id="sameTicketGroupDomId(row)" data-testid="same-ticket-group-members"><li v-for="member in sameTicketGroup(row)?.members ?? []" :key="member.identity" data-testid="same-ticket-group-member">{{ sameTicketMemberLabel(member) }}<strong v-if="member.replay" data-testid="same-ticket-replay">（同策略另一回放）</strong></li></ul><span v-if="sameTicketGroup(row)?.hiddenCount" data-testid="same-ticket-hidden-count">{{ sameTicketGroup(row)?.hiddenCount }} 列同票同伴被目前篩選隱藏</span></template>
             <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong>
             <strong v-if="!row.registered">未登記</strong>
             <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br>

@@ -14,9 +14,12 @@ import pytest
 import tools.msa_space_snapshot as msa_space_snapshot
 from tools.msa_space_snapshot import (
     calculate_set_reclaim,
+    capture_volume_snapshot,
     compare_snapshots,
+    compare_volume_snapshots,
     default_roots,
     format_diff,
+    parse_apfs_volume_snapshot,
     parse_swapusage,
     private_size_for_path,
     pytest_temp_roots,
@@ -1258,3 +1261,369 @@ def test_diff_of_old_snapshots_marks_missing_swap_fields() -> None:
     assert result["unattributed_after_swap_bytes"] is None
     assert "swap 合計變化 (total_bytes): 舊快照無此欄" in rendered
     assert "扣除 swap 後的未歸因量: 舊快照無此欄" in rendered
+
+
+def _volume_snapshot(
+    container_free: int,
+    data_used: int,
+    vm_used: int,
+    *,
+    other_used: int = 10_000,
+    swap_used: int = 100,
+    container_id: str = "disk-test",
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "captured_at": "2026-12-27T00:00:00+08:00",
+        "status": "COMPLETE",
+        "container_id": container_id,
+        "container_free_bytes": container_free,
+        "data_volume_device": "disk-test-data",
+        "data_volume_available_bytes": container_free,
+        "volumes": [
+            {"device": "disk-test-data", "roles": ["Data"], "used_bytes": data_used},
+            {"device": "disk-test-vm", "roles": ["VM"], "used_bytes": vm_used},
+            {"device": "disk-test-other", "roles": ["Preboot"], "used_bytes": other_used},
+        ],
+        "swap": {"total_bytes": 2048, "used_bytes": swap_used},
+        "swap_vm_volume_included": True,
+        "errors": [],
+    }
+
+
+def test_volume_delta_attributes_container_data_and_vm_bytes() -> None:
+    before = _volume_snapshot(2_366_914_560, 457_998_622_720, 8_598_491_136)
+    after = _volume_snapshot(
+        3_592_052_736,
+        457_851_330_560,
+        7_520_649_216,
+        other_used=5_904,
+        swap_used=50,
+    )
+
+    result = compare_volume_snapshots(before, after)
+
+    assert result["status"] == "COMPLETE"
+    assert result["container_free_delta_bytes"] == 1_225_138_176
+    assert result["data_used_release_bytes"] == 147_292_160
+    assert result["vm_used_release_bytes"] == 1_077_841_920
+    assert result["other_volume_used_release_bytes"] == 4_096
+    assert result["volume_used_release_total_bytes"] == 1_225_138_176
+    assert result["unattributed_residual_bytes"] == 0
+    assert result["swap_used_delta_bytes"] == -50
+
+
+def test_volume_delta_reports_exact_four_kib_residual_when_other_volume_unchanged() -> None:
+    before = _volume_snapshot(2_366_914_560, 457_998_622_720, 8_598_491_136)
+    after = _volume_snapshot(3_592_052_736, 457_851_330_560, 7_520_649_216)
+
+    result = compare_volume_snapshots(before, after)
+
+    assert result["container_free_delta_bytes"] == 1_225_138_176
+    assert result["volume_used_release_total_bytes"] == 1_225_134_080
+    assert result["unattributed_residual_bytes"] == 4_096
+
+
+def test_volume_delta_second_observed_interval_matches_exactly() -> None:
+    before = _volume_snapshot(3_316_330_496, 458_127_048_704, 7_520_649_216)
+    after = _volume_snapshot(9_157_582_848, 453_360_091_136, 6_446_354_432)
+
+    result = compare_volume_snapshots(before, after)
+
+    assert result["container_free_delta_bytes"] == 5_841_252_352
+    assert result["data_used_release_bytes"] == 4_766_957_568
+    assert result["vm_used_release_bytes"] == 1_074_294_784
+    assert result["other_volume_used_release_bytes"] == 0
+    assert result["unattributed_residual_bytes"] == 0
+
+
+def test_volume_delta_does_not_attribute_swap_to_volume_release() -> None:
+    before = _volume_snapshot(1_000_000, 2_000_000, 3_000_000, swap_used=200)
+    after = _volume_snapshot(1_000_000, 2_000_000, 3_000_000, swap_used=100)
+
+    result = compare_volume_snapshots(before, after)
+
+    assert result["container_free_delta_bytes"] == 0
+    assert result["vm_used_release_bytes"] == 0
+    assert result["swap_used_delta_bytes"] == -100
+    assert result["unattributed_residual_bytes"] == 0
+    assert result["swap_is_separate_from_volume_equation"] is True
+
+
+def test_volume_delta_fails_closed_for_changed_container_or_missing_fields() -> None:
+    before = _volume_snapshot(1000, 2000, 3000)
+    other_container = _volume_snapshot(1200, 2000, 2800, container_id="other")
+    missing_vm = _volume_snapshot(1200, 2000, 2800)
+    records = cast(list[dict[str, object]], missing_vm["volumes"])
+    missing_vm["volumes"] = [records[0]]
+
+    old_snapshot: dict[str, object] = {
+        "schema_version": 1,
+        "status": "COMPLETE",
+        "captured_at": "2026-12-26T10:00:00+08:00",
+        "roots": [],
+    }
+
+    assert compare_volume_snapshots(before, other_container)["status"] == "UNKNOWN"
+    assert compare_volume_snapshots(before, missing_vm)["status"] == "UNKNOWN"
+    assert compare_volume_snapshots(old_snapshot, before)["status"] == "UNKNOWN"
+    assert compare_volume_snapshots({}, before)["unattributed_residual_bytes"] is None
+
+
+def test_volume_delta_fails_closed_for_changed_device_set_or_roles() -> None:
+    before = _volume_snapshot(1000, 2000, 3000)
+    changed_device = _volume_snapshot(1200, 1900, 2900)
+    changed_records = cast(list[dict[str, object]], changed_device["volumes"])
+    changed_records[2]["device"] = "disk-test-replacement"
+    changed_role = _volume_snapshot(1200, 1900, 2900)
+    role_records = cast(list[dict[str, object]], changed_role["volumes"])
+    role_records[2]["roles"] = ["System"]
+
+    assert compare_volume_snapshots(before, changed_device)["status"] == "UNKNOWN"
+    assert compare_volume_snapshots(before, changed_role)["status"] == "UNKNOWN"
+
+
+def test_volume_delta_rejects_invalid_saved_counters_and_identity() -> None:
+    cases: list[tuple[str, dict[str, object], dict[str, object]]] = []
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    cast(list[dict[str, object]], after["volumes"])[0]["used_bytes"] = -1
+    cases.append(("negative volume use", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    cast(list[dict[str, object]], after["volumes"])[0]["used_bytes"] = True
+    cases.append(("boolean volume use", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after["data_volume_device"] = "disk-test-vm"
+    cases.append(("Data identity names the VM device", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after.pop("captured_at")
+    cases.append(("missing timestamp", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    before["captured_at"] = "2026-12-27T01:00:00+08:00"
+    after["captured_at"] = "2026-12-27T00:59:00+08:00"
+    cases.append(("reverse timestamp", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after.pop("data_volume_available_bytes")
+    cases.append(("missing df counter", before, after))
+
+    before = _volume_snapshot(1000, 2000, 3000)
+    after = _volume_snapshot(1200, 1900, 2900)
+    after.pop("swap")
+    cases.append(("missing swap counter", before, after))
+
+    for label, earlier, later in cases:
+        result = compare_volume_snapshots(earlier, later)
+        assert result["status"] != "COMPLETE", label
+        assert result["data_used_release_bytes"] is None, label
+        assert result["unattributed_residual_bytes"] is None, label
+
+
+def test_parse_apfs_volume_snapshot_requires_matching_data_container() -> None:
+    info = {
+        "FilesystemType": "apfs",
+        "APFSContainerReference": "disk3",
+        "DeviceIdentifier": "disk3s5",
+    }
+    apfs = {
+        "Containers": [
+            {
+                "ContainerReference": "disk3",
+                "CapacityFree": 8192,
+                "Volumes": [
+                    {"DeviceIdentifier": "disk3s5", "Roles": ["Data"], "CapacityInUse": 4096},
+                    {"DeviceIdentifier": "disk3s6", "Roles": ["VM"], "CapacityInUse": 2048},
+                ],
+            }
+        ]
+    }
+    result = parse_apfs_volume_snapshot(
+        info,
+        apfs,
+        data_available_bytes=8192,
+        swap_text="total = 1G used = 512M",
+        captured_at="2026-12-27T00:00:00+08:00",
+    )
+
+    assert result["status"] == "COMPLETE"
+    assert result["container_free_bytes"] == 8192
+    assert result["swap_vm_volume_included"] is True
+    assert result["swap"] == {"total_bytes": 1024**3, "used_bytes": 512 * 1024**2}
+
+
+def test_data_and_vm_roles_must_have_distinct_volume_identity() -> None:
+    parsed = parse_apfs_volume_snapshot(
+        {
+            "FilesystemType": "apfs",
+            "APFSContainerReference": "disk3",
+            "DeviceIdentifier": "disk3s5",
+        },
+        {
+            "Containers": [
+                {
+                    "ContainerReference": "disk3",
+                    "CapacityFree": 100,
+                    "Volumes": [
+                        {
+                            "DeviceIdentifier": "disk3s5",
+                            "Roles": ["Data", "VM"],
+                            "CapacityInUse": 300,
+                        }
+                    ],
+                }
+            ]
+        },
+        data_available_bytes=100,
+        swap_text="total = 1G used = 512M",
+        captured_at="2026-12-27T00:00:00+08:00",
+    )
+
+    assert parsed["status"] == "UNKNOWN"
+    assert any(
+        "distinct volumes" in error for error in cast(list[str], parsed["errors"])
+    )
+
+    def overlapping_snapshot(
+        free_bytes: int, used_bytes: int, captured_at: str
+    ) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "captured_at": captured_at,
+            "status": "COMPLETE",
+            "container_id": "disk3",
+            "container_free_bytes": free_bytes,
+            "data_volume_device": "disk3s5",
+            "data_volume_available_bytes": free_bytes,
+            "volumes": [
+                {"device": "disk3s5", "roles": ["Data", "VM"], "used_bytes": used_bytes}
+            ],
+            "swap": {"total_bytes": 1024, "used_bytes": 512},
+            "swap_vm_volume_included": True,
+            "errors": [],
+        }
+
+    comparison = compare_volume_snapshots(
+        overlapping_snapshot(100, 300, "2026-12-27T00:00:00+08:00"),
+        overlapping_snapshot(200, 200, "2026-12-27T00:01:00+08:00"),
+    )
+
+    assert comparison["status"] == "UNKNOWN"
+    assert comparison["data_used_release_bytes"] is None
+    assert comparison["vm_used_release_bytes"] is None
+    assert comparison["other_volume_used_release_bytes"] is None
+    assert comparison["unattributed_residual_bytes"] is None
+    assert any("distinct volumes" in error for error in cast(list[str], comparison["errors"]))
+
+
+def test_parse_apfs_volume_snapshot_rejects_non_apfs_filesystem() -> None:
+    result = parse_apfs_volume_snapshot(
+        {
+            "FilesystemType": "hfs",
+            "APFSContainerReference": "disk3",
+            "DeviceIdentifier": "disk3s5",
+        },
+        {"Containers": []},
+        data_available_bytes=8192,
+        swap_text="total = 1G used = 512M",
+        captured_at="now",
+    )
+
+    assert result["status"] == "UNKNOWN"
+    assert result["container_id"] is None
+    assert result["container_free_bytes"] is None
+    errors = cast(list[str], result["errors"])
+    assert any("not APFS" in error for error in errors)
+
+
+def test_capture_volume_snapshot_does_not_walk_directories(monkeypatch: pytest.MonkeyPatch) -> None:
+    info = {
+        "FilesystemType": "apfs",
+        "APFSContainerReference": "disk3",
+        "DeviceIdentifier": "disk3s5",
+    }
+    apfs = {
+        "Containers": [
+            {
+                "ContainerReference": "disk3",
+                "CapacityFree": 8192,
+                "Volumes": [
+                    {"DeviceIdentifier": "disk3s5", "Roles": ["Data"], "CapacityInUse": 4096},
+                    {"DeviceIdentifier": "disk3s6", "Roles": ["VM"], "CapacityInUse": 2048},
+                ],
+            }
+        ]
+    }
+
+    def fake_command(command: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
+        del timeout
+        if command[:3] == ["diskutil", "info", "-plist"]:
+            output = plistlib.dumps(info)
+        elif command[:4] == ["diskutil", "apfs", "list", "-plist"]:
+            output = plistlib.dumps(apfs)
+        elif command == ["sysctl", "vm.swapusage"]:
+            output = b"total = 1G used = 512M"
+        else:
+            raise AssertionError(f"unexpected system query {command}")
+        return subprocess.CompletedProcess(command, 0, output, b"")
+
+    def fail_walk(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise AssertionError("volume-only capture must not walk directory trees")
+
+    monkeypatch.setattr(msa_space_snapshot, "_volume_command", fake_command)
+    monkeypatch.setattr(msa_space_snapshot, "_read_available_bytes", lambda: 8192)
+    monkeypatch.setattr(msa_space_snapshot, "scan_root", fail_walk)
+
+    result = capture_volume_snapshot()
+
+    assert result["status"] == "COMPLETE"
+
+
+def test_capture_volume_snapshot_fails_closed_on_diskutil_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failed_command(command: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
+        if command[:2] == ["diskutil", "info"]:
+            raise subprocess.CalledProcessError(1, command, stderr=b"simulated diskutil failure")
+        if command[:3] == ["diskutil", "apfs", "list"]:
+            raise subprocess.CalledProcessError(1, command, stderr=b"simulated diskutil failure")
+        if command == ["sysctl", "vm.swapusage"]:
+            return subprocess.CompletedProcess(command, 0, b"total = 1G used = 512M", b"")
+        raise AssertionError(f"unexpected system query {command}")
+
+    monkeypatch.setattr(msa_space_snapshot, "_volume_command", failed_command)
+    monkeypatch.setattr(msa_space_snapshot, "_read_available_bytes", lambda: 8192)
+
+    result = capture_volume_snapshot()
+
+    assert result["status"] == "UNKNOWN"
+    assert result["container_id"] is None
+    errors = cast(list[str], result["errors"])
+    assert any("non-zero exit status" in error for error in errors)
+
+
+def test_capture_volume_snapshot_fails_closed_on_system_query_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timeout_command(command: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(msa_space_snapshot, "_volume_command", timeout_command)
+    monkeypatch.setattr(msa_space_snapshot, "_read_available_bytes", lambda: 8192)
+
+    result = capture_volume_snapshot()
+
+    assert result["status"] == "UNKNOWN"
+    assert result["container_id"] is None
+    errors = cast(list[str], result["errors"])
+    timeout_errors = [error for error in errors if "timed out" in error]
+    assert len(timeout_errors) == 3

@@ -28,6 +28,7 @@ from lottolab.application.replay_official_ranking import (
     portfolio_geometry_key_json,
     representative_tickets_from_geometry_key,
 )
+from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
     project_database_environment,
@@ -44,7 +45,7 @@ CacheValue = BigLottoExpectations
 
 @dataclass(frozen=True)
 class CachePlan:
-    source_database: Path
+    source_databases: tuple[Path, ...]
     output_database: Path
     grid_count: int
     geometries: dict[CacheKey, GeometryKey]
@@ -57,6 +58,7 @@ class CachePlan:
     measured_rows: dict[CacheKey, CacheValue]
     seconds_per_key: float
     estimated_seconds: float
+    missing_by_strategy: dict[tuple[str, str], int]
 
     @property
     def measured_key_count(self) -> int:
@@ -186,12 +188,14 @@ def _collect_source_geometries(
     database: Path,
     *,
     max_draw_id: int | None = None,
-) -> tuple[int, dict[CacheKey, GeometryKey]]:
+) -> tuple[int, dict[CacheKey, GeometryKey], dict[str, set[CacheKey]]]:
     checked_max_draw_id = None if max_draw_id is None else _validate_positive_draw_id(max_draw_id)
     connection = _open_read_only(database)
     geometries: dict[CacheKey, GeometryKey] = {}
+    strategy_keys: dict[str, set[CacheKey]] = {}
     grid_count = 0
     current_identity: str | None = None
+    current_strategy = ""
     saved_tickets: list[tuple[int, ...]] = []
 
     def save_current() -> None:
@@ -203,7 +207,9 @@ def _collect_source_geometries(
         key = portfolio_geometry_key(tuple(saved_tickets))
         ticket_count = len(saved_tickets)
         geometry_text = portfolio_geometry_key_json(key)
-        geometries[(ticket_count, geometry_text)] = key
+        cache_key = (ticket_count, geometry_text)
+        geometries[cache_key] = key
+        strategy_keys.setdefault(current_strategy, set()).add(cache_key)
         grid_count += 1
         saved_tickets = []
 
@@ -225,7 +231,8 @@ def _collect_source_geometries(
                         f"complete Big Lotto cell has invalid target_draw_id: {target_draw_id!r}"
                     )
             cursor = connection.execute(
-                "SELECT c.cell_identity,t.ticket_position,t.main_numbers_json "
+                "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
+                "t.ticket_position,t.main_numbers_json "
                 "FROM replay_backfill_cells AS c "
                 "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
                 "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
@@ -235,18 +242,35 @@ def _collect_source_geometries(
             )
         else:
             cursor = connection.execute(
-                "SELECT c.cell_identity,t.ticket_position,t.main_numbers_json "
+                "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
+                "t.ticket_position,t.main_numbers_json "
                 "FROM replay_backfill_cells AS c "
                 "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
                 "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
                 "ORDER BY c.cell_identity,t.ticket_position"
             )
-        for cell_identity, ticket_position, main_numbers_json in cursor:
+        for (
+            cell_identity,
+            strategy_id,
+            strategy_version,
+            ticket_position,
+            main_numbers_json,
+        ) in cursor:
             if not isinstance(cell_identity, str) or type(ticket_position) is not int:
                 raise ValueError("replay database contains an invalid saved ticket row")
             if current_identity != cell_identity:
                 save_current()
                 current_identity = cell_identity
+                if (
+                    not isinstance(strategy_id, str)
+                    or not strategy_id
+                    or not isinstance(strategy_version, str)
+                    or not strategy_version
+                ):
+                    raise ValueError(
+                        f"complete Big Lotto cell {cell_identity} has invalid strategy identity"
+                    )
+                current_strategy = f"{strategy_id}@{strategy_version}"
             if ticket_position != len(saved_tickets) + 1:
                 raise ValueError(f"complete Big Lotto cell {cell_identity} has unordered tickets")
             decoded: object = json.loads(main_numbers_json)
@@ -259,7 +283,7 @@ def _collect_source_geometries(
         save_current()
     finally:
         connection.close()
-    return grid_count, geometries
+    return grid_count, geometries, strategy_keys
 
 
 def _validate_output_path(
@@ -322,25 +346,60 @@ def _measure_missing_keys(
 
 
 def prepare_plan(
-    database: Path,
+    database: Path | Sequence[Path],
     output: Path,
     *,
     seed_cache: Path | None = None,
     project_root: Path = PROJECT_ROOT,
     max_draw_id: int | None = None,
     registered_databases: Sequence[Path] = (),
+    active_only: bool = False,
+    selected_strategies: Sequence[str] = (),
 ) -> CachePlan:
-    source = _validate_source_path(
-        database,
-        project_root=project_root,
-        registered_databases=registered_databases,
+    raw_sources = (database,) if isinstance(database, Path) else tuple(database)
+    if not raw_sources:
+        raise ValueError("at least one source database is required")
+    sources = tuple(
+        _validate_source_path(
+            path,
+            project_root=project_root,
+            registered_databases=registered_databases,
+        )
+        for path in raw_sources
     )
-    inputs = [source]
+    if len(set(sources)) != len(sources):
+        raise ValueError("source databases must be unique")
+    inputs = list(sources)
     seed = seed_cache.expanduser().resolve(strict=True) if seed_cache is not None else None
     if seed is not None:
         inputs.append(seed)
     selected_output = _validate_output_path(output, project_root=project_root, input_paths=inputs)
-    grid_count, geometries = _collect_source_geometries(source, max_draw_id=max_draw_id)
+    active_identities: set[str] | None = None
+    if active_only:
+        inventory = load_replay_strategy_inventory()
+        active_identities = {
+            f"{item.strategy_id}@{item.strategy_version}"
+            for item in inventory.items
+            if item.lottery_type.value == "BIG_LOTTO" and item.lifecycle_status.value == "ONLINE"
+        }
+    grid_count = 0
+    geometries: dict[CacheKey, GeometryKey] = {}
+    strategy_keys_by_source: dict[tuple[str, str], set[CacheKey]] = {}
+    for source in sources:
+        _source_count, source_geometries, source_strategy_keys = _collect_source_geometries(
+            source, max_draw_id=max_draw_id
+        )
+        if active_identities is None and not selected_strategies:
+            grid_count += _source_count
+        for strategy, keys in source_strategy_keys.items():
+            if active_identities is not None and strategy not in active_identities:
+                continue
+            if selected_strategies and strategy not in selected_strategies:
+                continue
+            if active_identities is not None or selected_strategies:
+                grid_count += len(keys)
+            geometries.update((key, source_geometries[key]) for key in keys)
+            strategy_keys_by_source[(str(source), strategy)] = keys
     seed_rows = {} if seed is None else _read_cache_rows(seed)
     output_rows = _read_existing_output_rows(selected_output)
     seed_sample_count = _verify_sample(seed_rows, "seed")
@@ -353,8 +412,12 @@ def prepare_plan(
     output_key_count = len(source_keys.intersection(output_rows))
     missing = tuple(sorted(source_keys - seed_rows.keys() - output_rows.keys()))
     measured_rows, seconds_per_key, estimated = _measure_missing_keys(geometries, missing)
+    missing_by_strategy = {
+        identity: len(keys - seed_rows.keys() - output_rows.keys())
+        for identity, keys in strategy_keys_by_source.items()
+    }
     return CachePlan(
-        source_database=source,
+        source_databases=sources,
         output_database=selected_output,
         grid_count=grid_count,
         geometries=geometries,
@@ -367,6 +430,7 @@ def prepare_plan(
         measured_rows=measured_rows,
         seconds_per_key=seconds_per_key,
         estimated_seconds=estimated,
+        missing_by_strategy=missing_by_strategy,
     )
 
 
@@ -400,6 +464,20 @@ def _open_output_database(database: Path) -> sqlite3.Connection:
         connection.close()
         raise
     return connection
+
+
+def _copy_seed_database(seed: Path, output: Path) -> None:
+    """Copy every seed table into a new scratch output using SQLite's backup API."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists() and output.stat().st_size:
+        return
+    source = _open_read_only(seed)
+    destination = sqlite3.connect(output, timeout=30)
+    try:
+        source.backup(destination)
+    finally:
+        destination.close()
+        source.close()
 
 
 def _compute_worker_item(
@@ -482,6 +560,8 @@ def execute_plan(plan: CachePlan, *, workers: int = 1) -> int:
 
 
 def _print_plan(plan: CachePlan) -> None:
+    for source in plan.source_databases:
+        print(f"來源: {source}")
     print(f"格數: {plan.grid_count}")
     print(f"不同鍵數: {len(plan.geometries)}")
     print(f"種子快取已有鍵數: {plan.seed_key_count}")
@@ -490,12 +570,16 @@ def _print_plan(plan: CachePlan) -> None:
     print(f"實測鍵數: {plan.measured_key_count}")
     print(f"每鍵估計秒數: {plan.seconds_per_key:.6f}")
     print(f"剩餘估計秒數: {plan.estimated_seconds:.1f}")
+    for (source, strategy), count in sorted(plan.missing_by_strategy.items()):
+        minutes = count * plan.seconds_per_key / 60
+        print(f"缺口 {source} {strategy}: {count} 組, 估計 {minutes:.2f} 分鐘")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--db", type=Path, required=True, help="source Replay backfill database (read-only)"
+        "--db", type=Path, action="append", required=True,
+        help="source Replay backfill database (repeatable, read-only)",
     )
     parser.add_argument(
         "--max-draw-id",
@@ -516,6 +600,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=f"worker processes for exact computation (1-{_MAX_WORKERS}, default: 1)",
     )
     parser.add_argument("--execute", action="store_true", help="write or resume the output cache")
+    parser.add_argument(
+        "--active-only",
+        action="store_true",
+        help="include only active Big Lotto inventory versions",
+    )
+    parser.add_argument(
+        "--list-missing",
+        action="store_true",
+        help="list missing keys and estimates without writing",
+    )
+    parser.add_argument(
+        "--copy-seed-cache",
+        action="store_true",
+        help="copy all seed database tables into a new output before adding missing rows",
+    )
+    parser.add_argument(
+        "--strategy",
+        action="append",
+        default=[],
+        help="include only this strategy_id@strategy_version (repeatable)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -532,11 +637,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             project_root=PROJECT_ROOT,
             max_draw_id=args.max_draw_id,
             registered_databases=registered_databases,
+            active_only=args.active_only,
+            selected_strategies=args.strategy,
         )
         _print_plan(plan)
-        if not args.execute:
+        if args.list_missing or not args.execute:
             print("模式: 預覽 (未建立或修改輸出檔)")
             return 0
+        if args.copy_seed_cache:
+            if args.seed_cache is None:
+                raise ValueError("--copy-seed-cache requires --seed-cache")
+            _copy_seed_database(args.seed_cache, plan.output_database)
+            plan = prepare_plan(
+                args.db,
+                args.output,
+                seed_cache=args.seed_cache,
+                project_root=PROJECT_ROOT,
+                max_draw_id=args.max_draw_id,
+                registered_databases=registered_databases,
+                active_only=args.active_only,
+                selected_strategies=args.strategy,
+            )
         written = execute_plan(plan, workers=args.workers)
         print(f"本次新增鍵數: {written}")
         return 0

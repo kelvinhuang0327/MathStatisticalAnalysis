@@ -60,6 +60,8 @@ def _write_source_db(
             "CREATE TABLE replay_backfill_cells("
             "cell_identity TEXT PRIMARY KEY,"
             "lottery_type TEXT NOT NULL,"
+            "strategy_id TEXT NOT NULL DEFAULT 'strategy',"
+            "strategy_version TEXT NOT NULL DEFAULT 'v1',"
             "execution_status TEXT NOT NULL,"
             "target_draw_id);"
             "CREATE TABLE replay_backfill_tickets("
@@ -70,7 +72,8 @@ def _write_source_db(
         )
         for cell_identity, lottery_type, status, target_draw_id, tickets in cells:
             connection.execute(
-                "INSERT INTO replay_backfill_cells VALUES (?,?,?,?)",
+                "INSERT INTO replay_backfill_cells "
+                "(cell_identity,lottery_type,execution_status,target_draw_id) VALUES (?,?,?,?)",
                 (cell_identity, lottery_type, status, target_draw_id),
             )
             for position, ticket in enumerate(tickets, start=1):
@@ -309,7 +312,8 @@ def test_max_draw_id_filters_out_of_bounds_in_sql_and_excludes_from_output(
     # before Python ever reads or parses post-cutoff tickets.
     with sqlite3.connect(source) as connection:
         connection.execute(
-            "INSERT INTO replay_backfill_cells VALUES (?,?,?,?)",
+            "INSERT INTO replay_backfill_cells "
+            "(cell_identity,lottery_type,execution_status,target_draw_id) VALUES (?,?,?,?)",
             ("c4", "BIG_LOTTO", "COMPLETE", "115000013"),
         )
         connection.execute(
@@ -459,6 +463,126 @@ def test_parallel_workers_matches_single_process_exactly(
     assert rows_parallel == rows_single
 
 
+def test_multiple_sources_and_strategy_level_missing_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_fast_probability(monkeypatch)
+    monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(builder, "project_database_environment", _empty_registry)
+    source_a = tmp_path / "a.sqlite3"
+    source_b = tmp_path / "b.sqlite3"
+    tickets_a = ((1, 2, 3, 4, 5, 6),)
+    tickets_b = ((1, 2, 3, 4, 5, 7),)
+    _write_source_db(source_a, [("a", "BIG_LOTTO", "COMPLETE", "115000011", tickets_a)])
+    _write_source_db(source_b, [("b", "BIG_LOTTO", "COMPLETE", "115000011", tickets_b)])
+    output = _scratch_output(tmp_path)
+
+    assert builder.main(
+        [
+            "--db", str(source_a), "--db", str(source_b), "--max-draw-id", "115000011",
+            "--output", str(output), "--list-missing",
+        ]
+    ) == 0
+    captured = capsys.readouterr().out
+    assert "來源:" in captured
+    assert f"缺口 {source_a} strategy@v1: 1 組" in captured
+    assert f"缺口 {source_b} strategy@v1: 1 組" in captured
+    assert not output.exists()
+
+
+def test_active_only_filters_inventory_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fast_probability(monkeypatch)
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(
+        source,
+        [
+            ("active", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET),
+            ("inactive", "BIG_LOTTO", "COMPLETE", "115000011", ((1, 2, 3, 4, 5, 7),)),
+        ],
+    )
+    with sqlite3.connect(source) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_cells SET strategy_version='v2' "
+            "WHERE cell_identity='inactive'"
+        )
+    monkeypatch.setattr(
+        builder,
+        "load_replay_strategy_inventory",
+        lambda: SimpleNamespace(
+            items=(
+                SimpleNamespace(
+                    lottery_type=SimpleNamespace(value="BIG_LOTTO"),
+                    strategy_id="strategy",
+                    strategy_version="v1",
+                    lifecycle_status=SimpleNamespace(value="ONLINE"),
+                ),
+            )
+        ),
+    )
+    plan = builder.prepare_plan(
+        source, _scratch_output(tmp_path), project_root=tmp_path,
+        max_draw_id=115000011, active_only=True,
+    )
+    assert plan.grid_count == 1
+    assert len(plan.geometries) == 1
+    selected = builder.prepare_plan(
+        source,
+        _scratch_output(tmp_path),
+        project_root=tmp_path,
+        max_draw_id=115000011,
+        selected_strategies=("strategy@v2",),
+    )
+    assert selected.grid_count == 1
+    assert len(selected.geometries) == 1
+
+
+def test_source_with_invalid_ticket_data_is_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(
+        source,
+        [("c1", "BIG_LOTTO", "COMPLETE", "115000011", (("bad",),))],  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="invalid ticket JSON"):
+        builder.prepare_plan(
+            source,
+            _scratch_output(tmp_path),
+            project_root=tmp_path,
+            max_draw_id=115000011,
+        )
+
+
+def test_seed_cache_with_corrupt_geometry_is_rejected(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.sqlite3"
+    with sqlite3.connect(seed) as connection:
+        connection.execute(builder.EXACT_EXPECTATION_SCHEMA)
+        connection.execute(
+            "INSERT INTO exact_any_prize_expectation VALUES (1,'not-json','1/2','1/2','bad')"
+        )
+    source = tmp_path / "source.sqlite3"
+    _write_source_db(source, [("c1", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET)])
+    with pytest.raises((ValueError, sqlite3.Error)):
+        builder.prepare_plan(
+            source, _scratch_output(tmp_path), seed_cache=seed,
+            project_root=tmp_path, max_draw_id=115000011,
+        )
+
+
+def test_seed_database_backup_preserves_legacy_tables(tmp_path: Path) -> None:
+    seed = tmp_path / "seed.sqlite3"
+    output = _scratch_output(tmp_path)
+    with sqlite3.connect(seed) as connection:
+        connection.execute("CREATE TABLE exact_expectation (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO exact_expectation VALUES ('preserved')")
+
+    builder._copy_seed_database(seed, output)
+
+    with sqlite3.connect(output) as connection:
+        row = connection.execute("SELECT value FROM exact_expectation").fetchone()
+        assert row == ("preserved",)
+
+
 def test_resume_after_interruption_and_second_run_only_adds_new_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -514,7 +638,8 @@ def test_resume_after_interruption_and_second_run_only_adds_new_keys(
         for offset, tickets in enumerate(extra_portfolios, start=104):
             cell_id = f"c{offset}"
             connection.execute(
-                "INSERT INTO replay_backfill_cells VALUES (?,?,?,?)",
+                "INSERT INTO replay_backfill_cells "
+                "(cell_identity,lottery_type,execution_status,target_draw_id) VALUES (?,?,?,?)",
                 (cell_id, "BIG_LOTTO", "COMPLETE", "115000011"),
             )
             for pos, ticket in enumerate(tickets, start=1):

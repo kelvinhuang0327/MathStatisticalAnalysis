@@ -431,11 +431,14 @@ def dependency_impact(
 def _historical_runner_source() -> str:
     return r'''
 import importlib.abc
+from importlib.resources.readers import FileReader
 import importlib.util
 import io
 import subprocess
 import sys
 import tarfile
+import tempfile
+from types import SimpleNamespace
 from pathlib import Path
 
 repo = Path(sys.argv[1]).resolve()
@@ -449,8 +452,11 @@ archive_bytes = subprocess.run(
     ["git", "archive", "--format=tar", revision, "src/lottolab", "tools"],
     cwd=repo, check=True, capture_output=True,
 ).stdout
+historical_temp = tempfile.TemporaryDirectory(prefix="msa-historical-")
+historical_root = Path(historical_temp.name).resolve()
 historical_sources = {}
 with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as archive:
+    archive.extractall(path=historical_root, filter="data")
     for member in archive.getmembers():
         if member.isfile() and member.name.endswith(".py"):
             stream = archive.extractfile(member)
@@ -499,14 +505,21 @@ class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def exec_module(self, module):
         candidate = module.__spec__.loader_state
         if candidate.endswith("/"):
-            module.__file__ = str(repo / candidate)
-            module.__path__ = [str(repo / candidate)]
+            module.__file__ = str(historical_root / candidate)
+            module.__path__ = [str(historical_root / candidate)]
             return
         source = historical_sources[candidate]
-        module.__file__ = str(repo / candidate)
+        module.__file__ = str(historical_root / candidate)
         if module.__spec__.submodule_search_locations is not None:
-            module.__path__ = [str((repo / candidate).parent)]
+            module.__path__ = [str((historical_root / candidate).parent)]
         exec(compile(source, module.__file__, "exec"), module.__dict__)
+
+    def get_resource_reader(self, fullname):
+        module = sys.modules.get(fullname)
+        package_paths = getattr(module, "__path__", None)
+        if not package_paths:
+            return None
+        return FileReader(SimpleNamespace(path=str(Path(package_paths[0]) / "__init__.py")))
 
 sys.meta_path.insert(0, GitLoader())
 source = subprocess.run(

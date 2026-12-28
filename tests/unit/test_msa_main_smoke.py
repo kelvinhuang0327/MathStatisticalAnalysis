@@ -397,6 +397,66 @@ def test_historical_runner_loads_namespace_packages_from_git(
     assert "16" in result.stdout
 
 
+def test_historical_runner_does_not_import_modules_added_after_revision(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    descriptors = repo / "src" / "lottolab" / "application" / "strategy_descriptors"
+    descriptors.mkdir(parents=True)
+    (descriptors / "__init__.py").write_text(
+        "import importlib\n"
+        "import pkgutil\n"
+        "for module in pkgutil.iter_modules(__path__):\n"
+        "    if not module.name.startswith('_'):\n"
+        "        importlib.import_module(f'{__name__}.{module.name}')\n",
+        encoding="utf-8",
+    )
+    (descriptors / "historical.py").write_text("VALUE = 7\n", encoding="utf-8")
+    (descriptors / "manifest.json").write_text('{"value": 5}\n', encoding="utf-8")
+    (repo / "tools" / "msa_progress.py").write_text(
+        "from importlib.resources import files\n"
+        "from lottolab.application.strategy_descriptors import historical\n"
+        "manifest = files('lottolab.application.strategy_descriptors').joinpath('manifest.json')\n"
+        "print(historical.VALUE, manifest.read_text(encoding='utf-8'))\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(
+        repo,
+        "-c",
+        "user.name=Smoke Test",
+        "-c",
+        "user.email=smoke@example.invalid",
+        "commit",
+        "-m",
+        "add historical descriptor package",
+    )
+    revision = _git(repo, "rev-parse", "HEAD")
+    (descriptors / "added_after_revision.py").write_text(
+        "raise RuntimeError('current-only module was imported')\n",
+        encoding="utf-8",
+    )
+    command = smoke._command(  # pyright: ignore[reportPrivateUsage]
+        "msa_progress",
+        repo,
+        stage_db=None,
+        ranking_db=None,
+        snapshot_path=repo / "snapshot.json",
+        tool_ref=revision,
+    )
+    assert command is not None
+    result = subprocess.run(
+        command,
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == '7 {"value": 5}'
+
+
 def test_five_merges_without_tool_dependencies_are_skipped_under_thirty_seconds(
     tmp_path: Path,
 ) -> None:

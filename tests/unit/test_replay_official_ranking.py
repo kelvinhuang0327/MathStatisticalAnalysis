@@ -362,6 +362,7 @@ def test_default_ranking_eligibility_counts_versions_and_exclusion_reasons():
             "NO_MANIFEST": 1,
             "CUTOFF_UNKNOWN": 1,
             "SOURCE_UNKNOWN": 1,
+            "CONFIRMED_FUTURE_PARAMETERS": 0,
         },
     }
 def test_big_lotto_general_prize_counts_as_success():

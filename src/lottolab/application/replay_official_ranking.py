@@ -811,11 +811,17 @@ def _aggregate_ranking_materialized(
     run_diagnostics: list[JsonObject] | None = None,
     draw_evidence_by_row: dict[int, str | None] | None = None,
     outcomes_by_row: dict[int, dict[str, bool]] | None = None,
+    *,
+    confirmed_future: frozenset[tuple[str, str, str]] | None = None,
 ) -> list[JsonObject]:
     """Build run-isolated cohorts from persisted evidence, without modifying it."""
     from lottolab.application.strategy_dispositions import (
         alias_targets,
         is_zero_predictive_gain,
+    )
+
+    active_confirmed_future = (
+        _resolve_confirmed_future_keys() if confirmed_future is None else confirmed_future
     )
 
     aliases = alias_targets(lottery_type)
@@ -1342,13 +1348,21 @@ def _aggregate_ranking_materialized(
                 row["strategy_id"],
             )
         )
-        for rank, row in enumerate(cohort, 1):
-            row["rank"] = rank
+        rank = 0
+        for row in cohort:
+            key = (lottery_type, str(row["strategy_id"]), str(row["strategy_version"]))
+            if key in active_confirmed_future:
+                row["rank"] = None
+                row["ranking_exclusion_reason"] = CONFIRMED_FUTURE_PARAMETERS_REASON
+            else:
+                rank += 1
+                row["rank"] = rank
         annotate_cohort_reliability(cohort, reliability_by_row)
         for row in cohort:
             row["zero_predictive_gain"] = is_zero_predictive_gain(row.get("predictive_gain_shrunk"))
     for row in rows:
-        row["ranking_exclusion_reason"] = ranking_exclusion_reason(row)
+        if row.get("ranking_exclusion_reason") != CONFIRMED_FUTURE_PARAMETERS_REASON:
+            row["ranking_exclusion_reason"] = ranking_exclusion_reason(row)
     return rows
 
 
@@ -1429,7 +1443,11 @@ def _annotate_ticket_comparison(
     for row in group:
         fingerprint = row.get("ticket_sequence_fingerprint")
         if not isinstance(fingerprint, str):
-            row["comparison_note"] = "TICKET_EVIDENCE_UNVERIFIED"
+            row["comparison_note"] = (
+                "NOT_RANKED"
+                if row.get("ranking_exclusion_reason") == CONFIRMED_FUTURE_PARAMETERS_REASON
+                else "TICKET_EVIDENCE_UNVERIFIED"
+            )
             continue
         sequences.setdefault(fingerprint, []).append(row)
     portfolios = [sorted(members, key=_comparison_order) for members in sequences.values()]
@@ -1437,8 +1455,12 @@ def _annotate_ticket_comparison(
     if not portfolios:
         return
     if len(portfolios) == 1 and len(portfolios[0]) == 1:
-        portfolios[0][0]["comparison_group_size"] = 1
-        portfolios[0][0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+        only = portfolios[0][0]
+        if only.get("rank") is None:
+            only["comparison_note"] = "NOT_RANKED"
+        else:
+            only["comparison_group_size"] = 1
+            only["comparison_note"] = note or "SINGLE_ROW_GROUP"
         return
     identity = json.dumps([lottery_type, window, ticket_count, evidence])
     group_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
@@ -1456,19 +1478,37 @@ def _annotate_ticket_comparison(
         for row, p in zip(representatives, adjusted, strict=True)
         if row["predictive_gain_p_value"] is not None
     }
-    for position, members in enumerate(portfolios, 1):
+    rankable_portfolios: list[tuple[JsonObject, list[JsonObject]]] = []
+    for members in portfolios:
         representative = members[0]
-        for row in members:
+        ranked_members = [row for row in members if row.get("rank") is not None]
+        unranked_members = [row for row in members if row.get("rank") is None]
+        for row in unranked_members:
+            row["comparison_p_holm"] = p_by_id.get(id(representative))
+            row["comparison_note"] = "NOT_RANKED"
+        if ranked_members:
+            rankable_portfolios.append((representative, ranked_members))
+    if not rankable_portfolios:
+        return
+    if len(rankable_portfolios) == 1 and len(rankable_portfolios[0][1]) == 1:
+        representative, ranked_members = rankable_portfolios[0]
+        ranked_members[0]["comparison_group_size"] = 1
+        ranked_members[0]["comparison_p_holm"] = p_by_id.get(id(representative))
+        ranked_members[0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+        return
+    for position, (representative, ranked_members) in enumerate(rankable_portfolios, 1):
+        ranked_rep = ranked_members[0]
+        for row in ranked_members:
             row["comparison_rank"] = position
             row["comparison_group_id"] = group_id
-            row["comparison_group_size"] = len(portfolios)
+            row["comparison_group_size"] = len(rankable_portfolios)
             row["comparison_p_holm"] = p_by_id.get(id(representative))
             row["comparison_note"] = note
-            if len(members) > 1:
+            if len(ranked_members) > 1:
                 row["same_tickets_as"] = (
-                    members[1]["strategy_id"]
-                    if row is representative
-                    else representative["strategy_id"]
+                    ranked_members[1]["strategy_id"]
+                    if row is ranked_rep
+                    else ranked_rep["strategy_id"]
                 )
 
 
@@ -1490,12 +1530,17 @@ def annotate_comparison_groups(
     pools: dict[tuple[int, frozenset[str]], dict[str, list[JsonObject]]] = {}
     for row in rows:
         row.update(dict.fromkeys(COMPARISON_FIELDS))
-        if row["rank"] is None:
+        is_confirmed_future = (
+            row.get("ranking_exclusion_reason") == CONFIRMED_FUTURE_PARAMETERS_REASON
+        )
+        if row["rank"] is None and not is_confirmed_future:
             row["comparison_note"] = "NOT_RANKED"
             continue
         evidence = draw_evidence_by_row.get(id(row))
         if evidence is None:
-            row["comparison_note"] = "DRAW_EVIDENCE_UNVERIFIED"
+            row["comparison_note"] = (
+                "NOT_RANKED" if is_confirmed_future else "DRAW_EVIDENCE_UNVERIFIED"
+            )
             continue
         draws = frozenset(row["target_ids"][row["warmup_excluded_count"] :])
         pool = pools.setdefault((row["ticket_count"], draws), {})
@@ -1536,22 +1581,36 @@ def annotate_comparison_groups(
                 row["comparison_group_size"] = 1
                 row["comparison_note"] = "DUPLICATE_STRATEGY"
             if len(comparable) == 1:
-                comparable[0]["comparison_group_size"] = 1
-                comparable[0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+                only = comparable[0]
+                if only.get("rank") is None:
+                    only["comparison_note"] = "NOT_RANKED"
+                else:
+                    only["comparison_group_size"] = 1
+                    only["comparison_note"] = note or "SINGLE_ROW_GROUP"
                 continue
             if not comparable:
                 continue
-            identity = json.dumps([lottery_type, window, ticket_count, evidence])
-            group_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
-            for position, row in enumerate(sorted(comparable, key=_comparison_order), 1):
-                row["comparison_rank"] = position
-                row["comparison_group_id"] = group_id
-                row["comparison_group_size"] = len(comparable)
-                row["comparison_note"] = note
             scored = [row for row in comparable if row["predictive_gain_p_value"] is not None]
             adjusted = holm_adjust([row["predictive_gain_p_value"] for row in scored])
             for row, p_holm in zip(scored, adjusted, strict=True):
                 row["comparison_p_holm"] = p_holm
+            rankable = [row for row in comparable if row.get("rank") is not None]
+            for row in comparable:
+                if row.get("rank") is None:
+                    row["comparison_note"] = "NOT_RANKED"
+            if not rankable:
+                continue
+            if len(rankable) == 1:
+                rankable[0]["comparison_group_size"] = 1
+                rankable[0]["comparison_note"] = note or "SINGLE_ROW_GROUP"
+                continue
+            identity = json.dumps([lottery_type, window, ticket_count, evidence])
+            group_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+            for position, row in enumerate(sorted(rankable, key=_comparison_order), 1):
+                row["comparison_rank"] = position
+                row["comparison_group_id"] = group_id
+                row["comparison_group_size"] = len(rankable)
+                row["comparison_note"] = note
 
 
 def annotate_strategy_representatives(
@@ -1613,11 +1672,35 @@ RELIABILITY_FIELDS = (
     "minimum_detectable_gain",
 )
 
+CONFIRMED_FUTURE_PARAMETERS_REASON = "CONFIRMED_FUTURE_PARAMETERS"
+
 RANKING_EXCLUSION_REASONS = (
     "NO_MANIFEST",
     "CUTOFF_UNKNOWN",
     "SOURCE_UNKNOWN",
+    CONFIRMED_FUTURE_PARAMETERS_REASON,
 )
+
+
+def _resolve_confirmed_future_keys(
+    *,
+    parameter_sources: Any | None = None,
+    parameter_sources_path: Path | None = None,
+) -> frozenset[tuple[str, str, str]]:
+    from lottolab.application.strategy_parameter_sources import (
+        DEFAULT_PARAMETER_SOURCE_PATH,
+        confirmed_future_parameter_keys,
+        require_strategy_parameter_sources,
+    )
+
+    registry = (
+        parameter_sources
+        if parameter_sources is not None
+        else require_strategy_parameter_sources(
+            parameter_sources_path or DEFAULT_PARAMETER_SOURCE_PATH
+        )
+    )
+    return confirmed_future_parameter_keys(registry)
 
 
 def ranking_exclusion_reason(row: JsonObject) -> str | None:
@@ -1647,6 +1730,11 @@ def ranking_exclusion_reason(row: JsonObject) -> str | None:
         )
     ):
         return "SOURCE_UNKNOWN"
+    if (
+        row.get("ranking_exclusion_reason") == CONFIRMED_FUTURE_PARAMETERS_REASON
+        or row.get("parameter_lookahead_status") == "CONFIRMED_FUTURE"
+    ):
+        return CONFIRMED_FUTURE_PARAMETERS_REASON
     return None
 
 
@@ -1669,6 +1757,10 @@ def ranking_eligibility_summary(rows: list[JsonObject]) -> JsonObject:
             counts["NO_MANIFEST"] += 1
         elif "SOURCE_UNKNOWN" in reasons:
             counts["SOURCE_UNKNOWN"] += 1
+        elif "CUTOFF_UNKNOWN" in reasons:
+            counts["CUTOFF_UNKNOWN"] += 1
+        elif CONFIRMED_FUTURE_PARAMETERS_REASON in reasons:
+            counts[CONFIRMED_FUTURE_PARAMETERS_REASON] += 1
         else:
             counts["CUTOFF_UNKNOWN"] += 1
     return {
@@ -1733,8 +1825,14 @@ def aggregate_ranking(
     *,
     run_diagnostics: list[JsonObject] | None = None,
     lineage_resolutions: Iterable[Any] | None = None,
+    parameter_sources: Any | None = None,
+    parameter_sources_path: Path | None = None,
 ) -> list[JsonObject]:
     """Aggregate run partitions after applying explicit cohort execution lineage."""
+    confirmed_future = _resolve_confirmed_future_keys(
+        parameter_sources=parameter_sources,
+        parameter_sources_path=parameter_sources_path,
+    )
     resolution_by_cohort: dict[tuple[str, str, str], Any | None] = {}
     for resolution in lineage_resolutions or ():
         cohort_key: object = getattr(resolution, "cohort_key", None)
@@ -1793,6 +1891,7 @@ def aggregate_ranking(
                 run_diagnostics,
                 draw_evidence_by_row,
                 outcomes_by_row,
+                confirmed_future=confirmed_future,
             )
         )
     annotate_comparison_groups(rows, draw_evidence_by_row, lottery_type=lottery_type, window=window)

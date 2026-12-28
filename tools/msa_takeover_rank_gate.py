@@ -105,6 +105,7 @@ def _candidate_has_current_rank(
     """Check one candidate's current effective run through indexed SQLite reads."""
     from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
     from lottolab.application.strategy_dispositions import alias_targets
+    from lottolab.application.strategy_parameter_sources import is_confirmed_future_parameter
     from lottolab.infrastructure.persistence.replay_backfill_lineage import (
         _resolve_execution_group,
         verify_execution_lineage_schema,
@@ -115,6 +116,10 @@ def _candidate_has_current_rank(
     )
 
     if candidate.strategy_id in alias_targets(candidate.lottery_type):
+        return False
+    if is_confirmed_future_parameter(
+        candidate.lottery_type, candidate.strategy_id, candidate.strategy_version
+    ):
         return False
     upper_bound = draw_upper_bound(candidate.lottery_type, DrawReadMode.EXPERIMENT)
     if upper_bound is None:

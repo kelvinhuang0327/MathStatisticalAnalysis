@@ -330,7 +330,11 @@ def read_official_full_ranked_identities(
                 lineage_resolutions=lineage_resolutions,
             )
             for row in rows:
-                if ranking_exclusion_reason(row) is not None:
+                exclusion_reason = ranking_exclusion_reason(row)
+                if (
+                    exclusion_reason is not None
+                    and exclusion_reason != "CONFIRMED_FUTURE_PARAMETERS"
+                ):
                     continue
                 strategy_id = row.get("strategy_id")
                 strategy_version = row.get("strategy_version")

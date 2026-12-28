@@ -21,7 +21,12 @@ export interface RankingPreviewResponse {
 
 const BASELINE_POLICY = 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT'
 const SCOPE_STATUSES = new Set(['MANIFEST', 'OUTSIDE_MANIFEST', 'UNLINKED', 'WINDOW_UNDETERMINED'])
-const EXCLUSION_REASONS = new Set(['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'])
+const EXCLUSION_REASONS = new Set([
+  'NO_MANIFEST',
+  'CUTOFF_UNKNOWN',
+  'SOURCE_UNKNOWN',
+  'CONFIRMED_FUTURE_PARAMETERS',
+])
 const COMPARISON_NOTES = new Set([
   'NOT_RANKED', 'SINGLE_ROW_GROUP', 'DUPLICATE_STRATEGY', 'DRAW_EVIDENCE_MISMATCH',
   'DRAW_EVIDENCE_UNVERIFIED', 'TICKET_EVIDENCE_UNVERIFIED',
@@ -210,7 +215,9 @@ export function isValidOfficialRankingResponse(
   if (!['strategy_versions', 'included', 'excluded'].every(key => isCount(summary[key]))) return false
   const reasonCounts = summary.excluded_by_reason
   if (!isRecord(reasonCounts)
-      || !['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'].every(key => isCount(reasonCounts[key]))) return false
+      || !['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'].every(key => isCount(reasonCounts[key]))
+      || (reasonCounts.CONFIRMED_FUTURE_PARAMETERS !== undefined
+        && !isCount(reasonCounts.CONFIRMED_FUTURE_PARAMETERS))) return false
   if (!isRecord(value.parameter_source_summary)) return false
   const sourceSummary = value.parameter_source_summary
   if (!isCount(sourceSummary.items_total)

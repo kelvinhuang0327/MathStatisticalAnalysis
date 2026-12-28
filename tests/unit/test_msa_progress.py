@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -613,6 +614,72 @@ def test_formal_cell_count_cache_recomputes_for_new_database_version(tmp_path: P
 
     assert counts["BIG_LOTTO"] == {"run": 1}
     assert refreshed["BIG_LOTTO"] == {"run": 2}
+
+
+def test_formal_cell_count_waiter_recovers_after_lock_holder_is_killed(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "counts.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.executescript(
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, target_draw_id TEXT);"
+        "CREATE INDEX replay_backfill_filter ON replay_backfill_cells(lottery_type,target_draw_id);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
+        "INSERT INTO replay_backfill_cells VALUES('inside','BIG_LOTTO','1');"
+        "INSERT INTO replay_backfill_run_cells VALUES('run','inside');"
+    )
+    connection.close()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    lock_path = cache_root / "msa-progress-formal-counts.lock"
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl,sys,time; lock=open(sys.argv[1],'a+b'); "
+            "fcntl.flock(lock.fileno(),fcntl.LOCK_EX); print('locked',flush=True); "
+            "time.sleep(60)",
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "locked"
+    waiter = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sqlite3,sys; from pathlib import Path; "
+            "from tools import msa_progress as p; "
+            "print('waiting',file=sys.stderr,flush=True); "
+            "c=sqlite3.connect(sys.argv[1]); counts=p.read_bounded_cell_counts("
+            "c,(1,2,3,4),{'BIG_LOTTO':'1','DAILY_539':'1','POWER_LOTTO':'1'},"
+            "{'run':'BIG_LOTTO'},Path(sys.argv[2])); "
+            "assert counts['BIG_LOTTO']=={'run':1}; print('completed')",
+            str(database),
+            str(cache_root),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert waiter.stderr is not None
+    assert waiter.stderr.readline().strip() == "waiting"
+    try:
+        holder.terminate()
+        holder.wait(timeout=5)
+        stdout, stderr = waiter.communicate(timeout=10)
+        assert waiter.returncode == 0, stderr
+        assert stdout.strip() == "completed"
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait()
 
 
 def test_formal_inventory_counts_activate_lineage_only(tmp_path: Path) -> None:

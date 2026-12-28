@@ -201,6 +201,34 @@ def test_preview_usage_reduces_the_other_tasks_reservation(
     assert abs(reserved - expected) <= expected * 0.01
 
 
+def test_formal_replay_import_paths_are_accepted_under_the_real_path_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The three paths a formal import reserves must pass the unwidened path rules."""
+    scratch = tmp_path / ".task-data" / "_scratch"
+    database = tmp_path / "data" / "databases" / "replay-backfill.sqlite3"
+    backup = database.parent / "backups" / f"{database.name}.20261228T000000Z.{'a' * 32}.sqlite3"
+    preview = scratch / f".{database.name}.atomic-preview-pid1.sqlite3"
+    for folder in (scratch, backup.parent):
+        folder.mkdir(parents=True)
+    monkeypatch.setattr(msa_space_lease, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (scratch,))
+    estimate = _estimate()
+    root = scratch / "space-leases"
+
+    with msa_merge_space.import_space_lease(
+        estimate, root, paths=(preview, backup, Path(f"{database}-journal"))
+    ) as own_code:
+        preview.write_bytes(b"preview copy")
+        backup.write_bytes(b"backup copy")
+        report = msa_merge_space.require_space(
+            estimate, 10 * GIB, root, label="formal import", own_code=own_code
+        )
+
+    assert "short 0 bytes" in report
+    assert not list(root.glob("msa-merge-import-*.json"))
+
+
 def test_import_recheck_subtracts_its_own_tracked_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

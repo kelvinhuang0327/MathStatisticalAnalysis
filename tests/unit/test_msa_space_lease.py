@@ -1378,16 +1378,17 @@ def test_preview_path_argument_is_repeatable_and_rejects_invalid_scope(
     assert not (tmp_path / "outside-path.json").exists()
 
 
+@pytest.mark.parametrize("database_name", ["lottolab.db", "replay-backfill.sqlite3"])
 def test_database_usage_paths_are_limited_to_formal_merge_artifacts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_name: str
 ) -> None:
     monkeypatch.setattr(lease, "_PROJECT_ROOT", tmp_path)
     database_root = tmp_path / "data" / "databases"
-    journal = database_root / "lottolab.db-journal"
+    journal = database_root / f"{database_name}-journal"
     backup = (
         database_root
         / "backups"
-        / "lottolab.db.20261227T193000Z.abcdef0123456789abcdef0123456789.sqlite3"
+        / f"{database_name}.20261227T193000Z.abcdef0123456789abcdef0123456789.sqlite3"
     )
 
     assert lease._validated_path(str(journal)) == journal  # pyright: ignore[reportPrivateUsage]

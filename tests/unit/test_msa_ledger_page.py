@@ -1184,6 +1184,63 @@ def test_pr_readiness_handles_merged_closed_and_incomplete_checks() -> None:
     assert not ledger.is_mergeable_pr({**base, "statusCheckRollup": [{"status": "IN_PROGRESS"}]})
 
 
+def test_pr_readiness_rejects_check_success_for_a_different_head() -> None:
+    raw: dict[str, object] = {
+        "number": 10,
+        "title": "Open",
+        "url": "https://github.com/example/repo/pull/10",
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "isDraft": False,
+        "reviewDecision": "APPROVED",
+        "headRefOid": "pr-head-1",
+        "statusCheckRollup": [
+            {"status": "COMPLETED", "conclusion": "SUCCESS", "headSha": "other-head"}
+        ],
+    }
+    mismatched = ledger._normalize_pr(raw)  # pyright: ignore[reportPrivateUsage]
+    assert mismatched is not None
+    assert mismatched["prDetailsStatus"] == "DETAILED"
+    assert not ledger.is_mergeable_pr(mismatched)
+
+    raw["statusCheckRollup"] = [
+        {"status": "COMPLETED", "conclusion": "SUCCESS", "headSha": "pr-head-1"}
+    ]
+    matching = ledger._normalize_pr(raw)  # pyright: ignore[reportPrivateUsage]
+    assert matching is not None
+    assert matching["prDetailsStatus"] == "DETAILED"
+    assert ledger.is_mergeable_pr(matching)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"prDetailsStatus": "SUMMARY"},
+        {"prDetailsStatus": "DETAILED"},
+        {"prDetailsIssue": "HEAD_IDENTITY_MISMATCH"},
+        {"headRefOid": "pr-head-1", "checksHeadOid": "other-head"},
+        {"headRefOid": "pr-head-1", "headSha": "other-head"},
+        {"headSha": "pr-head-1"},
+        {"statusCheckRollup": []},
+        {"statusCheckRollup": [None]},
+        {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]},
+        {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "CANCELLED"}]},
+        {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SKIPPED"}]},
+        {"statusCheckRollup": [{"status": "IN_PROGRESS", "conclusion": None}]},
+        {"statusCheckRollup": [{"status": "PENDING", "conclusion": None}]},
+    ],
+)
+def test_pr_readiness_rejects_unverified_or_non_success_evidence(change: dict[str, object]) -> None:
+    base: dict[str, object] = {
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "isDraft": False,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+    }
+    assert not ledger.is_mergeable_pr({**base, **change})
+
+
 def test_fetch_prs_joins_light_history_with_open_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1192,7 +1249,7 @@ def test_fetch_prs_joins_light_history_with_open_checks(
             {
                 "number": 7,
                 "title": "Open",
-                "url": "https://example.test/7",
+                "url": "https://github.com/example/repo/pull/7",
                 "state": "OPEN",
                 "headRefOid": "open-head",
             },
@@ -1222,7 +1279,7 @@ def test_fetch_prs_joins_light_history_with_open_checks(
             {
                 "number": 7,
                 "title": "Open",
-                "url": "https://example.test/7",
+                "url": "https://github.com/example/repo/pull/7",
                 "state": "OPEN",
                 "isDraft": False,
                 "mergeable": "MERGEABLE",

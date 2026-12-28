@@ -318,9 +318,11 @@ def collect_slots() -> dict[str, Any]:
 
 
 def collect_forward_forecast() -> dict[str, Any]:
+    worktree_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(worktree_root))
     from tools import msa_forecast_due
 
-    root = Path(__file__).resolve().parents[1]
+    root = msa_forecast_due.main_checkout_root(worktree_root)
     return msa_forecast_due.collect_progress_summary(root)
 
 

@@ -53,6 +53,8 @@ _ALLOWED_PATH_ROOTS = (
     DEFAULT_ROOT.parent,
     DEFAULT_ROOT.parents[3] / ".task-worktrees",
 )
+# Databases whose rollback journal and backups an import lists as its own output.
+_FORMAL_DATABASE_NAMES = ("lottolab.db", "replay-backfill.sqlite3")
 _APFS_CLONE_HOLDER_SUFFIX = ".holder.json"
 _APFS_CLONE_EXIT = 6
 _APFS_CLONE_PATH_GUIDANCE = (
@@ -264,13 +266,13 @@ def _validated_path(value: str) -> Path:
     for project_root in (_PROJECT_ROOT, DEFAULT_ROOT.parents[2]):
         database_root = (project_root / "data" / "databases").resolve(strict=False)
         backup_root = (database_root / "backups").resolve(strict=False)
-        formal_database = database_root / "lottolab.db"
-        if resolved == Path(f"{formal_database}-journal") or (
-            resolved.parent == backup_root
-            and resolved.name.startswith(f"{formal_database.name}.")
-            and resolved.suffix == ".sqlite3"
-        ):
-            return resolved
+        for name in _FORMAL_DATABASE_NAMES:
+            if resolved == database_root / f"{name}-journal" or (
+                resolved.parent == backup_root
+                and resolved.name.startswith(f"{name}.")
+                and resolved.suffix == ".sqlite3"
+            ):
+                return resolved
     if not any(root in resolved.parents for root in allowed_roots):
         raise ValueError(
             "path must be beneath project scratch/worktrees, or be a merge journal/backup"

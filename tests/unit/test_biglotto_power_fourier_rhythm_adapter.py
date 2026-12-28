@@ -9,6 +9,7 @@ import math
 import random
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 import lottolab.strategies.adapters.biglotto_power_fourier_rhythm as fourier_module
 from lottolab.application.use_cases.generate_bet import (
@@ -108,8 +109,7 @@ def test_authoritative_identity_is_unique_cataloged_fixed_portfolio() -> None:
     )
 
     catalog = production_catalog()
-    descriptor = catalog.get(STRATEGY_ID)
-    assert sum(item.strategy_id == STRATEGY_ID for item in catalog) == 1
+    descriptor = registered_descriptor(catalog, STRATEGY_ID)
     assert descriptor.lifecycle_status is LifecycleStatus.ONLINE
     assert descriptor.executable is True
     assert descriptor.response_shape is ResponseShape.PORTFOLIO

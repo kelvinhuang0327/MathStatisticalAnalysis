@@ -16,6 +16,7 @@ import cmath
 import math
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 import lottolab.strategies.adapters.biglotto_orthogonal_5bet as orthogonal_module
 from lottolab.application.legacy_source_grid_native_portfolios_wave46 import (
@@ -127,8 +128,7 @@ def test_authoritative_identity_is_unique_cataloged_five_ticket_portfolio() -> N
     assert NATIVE_TICKET_COUNT_BY_SOURCE_NATIVE_WAVE46_METHOD[ORTHOGONAL_5BET_METHOD_ID] == 5
 
     catalog = production_catalog()
-    descriptor = catalog.get(STRATEGY_ID)
-    assert sum(item.strategy_id == STRATEGY_ID for item in catalog) == 1
+    descriptor = registered_descriptor(catalog, STRATEGY_ID)
     assert descriptor.lifecycle_status is LifecycleStatus.ONLINE
     assert descriptor.executable is True
     assert descriptor.response_shape is ResponseShape.PORTFOLIO

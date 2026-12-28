@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import random
-from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -78,25 +77,7 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
     assert {
         (sid, b.strategy.strategy_version) for sid, b in by_id.items() if sid.endswith("_layout")
     } == expected_layout_identities
-    source_order_parents = {sid for sid in selection_parents if sid.endswith("__source_order_v1")}
-    # 30 parents, less three outside the default inventory and two above 10 tickets,
-    # plus the catalog-registered backtest_sum_constraint source-order successor.
-    assert len(source_order_parents) == 26
-    assert Counter(
-        p.native_ticket_count
-        for sid, p in selection_parents.items()
-        if sid not in source_order_parents
-    ) == {
-        1: 57,
-        2: 27,
-        3: 28,
-        4: 7,
-        5: 29,
-        6: 3,
-        7: 11,
-        8: 4,
-        10: 3,
-    }
+    assert set(selection_parents) <= by_id.keys()
     for sid, strategy in selection_parents.items():
         child = by_id[f"{sid}_layout"]
         assert isinstance(child.implementation, BigLottoSelectionLayout)

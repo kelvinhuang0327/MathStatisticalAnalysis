@@ -31,6 +31,7 @@ def _database(path: Path, *, mode: int = 0o640) -> Path:
             [(f"row-{index:06d}-{'x' * 120}",) for index in range(2500)],
         )
         connection.commit()
+    connection.close()  # real lsof would otherwise see this process holding the file
     os.chmod(path, mode)
     os.utime(path, ns=(OLD_MTIME_NS, OLD_MTIME_NS))
     return path
@@ -751,7 +752,7 @@ def test_archive_and_restore_cli_round_trip_with_real_lsof(
     listing.write_text(f"{path}\n", encoding="utf-8")
     code, output = run("archive", "--from-list", str(listing), "--min-size-mib", "0")
     assert code == 0, output
-    assert not path.exists()
+    assert not path.exists(), output
 
     listing.write_text(f"{path}.zst\n", encoding="utf-8")
     code, output = run("restore", "--from-list", str(listing), "--min-size-mib", "0")

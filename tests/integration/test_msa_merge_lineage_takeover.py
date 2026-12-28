@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 from tests.msa_tool_version_support import stub_official_tool_version
-from tools import msa_merge
+from tools import msa_merge, msa_merge_lineage_takeover
 from tools.msa_ranking_acceptance import ranking_items
 
 from lottolab.application.historical_replay_adapters import (
@@ -372,6 +372,135 @@ def test_takeover_accepts_multiple_disjoint_runs(
     )["lineage_takeover"]
     assert len(lineage_takeover["runs"]) == 2
     assert sum(len(run["superseded"]) for run in lineage_takeover["runs"]) == 2
+
+
+def test_takeover_scans_each_lottery_once_for_five_runs(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    strategies = (
+        ALPHA,
+        BETA,
+        OTHER,
+        ReplayStrategy("delta", "delta", "v1", ReplayBehavior.DETERMINISTIC, 1, 0),
+        ReplayStrategy("epsilon", "epsilon", "v1", ReplayBehavior.DETERMINISTIC, 1, 0),
+    )
+    for strategy in strategies[2:]:
+        seed = _stage(world.root / f"seed-{strategy.strategy_id}", "exec-a", (strategy,), latest=2)
+        _import(world.target, seed)
+        _activate(world.target, strategy, "exec-a")
+
+    runs = tuple(
+        _stage(world.root / f"run-{strategy.strategy_id}", "exec-b", (strategy,))
+        for strategy in strategies
+    )
+    stage = _combine_stages(world.root / "five-run-stage", runs)
+    original_scan = msa_merge_lineage_takeover._scan_lottery_draws
+    calls: list[str] = []
+
+    def counted_scan(
+        connection: sqlite3.Connection, lottery_type: str, selection_end: int
+    ) -> tuple[int, ...]:
+        calls.append(lottery_type)
+        return original_scan(connection, lottery_type, selection_end)
+
+    monkeypatch.setattr(msa_merge_lineage_takeover, "_scan_lottery_draws", counted_scan)
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
+
+    assert msa_merge.main(["--source", str(stage), "--check", FLAG]) == 0
+    assert calls == ["BIG_LOTTO"]
+    capsys.readouterr()
+
+    calls.clear()
+    assert _merge(monkeypatch, "--source", str(stage), FLAG) == 0
+    assert calls == ["BIG_LOTTO", "BIG_LOTTO", "BIG_LOTTO"]
+
+
+def test_transaction_draw_cache_scopes_by_lottery_connection_and_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = sqlite3.connect(":memory:")
+    second = sqlite3.connect(":memory:")
+    try:
+        for connection in (first, second):
+            connection.execute("CREATE TABLE replay_backfill_cells(target_draw_id TEXT)")
+            connection.execute("INSERT INTO replay_backfill_cells VALUES('1')")
+            connection.commit()
+            connection.execute("BEGIN")
+
+        calls: list[tuple[int, str, int]] = []
+
+        def counted_scan(
+            connection: sqlite3.Connection, lottery_type: str, selection_end: int
+        ) -> tuple[int, ...]:
+            calls.append((id(connection), lottery_type, selection_end))
+            return (1,)
+
+        monkeypatch.setattr(msa_merge_lineage_takeover, "_scan_lottery_draws", counted_scan)
+        first_cache = msa_merge_lineage_takeover.transaction_draw_cache(first)
+        assert first_cache.draws_for("BIG_LOTTO", 10) == (1,)
+        assert first_cache.draws_for("BIG_LOTTO", 10) == (1,)
+        assert first_cache.draws_for("DAILY_539", 10) == (1,)
+        assert len(calls) == 2
+
+        first.execute("UPDATE replay_backfill_cells SET target_draw_id=target_draw_id")
+        first_cache.draws_for("BIG_LOTTO", 10)
+        assert len(calls) == 3
+
+        first.commit()
+        first.execute("BEGIN")
+        second_cache = msa_merge_lineage_takeover.transaction_draw_cache(first)
+        second_cache.draws_for("BIG_LOTTO", 10)
+        third_cache = msa_merge_lineage_takeover.transaction_draw_cache(second)
+        third_cache.draws_for("BIG_LOTTO", 10)
+        assert len(calls) == 5
+        assert calls[-2][0] == id(first)
+        assert calls[-1][0] == id(second)
+    finally:
+        first.close()
+        second.close()
+
+
+def test_cache_bounds_and_portable_temp_trigger_invalidation() -> None:
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute(
+            "CREATE TABLE replay_backfill_cells(lottery_type TEXT, target_draw_id TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO replay_backfill_cells VALUES('BIG_LOTTO', ?)", [("1",), ("5",), ("9",)]
+        )
+        connection.commit()
+        connection.execute("BEGIN")
+        memory = msa_merge_lineage_takeover._MemoryLotteryDrawCache(connection)
+        cache = msa_merge_lineage_takeover.transaction_draw_cache(connection)
+        for reader in (memory, cache):
+            assert reader.draws_for("BIG_LOTTO", 10) == (1, 5, 9)
+            assert reader.draws_for("BIG_LOTTO", 5) == (1, 5)
+            assert reader.draws_for("BIG_LOTTO", 0) == ()
+            assert reader.draws_for("BIG_LOTTO", 10) == (1, 5, 9)
+
+        # Older SQLite releases reject a qualified table in the trigger body.
+        definitions = connection.execute(
+            "SELECT sql FROM sqlite_temp_master WHERE type='trigger'"
+        ).fetchall()
+        assert len(definitions) == 3
+        assert all("DELETE FROM TEMP." not in sql.upper() for (sql,) in definitions)
+        connection.execute("SAVEPOINT before_change")
+        connection.execute("INSERT INTO replay_backfill_cells VALUES('BIG_LOTTO', '6')")
+        assert cache.draws_for("BIG_LOTTO", 10) == (1, 5, 6, 9)
+        connection.execute(
+            "UPDATE replay_backfill_cells SET target_draw_id='7' WHERE target_draw_id='6'"
+        )
+        assert cache.draws_for("BIG_LOTTO", 10) == (1, 5, 7, 9)
+        connection.execute("DELETE FROM replay_backfill_cells WHERE target_draw_id='1'")
+        assert cache.draws_for("BIG_LOTTO", 10) == (5, 7, 9)
+        connection.execute("ROLLBACK TO before_change")
+        assert cache.draws_for("BIG_LOTTO", 10) == (1, 5, 9)
+        connection.rollback()
+    finally:
+        connection.close()
 
 
 def test_one_ineligible_strategy_in_one_run_refuses_the_whole_stage(
@@ -735,6 +864,40 @@ def test_takeover_that_changes_after_confirmation_aborts_before_backup(
     assert calls == 2
     assert _sha256(world.target) == before
     assert not (world.database_dir / "backups").exists()
+
+
+def test_takeover_refuses_a_new_target_draw_after_writer_lock(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stage = _stage(world.root / "stage", "exec-b")
+    original_plan = msa_merge._plan_takeover
+    calls = 0
+
+    def add_draw_after_confirmation(target: Path, source: Path, directory: Path) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            with sqlite3.connect(target) as connection:
+                connection.execute(
+                    "UPDATE replay_backfill_cells SET target_draw_id='113000118' "
+                    "WHERE strategy_id='alpha' AND execution_version='exec-a' "
+                    "AND target_draw_id='114000004'"
+                )
+        return original_plan(target, source, directory)
+
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
+    monkeypatch.setattr(msa_merge, "_plan_takeover", add_draw_after_confirmation)
+
+    assert _merge(monkeypatch, "--source", str(stage), FLAG) == 1
+
+    error = capsys.readouterr().err
+    assert "draws the database holds inside the span are not targets" in error
+    assert "first 113000118" in error
+    assert calls == 2
+    assert not (world.database_dir / "backups").exists()
+    assert not (world.database_dir / "MERGE_CHANGELOG.jsonl").exists()
 
 
 @pytest.mark.parametrize(

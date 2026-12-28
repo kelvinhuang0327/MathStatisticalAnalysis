@@ -24,6 +24,7 @@ from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     record_execution_lineage_decision,
     resolve_cell_lineage_groups,
     resolve_execution_lineage_groups,
+    resolve_execution_lineage_groups_for_strategies,
     verify_cell_lineage_schema,
     verify_execution_lineage_schema,
 )
@@ -494,6 +495,46 @@ def test_cohort_lineage_selects_one_terminal_across_all_targets() -> None:
         assert resolutions[0].effective_execution_version == "exec-new"
         assert not hasattr(resolutions[0], "run_ids")
         assert not hasattr(resolutions[0], "dataset_identities")
+    finally:
+        connection.close()
+
+
+def test_filtered_cohort_resolution_keeps_strategy_versions_separate() -> None:
+    connection = _execution_connection()
+    try:
+        _cell(
+            connection,
+            "same-id-v1",
+            strategy_version="v1",
+            execution_version="exec-v1",
+        )
+        _cell(
+            connection,
+            "same-id-v2",
+            strategy_version="v2",
+            execution_version="exec-v2",
+        )
+        _record_execution(
+            connection,
+            _execution_decision("activate-v1", "ACTIVATE", "exec-v1", strategy_version="v1"),
+        )
+        _record_execution(
+            connection,
+            _execution_decision("activate-v2", "ACTIVATE", "exec-v2", strategy_version="v2"),
+        )
+
+        resolutions = resolve_execution_lineage_groups_for_strategies(
+            connection, "BIG_LOTTO", frozenset({"strategy-a"})
+        )
+
+        assert [resolution.cohort_key for resolution in resolutions] == [
+            ("BIG_LOTTO", "strategy-a", "v1"),
+            ("BIG_LOTTO", "strategy-a", "v2"),
+        ]
+        assert all(resolution.effective_execution_version is not None for resolution in resolutions)
+        assert resolve_execution_lineage_groups_for_strategies(
+            connection, "DAILY_539", frozenset({"strategy-a"})
+        ) == ()
     finally:
         connection.close()
 

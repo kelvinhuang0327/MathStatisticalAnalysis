@@ -9,6 +9,13 @@
         "strategy_name": "Included synthetic strategy",
         "registered": true,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "SAME",
+          "compared_periods": 4,
+          "different_periods": 0,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "SOURCE_UNKNOWN",
         "parameter_lookahead_status": "UNDETERMINED",
         "parameter_source_text": "參數：來源不明",
@@ -61,6 +68,8 @@
         "comparison_group_size": 1,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -100,6 +109,13 @@
         "strategy_name": "Excluded synthetic strategy",
         "registered": false,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "NOT_CHECKED",
+          "compared_periods": null,
+          "different_periods": null,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "PENDING_AUDIT",
         "parameter_lookahead_status": "NOT_AUDITED",
         "parameter_source_text": "參數：尚未稽核",
@@ -147,6 +163,8 @@
         "comparison_group_size": null,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -174,6 +192,13 @@
         "strategy_name": "Included synthetic strategy",
         "registered": true,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "SAME",
+          "compared_periods": 4,
+          "different_periods": 0,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "SOURCE_UNKNOWN",
         "parameter_lookahead_status": "UNDETERMINED",
         "parameter_source_text": "參數：來源不明",
@@ -226,6 +251,8 @@
         "comparison_group_size": 1,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -265,6 +292,13 @@
         "strategy_name": "Excluded synthetic strategy",
         "registered": false,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "NOT_CHECKED",
+          "compared_periods": null,
+          "different_periods": null,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "PENDING_AUDIT",
         "parameter_lookahead_status": "NOT_AUDITED",
         "parameter_source_text": "參數：尚未稽核",
@@ -312,6 +346,8 @@
         "comparison_group_size": null,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -339,6 +375,13 @@
         "strategy_name": "Included synthetic strategy",
         "registered": true,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "SAME",
+          "compared_periods": 4,
+          "different_periods": 0,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "SOURCE_UNKNOWN",
         "parameter_lookahead_status": "UNDETERMINED",
         "parameter_source_text": "參數：來源不明",
@@ -391,6 +434,8 @@
         "comparison_group_size": 1,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -430,6 +475,13 @@
         "strategy_name": "Excluded synthetic strategy",
         "registered": false,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "NOT_CHECKED",
+          "compared_periods": null,
+          "different_periods": null,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "PENDING_AUDIT",
         "parameter_lookahead_status": "NOT_AUDITED",
         "parameter_source_text": "參數：尚未稽核",
@@ -477,6 +529,8 @@
         "comparison_group_size": null,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -495,6 +549,13 @@
         "strategy_name": "Included synthetic strategy",
         "registered": true,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "SAME",
+          "compared_periods": 4,
+          "different_periods": 0,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "SOURCE_UNKNOWN",
         "parameter_lookahead_status": "UNDETERMINED",
         "parameter_source_text": "參數：來源不明",
@@ -547,6 +608,8 @@
         "comparison_group_size": 1,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -586,6 +649,13 @@
         "strategy_name": "Excluded synthetic strategy",
         "registered": false,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "NOT_CHECKED",
+          "compared_periods": null,
+          "different_periods": null,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "PENDING_AUDIT",
         "parameter_lookahead_status": "NOT_AUDITED",
         "parameter_source_text": "參數：尚未稽核",
@@ -633,6 +703,8 @@
         "comparison_group_size": null,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -660,6 +732,13 @@
         "strategy_name": "Included synthetic strategy",
         "registered": true,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "SAME",
+          "compared_periods": 4,
+          "different_periods": 0,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "SOURCE_UNKNOWN",
         "parameter_lookahead_status": "UNDETERMINED",
         "parameter_source_text": "參數：來源不明",
@@ -712,6 +791,8 @@
         "comparison_group_size": 1,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -751,6 +832,13 @@
         "strategy_name": "Excluded synthetic strategy",
         "registered": false,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "NOT_CHECKED",
+          "compared_periods": null,
+          "different_periods": null,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "PENDING_AUDIT",
         "parameter_lookahead_status": "NOT_AUDITED",
         "parameter_source_text": "參數：尚未稽核",
@@ -798,6 +886,8 @@
         "comparison_group_size": null,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -825,6 +915,13 @@
         "strategy_name": "Included synthetic strategy",
         "registered": true,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "SAME",
+          "compared_periods": 4,
+          "different_periods": 0,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "SOURCE_UNKNOWN",
         "parameter_lookahead_status": "UNDETERMINED",
         "parameter_source_text": "參數：來源不明",
@@ -877,6 +974,8 @@
         "comparison_group_size": 1,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -916,6 +1015,13 @@
         "strategy_name": "Excluded synthetic strategy",
         "registered": false,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "NOT_CHECKED",
+          "compared_periods": null,
+          "different_periods": null,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "PENDING_AUDIT",
         "parameter_lookahead_status": "NOT_AUDITED",
         "parameter_source_text": "參數：尚未稽核",
@@ -963,6 +1069,8 @@
         "comparison_group_size": null,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"
@@ -990,6 +1098,13 @@
         "strategy_name": "Included synthetic strategy",
         "registered": true,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "SAME",
+          "compared_periods": 4,
+          "different_periods": 0,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "SOURCE_UNKNOWN",
         "parameter_lookahead_status": "UNDETERMINED",
         "parameter_source_text": "參數：來源不明",
@@ -1042,6 +1157,8 @@
         "comparison_group_size": 1,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "SINGLE_ROW_GROUP",
         "ranking_exclusion_reason": null
@@ -1081,6 +1198,13 @@
         "strategy_name": "Excluded synthetic strategy",
         "registered": false,
         "strategy_version": "v1",
+        "source_parity": {
+          "conclusion": "NOT_CHECKED",
+          "compared_periods": null,
+          "different_periods": null,
+          "repaired_strategy_id": null,
+          "repaired_strategy_enabled": null
+        },
         "parameter_source_category": "PENDING_AUDIT",
         "parameter_lookahead_status": "NOT_AUDITED",
         "parameter_source_text": "參數：尚未稽核",
@@ -1128,6 +1252,8 @@
         "comparison_group_size": null,
         "ticket_sequence_fingerprint": null,
         "same_tickets_as": null,
+        "represented_by_run_id": null,
+        "run_outcome_conflict": false,
         "comparison_p_holm": null,
         "comparison_note": "NOT_RANKED",
         "ranking_exclusion_reason": "SOURCE_UNKNOWN"

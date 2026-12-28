@@ -1,8 +1,8 @@
 {
   "schema": "msa-ranking-coverage-exclusions/1",
   "decided_by": "Owner",
-  "decided_on": "2026-12-26",
-  "decision": "以下 54 個策略移出完成率分母：17 個依設計或資料缺陷進不了 FULL 排行，4 個用到未來資料，33 個已證實和原始程式出票不同、從未啟用，且已有登記的修正版。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
+  "decided_on": "2026-12-27",
+  "decision": "以下 60 個策略移出完成率分母：23 個因設計、資料缺陷或原始來源無法判定而未納入 FULL 排行，4 個用到未來資料，33 個已證實和原始程式出票不同、從未啟用，且已有登記的修正版。排除不代表已證明策略無效；重新納入須由 Owner 另行裁定。",
   "exclusions": [
     {
       "lottery_type": "BIG_LOTTO",
@@ -327,6 +327,42 @@
       "strategy_id": "power_biglotto_zone_balance_5bet_layout",
       "strategy_version": "v0.1-p638-wave3+layout_v1",
       "reason": "母策略和原始程式出票不同（對票 20 期有 11 期不同），從未啟用；已由修正版 power_biglotto_zone_balance_5bet__source_v1_layout 取代。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_core_satellite_12bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "原始核心衛星函式使用未固定的亂數，產品是歷史決定的四種核心池各 3 注，沒有可注入來源的產品亂數狀態；來源預設注數比對 100/100 期不同。若能證明 12 注參數與核心池等價，並注入產品實際亂數狀態後 100 期所有票與特別號相同，可恢復。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_high_prize_trend_7bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "產品把 7 種 λ 變體合併成 7 注，原始趨勢函式預設只回 1 注；與原始預設比對固定 100 期有 100 期不同，未找到唯一移植錯誤。若原始呼叫方式能明確產生產品的 7 種 λ 票，且固定 100 期所有票、順序及特別號全同，可恢復。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_attention_replay_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "reason": "原始注意力模型缺少 torch、模型與資料檔，固定 100 期均無法執行。若原始依賴與模型資料恢復，並完成 100 期票面及特別號完全相同的對照，可恢復。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_must_hit_top6_1bet",
+      "strategy_version": "v0.1-p638-wave3",
+      "reason": "原始來源保留取 6 號碼與取 10 號碼兩種互相矛盾的呼叫；即使取 6 期票與產品相同，也不能判定唯一規格。若正式呼叫方式釐清且 100 期所有票與特別號相同，可恢復。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_final_2bet",
+      "strategy_version": "v0.1-p638-wave4",
+      "reason": "原始示範入口無法執行，沒有可呼叫的原始預測函式。若找到可執行的正式呼叫者並完成固定 100 期全票與特別號相同的對照，可恢復。"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_two_bet_final_2bet_layout",
+      "strategy_version": "v0.1-p638-wave4+layout_v1",
+      "reason": "排法版繼承 two_bet_final 原始示範入口無法執行的問題，不能以排法實作替代原始來源。若母策略有可執行的正式來源呼叫者，並能完成固定 100 期全票與特別號相同的對照，可恢復。"
     }
   ]
 }

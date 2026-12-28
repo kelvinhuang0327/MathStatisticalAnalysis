@@ -257,9 +257,17 @@ def _validated_path(value: str) -> Path:
         allowed_roots = tuple(root.resolve(strict=False) for root in _ALLOWED_PATH_ROOTS)
     except (OSError, RuntimeError) as exc:
         raise ValueError(f"cannot resolve path: {value}") from exc
+    if any(root in resolved.parents for root in allowed_roots):
+        return resolved
+    database_root = (DEFAULT_ROOT.parents[2] / "data" / "databases").resolve(strict=False)
+    backup_root = (database_root / "backups").resolve(strict=False)
+    if (resolved.parent == database_root and resolved.name.endswith("-journal")) or (
+        resolved.parent == backup_root and resolved.suffix == ".sqlite3"
+    ):
+        return resolved
     if not any(root in resolved.parents for root in allowed_roots):
         raise ValueError(
-            "path must be beneath the project .task-data/_scratch or workspace .task-worktrees"
+            "path must be beneath project scratch/worktrees, or be a merge journal/backup"
         )
     return resolved
 
@@ -1045,7 +1053,7 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
 
     assert waiter
     consecutive = 0
-    next_report = started + WAIT_REPORT_SECONDS
+    next_report = started + args.report_seconds
     try:
         while True:
             with _locked(root):
@@ -1157,16 +1165,34 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                 print(f"WAIT_TIMEOUT {args.code} waited_minutes={(elapsed - started) / 60:.2f}")
                 return 4
             if elapsed >= next_report:
-                reason = "CAPACITY" if not decision.allowed else "FIFO"
-                shortfall = max(0.0, need_gib - decision.remaining_gib)
+                reason = (
+                    "FLOOR"
+                    if not floor_ok
+                    else "CAPACITY"
+                    if not decision.allowed
+                    else "FIFO"
+                )
+                shortfall = max(
+                    0.0,
+                    need_gib - decision.remaining_gib,
+                    args.floor_gib - available / GIB,
+                )
+                shortfall_bytes = max(
+                    decision.insufficient_bytes or 0,
+                    math.ceil(args.floor_gib * GIB) - available if not floor_ok else 0,
+                )
+                holders = ",".join(
+                    f"{lease['code']}:{lease['need_gib']:.3f}GiB" for lease in active
+                ) or "none"
                 print(
                     f"WAITING {args.code} reason={reason} "
                     f"available_gib={available / GIB:.3f} shortfall_gib={shortfall:.3f} "
-                    f"ahead={position} waited_minutes={(elapsed - started) / 60:.1f}",
+                    f"shortfall_bytes={shortfall_bytes} holders={holders} ahead={position} "
+                    f"waited_minutes={(elapsed - started) / 60:.1f}",
                     flush=True,
                 )
-                next_report += WAIT_REPORT_SECONDS
-            time.sleep(min(WAIT_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+                next_report += args.report_seconds
+            time.sleep(min(args.poll_seconds, max(0.0, deadline - time.monotonic())))
     except KeyboardInterrupt:
         with _locked(root):
             waiter["state"] = "ABANDONED"
@@ -1738,6 +1764,8 @@ def _parser() -> argparse.ArgumentParser:
     wait.add_argument("--path", action="append", type=_path_argument, default=[])
     wait.add_argument("--floor-gib", type=_positive_float, default=4.0)
     wait.add_argument("--max-minutes", type=_positive_float, default=90.0)
+    wait.add_argument("--poll-seconds", type=_positive_float, default=WAIT_POLL_SECONDS)
+    wait.add_argument("--report-seconds", type=_positive_float, default=WAIT_REPORT_SECONDS)
     status = commands.add_parser("status")
     status.add_argument(
         "--measure-untracked",

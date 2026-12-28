@@ -1,5 +1,7 @@
 # MathStatisticalAnalysis 專案規則（v2，2026-12-09 起）
 
+- 新策略優先登記在 `src/lottolab/application/strategy_descriptors/`，讓新增策略不必同步改多份測試中的全域清單。
+
 ## 唯一目標
 
 - 策略好壞只看歷史回測成功率。資料要正確，每一期都不能用到未來資料，否則成功率無效。理論、模擬、CI 只能當輔助。
@@ -15,6 +17,7 @@
 
 ## 工作方式
 
+- 規劃前先執行 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -B /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/tools/msa_planner_snapshot.py`。
 - 規劃出稿前先用 `tools/msa_topic_claim.py` 原子認領題目，不必讀完整份 README。
 - 新策略優先用 `src/lottolab/application/strategy_descriptors/` 登記。
 - 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。未完成結案要用 `--next` 留一句下一步；需要 Owner 接手時加 `--next-by owner`。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。工具自動產生的唯讀彙整頁不算派工帳本，不得手動填寫。
@@ -71,6 +74,7 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
+   多份來源可用 `tools/msa_import_queue.py run --source <暫存 DB> --source <暫存 DB> ...` 列出清單，由 Owner 在終端機輸入一次 `y` 核准清單上的各份匯入及列出的舊備份清除。每份仍分別預覽、備份、寫入與驗證；成功後呼叫 `tools/msa_backup_retention.py` 清除舊備份，始終只保留最新備份。
    使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。

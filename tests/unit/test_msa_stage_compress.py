@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import shutil
@@ -514,3 +515,78 @@ def test_read_only_process_keeps_reading_old_inode_after_compression(tmp_path: P
             reader.stdin.close()
         reader.wait(timeout=30)
 
+
+
+def test_compression_holds_an_unheld_writer_lock_until_replaced(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    source = _stage_db(scratch / "written.sqlite3")
+    lock = Path(f"{source}.writer.lock")
+    lock.touch()
+    before_lock = lock.lstat()
+    refused: list[str] = []
+
+    def assert_locked(stage: str) -> None:
+        with lock.open("rb") as stream, pytest.raises(BlockingIOError):
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused.append(stage)
+
+    def ditto(source_path: Path, destination: Path) -> subprocess.CompletedProcess[str]:
+        assert_locked("copy")
+        return _copy_ditto(source_path, destination)
+
+    def replace(temporary: Path, destination: Path) -> None:
+        assert_locked("replace")
+        os.replace(temporary, destination)
+
+    result = _run_compression(
+        source,
+        scratch,
+        scratch / "msa_stage_compress_log",
+        compressed=set(),
+        ditto=ditto,
+        replace=replace,
+    )
+
+    assert result.status == "COMPRESSED", result.reason
+    assert refused == ["copy", "replace"]
+    assert lock.lstat() == before_lock
+    with lock.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_held_writer_lock_blocks_compression(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    source = _stage_db(scratch / "busy.sqlite3")
+    lock = Path(f"{source}.writer.lock")
+    lock.touch()
+
+    with lock.open("rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        preview = _metadata_candidate(source, scratch)
+        result = _run_compression(
+            source, scratch, scratch / "msa_stage_compress_log", compressed=set()
+        )
+
+    assert not preview.eligible and "持有(有人在寫)" in preview.reason
+    assert result.status == "SKIP" and "持有(有人在寫)" in result.reason
+
+
+def test_writer_lock_replaced_during_compression_keeps_source(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    source = _stage_db(scratch / "swapped.sqlite3")
+    lock = Path(f"{source}.writer.lock")
+    lock.touch()
+    before = source.stat()
+
+    def ditto(source_path: Path, destination: Path) -> subprocess.CompletedProcess[str]:
+        replacement = scratch / "replacement"
+        replacement.touch()
+        os.replace(replacement, lock)
+        return _copy_ditto(source_path, destination)
+
+    result = _run_compression(
+        source, scratch, scratch / "msa_stage_compress_log", compressed=set(), ditto=ditto
+    )
+
+    assert result.status == "SKIP" and "在處理期間" in result.reason
+    assert source.stat().st_ino == before.st_ino

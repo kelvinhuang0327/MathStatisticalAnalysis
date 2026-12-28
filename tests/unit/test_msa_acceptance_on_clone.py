@@ -25,6 +25,8 @@ from lottolab.infrastructure.persistence import (
     replay_backfill_store,
 )
 
+_NATIVE_CLONE = guard._clonefile  # pyright: ignore[reportPrivateUsage]
+
 
 @pytest.fixture
 def setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
@@ -590,6 +592,8 @@ def test_pre_import_clone_check_release(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     source, scratch, _, backup = pre_import
+    if sys.platform == "darwin":
+        monkeypatch.setattr(guard, "_clonefile", _NATIVE_CLONE)
     destination = scratch / "read only.db"
     options = ["--allow-pre-import-backup"]
     check = ["check", "--source", str(source), "--dest", str(scratch)]
@@ -751,3 +755,33 @@ def test_pre_import_acceptance_while_locked(
     assert notice in (out / "report.md").read_text() and notice in capsys.readouterr().out
     assert "內容是匯入前的狀態" in notice and _digest(backup) in notice and backup.name in notice
     assert not list(out.glob(".msa-apfs-clone-*"))
+
+
+def test_pre_import_cached_digest_still_requires_last_after_sha256(
+    pre_import: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, scratch, _, backup = pre_import
+    context = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch, allow_pre_import_backup=True
+    )
+    with context as clone:
+        assert _digest(clone) == _digest(backup)
+
+    def unexpected_hash(_: Path) -> str:
+        pytest.fail("unchanged verified source must be reused")
+
+    def extents(_fd: int, size: int) -> list[tuple[int, int]]:
+        return [(123, size)]
+
+    monkeypatch.setattr(guard, "_sha256_file", unexpected_hash)
+    monkeypatch.setattr(guard, "read_file_physical_extents", extents)
+    check = ["check", "--source", str(source), "--dest", str(scratch), "--allow-pre-import-backup"]
+    assert guard.main(check) == 0
+    with context:
+        assert context.verification_mode == "REUSED"
+    log = source.parent / "MERGE_CHANGELOG.jsonl"
+    log.write_text(log.read_text() + json.dumps({"after_sha256": "1" * 64}) + "\n")
+    assert guard.main(check) == 2
+    with pytest.raises(ValueError, match="after_sha256"), context:
+        pytest.fail("a previous verification cannot override the last changelog entry")
+    assert not list(scratch.iterdir())

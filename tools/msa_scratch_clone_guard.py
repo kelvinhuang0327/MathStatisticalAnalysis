@@ -419,9 +419,12 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _source_verification_paths(source: Path) -> tuple[Path, Path]:
+def _source_verification_paths(
+    source: Path, *, create: bool = True
+) -> tuple[Path, Path]:
     directory = _canonical_project_root() / ".task-data" / "_scratch" / "clone-source-verified"
-    directory.mkdir(parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
     if any(part.is_symlink() for part in (directory, *directory.parents)):
         raise ValueError("source verification directory must not contain symlinks")
     key = hashlib.sha256(os.fsencode(str(source.resolve(strict=True)))).hexdigest()
@@ -529,19 +532,23 @@ def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None
     _atomic_write_json(record_path, value, replace=True)
 
 
-def _verify_clone_by_reuse(
-    source: Path, clone: Path, record: dict[str, Any], identity: dict[str, int | str]
-) -> bool:
+def _matches_verification(record: dict[str, Any], identity: dict[str, int | str]) -> bool:
     # A reboot renumbers st_dev. The inode, timestamps and shared physical blocks
     # still identify the source, so the device is not compared.
     if any(record.get(key) != value for key, value in identity.items() if key != "device"):
         return False
-    if (
-        not isinstance(record.get("sha256"), str)
-        or not isinstance(record.get("verified_at"), str)
-        or record.get("quick_check") != "ok"
-        or record.get("record_sha256") != _source_verification_digest(record)
-    ):
+    return (
+        isinstance(record.get("sha256"), str)
+        and isinstance(record.get("verified_at"), str)
+        and record.get("quick_check") == "ok"
+        and record.get("record_sha256") == _source_verification_digest(record)
+    )
+
+
+def _verify_clone_by_reuse(
+    source: Path, clone: Path, record: dict[str, Any], identity: dict[str, int | str]
+) -> bool:
+    if not _matches_verification(record, identity):
         return False
     if not _same_physical_blocks(source, clone, int(identity["size_bytes"])):
         return False
@@ -723,8 +730,9 @@ def _lsof_clear_args(options: list[str]) -> tuple[bool, str | None]:
 
 
 def pre_import_hint(script: str, arguments: Sequence[str]) -> None:
-    command = [sys.executable, "-B", str(Path(script).resolve()), *arguments,
-               "--allow-pre-import-backup"]
+    command = [
+        sys.executable, "-B", str(Path(script).resolve()), *arguments, "--allow-pre-import-backup"
+    ]
     print("唯讀工作可改用匯入前的狀態", file=sys.stderr)
     print(shlex.join(command), file=sys.stderr)
 
@@ -808,8 +816,11 @@ def pre_import_backup(source: Path) -> PreImportBackup | None:
     if lease_data.get("mode") != "WRITE":
         raise ValueError("invalid formal merge lease")
     pid = lease_data.get("creator_pid")
-    if pid is not None and (type(pid) is not int or not _pid_alive(pid)):
+    if type(pid) is not int or not 0 < pid < 2**31 or not _pid_alive(pid):
         raise ValueError("formal merge lease has no live writer")
+    started = _aware_datetime(lease_data.get("started_at"))
+    if started and snapshots[log][3] >= started.timestamp() * 1_000_000_000:
+        raise ValueError("changelog already advanced during this lease")
     last = b""
     with log.open("rb") as stream:
         for line in stream:
@@ -2482,8 +2493,10 @@ def _clone_cli(
     except (OSError, RuntimeError, ValueError) as exc:
         if not allow_pre_import_backup and (
             isinstance(exc, ActiveMergeWriteError)
-            or (isinstance(exc, (ActiveSQLiteWalError, ActiveSQLiteJournalError))
-                and _active_merge_write_issue(source))
+            or (
+                isinstance(exc, (ActiveSQLiteWalError, ActiveSQLiteJournalError))
+                and _active_merge_write_issue(source)
+            )
         ):
             pre_import_hint(__file__, retry)
         print(json.dumps({"created": False, "error": str(exc)}, ensure_ascii=False))
@@ -2757,7 +2770,12 @@ def _check_cli(source_path: Path, dest_dir: Path, *, allow_pre_import_backup: bo
         backup = pre_import_backup(source_path) if allow_pre_import_backup else None
         if backup:
             source_path = backup.path
-            backup.require_digest(_sha256_file(source_path))
+            record_path, _ = _source_verification_paths(source_path, create=False)
+            record = _read_source_verification(record_path)
+            if record and _matches_verification(record, _source_verification_identity(source_path)):
+                backup.require_digest(record["sha256"])
+            else:
+                backup.require_digest(_sha256_file(source_path))
             backup.validate()
         report = _measure_clone_headroom(
             source_path,

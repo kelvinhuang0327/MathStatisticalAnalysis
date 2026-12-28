@@ -28,10 +28,12 @@ from lottolab.application.replay_official_ranking import (
     portfolio_geometry_key_json,
     representative_tickets_from_geometry_key,
 )
-from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
     project_database_environment,
+)
+from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+    _resolve_execution_lineage_groups,
 )
 
 PROJECT_ROOT = canonical_project_root()
@@ -184,12 +186,37 @@ def _validate_source_path(
     return resolved
 
 
+def _active_execution_triples(
+    connection: sqlite3.Connection,
+) -> set[tuple[str, str, str]] | None:
+    has_lineage = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='replay_backfill_execution_lineage'"
+    ).fetchone()
+    if has_lineage is None:
+        return None
+    resolutions = _resolve_execution_lineage_groups(connection, "BIG_LOTTO")
+    return {
+        (
+            resolution.cohort_key[1],
+            resolution.cohort_key[2],
+            resolution.effective_execution_version,
+        )
+        for resolution in resolutions
+        if resolution.lineage_status == "RESOLVED"
+        and resolution.effective_execution_version is not None
+    }
+
+
 def _collect_source_geometries(
     database: Path,
     *,
     max_draw_id: int | None = None,
+    active_only: bool = False,
+    selected_strategies: Sequence[str] = (),
 ) -> tuple[int, dict[CacheKey, GeometryKey], dict[str, set[CacheKey]]]:
     checked_max_draw_id = None if max_draw_id is None else _validate_positive_draw_id(max_draw_id)
+    selected_set = set(selected_strategies) if selected_strategies else None
     connection = _open_read_only(database)
     geometries: dict[CacheKey, GeometryKey] = {}
     strategy_keys: dict[str, set[CacheKey]] = {}
@@ -213,6 +240,31 @@ def _collect_source_geometries(
         grid_count += 1
         saved_tickets = []
 
+    def consume_ticket_row(
+        cell_identity: object,
+        strategy_label: str,
+        ticket_position: object,
+        main_numbers_json: object,
+    ) -> None:
+        nonlocal current_identity, current_strategy
+        if not isinstance(cell_identity, str) or type(ticket_position) is not int:
+            raise ValueError("replay database contains an invalid saved ticket row")
+        if current_identity != cell_identity:
+            save_current()
+            current_identity = cell_identity
+            current_strategy = strategy_label
+        if ticket_position != len(saved_tickets) + 1:
+            raise ValueError(f"complete Big Lotto cell {cell_identity} has unordered tickets")
+        if not isinstance(main_numbers_json, str):
+            raise ValueError(f"complete Big Lotto cell {cell_identity} has invalid ticket JSON")
+        decoded: object = json.loads(main_numbers_json)
+        if not isinstance(decoded, list):
+            raise ValueError(f"complete Big Lotto cell {cell_identity} has invalid ticket JSON")
+        numbers = cast(list[object], decoded)
+        if any(type(number) is not int for number in numbers):
+            raise ValueError(f"complete Big Lotto cell {cell_identity} has invalid ticket JSON")
+        saved_tickets.append(tuple(cast(int, number) for number in numbers))
+
     try:
         if checked_max_draw_id is not None:
             for (target_draw_id,) in connection.execute(
@@ -230,37 +282,90 @@ def _collect_source_geometries(
                     raise ValueError(
                         f"complete Big Lotto cell has invalid target_draw_id: {target_draw_id!r}"
                     )
-            cursor = connection.execute(
-                "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
-                "t.ticket_position,t.main_numbers_json "
-                "FROM replay_backfill_cells AS c "
-                "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
-                "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
-                "AND CAST(c.target_draw_id AS INTEGER) <= ? "
-                "ORDER BY c.cell_identity,t.ticket_position",
-                (checked_max_draw_id,),
-            )
+        active_triples = _active_execution_triples(connection) if active_only else None
+        if active_triples is not None or selected_set is not None:
+            if checked_max_draw_id is not None:
+                cell_cursor = connection.execute(
+                    "SELECT cell_identity,strategy_id,strategy_version,execution_version "
+                    "FROM replay_backfill_cells "
+                    "WHERE lottery_type='BIG_LOTTO' AND execution_status='COMPLETE' "
+                    "AND CAST(target_draw_id AS INTEGER) <= ?",
+                    (checked_max_draw_id,),
+                )
+            else:
+                cell_cursor = connection.execute(
+                    "SELECT cell_identity,strategy_id,strategy_version,execution_version "
+                    "FROM replay_backfill_cells "
+                    "WHERE lottery_type='BIG_LOTTO' AND execution_status='COMPLETE'"
+                )
+            matched_cells: dict[str, str] = {}
+            for cell_identity, strategy_id, strategy_version, execution_version in cell_cursor:
+                if (
+                    not isinstance(cell_identity, str)
+                    or not isinstance(strategy_id, str)
+                    or not strategy_id
+                    or not isinstance(strategy_version, str)
+                    or not strategy_version
+                ):
+                    raise ValueError(
+                        f"complete Big Lotto cell {cell_identity} has invalid strategy identity"
+                    )
+                if active_triples is not None and (
+                    not isinstance(execution_version, str)
+                    or (strategy_id, strategy_version, execution_version) not in active_triples
+                ):
+                    continue
+                strategy_label = f"{strategy_id}@{strategy_version}"
+                if selected_set is not None and strategy_label not in selected_set:
+                    continue
+                matched_cells[cell_identity] = strategy_label
+            ordered_ids = sorted(matched_cells)
+            chunk_size = 500
+            for start in range(0, len(ordered_ids), chunk_size):
+                chunk = ordered_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                for cell_identity, ticket_position, main_numbers_json in connection.execute(
+                    "SELECT cell_identity,ticket_position,main_numbers_json "
+                    "FROM replay_backfill_tickets "
+                    f"WHERE cell_identity IN ({placeholders}) "
+                    "ORDER BY cell_identity,ticket_position",
+                    chunk,
+                ):
+                    consume_ticket_row(
+                        cell_identity,
+                        matched_cells[cell_identity],
+                        ticket_position,
+                        main_numbers_json,
+                    )
+            save_current()
         else:
-            cursor = connection.execute(
-                "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
-                "t.ticket_position,t.main_numbers_json "
-                "FROM replay_backfill_cells AS c "
-                "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
-                "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
-                "ORDER BY c.cell_identity,t.ticket_position"
-            )
-        for (
-            cell_identity,
-            strategy_id,
-            strategy_version,
-            ticket_position,
-            main_numbers_json,
-        ) in cursor:
-            if not isinstance(cell_identity, str) or type(ticket_position) is not int:
-                raise ValueError("replay database contains an invalid saved ticket row")
-            if current_identity != cell_identity:
-                save_current()
-                current_identity = cell_identity
+            if checked_max_draw_id is not None:
+                cursor = connection.execute(
+                    "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
+                    "t.ticket_position,t.main_numbers_json "
+                    "FROM replay_backfill_cells AS c "
+                    "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
+                    "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
+                    "AND CAST(c.target_draw_id AS INTEGER) <= ? "
+                    "ORDER BY c.cell_identity,t.ticket_position",
+                    (checked_max_draw_id,),
+                )
+            else:
+                cursor = connection.execute(
+                    "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
+                    "t.ticket_position,t.main_numbers_json "
+                    "FROM replay_backfill_cells AS c "
+                    "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
+                    "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
+                    "ORDER BY c.cell_identity,t.ticket_position"
+                )
+            for (
+                cell_identity,
+                strategy_id,
+                strategy_version,
+                ticket_position,
+                main_numbers_json,
+            ) in cursor:
                 if (
                     not isinstance(strategy_id, str)
                     or not strategy_id
@@ -270,17 +375,13 @@ def _collect_source_geometries(
                     raise ValueError(
                         f"complete Big Lotto cell {cell_identity} has invalid strategy identity"
                     )
-                current_strategy = f"{strategy_id}@{strategy_version}"
-            if ticket_position != len(saved_tickets) + 1:
-                raise ValueError(f"complete Big Lotto cell {cell_identity} has unordered tickets")
-            decoded: object = json.loads(main_numbers_json)
-            if not isinstance(decoded, list):
-                raise ValueError(f"complete Big Lotto cell {cell_identity} has invalid ticket JSON")
-            numbers = cast(list[object], decoded)
-            if any(type(number) is not int for number in numbers):
-                raise ValueError(f"complete Big Lotto cell {cell_identity} has invalid ticket JSON")
-            saved_tickets.append(tuple(cast(int, number) for number in numbers))
-        save_current()
+                consume_ticket_row(
+                    cell_identity,
+                    f"{strategy_id}@{strategy_version}",
+                    ticket_position,
+                    main_numbers_json,
+                )
+            save_current()
     finally:
         connection.close()
     return grid_count, geometries, strategy_keys
@@ -374,31 +475,19 @@ def prepare_plan(
     if seed is not None:
         inputs.append(seed)
     selected_output = _validate_output_path(output, project_root=project_root, input_paths=inputs)
-    active_identities: set[str] | None = None
-    if active_only:
-        inventory = load_replay_strategy_inventory()
-        active_identities = {
-            f"{item.strategy_id}@{item.strategy_version}"
-            for item in inventory.items
-            if item.lottery_type.value == "BIG_LOTTO" and item.lifecycle_status.value == "ONLINE"
-        }
     grid_count = 0
     geometries: dict[CacheKey, GeometryKey] = {}
     strategy_keys_by_source: dict[tuple[str, str], set[CacheKey]] = {}
     for source in sources:
-        _source_count, source_geometries, source_strategy_keys = _collect_source_geometries(
-            source, max_draw_id=max_draw_id
+        source_count, source_geometries, source_strategy_keys = _collect_source_geometries(
+            source,
+            max_draw_id=max_draw_id,
+            active_only=active_only,
+            selected_strategies=selected_strategies,
         )
-        if active_identities is None and not selected_strategies:
-            grid_count += _source_count
+        grid_count += source_count
+        geometries.update(source_geometries)
         for strategy, keys in source_strategy_keys.items():
-            if active_identities is not None and strategy not in active_identities:
-                continue
-            if selected_strategies and strategy not in selected_strategies:
-                continue
-            if active_identities is not None or selected_strategies:
-                grid_count += len(keys)
-            geometries.update((key, source_geometries[key]) for key in keys)
             strategy_keys_by_source[(str(source), strategy)] = keys
     seed_rows = {} if seed is None else _read_cache_rows(seed)
     output_rows = _read_existing_output_rows(selected_output)

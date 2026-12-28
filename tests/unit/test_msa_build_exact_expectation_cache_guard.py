@@ -62,6 +62,7 @@ def _write_source_db(
             "lottery_type TEXT NOT NULL,"
             "strategy_id TEXT NOT NULL DEFAULT 'strategy',"
             "strategy_version TEXT NOT NULL DEFAULT 'v1',"
+            "execution_version TEXT NOT NULL DEFAULT 'exec-v1',"
             "execution_status TEXT NOT NULL,"
             "target_draw_id);"
             "CREATE TABLE replay_backfill_tickets("
@@ -490,43 +491,65 @@ def test_multiple_sources_and_strategy_level_missing_report(
     assert not output.exists()
 
 
-def test_active_only_filters_inventory_versions(
+def test_active_only_filters_execution_lineage_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _install_fast_probability(monkeypatch)
     source = tmp_path / "source.sqlite3"
+    active_tickets = ((1, 2, 3, 4, 5, 6),)
+    superseded_tickets = ((1, 2, 3, 4, 5, 6), (7, 8, 9, 10, 11, 12))
+    ambiguous_tickets = ((1, 2, 3, 4, 5, 6), (1, 7, 8, 9, 10, 11))
     _write_source_db(
         source,
         [
-            ("active", "BIG_LOTTO", "COMPLETE", "115000011", ONE_TICKET),
-            ("inactive", "BIG_LOTTO", "COMPLETE", "115000011", ((1, 2, 3, 4, 5, 7),)),
+            ("active", "BIG_LOTTO", "COMPLETE", "115000011", active_tickets),
+            ("superseded", "BIG_LOTTO", "COMPLETE", "115000011", superseded_tickets),
+            ("ambiguous", "BIG_LOTTO", "COMPLETE", "115000011", ambiguous_tickets),
         ],
     )
     with sqlite3.connect(source) as connection:
         connection.execute(
-            "UPDATE replay_backfill_cells SET strategy_version='v2' "
-            "WHERE cell_identity='inactive'"
+            "UPDATE replay_backfill_cells SET execution_version='exec-active' "
+            "WHERE cell_identity='active'"
         )
-    monkeypatch.setattr(
-        builder,
-        "load_replay_strategy_inventory",
-        lambda: SimpleNamespace(
-            items=(
-                SimpleNamespace(
-                    lottery_type=SimpleNamespace(value="BIG_LOTTO"),
-                    strategy_id="strategy",
-                    strategy_version="v1",
-                    lifecycle_status=SimpleNamespace(value="ONLINE"),
-                ),
-            )
-        ),
-    )
+        connection.execute(
+            "UPDATE replay_backfill_cells SET execution_version='exec-old' "
+            "WHERE cell_identity='superseded'"
+        )
+        connection.execute(
+            "UPDATE replay_backfill_cells SET strategy_version='v2', execution_version='exec-amb' "
+            "WHERE cell_identity='ambiguous'"
+        )
+        connection.execute(
+            "CREATE TABLE replay_backfill_execution_lineage (decision_id TEXT PRIMARY KEY)"
+        )
+    def fake_resolve(
+        _conn: sqlite3.Connection, _lottery: str | None = None
+    ) -> tuple[SimpleNamespace, ...]:
+        return (
+            SimpleNamespace(
+                cohort_key=("BIG_LOTTO", "strategy", "v1"),
+                lineage_status="RESOLVED",
+                effective_execution_version="exec-active",
+            ),
+            SimpleNamespace(
+                cohort_key=("BIG_LOTTO", "strategy", "v2"),
+                lineage_status="AMBIGUOUS",
+                effective_execution_version=None,
+            ),
+        )
+
+    monkeypatch.setattr(builder, "_resolve_execution_lineage_groups", fake_resolve)
     plan = builder.prepare_plan(
-        source, _scratch_output(tmp_path), project_root=tmp_path,
-        max_draw_id=115000011, active_only=True,
+        source,
+        _scratch_output(tmp_path),
+        project_root=tmp_path,
+        max_draw_id=115000011,
+        active_only=True,
     )
+    active_key = (1, portfolio_geometry_key_json(portfolio_geometry_key(active_tickets)))
     assert plan.grid_count == 1
-    assert len(plan.geometries) == 1
+    assert set(plan.geometries) == {active_key}
     selected = builder.prepare_plan(
         source,
         _scratch_output(tmp_path),

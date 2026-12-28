@@ -432,8 +432,10 @@ def _historical_runner_source() -> str:
     return r'''
 import importlib.abc
 import importlib.util
+import io
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 repo = Path(sys.argv[1]).resolve()
@@ -442,6 +444,23 @@ relative = sys.argv[3]
 tool_args = sys.argv[4:]
 sys.path.insert(0, str(repo / "tools"))
 sys.path.insert(0, str(repo))
+
+archive_bytes = subprocess.run(
+    ["git", "archive", "--format=tar", revision, "src/lottolab", "tools"],
+    cwd=repo, check=True, capture_output=True,
+).stdout
+historical_sources = {}
+with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as archive:
+    for member in archive.getmembers():
+        if member.isfile() and member.name.endswith(".py"):
+            stream = archive.extractfile(member)
+            if stream is not None:
+                historical_sources[member.name] = stream.read()
+historical_directories = {
+    "/".join(path.split("/")[:index])
+    for path in historical_sources
+    for index in range(1, len(path.split("/")))
+}
 
 class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, fullname, path=None, target=None):
@@ -460,11 +479,7 @@ class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         for root in roots:
             candidates.extend((root + module_path + ".py", root + module_path + "/__init__.py"))
         for candidate in candidates:
-            probe = subprocess.run(
-                ["git", "cat-file", "-e", revision + ":" + candidate],
-                cwd=repo, check=False, capture_output=True,
-            )
-            if probe.returncode == 0:
+            if candidate in historical_sources:
                 is_package = candidate.endswith("/__init__.py")
                 spec = importlib.util.spec_from_loader(fullname, self, is_package=is_package)
                 if spec is not None:
@@ -472,11 +487,7 @@ class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 return spec
         for root in roots:
             directory = root + module_path
-            probe = subprocess.run(
-                ["git", "cat-file", "-e", revision + ":" + directory],
-                cwd=repo, check=False, capture_output=True,
-            )
-            if probe.returncode == 0:
+            if directory in historical_directories:
                 spec = importlib.util.spec_from_loader(fullname, self, is_package=True)
                 if spec is not None:
                     spec.loader_state = directory + "/"
@@ -491,10 +502,7 @@ class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             module.__file__ = str(repo / candidate)
             module.__path__ = [str(repo / candidate)]
             return
-        source = subprocess.run(
-            ["git", "show", revision + ":" + candidate],
-            cwd=repo, check=True, capture_output=True,
-        ).stdout
+        source = historical_sources[candidate]
         module.__file__ = str(repo / candidate)
         if module.__spec__.submodule_search_locations is not None:
             module.__path__ = [str((repo / candidate).parent)]

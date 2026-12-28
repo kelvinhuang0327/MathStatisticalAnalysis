@@ -156,10 +156,14 @@ def test_unavailable_wake_time_preserves_continue_output_and_exit_code(
     monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(tmp_path / "guard"))
     monkeypatch.setenv("MSA_RUN_GUARD_NOW", now.isoformat())
 
-    def active_identifier_paths(_code: str, _roots: list[Path]) -> list[Path]:
+    def active_identifier_paths(
+        _code: str, _roots: list[Path], _scan: object | None = None
+    ) -> list[Path]:
         return [parent_path]
 
-    def entry_is_done(_path: Path, _roots: list[Path]) -> bool:
+    def entry_is_done(
+        _path: Path, _roots: list[Path], _scan: object | None = None
+    ) -> bool:
         return False
 
     def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
@@ -351,7 +355,9 @@ def test_same_identifier_is_rejected(isolate_guard_root: Path) -> None:
     assert (isolate_guard_root / "same-task" / "owner.json").is_file()
 
 
-def test_same_identifier_with_different_branch_is_still_rejected() -> None:
+def test_same_identifier_with_different_branch_is_still_rejected(
+    isolate_guard_root: Path,
+) -> None:
     first = _run_guard(
         "same-branch-code", "--branch", "codex/first-branch", "--goal", "first target"
     )
@@ -361,7 +367,7 @@ def test_same_identifier_with_different_branch_is_still_rejected() -> None:
 
     assert first.returncode == 0
     assert second.returncode == 3
-    assert "DUPLICATE_RUN=same-branch-code" in second.stdout
+    assert f"DUPLICATE_RUN={isolate_guard_root / 'same-branch-code'}" in second.stdout
 
 
 def test_same_pr_is_rejected_and_new_identifier_is_rolled_back(
@@ -595,6 +601,7 @@ def test_general_and_continuation_share_live_pr_and_branch_claims(
 
 def test_continuation_can_reuse_pr_and_branch_from_its_ancestor(
     isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = _run_guard(
         "ancestor-root",
@@ -616,6 +623,8 @@ def test_continuation_can_reuse_pr_and_branch_from_its_ancestor(
         "--goal",
         "child target",
     )
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", (now + timedelta(minutes=31)).isoformat())
     grandchild = _run_guard(
         "ancestor-grandchild",
         "--continue-of",
@@ -663,7 +672,7 @@ def test_malformed_owner_fails_closed_for_live_key_scan(
     isolate_guard_root: Path,
 ) -> None:
     malformed = isolate_guard_root / "uncertain-owner"
-    malformed.mkdir()
+    malformed.mkdir(parents=True)
     (malformed / "owner.json").write_text("{not-json", encoding="utf-8")
 
     blocked = _run_guard("candidate-owner", "--pr", "918")
@@ -2122,6 +2131,19 @@ def test_merged_branch_key_does_not_block_continuation(tmp_path: Path) -> None:
     parent = _run_guard_from_stdin(
         repo, "continuation-source", "--goal", "continuation source target"
     )
+    parent_path = next(
+        Path(line.removeprefix("CREATED="))
+        for line in parent.stdout.splitlines()
+        if line.startswith("CREATED=") and line.endswith("/continuation-source")
+    )
+    owner_file = parent_path / "owner.json"
+    owner = json.loads(owner_file.read_text(encoding="utf-8"))
+    now = datetime.now().astimezone()
+    old_epoch = now.timestamp() - timedelta(minutes=32).total_seconds()
+    owner["created_at"] = datetime.fromtimestamp(old_epoch, tz=now.tzinfo).isoformat()
+    owner_file.write_text(json.dumps(owner), encoding="utf-8")
+    _set_mtime(owner_file, old_epoch)
+    _set_mtime(parent_path, old_epoch)
     continuation = _run_guard_from_stdin(
         repo,
         "continued-after-merge",

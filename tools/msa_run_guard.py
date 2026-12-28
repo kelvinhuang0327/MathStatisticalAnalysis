@@ -757,6 +757,10 @@ class _GuardScan:
             self._claim_paths[target] = _component_claim_paths(target, self.roots, self)
         return self._claim_paths[target]
 
+    def refresh_claim_paths(self) -> None:
+        """Discard claim lookups made before entering the registration lock."""
+        self._claim_paths.clear()
+
     def owner_paths(self) -> tuple[list[Path], Path | None]:
         """List one canonical owner per task, failing closed on uncertain entries."""
         if self._owner_paths is not None:
@@ -773,7 +777,7 @@ class _GuardScan:
             for entry in entries:
                 if entry.is_symlink():
                     return [], entry
-                if not entry.is_dir() or entry.name.startswith(self._INDEX_PREFIXES):
+                if not entry.is_dir():
                     continue
                 owner_file = entry / "owner.json"
                 if not os.path.lexists(owner_file):
@@ -790,6 +794,8 @@ class _GuardScan:
                     safe_code = _single_component(code, "owner code")
                 except ValueError:
                     return [], owner_file
+                if entry.name.startswith(self._INDEX_PREFIXES) and safe_code != entry.name:
+                    continue
                 if safe_code != entry.name:
                     return [], owner_file
                 if safe_code in seen:
@@ -809,6 +815,7 @@ class _GuardScan:
         previous = set(self._owner_paths or [])
         self._owner_paths = None
         self._path_by_code = None
+        self.refresh_claim_paths()
         paths, error = self.owner_paths()
         if error is not None:
             return [], error
@@ -1174,7 +1181,7 @@ def _continuation_lock(parent_code: str, current_root: Path):
 
 
 def _registration_key_lock(current_root: Path) -> int:
-    """Serialize registrations that share PR or branch identities."""
+    """Serialize final registration checks and claim creation."""
     current_root.parent.mkdir(parents=True, exist_ok=True)
     lock_path = current_root.parent / ".run-guard-registration-key.lock"
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
@@ -1206,7 +1213,9 @@ def _continuation_claim_components(
     return components
 
 
-def _continuation_owner_paths(roots: list[Path]) -> tuple[list[Path], Path | None]:
+def _continuation_owner_paths(
+    roots: list[Path], scan: _GuardScan | None = None
+) -> tuple[list[Path], Path | None]:
     """Find task owners and claim owners; return an uncertain active path if malformed."""
     owners: list[Path] = []
     seen: set[Path] = set()
@@ -1226,6 +1235,8 @@ def _continuation_owner_paths(roots: list[Path]) -> tuple[list[Path], Path | Non
             if os.path.lexists(owner_file):
                 if owner_file.is_symlink() or not owner_file.is_file():
                     return [], owner_file
+                if scan is not None and not scan.owner(entry):
+                    return [], owner_file
                 if entry not in seen:
                     owners.append(entry)
                     seen.add(entry)
@@ -1244,6 +1255,8 @@ def _continuation_owner_paths(roots: list[Path]) -> tuple[list[Path], Path | Non
                     return [], claim
                 if claim_owner.is_symlink() or not claim_owner.is_file():
                     return [], claim_owner
+                if scan is not None and not scan.owner(claim):
+                    return [], claim_owner
                 if claim not in seen:
                     owners.append(claim)
                     seen.add(claim)
@@ -1258,9 +1271,7 @@ def _continuation_conflict(
     roots: list[Path],
     scan: _GuardScan | None = None,
 ) -> Path | None:
-    owner_paths, unknown_path = (
-        scan.owner_paths() if scan is not None else _continuation_owner_paths(roots)
-    )
+    owner_paths, unknown_path = _continuation_owner_paths(roots, scan)
     if unknown_path is not None:
         return unknown_path
 
@@ -2830,40 +2841,41 @@ def _run_inner(args: _GuardArguments) -> int:
             descriptor = _continuation_lock(continue_code, root)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
-                _, scan_error = scan.refresh_owner_paths()
-                if scan_error is not None:
-                    _print_duplicate(scan_error)
-                    return 3
-                conflict = _continuation_conflict(
-                    continue_code,
-                    goal_normalized,
-                    args.branch,
-                    args.pr,
-                    roots,
-                    scan,
-                )
-                if conflict is not None:
-                    _print_duplicate(conflict)
-                    return 3
-                for component in continuation_components:
-                    for guard_root in roots:
-                        claim_paths = [
-                            path
-                            for path in scan.component_claim_paths(guard_root / component)
-                            if not scan.done(path)
-                        ]
-                        if claim_paths:
-                            _print_duplicate(claim_paths[0])
-                            return 3
-                allowed_codes = _continuation_lineage(continue_code, scan)
-                if args.pr is not None or branch_component is not None:
-                    key_descriptor = _registration_key_lock(root)
-                    try:
-                        fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+                key_descriptor = _registration_key_lock(root)
+                try:
+                    fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+                    if args.pr is not None or branch_component is not None:
                         _, scan_error = scan.refresh_owner_paths()
                         if scan_error is not None:
                             _print_live_key_conflict(scan_error, None, "UNKNOWN")
                             return 3
+                    else:
+                        scan.refresh_claim_paths()
+
+                    conflict = _continuation_conflict(
+                        continue_code,
+                        goal_normalized,
+                        args.branch,
+                        args.pr,
+                        roots,
+                        scan,
+                    )
+                    if conflict is not None:
+                        _print_duplicate(conflict)
+                        return 3
+                    for component in continuation_components:
+                        for guard_root in roots:
+                            claim_paths = [
+                                path
+                                for path in scan.component_claim_paths(guard_root / component)
+                                if not scan.done(path)
+                            ]
+                            if claim_paths:
+                                _print_duplicate(claim_paths[0])
+                                return 3
+
+                    allowed_codes: set[str] | None = None
+                    if args.pr is not None or branch_component is not None:
                         allowed_codes = _continuation_lineage(continue_code, scan)
                         key_conflict = _shared_key_conflict(
                             scan,
@@ -2881,19 +2893,6 @@ def _run_inner(args: _GuardArguments) -> int:
                                 _incoming_key_label(conflict_kind, args.pr, args.branch),
                             )
                             return 3
-                        claim_result = _create_claims(
-                            root,
-                            components,
-                            identifier,
-                            owner,
-                            allowed_claim_codes=allowed_codes,
-                            ignore_done_claims=True,
-                            scan=scan,
-                        )
-                    finally:
-                        fcntl.flock(key_descriptor, fcntl.LOCK_UN)
-                        os.close(key_descriptor)
-                else:
                     claim_result = _create_claims(
                         root,
                         components,
@@ -2903,20 +2902,26 @@ def _run_inner(args: _GuardArguments) -> int:
                         ignore_done_claims=True,
                         scan=scan,
                     )
+                finally:
+                    fcntl.flock(key_descriptor, fcntl.LOCK_UN)
+                    os.close(key_descriptor)
                 if claim_result == 0:
                     _print_free_space(free_bytes_at_start)
                 return claim_result
             finally:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
-        if args.pr is not None or branch_component is not None:
-            key_descriptor = _registration_key_lock(root)
-            try:
-                fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+        key_descriptor = _registration_key_lock(root)
+        try:
+            fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+            if args.pr is not None or branch_component is not None:
                 _, scan_error = scan.refresh_owner_paths()
                 if scan_error is not None:
                     _print_live_key_conflict(scan_error, None, "UNKNOWN")
                     return 3
+            else:
+                scan.refresh_claim_paths()
+            if args.pr is not None or branch_component is not None:
                 key_conflict = _shared_key_conflict(
                     scan,
                     args.pr,
@@ -2932,14 +2937,12 @@ def _run_inner(args: _GuardArguments) -> int:
                         _incoming_key_label(conflict_kind, args.pr, args.branch),
                     )
                     return 3
-                claim_result = _create_claims(
-                    root, components, identifier, owner, scan=scan
-                )
-            finally:
-                fcntl.flock(key_descriptor, fcntl.LOCK_UN)
-                os.close(key_descriptor)
-        else:
-            claim_result = _create_claims(root, components, identifier, owner, scan=scan)
+            claim_result = _create_claims(
+                root, components, identifier, owner, scan=scan
+            )
+        finally:
+            fcntl.flock(key_descriptor, fcntl.LOCK_UN)
+            os.close(key_descriptor)
         if claim_result == 0:
             _print_free_space(free_bytes_at_start)
         return claim_result

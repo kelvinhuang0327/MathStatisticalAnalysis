@@ -1336,10 +1336,18 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
                     for field, value in api_row.items()
                     if not field.startswith("parameter_source_")
                     and field != "parameter_lookahead_status"
+                    and field != "source_parity"
                 }
                 assert api_row_without_source == row
                 assert api_row["parameter_source_category"] == "PENDING_AUDIT"
                 assert api_row["parameter_lookahead_status"] == "NOT_AUDITED"
+                assert api_row["source_parity"] == {
+                    "conclusion": "NOT_CHECKED",
+                    "compared_periods": None,
+                    "different_periods": None,
+                    "repaired_strategy_id": None,
+                    "repaired_strategy_enabled": None,
+                }
                 if lottery == "BIG_LOTTO":
                     rate = Fraction(api_row["successes"], api_row["evaluated"])
                     expected_api_values = {

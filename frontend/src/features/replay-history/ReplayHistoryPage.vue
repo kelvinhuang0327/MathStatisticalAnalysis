@@ -97,6 +97,32 @@ const initialExactReplayLink = initialReplayLink.kind === 'exact' ? initialRepla
 const initialLegacyReplayLink = initialReplayLink.kind === 'legacy' ? initialReplayLink : null
 const exactReplayLinkRequested = ref<ExactReplayHistoryIdentity | null>(initialExactReplayLink)
 const replayLinkMessage = ref(initialReplayLink.kind === 'invalid' ? initialReplayLink.message : '')
+const replaySourceParityText = computed(() => {
+  const parity = initialExactReplayLink?.sourceParity
+  if (parity === undefined) return ''
+  const periods = parity.comparedPeriods === null ? '' : `（比較 ${parity.comparedPeriods} 期）`
+  const conclusion = parity.conclusion === 'DIFFERENT'
+    ? `和原始程式不同票：${parity.differentPeriods ?? '未知'} 期${periods}`
+    : parity.conclusion === 'SAME'
+      ? `原始程式出票相同：0 期不同${periods}`
+      : parity.conclusion === 'TIE_ONLY'
+        ? `只有平手處理不同${periods}`
+        : parity.conclusion === 'UNSEEDED'
+          ? `原始程式未固定隨機種子${periods}`
+          : parity.conclusion === 'UNRESOLVED'
+            ? `原始程式對票尚未定論${periods}`
+            : parity.conclusion === 'UNAVAILABLE'
+              ? '無法取得核對結果'
+              : '尚未核對'
+  const repaired = parity.repairedStrategyId === null
+    ? ''
+    : parity.repairedStrategyEnabled === true
+      ? `；修正版已啟用：${parity.repairedStrategyId}`
+      : parity.repairedStrategyEnabled === false
+        ? `；修正版尚未啟用：${parity.repairedStrategyId}`
+        : `；修正版啟用狀態無法取得：${parity.repairedStrategyId}`
+  return `${conclusion}${repaired}`
+})
 const backfillLotteryType = ref<ReplayBackfillLotteryType>(initialExactReplayLink?.lotteryType ?? 'BIG_LOTTO')
 const backfillRunId = ref(initialExactReplayLink?.runId ?? initialLegacyReplayLink?.runId ?? '')
 const backfillStrategySearch = ref(initialExactReplayLink?.strategyId ?? initialLegacyReplayLink?.strategyId ?? '')
@@ -2073,6 +2099,9 @@ function predictedNumbers(value: number[] | null | undefined): string {
         </p>
         <p v-if="replayLinkMessage" data-testid="replay-history-link-message" role="status">
           {{ replayLinkMessage }}
+        </p>
+        <p v-if="replaySourceParityText" data-testid="replay-history-source-parity" role="status">
+          {{ replaySourceParityText }}
         </p>
       </div>
     </header>

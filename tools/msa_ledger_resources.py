@@ -127,6 +127,8 @@ def _complete(chain: dict[str, Any]) -> bool:
         if done is None or done.get("outcome") != "COMPLETED":
             return False
         next_step = done.get("next_step")
+        if next_step is not None and not isinstance(next_step, str):
+            return False
         if (
             isinstance(next_step, str)
             and next_step.strip()

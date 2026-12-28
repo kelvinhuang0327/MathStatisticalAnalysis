@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ REQUIRED_JOB_NAMES = (
 )
 MANIFEST_PREFIX = "BACKEND_TEST_NODE_MANIFEST_JSON="
 COUNT_PREFIX = "MSA_PYTEST_COUNTS_JSON="
+EMPTY_SHARD_PREFIX = "MSA_EMPTY_SHARD_JSON="
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 LOG_TIMESTAMP_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 LOG_READ_ATTEMPTS = 8
@@ -153,12 +155,16 @@ def _normalize_manifest(
             return None, None, None, "backend_node_manifest_shard_invalid"
         shard = row.get("shard")
         count = _integer(row.get("collected_node_count"))
+        assigned_file_count = _integer(row.get("assigned_file_count"))
+        if assigned_file_count is None and count is not None:
+            assigned_file_count = 1 if count > 0 else 0
         digest = row.get("collected_node_ids_sha256")
         if (
             not isinstance(shard, str)
             or shard not in SHARD_NAMES
             or shard in shard_map
             or count is None
+            or assigned_file_count is None
             or not _valid_hash(digest)
         ):
             return None, None, None, "backend_node_manifest_shard_invalid"
@@ -300,6 +306,36 @@ def evaluate_gate(
         elif log_text is None:
             reason = "evidence_log_missing"
         else:
+            expected = shard_manifest.get(shard) if shard_manifest is not None else None
+            if expected is not None and expected.get("assigned_file_count") == 0:
+                empty_records, malformed = _records(log_text, EMPTY_SHARD_PREFIX)
+                if malformed or len(empty_records) != 1:
+                    reason = "empty_shard_record_missing_duplicate_or_malformed"
+                elif empty_records[0] != {
+                    "schema_version": 1,
+                    "shard": shard,
+                    "selected_file_count": 0,
+                }:
+                    reason = "empty_shard_record_mismatch"
+                else:
+                    count = 0
+                    empty_digest = hashlib.sha256(b"").hexdigest()
+                    digest = empty_digest
+                    expected_count = cast(int, expected["collected_node_count"])
+                    expected_digest = cast(str, expected["collected_node_ids_sha256"])
+                    if expected_count != count or expected_digest != digest:
+                        reason = "empty_shard_manifest_mismatch"
+                    else:
+                        actual_shard_counts[shard] = 0
+                        output.append(
+                            f"SHARD_EVIDENCE={shard} STATUS=PASS RUN_ID={run_id} "
+                            f"ATTEMPT={run_attempt} TEST_SHA={test_sha} JOB_ID={job_id} "
+                            "COLLECTED=0 NODE_IDS_SHA256=" + empty_digest + " EMPTY=YES"
+                        )
+                        continue
+            if reason is not None:
+                error(f"SHARD_EVIDENCE={shard} STATUS=FAIL REASON={reason}")
+                continue
             metadata = {
                 "run_id": run_id,
                 "run_attempt": run_attempt,

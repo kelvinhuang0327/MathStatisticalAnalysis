@@ -2526,7 +2526,8 @@ def test_same_registered_identifier_wins_before_created_output_path_validation(
     assert claimed.returncode == 0, claimed.stderr
     assert duplicate.returncode == 3
     assert "DUPLICATE_RUN=" in duplicate.stdout
-    assert "不要執行 --finish" in duplicate.stdout
+    assert "WARN=不要執行 --finish。由原登記對話處理。" in duplicate.stdout
+    assert "NEXT=" not in duplicate.stdout
     assert "must name a new, non-existent directory" not in duplicate.stderr
     assert not (isolate_guard_root / "output-root-duplicate" / "DONE").exists()
 

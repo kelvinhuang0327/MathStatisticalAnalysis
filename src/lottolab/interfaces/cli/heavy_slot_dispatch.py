@@ -18,6 +18,11 @@ def _ci_enabled(environment: Mapping[str, str]) -> bool:
 def maybe_exec_under_slot(label: str, command: Sequence[str]) -> int | None:
     """Exec ``command`` through the no-timeout local slot unless already nested."""
 
+    # Help only parses and prints command documentation. It must stay responsive
+    # even when every slot is occupied, while the underlying work still queues.
+    if any(argument in {"-h", "--help"} for argument in command[1:]):
+        return None
+
     environment = os.environ
     if (
         _ci_enabled(environment)

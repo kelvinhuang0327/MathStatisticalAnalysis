@@ -112,6 +112,7 @@ from tools.msa_merge_lineage_takeover import (
     TakeoverBatchPlan,
     plan_stage_takeover,
     record_run_takeover,
+    transaction_draw_cache,
     verify_stage_selection_bounds,
 )
 from tools.msa_merge_lineage_terminal import (
@@ -858,11 +859,21 @@ def _import_and_take_over(
                 transaction=lambda: nullcontext(connection),
                 allow_identical_overlap=False,
             )
+            draw_cache = transaction_draw_cache(connection)
+            selection_ends: dict[str, int] = {}
+            for plan in takeover.runs:
+                selection_ends[plan.lottery_type] = max(
+                    selection_ends.get(plan.lottery_type, plan.selection_end),
+                    plan.selection_end,
+                )
+            for lottery_type, selection_end in selection_ends.items():
+                draw_cache.draws_for(lottery_type, selection_end)
             for plan in takeover.runs:
                 recorded = record_run_takeover(
                     connection,
                     plan.source_path.parent,
                     run_id=plan.run_id,
+                    draw_cache=draw_cache,
                 )
                 if recorded != plan:
                     raise ValueError(

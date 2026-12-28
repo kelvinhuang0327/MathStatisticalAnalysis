@@ -147,8 +147,8 @@ def _resolve_commit(repo_root: Path, revision: str = "HEAD") -> str:
     return _git(repo_root, "rev-parse", "--verify", f"{revision}^{{commit}}")
 
 
-def _config(repo_root: Path) -> dict[str, Any]:
-    path = repo_root / DEFAULT_CONFIG_PATH
+def _config(repo_root: Path, config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path if config_path is not None else repo_root / DEFAULT_CONFIG_PATH
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise SmokeError(f"invalid smoke config: {path}")
@@ -441,6 +441,7 @@ revision = sys.argv[2]
 relative = sys.argv[3]
 tool_args = sys.argv[4:]
 sys.path.insert(0, str(repo / "tools"))
+sys.path.insert(0, str(repo))
 
 class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, fullname, path=None, target=None):
@@ -449,7 +450,11 @@ class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 return None
         candidates = []
         module_path = fullname.replace(".", "/")
-        roots = ("src/", "") if fullname.startswith("tools.") else ("src/",)
+        roots = (
+            ("src/", "")
+            if fullname == "tools" or fullname.startswith("tools.")
+            else ("src/",)
+        )
         if "." not in fullname and fullname not in {"lottolab", "tools"}:
             roots = ("tools/",)
         for root in roots:
@@ -1024,6 +1029,7 @@ def run_smoke(
     item_time_caps: Mapping[str, float] | None = None,
     item_read_caps: Mapping[str, int] | None = None,
     accept_note: str | None = None,
+    config_path: Path | None = None,
     usage_reader: Callable[[int], ProcessUsage | None] = _read_bytes_for_pid,
 ) -> dict[str, Any]:
     repo_root = repo_root.resolve()
@@ -1045,7 +1051,7 @@ def run_smoke(
         raise SmokeError("state directory uses a forbidden scratch path")
     if accept_note is not None and not accept_note.strip():
         raise SmokeError("--accept-current-baseline requires a non-empty note")
-    config = _config(repo_root)
+    config = _config(repo_root, config_path)
     limits = cast(dict[str, Any], config["limits"])
     thresholds = cast(dict[str, Any], config["thresholds"])
     total_seconds = float(limits["seconds"] if max_seconds is None else max_seconds)
@@ -1556,6 +1562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.repo_root is not None
         else Path(__file__).resolve().parents[1]
     )
+    config_path = Path(__file__).resolve().parents[1] / DEFAULT_CONFIG_PATH
     state_dir = (
         args.state_dir
         if args.state_dir is not None
@@ -1578,6 +1585,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             item_time_caps=cast(Mapping[str, float], item_time_caps),
             item_read_caps=cast(Mapping[str, int], item_read_caps),
             accept_note=args.accept_current_baseline,
+            config_path=config_path,
         )
     except (OSError, SmokeError, ValueError) as exc:
         record: dict[str, object] = {

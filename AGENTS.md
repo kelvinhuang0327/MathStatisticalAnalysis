@@ -1,5 +1,7 @@
 # MathStatisticalAnalysis 專案規則（v2，2026-12-09 起）
 
+- 新策略優先登記在 `src/lottolab/application/strategy_descriptors/`，讓新增策略不必同步改多份測試中的全域清單。
+
 ## 唯一目標
 
 - 策略好壞只看歷史回測成功率。資料要正確，每一期都不能用到未來資料，否則成功率無效。理論、模擬、CI 只能當輔助。
@@ -15,6 +17,7 @@
 
 ## 工作方式
 
+- 規劃前先執行 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -B /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/tools/msa_planner_snapshot.py`。
 - 規劃出稿前先用 `tools/msa_topic_claim.py` 原子認領題目，不必讀完整份 README。
 - 新策略優先用 `src/lottolab/application/strategy_descriptors/` 登記。
 - 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。未完成結案要用 `--next` 留一句下一步；需要 Owner 接手時加 `--next-by owner`。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。工具自動產生的唯讀彙整頁不算派工帳本，不得手動填寫。
@@ -42,7 +45,8 @@
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
-- 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表重複，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。完成交付後執行 `msa_start --finish <代號> --result <PR 號或輸出路徑>`；`--continue-of` 只在原任務閒置 30 分鐘以上時通過。
+- 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表這個任務登記過，處理方式見下一條，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。完成交付後執行 `msa_start --finish <代號> --result <PR 號或輸出路徑>`；`--continue-of` 只在原任務閒置 30 分鐘以上時通過。
+- `msa_start` 退出 3 時不要直接結束，先執行 `.venv/bin/python -B tools/msa_duplicate_state.py <代號或它印出的路徑>`，照 `DO` 處理：已完成就回報既有結果；有其他對話在做就不重做；中斷或未完成就用 `COMMAND` 登記接續，從原工作樹、分支與 `progress.md` 停下的地方做完；剛停下就等 `RETRY_AFTER_MINUTES` 後再查一次。稿子只寫「3 代表重複，回報後停止」時，以本條為準。只印 `SIMILAR` 代表目標文字相近，先比對是不是同一題；不是就加 `--distinct-from <原目標>` 重新登記。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
 - 改動成功率或排行的 PR，須使用 `tools/msa_scratch_clone_guard.py` 建立正式庫 APFS 複本，唯讀執行一次真實資料驗收。
 
@@ -71,6 +75,7 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
+   多份來源可用 `tools/msa_import_queue.py run --source <暫存 DB> --source <暫存 DB> ...` 列出清單，由 Owner 在終端機輸入一次 `y` 核准清單上的各份匯入及列出的舊備份清除。每份仍分別預覽、備份、寫入與驗證；成功後呼叫 `tools/msa_backup_retention.py` 清除舊備份，始終只保留最新備份。
    使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。

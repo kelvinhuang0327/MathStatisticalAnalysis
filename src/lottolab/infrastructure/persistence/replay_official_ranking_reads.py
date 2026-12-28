@@ -962,6 +962,7 @@ def _database_official_ranking_snapshot(
                 method_filter = ""
                 method_parameters: tuple[object, ...] = ()
                 cached_run_rowids: dict[str, array[int]] = {}
+                unlinked_filter = " AND c.lottery_type=?" + cell_bound
                 if version_filter is None:
                     all_run_cell_run_ids: list[str] | None = None
                     if safe_run_ids is None:
@@ -1000,8 +1001,8 @@ def _database_official_ranking_snapshot(
                                 connection,
                                 f"{_CELL_COLUMNS},{_TICKET_COUNT}",
                                 unlinked_batch,
-                                "",
-                                (),
+                                unlinked_filter,
+                                cell_parameters,
                             ):
                                 item: JsonObject = dict(
                                     zip(columns, row[1 : 1 + len(columns)], strict=True)
@@ -1025,8 +1026,8 @@ def _database_official_ranking_snapshot(
                             connection,
                             f"{_CELL_COLUMNS},{_TICKET_COUNT}",
                             unlinked_batch,
-                            "",
-                            (),
+                            unlinked_filter,
+                            cell_parameters,
                         ):
                             item = dict(zip(columns, row[1 : 1 + len(columns)], strict=True))
                             item.update(

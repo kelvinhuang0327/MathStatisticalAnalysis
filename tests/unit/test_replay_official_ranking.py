@@ -279,6 +279,65 @@ def test_no_not_eligible_aggregate_matches_the_prechange_row_golden():
     assert json_safe_row == expected_before_change
 
 
+def test_ticket_sequence_fingerprint_stays_sorted_when_cells_arrive_reversed():
+    targets = [
+        {
+            "run_id": "r",
+            "target_draw_id": "2",
+            "target_draw_date": "2026-01-02",
+            "main": "[6,7,8,9,10]",
+            "special": "[]",
+        },
+        {
+            "run_id": "r",
+            "target_draw_id": "1",
+            "target_draw_date": "2026-01-01",
+            "main": "[1,2,3,4,5]",
+            "special": "[]",
+        },
+    ]
+    cells = [
+        {
+            "run_id": "r",
+            "target_draw_id": "2",
+            "target_draw_date": "2026-01-02",
+            "strategy_id": "daily",
+            "strategy_version": "v",
+            "execution_version": "e",
+            "dataset_identity": "d",
+            "execution_status": "COMPLETE",
+            "ticket_count": 1,
+            "ticket_evidence_valid": True,
+            "source_history_provenance_status": "VERIFIED",
+            "tickets": [(1, "[1,2,3,4,5]", "[]")],
+        },
+        {
+            "run_id": "r",
+            "target_draw_id": "1",
+            "target_draw_date": "2026-01-01",
+            "strategy_id": "daily",
+            "strategy_version": "v",
+            "execution_version": "e",
+            "dataset_identity": "d",
+            "execution_status": "COMPLETE",
+            "ticket_count": 1,
+            "ticket_evidence_valid": True,
+            "source_history_provenance_status": "VERIFIED",
+            "tickets": [(1, "[1,2,6,7,8]", "[]")],
+        },
+    ]
+
+    row = ranking.aggregate_ranking("DAILY_539", "FULL", targets, cells, {})[0]
+    reversed_row = ranking.aggregate_ranking(
+        "DAILY_539", "FULL", list(reversed(targets)), list(reversed(cells)), {}
+    )[0]
+
+    assert row["ticket_sequence_fingerprint"] == (
+        "e4169b5c5f8bba05952b76145011c5e1958b335d8eef6653fdf71bbc85967f61"
+    )
+    assert row["ticket_sequence_fingerprint"] == reversed_row["ticket_sequence_fingerprint"]
+
+
 def test_summary_rejects_mixed_tickets_duplicates_and_unknown_scoring():
     first = RankingPeriod("1", "2026-01-01", "EVALUATED", True, 1)
     with pytest.raises(ValueError, match="ticket counts"):

@@ -18,7 +18,7 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cache, lru_cache
 from itertools import groupby
@@ -650,6 +650,7 @@ class RankingPeriod:
     ticket_count: int | None = None
     status_reason: str | None = None
     exact_expectation: Fraction | None = None
+    ticket_evidence_digest: bytes | None = field(default=None, repr=False, compare=False)
 
 
 def _leading_warmup_period_ids(periods: Iterable[RankingPeriod]) -> set[str]:
@@ -823,7 +824,6 @@ def _aggregate_ranking_materialized(
     for target in targets:
         target_by_run.setdefault(target["run_id"], {})[_ranking_draw_id(target)] = target
     groups: dict[tuple[Any, ...], dict[str, RankingPeriod]] = {}
-    ticket_evidence: dict[tuple[Any, ...], dict[str, bytes]] = {}
     discovered: set[tuple[Any, ...]] = set()
     matrix_status: dict[tuple[Any, ...], tuple[bool, str | None]] = {}
     scoped_cell_ids: set[str] = set()
@@ -979,6 +979,7 @@ def _aggregate_ranking_materialized(
             )
         outcome = None
         exact_expectation = None
+        ticket_evidence_digest = None
         saved_tickets: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = []
         try:
             if (
@@ -1089,9 +1090,7 @@ def _aggregate_ranking_materialized(
                     for _, main, special in saved_tickets
                 )
             )
-            ticket_evidence.setdefault(key, {})[draw_id] = hashlib.sha256(
-                repr(canonical).encode("ascii")
-            ).digest()
+            ticket_evidence_digest = hashlib.sha256(repr(canonical).encode("ascii")).digest()
         if draw_id in group:
             conflicting_draws.add((run, draw_id))
             group[draw_id] = RankingPeriod(
@@ -1109,6 +1108,7 @@ def _aggregate_ranking_materialized(
                 count,
                 period_reason,
                 exact_expectation if period_status == "EVALUATED" else None,
+                ticket_evidence_digest if period_status == "EVALUATED" else None,
             )
     # A disagreement in any linked cell invalidates that draw across all
     # strategies, regardless of iteration order.
@@ -1308,11 +1308,16 @@ def _aggregate_ranking_materialized(
                 outcomes_by_row[id(rows[-1])] = {
                     draw_id: cast(bool, periods[draw_id].success) for draw_id in evaluated_ids
                 }
-            evidence = ticket_evidence.get((*base_key, count), {})
-            if evaluated_ids and all(draw_id in evidence for draw_id in evaluated_ids):
+            ordered_evaluated_ids = sorted(evaluated_ids)
+            if ordered_evaluated_ids and all(
+                draw_id in periods and periods[draw_id].ticket_evidence_digest is not None
+                for draw_id in ordered_evaluated_ids
+            ):
                 digest = hashlib.sha256()
-                for draw_id in sorted(evaluated_ids):
-                    digest.update(draw_id.encode("utf-8") + b"\0" + evidence[draw_id])
+                for draw_id in ordered_evaluated_ids:
+                    period_evidence = periods[draw_id].ticket_evidence_digest
+                    assert period_evidence is not None
+                    digest.update(draw_id.encode("utf-8") + b"\0" + period_evidence)
                 rows[-1]["ticket_sequence_fingerprint"] = digest.hexdigest()
     cohorts: dict[tuple[Any, ...], list[JsonObject]] = {}
     for row in rows:

@@ -55,8 +55,10 @@ RECOVERY_STATE_NAME = ".reboot-recovery.json"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools import msa_space_lease  # noqa: E402
 from tools.msa_heavy_conditions import (  # noqa: E402
     ConditionChecker,
+    space_lease_from_record,
     validate_command,
 )
 
@@ -263,6 +265,7 @@ def _recovery_path_problem(
 def _mark_reboot_disappeared(
     directory: Path, record: dict[str, Any], boot_key: str, reason: str
 ) -> None:
+    _release_job_space_lease(record)
     record.update(
         state="disappeared",
         ended_at=_now(),
@@ -273,6 +276,16 @@ def _mark_reboot_disappeared(
         reboot_recovery_reason=reason,
     )
     _write(directory, record)
+
+
+def _release_job_space_lease(record: dict[str, Any]) -> None:
+    try:
+        spec = space_lease_from_record(record)
+    except ValueError:
+        return
+    if spec is not None:
+        with suppress(OSError, ValueError):
+            spec.release(project_root=ROOT)
 
 
 def _mark_reboot_recovered(
@@ -340,6 +353,7 @@ def _recover_job_after_reboot(
             _mark_reboot_disappeared(directory, record, boot_key, path_problem)
             return True
 
+        _release_job_space_lease(record)
         previous = dict(record)
         record.update(
             state="queued",
@@ -460,6 +474,8 @@ def _refresh_locked(directory: Path, record: dict[str, Any]) -> dict[str, Any]:
     if not terminal:
         # launchd no longer runs it and no end record was written.
         record.update(state="disappeared", ended_at=_now(), exit_code=None)
+    if state == "gone":
+        _release_job_space_lease(record)
     record["unloaded"] = state == "gone"
     _write(directory, record)
     return record
@@ -532,10 +548,42 @@ def _submit(
     wait_for_conditions: bool = False,
     condition_timeout_minutes: float = 24 * 60,
     condition_poll_seconds: float = 5,
+    reserve_space_gib: float | None = None,
+    reserve_space_paths: Sequence[str] = (),
 ) -> int:
     _reject_command(command)
     environment = _job_environment(environment_names)
     validate_command(command, environment, "command")
+    if reserve_space_paths and reserve_space_gib is None:
+        raise ValueError("--reserve-space-path requires --reserve-space-gib")
+    safe_space_lease: dict[str, object] | None = None
+    if reserve_space_gib is not None:
+        if not math.isfinite(reserve_space_gib) or reserve_space_gib <= 0:
+            raise ValueError("--reserve-space-gib must be a positive finite number")
+        validated_space_paths = list(
+            dict.fromkeys(
+                msa_space_lease.validate_lease_path(raw_path)
+                for raw_path in reserve_space_paths
+            )
+        )
+        lease_root_override = os.environ.get("MSA_SPACE_LEASE_ROOT")
+        safe_space_lease = cast(
+            dict[str, object],
+            json.loads(
+                json.dumps(
+                    {
+                        "code": f"hj-{task_id}.{name}",
+                        "need_gib": float(reserve_space_gib),
+                        "paths": validated_space_paths,
+                        "root": (
+                            str(Path(lease_root_override).resolve())
+                            if lease_root_override
+                            else None
+                        ),
+                    }
+                )
+            ),
+        )
     if conditions is not None and not conditions:
         conditions = None
     if wait_for_conditions and conditions is None:
@@ -628,6 +676,8 @@ def _submit(
                 condition_initial_missing=list(initial_condition_missing),
                 condition_last_missing=list(initial_condition_missing),
             )
+        if safe_space_lease is not None:
+            record["space_lease"] = safe_space_lease
         _write(directory, record)
         log = str(directory / "output.log")
         job: dict[str, Any] = {
@@ -724,81 +774,87 @@ def _run(directory: Path) -> int:
                 str(record["condition_poll_seconds"]),
             ]
         )
-    while True:
-        code = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(SLOT_TOOL),
-                "run",
-                "--label",
-                str(record["task_id"]),
-                "--wait-forever",
-                *extra_slot_options,
-                "--",
-                sys.executable,
-                "-B",
-                str(TOOL),
-                "_execute",
-                str(directory),
-            ],
-            stdin=subprocess.DEVNULL,
-            env=environment,
-            check=False,
-        ).returncode
-        if code == 76 and record.get("conditions") is not None:
-            condition_state: dict[str, Any] | None = None
-            try:
-                loaded: object = json.loads(
-                    (directory / "condition-state.json").read_text(encoding="utf-8")
-                )
-                if isinstance(loaded, dict):
-                    condition_state = cast(dict[str, Any], loaded)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                pass
+    if record.get("space_lease") is not None:
+        extra_slot_options.extend(["--space-lease-directory", str(directory)])
+    code = 1
+    try:
+        while True:
+            code = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SLOT_TOOL),
+                    "run",
+                    "--label",
+                    str(record["task_id"]),
+                    "--wait-forever",
+                    *extra_slot_options,
+                    "--",
+                    sys.executable,
+                    "-B",
+                    str(TOOL),
+                    "_execute",
+                    str(directory),
+                ],
+                stdin=subprocess.DEVNULL,
+                env=environment,
+                check=False,
+            ).returncode
+            if code == 76 and record.get("conditions") is not None:
+                condition_state: dict[str, Any] | None = None
+                try:
+                    loaded: object = json.loads(
+                        (directory / "condition-state.json").read_text(encoding="utf-8")
+                    )
+                    if isinstance(loaded, dict):
+                        condition_state = cast(dict[str, Any], loaded)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+                with _locked(directory):
+                    record = _read(directory) or record
+                    record.update(
+                        state="condition_timeout",
+                        ended_at=_now(),
+                        exit_code=76,
+                        condition_timeout_reason="conditions remained unsatisfied",
+                        condition_last_missing=(
+                            condition_state.get("missing", []) if condition_state else []
+                        ),
+                    )
+                    _write(directory, record)
+                break
+            if code != 75 or not record.get("resumable"):
+                break
             with _locked(directory):
                 record = _read(directory) or record
+                retries = int(record.get("retry_count", 0)) + 1
+                elapsed = (
+                    datetime.now(UTC) - datetime.fromisoformat(record["submitted_at"])
+                ).total_seconds()
+                paused_since = record.get("paused_since") or _now()
                 record.update(
-                    state="condition_timeout",
-                    ended_at=_now(),
-                    exit_code=76,
-                    condition_timeout_reason="conditions remained unsatisfied",
-                    condition_last_missing=(
-                        condition_state.get("missing", []) if condition_state else []
-                    ),
+                    state="waiting_resources",
+                    retry_count=retries,
+                    last_retry_at=_now(),
+                    paused_since=paused_since,
                 )
+                exhausted = retries > int(record.get("max_retries", 100)) or elapsed >= float(
+                    record.get("max_total_hours", 24)
+                ) * 3600
+                if exhausted:
+                    record.update(
+                        state="stopped_resources",
+                        ended_at=_now(),
+                        exit_code=75,
+                        resource_stop_reason="retry limit or 24-hour total limit exhausted",
+                        final_disk_free_gib=_disk_free_gib(record),
+                    )
                 _write(directory, record)
-            break
-        if code != 75 or not record.get("resumable"):
-            break
-        with _locked(directory):
-            record = _read(directory) or record
-            retries = int(record.get("retry_count", 0)) + 1
-            elapsed = (
-                datetime.now(UTC) - datetime.fromisoformat(record["submitted_at"])
-            ).total_seconds()
-            paused_since = record.get("paused_since") or _now()
-            record.update(
-                state="waiting_resources",
-                retry_count=retries,
-                last_retry_at=_now(),
-                paused_since=paused_since,
-            )
-            exhausted = retries > int(record.get("max_retries", 100)) or elapsed >= float(
-                record.get("max_total_hours", 24)
-            ) * 3600
             if exhausted:
-                record.update(
-                    state="stopped_resources",
-                    ended_at=_now(),
-                    exit_code=75,
-                    resource_stop_reason="retry limit or 24-hour total limit exhausted",
-                    final_disk_free_gib=_disk_free_gib(record),
-                )
-            _write(directory, record)
-        if exhausted:
-            break
-        time.sleep(float(os.environ.get("MSA_HEAVY_RESOURCE_RETRY_SECONDS", "5")))
+                break
+            time.sleep(float(os.environ.get("MSA_HEAVY_RESOURCE_RETRY_SECONDS", "5")))
+    finally:
+        _release_job_space_lease(record)
     with _locked(directory):
         record = _read(directory) or record
         if record.get("state") not in TERMINAL:
@@ -886,6 +942,7 @@ def _stop(directory: Path, task_id: str, name: str) -> int:
         record.update(state="stopped", ended_at=_now(), exit_code=-signal.SIGTERM)
         _write(directory, record)
     _bootout(label)  # outside the lock: the job records its own exit while stopping
+    _release_job_space_lease(record)
     record = _load(directory, task_id, name) or record
     _show(record)
     return 0
@@ -948,6 +1005,18 @@ def _parser() -> argparse.ArgumentParser:
             )
             item.add_argument("--condition-timeout-minutes", type=float, default=24 * 60)
             item.add_argument("--condition-poll-seconds", type=float, default=5)
+            item.add_argument(
+                "--reserve-space-gib",
+                type=float,
+                help="reserve this many GiB only when the job actually starts",
+            )
+            item.add_argument(
+                "--reserve-space-path",
+                action="append",
+                default=[],
+                metavar="PATH",
+                help="repeatable output path tracked by the start-time space reservation",
+            )
             item.add_argument("command", nargs=argparse.REMAINDER)
         if action == "wait":
             item.add_argument("--poll-seconds", type=float, default=2)
@@ -1028,6 +1097,8 @@ def main(argv: list[str] | None = None) -> int:
                 wait_for_conditions=args.wait_for_conditions,
                 condition_timeout_minutes=args.condition_timeout_minutes,
                 condition_poll_seconds=args.condition_poll_seconds,
+                reserve_space_gib=args.reserve_space_gib,
+                reserve_space_paths=args.reserve_space_path,
             )
         if args.action == "stop":
             return _stop(directory, task_id, name)

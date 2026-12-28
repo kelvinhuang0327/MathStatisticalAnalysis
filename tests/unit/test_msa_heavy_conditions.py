@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -210,6 +211,55 @@ def test_each_condition_can_pass_fail_while_queued_and_recover(
 
     recover()
     assert checker.check(force_space=True).satisfied, kind
+
+
+@pytest.mark.parametrize("kind", ["space", "main", "job", "file", "custom"])
+def test_each_unmet_condition_refuses_submission_without_a_job_record(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checker, fail, _recover = _condition_case(kind, tmp_path)
+    fail()
+
+    def build_checker(*_args: object, **_kwargs: object) -> conditions.ConditionChecker:
+        return checker
+
+    monkeypatch.setattr(msa_heavy_submit, "ConditionChecker", build_checker)
+    if kind == "space":
+        requirement = ["--require-free-gib", "2"]
+    elif kind == "main":
+        requirement = ["--require-main-current"]
+    elif kind == "job":
+        requirement = ["--require-job-success", "previous-task/previous-job"]
+    elif kind == "file":
+        requirement = ["--require-file", str(tmp_path / "required-input.bin")]
+    else:
+        custom_checks = checker.conditions.get("checks")
+        assert isinstance(custom_checks, list) and custom_checks
+        requirement = ["--require-check", shlex.join(cast(list[str], custom_checks[0]))]
+
+    state_root = tmp_path / "submitted-jobs"
+    result = msa_heavy_submit.main(
+        [
+            "--state-root",
+            str(state_root),
+            "submit",
+            "--task-id",
+            "conditions",
+            "--name",
+            f"unmet-{kind}",
+            *requirement,
+            "--",
+            sys.executable,
+            "-c",
+            "raise SystemExit(99)",
+        ]
+    )
+    assert result == 75
+    assert not (state_root / "conditions" / f"unmet-{kind}" / "job.json").exists()
+    assert "CONDITIONS_NOT_MET at submit" in capsys.readouterr().err
 
 
 def test_unmet_submit_condition_returns_without_a_job_record(

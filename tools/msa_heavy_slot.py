@@ -38,7 +38,9 @@ from lottolab.interfaces.cli.power_status import (
 from tools.msa_heavy_conditions import (
     ConditionChecker,
     ConditionResult,
+    SpaceLeaseSpec,
     load_job_checker,
+    load_job_space_lease,
     project_main_root,
     write_result,
 )
@@ -435,6 +437,10 @@ def wait_for_slot(
     condition_poll_seconds: float = 5,
     initial_condition_unmet_seconds: float = 0,
     condition_result_path: Path | None = None,
+    space_lease_try_acquire: Callable[[], tuple[bool, str]] | None = None,
+    space_lease_can_acquire: Callable[[], tuple[bool, str]] | None = None,
+    space_lease_release: Callable[[], None] | None = None,
+    space_poll_seconds: float = 5,
 ) -> SlotLease | None:
     """Wait FIFO for a slot, returning ``None`` after timeout or lock errors.
 
@@ -451,6 +457,8 @@ def wait_for_slot(
         raise ValueError("condition timeout must not be negative")
     if condition_poll_seconds <= 0 or initial_condition_unmet_seconds < 0:
         raise ValueError("condition polling must be positive and elapsed time non-negative")
+    if space_poll_seconds <= 0:
+        raise ValueError("space lease polling must be positive")
     _prepare_directory(selected_directory)
     started = clock()
     last_power_check = started
@@ -487,11 +495,23 @@ def wait_for_slot(
     condition_waited = initial_condition_unmet_seconds
     last_condition_check = clock()
     next_condition_check = last_condition_check + condition_poll_seconds
+    space_blocked = False
+    space_block_reason = ""
+    next_space_check = last_condition_check + space_poll_seconds
+
+    def publish_eligibility() -> None:
+        conditions_ok = condition_result is None or condition_result.satisfied
+        waiter_value["eligible"] = conditions_ok and not space_blocked
+        if condition_result is not None:
+            waiter_value["condition_missing"] = list(condition_result.missing)
+        if space_blocked:
+            waiter_value["space_blocked"] = space_block_reason
+        else:
+            waiter_value.pop("space_blocked", None)
+        _write_json(waiter_descriptor, waiter_value)
 
     def publish_condition(result: ConditionResult) -> None:
-        waiter_value["eligible"] = result.satisfied
-        waiter_value["condition_missing"] = list(result.missing)
-        _write_json(waiter_descriptor, waiter_value)
+        publish_eligibility()
         if condition_result_path is not None:
             write_result(condition_result_path, result)
 
@@ -600,6 +620,24 @@ def wait_for_slot(
                         emit(f"CONDITION_BLOCKED label={label} missing={reasons}")
                 if condition_expired(condition_result):
                     expire_conditions(condition_result)
+            if (
+                space_blocked
+                and space_lease_can_acquire is not None
+                and clock() >= next_space_check
+            ):
+                try:
+                    can_acquire, space_reason = space_lease_can_acquire()
+                except Exception as exc:
+                    can_acquire, space_reason = False, f"space check failed: {type(exc).__name__}"
+                next_space_check = clock() + space_poll_seconds
+                if can_acquire:
+                    space_blocked = False
+                    space_block_reason = ""
+                    publish_eligibility()
+                    emit(f"SPACE_LEASE_READY label={label}; resuming original ticket")
+                elif space_reason != space_block_reason:
+                    space_block_reason = space_reason
+                    publish_eligibility()
             lease: SlotLease | None = None
             others: list[str] = []
             # Ticket creation and removal remain serialized. Polling only reads
@@ -681,6 +719,25 @@ def wait_for_slot(
                             if not _try_lock(slot_descriptor):
                                 os.close(slot_descriptor)
                                 continue
+                            space_acquired = False
+                            if space_lease_try_acquire is not None:
+                                try:
+                                    acquired, space_reason = space_lease_try_acquire()
+                                except Exception as exc:
+                                    acquired = False
+                                    space_reason = f"space lease failed: {type(exc).__name__}"
+                                if not acquired:
+                                    os.close(slot_descriptor)
+                                    space_blocked = True
+                                    space_block_reason = space_reason
+                                    next_space_check = clock() + space_poll_seconds
+                                    publish_eligibility()
+                                    emit(
+                                        f"SPACE_LEASE_YIELD label={label} reason={space_reason}; "
+                                        "keeping original ticket"
+                                    )
+                                    break
+                                space_acquired = True
                             try:
                                 _write_json(
                                     slot_descriptor,
@@ -693,10 +750,13 @@ def wait_for_slot(
                                 )
                             except OSError:
                                 os.close(slot_descriptor)
+                                if space_acquired and space_lease_release is not None:
+                                    with suppress(Exception):
+                                        space_lease_release()
                                 raise
                             lease = SlotLease(slot_descriptor, slot_number, candidate_lane)
                             break
-                        if lease is not None:
+                        if lease is not None or space_blocked:
                             break
             active = [] if lease is not None else (
                 _busy_slots(selected_directory, capacity)
@@ -961,7 +1021,19 @@ def _terminate_group(process: subprocess.Popen[bytes], grace: float = 1.0) -> No
 def _run_supervised(
     command: Sequence[str], lease: SlotLease | None, *, label: str, max_minutes: int | None,
     resumable: bool, min_free_gib: float | None, min_free_memory_percent: int | None,
+    on_cleanup: Callable[[], None] | None = None,
 ) -> int:
+    cleaned_up = False
+
+    def run_cleanup() -> None:
+        nonlocal cleaned_up
+        if cleaned_up:
+            return
+        cleaned_up = True
+        if on_cleanup is not None:
+            with suppress(Exception):
+                on_cleanup()
+
     environment = os.environ.copy()
     environment[ATTEMPTED_ENVIRONMENT_VARIABLE] = "1"
     if lease is not None:
@@ -974,8 +1046,17 @@ def _run_supervised(
     except OSError as exc:
         if lease is not None:
             lease.close()
+        run_cleanup()
         print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
         return 127 if exc.errno == errno.ENOENT else 126
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+    terminated_by_signal: list[int] = []
+
+    def handle_sigterm(signum: int, _frame: object) -> None:
+        terminated_by_signal.append(signum)
+
+    if on_cleanup is not None:
+        signal.signal(signal.SIGTERM, handle_sigterm)
     started = time.monotonic()
     time_limit_seconds = max_minutes * 60 if max_minutes is not None else None
     test_limit = os.environ.get("MSA_HEAVY_SLOT_TEST_TIME_LIMIT_SECONDS")
@@ -1002,59 +1083,76 @@ def _run_supervised(
                 },
             )
 
-    update_lease("running")
-    low_count = 0
-    last_update = 0.0
-    while process.poll() is None:
-        elapsed = max(0.0, time.monotonic() - started)
-        if lease is not None and elapsed - last_update >= 1:
-            update_lease("running")
-            last_update = elapsed
-        if time_limit_seconds is not None and elapsed > time_limit_seconds:
-            update_lease("time_limit")
-            _terminate_group(process)
-            if lease is not None:
-                lease.close()
-            print(
-                "TIME_LIMIT: command exceeded its limit; resubmit through the general lane",
-                file=sys.stderr,
-            )
-            return 124
-        if resumable and (min_free_gib is not None or min_free_memory_percent is not None):
-            disk_low = memory_low = False
-            readable = True
-            if min_free_gib is not None:
-                try:
-                    disk_low = shutil.disk_usage(os.getcwd()).free < min_free_gib * 1024**3
-                except OSError:
-                    readable = False
-            if min_free_memory_percent is not None:
-                current = read_memory_status()
-                if current.reason is not None or current.percentage is None:
-                    readable = False
-                else:
-                    memory_low = current.percentage < min_free_memory_percent
-            if not readable:
-                low_count = 0
-            elif disk_low or memory_low:
-                low_count += 1
-            else:
-                low_count = 0
-            if readable and low_count >= 3:
-                update_lease("paused_resources")
+    try:
+        update_lease("running")
+        low_count = 0
+        last_update = 0.0
+        while process.poll() is None:
+            if terminated_by_signal:
                 _terminate_group(process)
                 if lease is not None:
                     lease.close()
-                print("WAITING_RESOURCES: thresholds stayed low for 3 readings", file=sys.stderr)
-                return 75
-        time.sleep(0.25)
-    code = process.wait()
-    if lease is not None:
-        lease.close()
-    if code < 0:
-        os.kill(os.getpid(), -code)
-        time.sleep(0.1)
-    return code
+                run_cleanup()
+                return 128 + signal.SIGTERM
+            elapsed = max(0.0, time.monotonic() - started)
+            if lease is not None and elapsed - last_update >= 1:
+                update_lease("running")
+                last_update = elapsed
+            if time_limit_seconds is not None and elapsed > time_limit_seconds:
+                update_lease("time_limit")
+                _terminate_group(process)
+                if lease is not None:
+                    lease.close()
+                run_cleanup()
+                print(
+                    "TIME_LIMIT: command exceeded its limit; resubmit through the general lane",
+                    file=sys.stderr,
+                )
+                return 124
+            if resumable and (min_free_gib is not None or min_free_memory_percent is not None):
+                disk_low = memory_low = False
+                readable = True
+                if min_free_gib is not None:
+                    try:
+                        disk_low = shutil.disk_usage(os.getcwd()).free < min_free_gib * 1024**3
+                    except OSError:
+                        readable = False
+                if min_free_memory_percent is not None:
+                    current = read_memory_status()
+                    if current.reason is not None or current.percentage is None:
+                        readable = False
+                    else:
+                        memory_low = current.percentage < min_free_memory_percent
+                if not readable:
+                    low_count = 0
+                elif disk_low or memory_low:
+                    low_count += 1
+                else:
+                    low_count = 0
+                if readable and low_count >= 3:
+                    update_lease("paused_resources")
+                    _terminate_group(process)
+                    if lease is not None:
+                        lease.close()
+                    run_cleanup()
+                    print(
+                        "WAITING_RESOURCES: thresholds stayed low for 3 readings",
+                        file=sys.stderr,
+                    )
+                    return 75
+            time.sleep(0.25)
+        code = process.wait()
+        if lease is not None:
+            lease.close()
+        run_cleanup()
+        if code < 0:
+            os.kill(os.getpid(), -code)
+            time.sleep(0.1)
+        return code
+    finally:
+        if on_cleanup is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        run_cleanup()
 
 
 def _option_value(options: Sequence[str], name: str) -> str | None:
@@ -1120,6 +1218,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
     condition_timeout_seconds: float | None = None
     condition_poll_seconds = 5.0
     initial_condition_unmet_seconds = 0.0
+    space_lease_spec: SpaceLeaseSpec | None = None
+    space_poll_seconds = 5.0
     try:
         condition_directory_text = _option_value(options, "--condition-directory")
         if condition_directory_text is not None:
@@ -1129,6 +1229,14 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 environment=os.environ,
             )
             condition_result_path = condition_directory / "condition-state.json"
+        space_lease_directory_text = _option_value(options, "--space-lease-directory")
+        if space_lease_directory_text is not None:
+            space_lease_spec = load_job_space_lease(Path(space_lease_directory_text))
+        space_poll_text = _option_value(options, "--space-lease-poll-seconds")
+        if space_poll_text is not None:
+            space_poll_seconds = float(space_poll_text)
+        elif os.environ.get("MSA_HEAVY_SPACE_POLL_SECONDS"):
+            space_poll_seconds = float(os.environ["MSA_HEAVY_SPACE_POLL_SECONDS"])
         require_free_text = _option_value(options, "--require-free-gib")
         if require_free_text is not None:
             require_free_gib = float(require_free_text)
@@ -1167,7 +1275,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             initial_condition_unmet_seconds = float(initial_text)
         if (
             condition_timeout_seconds is not None and condition_timeout_seconds < 0
-        ) or condition_poll_seconds <= 0 or initial_condition_unmet_seconds < 0:
+        ) or condition_poll_seconds <= 0 or initial_condition_unmet_seconds < 0 or (
+            space_poll_seconds <= 0
+        ):
             raise ValueError("condition timeout/poll values are invalid")
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         print(f"invalid condition options: {exc}", file=sys.stderr)
@@ -1180,6 +1290,31 @@ def main(arguments: Sequence[str] | None = None) -> int:
         if condition_checker is not None
         else None
     )
+    space_lease_held = False
+
+    def try_acquire_space() -> tuple[bool, str]:
+        nonlocal space_lease_held
+        if space_lease_spec is None:
+            return True, "NOT_REQUIRED"
+        if space_lease_held:
+            return True, "ACQUIRED"
+        acquired, reason = space_lease_spec.acquire(pid=os.getpid(), project_root=ROOT)
+        if acquired:
+            space_lease_held = True
+        return acquired, reason
+
+    def can_acquire_space() -> tuple[bool, str]:
+        if space_lease_spec is None:
+            return True, "NOT_REQUIRED"
+        return space_lease_spec.can_acquire(project_root=ROOT)
+
+    def release_space() -> None:
+        nonlocal space_lease_held
+        if space_lease_spec is None or not space_lease_held:
+            return
+        space_lease_held = False
+        space_lease_spec.release(project_root=ROOT)
+
     inherited_slot = os.environ.get(HELD_ENVIRONMENT_VARIABLE) == "1"
     if inherited_slot or os.environ.get(ATTEMPTED_ENVIRONMENT_VARIABLE) == "1":
         if condition_check is not None:
@@ -1192,6 +1327,19 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 75
+        if space_lease_spec is not None:
+            acquired, reason = try_acquire_space()
+            if not acquired:
+                print(
+                    f"SPACE_LEASE_BLOCKED before nested command: {reason}; command not run",
+                    file=sys.stderr,
+                )
+                return 75
+            return _run_supervised(
+                command, None, label=label, max_minutes=max_minutes, resumable=resumable,
+                min_free_gib=min_free_gib, min_free_memory_percent=min_free_memory_percent,
+                on_cleanup=release_space,
+            )
         try:
             _exec_command(command, slot_held=inherited_slot)
         except OSError as exc:
@@ -1211,6 +1359,19 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 return 75
         print("MEMORY_GATE unavailable: running in CI; continuing without it", file=sys.stderr)
         sys.stderr.flush()
+        if space_lease_spec is not None:
+            acquired, reason = try_acquire_space()
+            if not acquired:
+                print(
+                    f"SPACE_LEASE_BLOCKED before command: {reason}; command not run",
+                    file=sys.stderr,
+                )
+                return 75
+            return _run_supervised(
+                command, None, label=label, max_minutes=max_minutes, resumable=resumable,
+                min_free_gib=min_free_gib, min_free_memory_percent=min_free_memory_percent,
+                on_cleanup=release_space,
+            )
         try:
             _exec_command(command, slot_held=False)
         except OSError as exc:
@@ -1248,10 +1409,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             condition_poll_seconds=condition_poll_seconds,
             initial_condition_unmet_seconds=initial_condition_unmet_seconds,
             condition_result_path=condition_result_path,
+            space_lease_try_acquire=try_acquire_space if space_lease_spec is not None else None,
+            space_lease_can_acquire=can_acquire_space if space_lease_spec is not None else None,
+            space_lease_release=release_space if space_lease_spec is not None else None,
+            space_poll_seconds=space_poll_seconds,
         )
     except ConditionWaitExpired:
+        release_space()
         return 76
     except MemoryWaitExceeded:
+        release_space()
         return 75
     except OSError as exc:
         print(
@@ -1263,12 +1430,24 @@ def main(arguments: Sequence[str] | None = None) -> int:
         lease = None
 
     if lease is None and wait_seconds is None:
+        release_space()
         return 75
+    if space_lease_spec is not None and not space_lease_held:
+        acquired, reason = try_acquire_space()
+        if not acquired:
+            if lease is not None:
+                lease.close()
+            print(
+                f"SPACE_LEASE_BLOCKED before command: {reason}; command not run",
+                file=sys.stderr,
+            )
+            return 75
     supervised_command = command
     if (
         os.environ.get("MSA_HEAVY_SLOT_TESTING") == "1"
         and max_minutes is None
         and not resumable
+        and space_lease_spec is None
     ):
         # Preserve unit-test interception seam; production always supervises.
         try:
@@ -1284,6 +1463,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     return _run_supervised(
         supervised_command, lease, label=label, max_minutes=max_minutes, resumable=resumable,
         min_free_gib=min_free_gib, min_free_memory_percent=min_free_memory_percent,
+        on_cleanup=release_space if space_lease_spec is not None else None,
     )
 
 

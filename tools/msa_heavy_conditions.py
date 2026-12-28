@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import msa_merge_space  # noqa: E402
+from tools import msa_merge_space, msa_space_lease  # noqa: E402
 
 GIB = 1024**3
 CUSTOM_CHECK_TIMEOUT_SECONDS = 20.0
@@ -30,6 +30,47 @@ SPACE_CACHE_SECONDS = 30.0
 class ConditionResult:
     satisfied: bool
     missing: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SpaceLeaseSpec:
+    code: str
+    need_gib: float
+    paths: tuple[str, ...] = ()
+    root: Path | None = None
+    max_heavy: int = msa_space_lease.MAX_HEAVY_LEASES
+    hours: float = 12.0
+
+    def resolved_root(self, project_root: Path = ROOT) -> Path:
+        if self.root is not None:
+            return self.root
+        return msa_merge_space.lease_root(project_main_root(project_root))
+
+    def can_acquire(self, *, project_root: Path = ROOT) -> tuple[bool, str]:
+        return msa_space_lease.can_acquire_lease(
+            self.resolved_root(project_root),
+            code=self.code,
+            need_gib=self.need_gib,
+            paths=self.paths,
+            max_heavy=self.max_heavy,
+        )
+
+    def acquire(self, *, pid: int | None = None, project_root: Path = ROOT) -> tuple[bool, str]:
+        return msa_space_lease.acquire_lease(
+            self.resolved_root(project_root),
+            code=self.code,
+            need_gib=self.need_gib,
+            paths=self.paths,
+            pid=os.getpid() if pid is None else pid,
+            max_heavy=self.max_heavy,
+            hours=self.hours,
+        )
+
+    def release(self, *, project_root: Path = ROOT) -> bool:
+        return msa_space_lease.release_lease(
+            self.resolved_root(project_root),
+            code=self.code,
+        )
 
 
 def _executable_exists(executable: str, environment: Mapping[str, str]) -> bool:
@@ -334,6 +375,51 @@ def load_job_checker(directory: Path, *, environment: Mapping[str, str]) -> Cond
         environment=environment,
         task_id=str(loaded.get("task_id", "")),
     )
+
+
+def space_lease_from_record(record: Mapping[str, object]) -> SpaceLeaseSpec | None:
+    """Parse an optional start-time space lease declaration from a job record."""
+    raw = record.get("space_lease")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("job space_lease record is not an object")
+    data = cast(dict[str, object], raw)
+    code = data.get("code")
+    need_gib = data.get("need_gib")
+    paths_value = data.get("paths", [])
+    root_value = data.get("root")
+    if (
+        not isinstance(code, str)
+        or not code
+        or not isinstance(need_gib, (int, float))
+        or isinstance(need_gib, bool)
+        or not math.isfinite(float(need_gib))
+        or float(need_gib) <= 0
+        or not isinstance(paths_value, list)
+    ):
+        raise ValueError("job space_lease record is invalid")
+    paths: list[str] = []
+    for item in cast(list[object], paths_value):
+        if not isinstance(item, str) or not item:
+            raise ValueError("job space_lease path is invalid")
+        paths.append(item)
+    if root_value is not None and not isinstance(root_value, str):
+        raise ValueError("job space_lease root is invalid")
+    return SpaceLeaseSpec(
+        code=code,
+        need_gib=float(need_gib),
+        paths=tuple(paths),
+        root=Path(root_value) if isinstance(root_value, str) and root_value else None,
+    )
+
+
+def load_job_space_lease(directory: Path) -> SpaceLeaseSpec | None:
+    """Load the start-time space lease declaration from a job directory."""
+    record: object = json.loads((directory / "job.json").read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError("space lease job record is not an object")
+    return space_lease_from_record(cast(dict[str, object], record))
 
 
 def write_result(path: Path, result: ConditionResult) -> None:

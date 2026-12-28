@@ -199,18 +199,36 @@ class MergeExecutionStatus:
             if required is not None and available is not None:
                 payload["short_bytes"] = max(0, int(required.group(1)) - int(available.group(1)))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.update_payload(payload)
         history_path = self.path.parent / "history.jsonl"
-        existing: list[str] = []
-        with suppress(FileNotFoundError):
-            existing = history_path.read_text(encoding="utf-8").splitlines()
-        record = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        temporary = history_path.with_name(f".{history_path.name}.{self.pid}.tmp")
-        try:
-            temporary.write_text("\n".join((*existing[-199:], record)) + "\n", encoding="utf-8")
-            os.replace(temporary, history_path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        history_lock_path = self.path.parent / "history.lock"
+        with history_lock_path.open("a+b") as lock_stream:
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+            active_owner = False
+            try:
+                decoded = json.loads(self.path.read_text(encoding="utf-8"))
+                current = cast(dict[str, object], decoded) if isinstance(decoded, dict) else {}
+                owner_pid = current.get("pid")
+                active_owner = bool(
+                    isinstance(owner_pid, int)
+                    and owner_pid != self.pid
+                    and current.get("stage") in {"預覽中", "等 y", "寫入中"}
+                    and _process_is_alive(owner_pid)
+                )
+            except (FileNotFoundError, OSError, json.JSONDecodeError):
+                pass
+            if not active_owner:
+                self.update_payload(payload)
+            existing: list[str] = []
+            with suppress(FileNotFoundError):
+                existing = history_path.read_text(encoding="utf-8").splitlines()
+            record = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            temporary = history_path.with_name(f".{history_path.name}.{self.pid}.tmp")
+            try:
+                temporary.write_text("\n".join((*existing[-199:], record)) + "\n", encoding="utf-8")
+                os.replace(temporary, history_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
 
     def update_payload(self, payload: dict[str, object]) -> None:
         """Atomically replace latest status with a terminal payload."""

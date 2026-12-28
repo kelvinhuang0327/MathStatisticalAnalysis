@@ -5753,6 +5753,18 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     execution = MergeExecutionStatus(
         status_path, source_filename, _execution_source_path(arguments, source_filename)
     )
+    try:
+        execution_guard = writer_lock(status_path)
+    except RuntimeError as exc:
+        try:
+            execution.finish(1, str(exc))
+        except Exception as record_error:
+            print(
+                f"msa_merge: could not record execution result: {record_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 1
     execution.safe_update("預覽中")
     try:
         prevent_idle_sleep(execution.pid)
@@ -5802,6 +5814,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         return result
     finally:
         restore_status()
+        execution_guard.close()
 
 
 _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001

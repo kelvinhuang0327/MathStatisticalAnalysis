@@ -350,6 +350,90 @@ def test_old_status_format_remains_readable(tmp_path: Path) -> None:
     assert "原因：" not in shown  # noqa: RUF001
 
 
+def test_duplicate_owner_launch_preserves_active_status_and_records_rejection(
+    tmp_path: Path,
+) -> None:
+    code = (
+        "import sys,time; from pathlib import Path; import tools.msa_merge as m; "
+        "root=Path(sys.argv[1]); m.canonical_project_root=lambda:root; "
+        "m._owner_execution_request=lambda _args:(True,'stage.sqlite3'); "
+        "m.prevent_idle_sleep=lambda _pid:False; m.send_macos_notification=lambda _msg:None; "
+        "m._main_impl=lambda _argv,**_kw:(time.sleep(float(sys.argv[2])) or 0); "
+        "raise SystemExit(m.main([]))"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+    first = subprocess.Popen(
+        [sys.executable, "-B", "-c", code, str(tmp_path), "5"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    latest = tmp_path / ".task-data/_scratch/msa_merge_status/latest.json"
+    try:
+        deadline = time.monotonic() + 5
+        while not latest.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert latest.exists()
+        first_status = json.loads(latest.read_text(encoding="utf-8"))
+        second = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(tmp_path), "0"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert second.returncode == 1
+        assert "another import is running" in second.stderr
+        still_active = json.loads(latest.read_text(encoding="utf-8"))
+        assert still_active == first_status
+        history = latest.parent / "history.jsonl"
+        rejected = [json.loads(line) for line in history.read_text().splitlines()]
+        assert rejected[-1]["result"] == "failed"
+        assert "another import is already running" in rejected[-1]["reason"]
+        assert first.wait(timeout=10) == 0
+        completed = json.loads(latest.read_text(encoding="utf-8"))
+        assert completed["result"] == "success"
+        assert completed["pid"] == first_status["pid"]
+
+        interrupted = subprocess.Popen(
+            [sys.executable, "-B", "-c", code, str(tmp_path), "60"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        deadline = time.monotonic() + 5
+        interrupted_status: dict[str, object] | None = None
+        while interrupted_status is None and time.monotonic() < deadline:
+            try:
+                candidate = json.loads(latest.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                time.sleep(0.01)
+                continue
+            if candidate.get("pid") == interrupted.pid:
+                interrupted_status = candidate
+            else:
+                time.sleep(0.01)
+        assert interrupted_status is not None
+        interrupted.kill()
+        interrupted.wait(timeout=5)
+        assert "階段: 已中斷" in msa_merge_runtime.format_merge_status(latest)
+        recovery = subprocess.run(
+            [sys.executable, "-B", "-c", code, str(tmp_path), "0"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert recovery.returncode == 0
+        assert json.loads(latest.read_text(encoding="utf-8"))["result"] == "success"
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait(timeout=5)
+
+
 @pytest.mark.parametrize(
     ("reason", "expected"),
     [

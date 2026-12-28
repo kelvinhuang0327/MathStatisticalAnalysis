@@ -39,6 +39,8 @@ _WINDOWS = frozenset({"FULL", "RECENT_750", "RECENT_300", "RECENT_50"})
 _CELL_FINGERPRINT_BLOCK_ROWS = 300_000
 _TICKET_FINGERPRINT_BLOCK_ROWS = 2_000_000
 _TICKET_FINGERPRINT_BATCH_ROWS = 500
+# Leave headroom below the 20,000-cell case where caching dominated peak memory.
+_MAX_MATERIALIZED_SUMMARY_CELLS = 10_000
 
 
 class RankingLoader(Protocol):
@@ -134,6 +136,37 @@ def _is_disabled() -> bool:
         "yes",
         "on",
     }
+
+
+def _source_exceeds_materialized_summary_limit(
+    store: Any, lottery_type: str, upper_bound: int | None
+) -> bool:
+    """Keep large cell streams out of the JSON summary's in-memory cell list."""
+    try:
+        with contextlib.closing(_open_fingerprint_database(str(store.database))) as connection:
+            # A custom snapshot loader can use a token-only SQLite database.
+            # In that case there is no replay cell table to measure.
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='replay_backfill_cells'"
+            ).fetchone() is None:
+                return False
+            if upper_bound is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM replay_backfill_cells "
+                    "WHERE lottery_type=? LIMIT ?)",
+                    (lottery_type, _MAX_MATERIALIZED_SUMMARY_CELLS + 1),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM replay_backfill_cells "
+                    "WHERE lottery_type=? AND target_draw_id <> '' "
+                    "AND target_draw_id NOT GLOB '*[^0-9]*' "
+                    "AND CAST(target_draw_id AS INTEGER) BETWEEN 1 AND ? LIMIT ?)",
+                    (lottery_type, upper_bound, _MAX_MATERIALIZED_SUMMARY_CELLS + 1),
+                ).fetchone()
+    except (AttributeError, OSError, sqlite3.Error, TypeError, ValueError):
+        return True
+    return row is None or type(row[0]) is not int or row[0] > _MAX_MATERIALIZED_SUMMARY_CELLS
 
 
 def _file_stat(path: Path) -> tuple[int, int, int, int] | None:
@@ -445,11 +478,10 @@ def _fingerprint_ticket_block(
     cursor = connection.execute(
         "SELECT c.strategy_id,c.strategy_version,t.cell_identity,t.ticket_position,"
         "t.main_numbers_json,t.special_numbers_json,t.main_hit_count,t.special_hit,t.prize_tier "
-        "FROM replay_backfill_tickets AS t NOT INDEXED "
-        "CROSS JOIN replay_backfill_cells AS c "
-        "WHERE t.rowid>=? AND t.rowid<? AND c.cell_identity=t.cell_identity "
-        "AND c.lottery_type=?" + bound_clause + " ORDER BY t.rowid",
-        (rowid_start, rowid_end, lottery_type, *bound_values),
+        "FROM replay_backfill_cells AS c "
+        "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
+        "WHERE c.lottery_type=? AND t.rowid>=? AND t.rowid<?" + bound_clause + " ORDER BY t.rowid",
+        (lottery_type, rowid_start, rowid_end, *bound_values),
     )
     hashers: dict[str, Any] = {}
     digests: dict[str, Any] = {}
@@ -1130,6 +1162,17 @@ def _cached_summary(
             with loader() as snapshot:
                 yield snapshot
                 metrics.read_seconds = time.perf_counter() - read_started
+                metrics.total_seconds = time.perf_counter() - started
+            return
+
+        upper_bound_value = context.get("effective_upper_bound")
+        upper_bound = upper_bound_value if type(upper_bound_value) is int else None
+        if _source_exceeds_materialized_summary_limit(store, lottery_type, upper_bound):
+            read_started = time.perf_counter()
+            with loader() as snapshot:
+                yield snapshot
+                metrics.read_seconds = time.perf_counter() - read_started
+                metrics.maximum_target_draw_id = _maximum_target_id(snapshot[0])
                 metrics.total_seconds = time.perf_counter() - started
             return
 

@@ -32,6 +32,19 @@ page_state_type = cast(Callable[..., object], subject.__dict__["PageState"])
 no_visible_rows_reason = cast(
     Callable[[str, object], str], subject.__dict__["_no_visible_rows_reason"]
 )
+designed_empty_reason = cast(
+    Callable[[str, bool], str | None], subject.__dict__.get("_designed_empty_reason")
+)
+route_document_url = cast(
+    Callable[[str, str, str], str], subject.__dict__.get("route_document_url")
+)
+ordered_routes = cast(
+    Callable[[tuple[str, ...], bool], tuple[str, ...]], subject.__dict__.get("ordered_routes")
+)
+official_local_start_environment = cast(
+    Callable[[Path, dict[str, str] | None], dict[str, str]],
+    subject.__dict__.get("official_local_start_environment"),
+)
 
 
 class _RequestRecordLike(Protocol):
@@ -112,6 +125,38 @@ def test_classify_page_requires_visible_data_rows() -> None:
     assert "真實資料列" in reason
 
 
+def test_classify_page_reports_expected_empty_routes_without_calling_them_broken() -> None:
+    reason = designed_empty_reason("future-modules", False)
+
+    assert reason is not None
+    assert classify_page(
+        rows=0,
+        source_not_configured=False,
+        alert_visible=False,
+        console_error=None,
+        request_error=None,
+        timed_out=False,
+        pending_request=None,
+        designed_empty_reason=reason,
+    ) == ("依設計不顯示資料", reason)
+
+
+def test_each_route_document_url_forces_a_distinct_full_load() -> None:
+    first = route_document_url("http://127.0.0.1:5173", "t539-replay", "run-0")
+    second = route_document_url("http://127.0.0.1:5173", "future-modules", "run-1")
+
+    assert first.endswith("?msa_page_audit=run-0#/t539-replay")
+    assert second.endswith("?msa_page_audit=run-1#/future-modules")
+    assert first.split("#", maxsplit=1)[0] != second.split("#", maxsplit=1)[0]
+
+
+def test_route_batch_can_run_in_reverse_order() -> None:
+    routes = ("data-operations", "history", "ranking-matrix")
+
+    assert ordered_routes(routes, False) == routes
+    assert ordered_routes(routes, True) == tuple(reversed(routes))
+
+
 def test_no_visible_rows_reason_identifies_successful_request_without_exposing_period_id() -> None:
     request = request_record_type(
         url="http://127.0.0.1:8000/api/v1/t539-historical/runs/T539_EXTEND_115000296_c159da43/success-windows",
@@ -172,11 +217,49 @@ def test_period_detection_ignores_unlabelled_nine_digit_ids() -> None:
     assert period_re.findall("strategy id 895052122") == []
 
 
-def test_extract_periods_keeps_draw_tokens_and_ignores_unrelated_ids() -> None:
-    assert extract_periods("B649115000011 T539_EXTEND_115000296_c159da43 id 895052122") == (
-        115000011,
-        115000296,
+def test_extract_periods_uses_only_visibly_labelled_period_values() -> None:
+    assert extract_periods(
+        "期號：115000011，第 115000102 期，Draw ID: 114000065; "  # noqa: RUF001
+        "T539_EXTEND_115000296_c159da43 id 895052122"
+    ) == (114000065, 115000011, 115000102)
+    assert extract_periods("T539_EXTEND_115000296_c159da43 id 895052122") == ()
+
+
+def test_official_local_start_uses_default_b649_scheduler_health_path(tmp_path: Path) -> None:
+    repository_root = tmp_path / "workspace" / "MathStatisticalAnalysis"
+
+    environment = official_local_start_environment(repository_root, {})
+
+    assert environment["LOTTOLAB_B649_GOALC_HEALTH_PATH"] == str(
+        tmp_path
+        / "workspace"
+        / ".task-data"
+        / "B649_OPERATIONAL_PREDICTION_LOOP_R1"
+        / "scheduler"
+        / "health.json"
     )
+
+
+def test_official_local_start_preserves_an_explicit_scheduler_health_path(tmp_path: Path) -> None:
+    configured = str(tmp_path / "owner-health.json")
+
+    environment = official_local_start_environment(
+        tmp_path / "workspace" / "MathStatisticalAnalysis",
+        {"LOTTOLAB_B649_GOALC_HEALTH_PATH": configured},
+    )
+
+    assert environment["LOTTOLAB_B649_GOALC_HEALTH_PATH"] == configured
+
+
+def test_official_local_start_uses_task_checkout_pythonpath(tmp_path: Path) -> None:
+    repository_root = tmp_path / "workspace" / "MathStatisticalAnalysis"
+
+    environment = official_local_start_environment(
+        repository_root,
+        {"PYTHONPATH": "/task/worktree/src"},
+    )
+
+    assert environment["PYTHONPATH"] == str(repository_root / "src")
 
 
 def test_not_configured_api_error_code_is_recognized() -> None:

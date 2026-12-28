@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -71,29 +72,17 @@ def maybe_exec_under_slot(label: str, command: Sequence[str]) -> int | None:
     except ValueError as exc:
         print(f"invalid heavy-slot space precondition: {exc}", file=sys.stderr)
         return 64
-    if minimum_gib is not None:
-        if str(repository_root) not in sys.path:
-            sys.path.insert(0, str(repository_root))
-        from tools.msa_heavy_conditions import ConditionChecker, project_main_root
-
-        main_root = project_main_root(repository_root)
-        checker = ConditionChecker(
-            {"free_gib": minimum_gib},
-            project_root=repository_root,
-            jobs_root=main_root / ".task-data" / "_scratch" / "heavy-jobs",
-            cwd=Path.cwd(),
-            environment=environment,
-            task_id=label,
-        )
-        result = checker.check(force_space=True)
-        if not result.satisfied:
-            print(
-                f"SPACE_PRECHECK_FAILED label={label}: " + "; ".join(result.missing),
-                file=sys.stderr,
-                flush=True,
-            )
-            return failure_code
     slot_tool = repository_root / "tools" / "msa_heavy_slot.py"
+    if minimum_gib is not None:
+        precheck_command = [sys.executable, "-B", str(slot_tool), "precheck", "--label", label]
+        precheck_command.extend(["--require-free-gib", str(minimum_gib)])
+        try:
+            precheck = subprocess.run(precheck_command, env=environment.copy(), check=False)
+        except OSError as exc:
+            print(f"SPACE_PRECHECK_FAILED label={label}: {exc}", file=sys.stderr, flush=True)
+            return failure_code
+        if precheck.returncode != 0:
+            return failure_code
     slot_command = [
         sys.executable,
         "-B",

@@ -1435,8 +1435,31 @@ def _option_value(options: Sequence[str], name: str) -> str | None:
     return options[index + 1]
 
 
+def _space_precheck(label: str, minimum_gib: float) -> int:
+    """Check declared free space once, before the command joins the queue."""
+    checker = ConditionChecker(
+        {"free_gib": minimum_gib},
+        project_root=ROOT,
+        jobs_root=project_main_root(ROOT) / ".task-data" / "_scratch" / "heavy-jobs",
+        cwd=Path.cwd(),
+        environment=os.environ,
+        task_id=label,
+    )
+    result = checker.check(force_space=True)
+    if result.satisfied:
+        return 0
+    print(
+        f"SPACE_PRECHECK_FAILED label={label}: " + "; ".join(result.missing),
+        file=sys.stderr,
+        flush=True,
+    )
+    return 75
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if arguments is None else arguments)
+    if len(args) == 5 and args[:2] == ["precheck", "--label"] and args[3] == "--require-free-gib":
+        return _space_precheck(args[2], float(args[4]))
     if args in (["status"], ["status", "--task-status"]):
         try:
             for line in status_lines(

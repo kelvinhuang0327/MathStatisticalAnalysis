@@ -576,6 +576,7 @@ def test_custom_check_error_and_timeout_never_run_the_command(
         "read_memory_status",
         lambda: heavy_slot.MemoryStatus(percentage=80),
     )
+    monkeypatch.delenv("CI", raising=False)  # CI mode never waits for conditions
     monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path / "locks"))
     monkeypatch.setenv("MSA_HEAVY_SLOT_COUNT", "1")
     monkeypatch.setenv("MSA_HEAVY_SLOT_TESTING", "1")

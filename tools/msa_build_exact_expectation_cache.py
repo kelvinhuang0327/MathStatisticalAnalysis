@@ -339,11 +339,25 @@ def _collect_source_geometries(
                     )
             save_current()
         else:
-            if checked_max_draw_id is not None:
-                cursor = connection.execute(
+            cell_columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(replay_backfill_cells)")
+            }
+            has_strategy_cols = {"strategy_id", "strategy_version"} <= cell_columns
+            if has_strategy_cols:
+                select_prefix = (
                     "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
                     "t.ticket_position,t.main_numbers_json "
-                    "FROM replay_backfill_cells AS c "
+                )
+            else:
+                select_prefix = (
+                    "SELECT c.cell_identity,'<unknown>','<unknown>',"
+                    "t.ticket_position,t.main_numbers_json "
+                )
+            if checked_max_draw_id is not None:
+                cursor = connection.execute(
+                    select_prefix
+                    + "FROM replay_backfill_cells AS c "
                     "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
                     "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
                     "AND CAST(c.target_draw_id AS INTEGER) <= ? "
@@ -352,9 +366,8 @@ def _collect_source_geometries(
                 )
             else:
                 cursor = connection.execute(
-                    "SELECT c.cell_identity,c.strategy_id,c.strategy_version,"
-                    "t.ticket_position,t.main_numbers_json "
-                    "FROM replay_backfill_cells AS c "
+                    select_prefix
+                    + "FROM replay_backfill_cells AS c "
                     "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
                     "WHERE c.lottery_type='BIG_LOTTO' AND c.execution_status='COMPLETE' "
                     "ORDER BY c.cell_identity,t.ticket_position"

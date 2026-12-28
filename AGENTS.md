@@ -29,6 +29,7 @@
 - 推送被拒或遠端 PR 分支有新提交時，先跑 `tools/msa_branch_adopt.py`；只有 main 合併就接上續做，不結案、不等 Owner。
 - PR 標題、說明及 Draft／Ready 狀態只能由開這個 PR 的對話修改；其他對話只讀，除非 Owner 在 prompt 指定接手。任何對話不得撤銷 Owner 的手動變更，也不得批次修改其他對話的 PR。
 - PR 合併後執行 tools/msa_update_main.py 讓主 checkout 跟上；沒有新提交時顯示「已是最新」並退出 0；需要確認時先送通知，只在互動終端詢問，預設最多等 10 分鐘（可用 --confirmation-timeout-seconds 調整），逾時等同拒絕；更新只會被實際使用本次變更檔案或無法判斷來源的程序擋下，僅使用虛擬環境或路徑的程序不擋。
+- main 更新後，以現存小型暫存庫和 tools/msa_scratch_clone_guard.py 建立的唯讀正式庫複本執行一次 .venv/bin/python -B tools/msa_main_smoke.py --stage-db <暫存庫> --ranking-db <唯讀複本>；首次由 Owner 確認基準時加 --accept-current-baseline <說明>，後續只有「正常」代表快檢通過。
 - main 更新後先用 `tools/msa_stage_rerun_check.py` 檢查暫存庫；只重跑判定「要重跑」的策略，「無法判斷」先釐清原因。
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
 - 回報進度一律執行 `.venv/bin/python -B tools/msa_progress.py`；需要機器可讀格式時加 `--json`。

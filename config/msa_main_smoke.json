@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "limits": {
+    "seconds": 600,
+    "read_bytes": 20000000000,
+    "minimum_free_bytes": 3221225472,
+    "full_percent": 99.5,
+    "disk_saturated_mbps": 1500,
+    "disk_samples": 2,
+    "output_bytes": 20000000,
+    "item_seconds": {
+      "msa_merge_status": 30,
+      "msa_stage_rerun_check": 180,
+      "msa_stage_rank_preview": 180,
+      "msa_ranking_acceptance": 300,
+      "msa_progress": 600
+    },
+    "item_read_bytes": {
+      "msa_merge_status": 500000000,
+      "msa_stage_rerun_check": 2000000000,
+      "msa_stage_rank_preview": 2000000000,
+      "msa_ranking_acceptance": 5000000000,
+      "msa_progress": 12000000000
+    }
+  },
+  "thresholds": {
+    "hard_read_bytes": {
+      "msa_merge_status": 500000000,
+      "msa_stage_rerun_check": 2000000000,
+      "msa_stage_rank_preview": 2000000000,
+      "msa_ranking_acceptance": 5000000000,
+      "msa_progress": 10000000000
+    },
+    "read": {
+      "ratio": 1.5,
+      "minimum_delta_bytes": 1000000000
+    },
+    "cpu": {
+      "ratio": 1.5,
+      "minimum_delta_seconds": 5
+    },
+    "elapsed": {
+      "ratio": 2.5,
+      "minimum_delta_seconds": 30
+    }
+  },
+  "rationale": {
+    "hard_read_bytes": "Stop a progress run at 12 GB; flag it as too much after 10 GB to catch the PR 1206 regression while limiting the read to 12 GB.",
+    "read_ratio": "A 50 percent increase plus at least 1 GB filters out small cache and filesystem variance.",
+    "cpu_ratio": "A 50 percent increase plus 5 CPU seconds catches sustained compute regressions without relying on busy-machine wall time.",
+    "elapsed_ratio": "Wall time is only a fallback signal and needs both a 2.5x increase and 30 seconds of added time.",
+    "disk_saturation": "Defer when both one-second iostat samples exceed 1500 MB/s; two samples reject a single short burst."
+  }
+}

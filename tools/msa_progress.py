@@ -50,7 +50,7 @@ Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 EXCLUSION_POLICY_SCHEMA = "msa-ranking-coverage-exclusions/1"
 INCOMPLETE_CELL_STATUSES = frozenset({"FAILED", "MISSING", "PARTIAL"})
-_FORMAL_COUNT_CACHE_VERSION = 2
+_FORMAL_COUNT_CACHE_VERSION = 3
 _SOURCE_SUFFIXES = (
     "__source_order_v1",
     "__source_parity_v1",
@@ -618,7 +618,7 @@ def read_bounded_cell_counts(
                 + index_hint
                 + " JOIN replay_backfill_run_cells AS rc "
                 "USING(cell_identity) WHERE c.lottery_type=? "
-                "AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?) GROUP BY rc.run_id",
+                "AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?)",
                 (lottery, upper_bound),
             ):
                 run_key = str(run_id)

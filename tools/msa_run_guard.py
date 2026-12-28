@@ -1273,6 +1273,11 @@ def _legacy_goalless_records(
         for path in children:
             if path.name.startswith(("goal-", "branch-", "pr-")):
                 continue
+            if re.fullmatch(
+                r"continued-[0-9a-f]{64}-(?:goal|branch|pr)-[0-9a-f]{64}",
+                path.name,
+            ) or re.fullmatch(r"output-root-[0-9a-f]{64}", path.name):
+                continue
             if (
                 path.is_symlink()
                 or not path.is_dir()

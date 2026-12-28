@@ -2138,7 +2138,7 @@ def test_merged_branch_key_does_not_block_continuation(tmp_path: Path) -> None:
     )
     owner_file = parent_path / "owner.json"
     owner = json.loads(owner_file.read_text(encoding="utf-8"))
-    now = datetime.now().astimezone()
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
     old_epoch = now.timestamp() - timedelta(minutes=32).total_seconds()
     owner["created_at"] = datetime.fromtimestamp(old_epoch, tz=now.tzinfo).isoformat()
     owner_file.write_text(json.dumps(owner), encoding="utf-8")

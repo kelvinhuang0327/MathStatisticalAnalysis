@@ -16,11 +16,12 @@ import datetime as dt
 import heapq
 import json
 import os
+import shlex
 import stat
 import sys
 import time
-from collections.abc import Iterable, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from array import array
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -46,8 +47,12 @@ else:
 PROJECT_ROOT = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 SCRATCH_RELATIVE = Path(".task-data/_scratch")
 FORMAL_DATABASE_RELATIVE = Path("data/databases/replay-backfill.sqlite3")
-MAX_WORKERS = 6
+MAX_WORKERS = 1
 UNRECORDED_FULL_CLONE_MIN_BYTES = 5_000_000_000
+_RECENT_ACTIVITY_NS = 48 * 60 * 60 * 1_000_000_000
+_UINT64_LIMIT = 1 << 64
+
+ExtentRanges = Sequence[tuple[int, int]] | array[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +64,8 @@ class Candidate:
     holder: str | None = None
     holder_status: str | None = None
     clone_key: str | None = None
+    last_activity: str | None = None
+    process_open: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +73,7 @@ class ExtentFile:
     path: str
     device: int | None
     logical_bytes: int | None
-    extents: tuple[tuple[int, int], ...] | None
+    extents: ExtentRanges | None
     error: str | None = None
 
     def as_dict(self) -> dict[str, object]:
@@ -75,7 +82,7 @@ class ExtentFile:
             "device": self.device,
             "logical_bytes": self.logical_bytes,
             "extent_bytes": None if self.extents is None else ranges_bytes(self.extents),
-            "extent_count": None if self.extents is None else len(self.extents),
+            "extent_count": None if self.extents is None else _extent_count(self.extents),
             "status": "KNOWN" if self.extents is not None else "UNKNOWN",
             "error": self.error,
         }
@@ -95,11 +102,55 @@ def merge_ranges(ranges: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ..
     return tuple(merged)
 
 
-def ranges_bytes(ranges: Iterable[tuple[int, int]]) -> int:
-    return sum(end - start for start, end in ranges)
+def ranges_bytes(ranges: ExtentRanges | Iterable[tuple[int, int]]) -> int:
+    pairs = _iter_ranges(cast(array[int], ranges)) if isinstance(ranges, array) else ranges
+    return sum(end - start for start, end in pairs)
 
 
-def _sorted_ranges(ranges: Sequence[tuple[int, int]]) -> Sequence[tuple[int, int]]:
+def _iter_ranges(ranges: ExtentRanges) -> Iterable[tuple[int, int]]:
+    if isinstance(ranges, array):
+        compact = cast(array[int], ranges)
+        if compact.typecode != "Q" or compact.itemsize != 8 or len(compact) % 2:
+            raise ValueError("compact extents must contain uint64 start/end pairs")
+        return (
+            (compact[index], compact[index + 1])
+            for index in range(0, len(compact), 2)
+        )
+    return ranges
+
+
+def _extent_count(ranges: ExtentRanges) -> int:
+    return len(cast(array[int], ranges)) // 2 if isinstance(ranges, array) else len(ranges)
+
+
+def _compact_sorted_ranges(ranges: Iterable[tuple[int, int]]) -> array[int]:
+    """Sort and coalesce ranges into 16-byte uint64 pairs per interval."""
+    packed: list[int] = []
+    for start, end in ranges:
+        if start < 0 or end <= start or start >= _UINT64_LIMIT or end >= _UINT64_LIMIT:
+            raise ValueError("physical ranges must fit positive uint64 half-open bounds")
+        packed.append((start << 64) | end)
+    packed.sort()
+    merged: array[int] = array("Q")
+    current_start: int | None = None
+    current_end: int | None = None
+    for value in packed:
+        start, end = value >> 64, value & (_UINT64_LIMIT - 1)
+        if current_start is None or current_end is None:
+            current_start, current_end = start, end
+        elif start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            merged.extend((current_start, current_end))
+            current_start, current_end = start, end
+    if current_start is not None and current_end is not None:
+        merged.extend((current_start, current_end))
+    return merged
+
+
+def _sorted_ranges(ranges: ExtentRanges) -> Iterable[tuple[int, int]]:
+    if isinstance(ranges, array):
+        return _iter_ranges(cast(array[int], ranges))
     previous_start = -1
     sorted_input = True
     for start, end in ranges:
@@ -112,7 +163,7 @@ def _sorted_ranges(ranges: Sequence[tuple[int, int]]) -> Sequence[tuple[int, int
 
 
 def _union_range_stream(
-    range_groups: Sequence[Sequence[tuple[int, int]]],
+    range_groups: Sequence[ExtentRanges],
 ) -> Iterable[tuple[int, int]]:
     """Merge already-sorted per-file ranges without flattening millions of extents."""
     sorted_groups = [_sorted_ranges(group) for group in range_groups if group]
@@ -150,8 +201,8 @@ def exact_reclaim_bytes(files: Sequence[ExtentFile], target_paths: set[str]) -> 
     ):
         return None
 
-    target_ranges_by_device: dict[int, list[Sequence[tuple[int, int]]]] = {}
-    retained_ranges_by_device: dict[int, list[Sequence[tuple[int, int]]]] = {}
+    target_ranges_by_device: dict[int, list[ExtentRanges]] = {}
+    retained_ranges_by_device: dict[int, list[ExtentRanges]] = {}
     for entry in files:
         if entry.extents is None or entry.device is None:
             continue
@@ -187,15 +238,17 @@ def exact_reclaim_bytes(files: Sequence[ExtentFile], target_paths: set[str]) -> 
 
 
 def _known_union_bytes(files: Sequence[ExtentFile]) -> int:
-    ranges_by_device: dict[int, list[Sequence[tuple[int, int]]]] = {}
+    ranges_by_device: dict[int, list[ExtentRanges]] = {}
     for entry in files:
         if entry.extents is not None and entry.device is not None:
             ranges_by_device.setdefault(entry.device, []).append(entry.extents)
     return sum(ranges_bytes(_union_range_stream(ranges)) for ranges in ranges_by_device.values())
 
 
-def _normalized_ranges(ranges: Sequence[tuple[int, int]]) -> Sequence[tuple[int, int]]:
+def _normalized_ranges(ranges: ExtentRanges) -> ExtentRanges:
     """Keep already merged file extents, merging overlaps in synthetic inputs."""
+    if isinstance(ranges, array):
+        return cast(array[int], ranges)
     previous_end = -1
     for start, end in ranges:
         if start < 0 or end <= start:
@@ -207,9 +260,9 @@ def _normalized_ranges(ranges: Sequence[tuple[int, int]]) -> Sequence[tuple[int,
 
 
 def _tagged_range_events(
-    file_index: int, ranges: Sequence[tuple[int, int]]
+    file_index: int, ranges: ExtentRanges
 ) -> Iterable[tuple[int, int, int]]:
-    for start, end in ranges:
+    for start, end in _iter_ranges(ranges):
         yield start, end, file_index
 
 
@@ -229,7 +282,7 @@ def _known_group_metrics(
     categories = sorted({item.category for item in candidates})
     formal_paths = _group_paths(candidates, "formal_database")
     immediate_paths = _group_paths(
-        candidates, "expired_preview", "old_backup", "released_copy"
+        candidates, "expired_preview", "old_backup", "released_copy", "unrecorded_copy"
     )
     held_by_clone: dict[str, set[str]] = {}
     for item in candidates:
@@ -374,7 +427,14 @@ def measure_extent_file(raw_path: str) -> ExtentFile:
                 None,
                 "file changed before extent scan",
             )
-        raw_extents = msa_space_snapshot.read_file_physical_extents(descriptor, opened.st_size)
+        ranges = _compact_sorted_ranges(
+            (
+                (offset, offset + length)
+                for offset, length in msa_space_snapshot.iter_file_physical_extents(
+                    descriptor, opened.st_size
+                )
+            )
+        )
         after = os.fstat(descriptor)
         path_after = path.lstat()
         identity = (
@@ -404,7 +464,6 @@ def measure_extent_file(raw_path: str) -> ExtentFile:
                 None,
                 "file changed during extent scan",
             )
-        ranges = merge_ranges((offset, offset + length) for offset, length in raw_extents)
         return ExtentFile(raw_path, opened.st_dev, opened.st_size, ranges)
     except (OSError, ValueError, OverflowError) as exc:
         return ExtentFile(
@@ -419,11 +478,10 @@ def measure_extent_file(raw_path: str) -> ExtentFile:
 
 
 def measure_extent_files(paths: Iterable[Path], *, workers: int = MAX_WORKERS) -> list[ExtentFile]:
+    """Measure files serially so a worker pool cannot retain several large maps."""
+    del workers  # Kept for call compatibility; compact maps are scanned one file at a time.
     unique_paths = sorted({str(path) for path in paths})
-    if not unique_paths:
-        return []
-    with ProcessPoolExecutor(max_workers=max(1, workers)) as executor:
-        return list(executor.map(measure_extent_file, unique_paths))
+    return [measure_extent_file(path) for path in unique_paths]
 
 
 def _source_path_matches(value: object, formal_path: Path) -> bool:
@@ -466,6 +524,7 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
         # Retention decisions do not use private_bytes; the full extent scan below does.
         private_size=_not_needed_private_size,
     )
+
     backup_plan = msa_backup_retention.build_plan(backup_runtime, keep=1)
     backup_seconds = time.perf_counter() - backup_started
     backup_count = {"DELETE": 0, "KEEP": 0, "SKIP": 0}
@@ -509,6 +568,7 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
     invalid_holder_clone_paths: set[str] = set()
     holder_sidecars: list[Path] = []
     clone_shaped_paths: set[Path] = set()
+    clone_directory_count = 0
     scratch_scan_errors: list[str] = []
     held_copies: list[dict[str, object]] = []
     clone_counts = {"released_delete_candidate": 0, "held": 0, "unknown": 0}
@@ -522,13 +582,21 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
         scratch_root, followlinks=False, onerror=record_walk_error
     ):
         current_path = Path(current)
+        under_guard_clone = any(
+            part.casefold().startswith(".msa-apfs-clone-")
+            for part in current_path.relative_to(scratch_root).parts
+        )
+        if current_path.name.casefold().startswith(".msa-apfs-clone-"):
+            clone_directory_count += 1
         # os.walk with followlinks=False does not descend into symlink directories.
         # Avoid one extra lstat per directory in the large scratch inventory.
         for name in files:
             path = current_path / name
             if name.endswith(".holder.json"):
                 holder_sidecars.append(path)
-            elif "replay-backfill" in name.casefold() and name.casefold().endswith(".sqlite3"):
+            elif name.casefold().endswith(".sqlite3") and (
+                "replay-backfill" in name.casefold() or under_guard_clone
+            ):
                 clone_shaped_paths.add(path)
     scratch_walk_seconds = time.perf_counter() - scratch_walk_started
     observed_holder_time = dt.datetime.now(dt.UTC)
@@ -633,7 +701,13 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
             info = path.lstat()
         except OSError:
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_size < UNRECORDED_FULL_CLONE_MIN_BYTES:
+        under_guard_clone = any(
+            part.casefold().startswith(".msa-apfs-clone-")
+            for part in path.relative_to(scratch_root).parts[:-1]
+        )
+        if not stat.S_ISREG(info.st_mode) or (
+            info.st_size < UNRECORDED_FULL_CLONE_MIN_BYTES and not under_guard_clone
+        ):
             continue
         add(
             Candidate(
@@ -641,6 +715,7 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
                 "unknown_copy",
                 "UNKNOWN",
                 "replay database clone-shaped file has no valid holder classification",
+                clone_key=path_text,
             )
         )
         clone_counts["unknown"] += 1
@@ -654,6 +729,7 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
         "scratch_walk_seconds": round(scratch_walk_seconds, 3),
         "holder_record_count": len(holder_sidecars),
         "clone_shaped_file_count": len(clone_shaped_paths),
+        "msa_apfs_clone_directory_count": clone_directory_count,
         "backup_classification": backup_count,
         "missing_backup_rows_without_files": missing_backup_rows,
         "preview_classification": preview_count,
@@ -671,9 +747,349 @@ def discover_candidates(root: Path, output_dir: Path) -> tuple[list[Candidate], 
     )
 
 
+def _same_physical_extents(left: ExtentFile, right: ExtentFile) -> bool:
+    if (
+        left.extents is None
+        or right.extents is None
+        or left.device is None
+        or left.device != right.device
+        or left.logical_bytes != right.logical_bytes
+        or _extent_count(left.extents) != _extent_count(right.extents)
+    ):
+        return False
+    return all(
+        left_range == right_range
+        for left_range, right_range in zip(
+            _iter_ranges(left.extents), _iter_ranges(right.extents), strict=True
+        )
+    )
+
+
+def classify_unrecorded_copies(
+    candidates: Sequence[Candidate], files: Sequence[ExtentFile]
+) -> list[Candidate]:
+    """Mark unrecorded clones unchanged only when their complete extent map matches."""
+    by_path = {entry.path: entry for entry in files}
+    references = [
+        entry
+        for item in candidates
+        if item.category in {"formal_database", "kept_backup", "old_backup"}
+        and (entry := by_path.get(str(item.path))) is not None
+    ]
+    classified: list[Candidate] = []
+    for item in candidates:
+        if item.category != "unknown_copy" or item.clone_key is None:
+            classified.append(item)
+            continue
+        file_entry = by_path.get(str(item.path))
+        if file_entry is None or file_entry.extents is None:
+            classified.append(item)
+            continue
+        unchanged_reference = next(
+            (
+                reference
+                for reference in references
+                if _same_physical_extents(file_entry, reference)
+            ),
+            None,
+        )
+        if unchanged_reference is None:
+            classified.append(item)
+            continue
+        classified.append(
+            replace(
+                item,
+                category="unrecorded_copy",
+                disposition="DELETE",
+                reason=(
+                    "unrecorded APFS clone has a byte-for-byte identical physical extent map "
+                    f"to {unchanged_reference.path}; msa_delete preview required"
+                ),
+            )
+        )
+    return classified
+
+
+def classify_copy_safety(
+    candidates: Sequence[Candidate],
+    output_dir: Path,
+    *,
+    extent_files: Sequence[ExtentFile] | None = None,
+    now: dt.datetime | None = None,
+    open_status: Callable[
+        [Sequence[Path], Path], dict[Path, tuple[bool | None, str | None]]
+    ] = msa_scratch_clone_guard.lsof_status,
+) -> list[Candidate]:
+    """Keep recent or open clone files out of the delete list, failing closed."""
+    extents_by_path = (
+        {item.path: item for item in extent_files} if extent_files is not None else None
+    )
+    clone_groups: dict[str, list[Candidate]] = {}
+    for item in candidates:
+        if item.clone_key is not None and item.category in {
+            "released_copy",
+            "held_copy",
+            "unknown_copy",
+            "unrecorded_copy",
+        }:
+            clone_groups.setdefault(item.clone_key, []).append(item)
+    if not clone_groups:
+        return list(candidates)
+
+    assets_by_clone: dict[str, list[Path]] = {}
+    all_assets: set[Path] = set()
+    for clone_key, items in clone_groups.items():
+        assets = {item.path for item in items}
+        clone_path = Path(clone_key)
+        writer_lock = Path(f"{clone_path}.writer.lock")
+        for optional in (writer_lock, Path(f"{clone_path}.holder.json")):
+            if optional.exists():
+                assets.add(optional)
+        assets_by_clone[clone_key] = sorted(assets)
+        all_assets.update(assets)
+
+    try:
+        observations = open_status(sorted(all_assets), output_dir)
+    except (OSError, RuntimeError, ValueError) as exc:
+        observations = {path: (None, f"lsof status failed: {exc}") for path in all_assets}
+
+    observed_now = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
+    now_ns = int(observed_now.timestamp() * 1_000_000_000)
+    updates: dict[str, tuple[str, str, dt.datetime | None, bool | None, str]] = {}
+    for clone_key, items in clone_groups.items():
+        assets = assets_by_clone[clone_key]
+        statuses = [observations.get(path, (None, "missing lsof result")) for path in assets]
+        if any(status[0] is True for status in statuses):
+            process_open: bool | None = True
+        elif any(status[0] is None for status in statuses):
+            process_open = None
+        else:
+            process_open = False
+
+        activity_ns: list[int] = []
+        activity_unknown = False
+        for path in assets:
+            try:
+                info = path.lstat()
+                parent_info = path.parent.stat()
+            except OSError:
+                activity_unknown = True
+                continue
+            activity_ns.extend((info.st_mtime_ns, info.st_ctime_ns, parent_info.st_mtime_ns))
+        last_ns = max(activity_ns, default=None)
+        last_activity = (
+            None
+            if last_ns is None or activity_unknown
+            else dt.datetime.fromtimestamp(last_ns / 1_000_000_000, dt.UTC)
+        )
+        recent = (
+            last_activity is None
+            or now_ns - int(last_activity.timestamp() * 1_000_000_000) < _RECENT_ACTIVITY_NS
+        )
+        original = items[0]
+        safe_lifecycle = (
+            original.category == "unrecorded_copy"
+            or (original.category == "released_copy" and original.holder_status == "RELEASED")
+        )
+        if original.category == "unknown_copy":
+            reason = "extent map is UNKNOWN or does not match the formal database/backups"
+            category, disposition = "unknown_copy", "UNKNOWN"
+        elif not safe_lifecycle:
+            reason = "holder is not released; Owner decision required"
+            category, disposition = "held_copy", "HELD"
+        elif process_open is True:
+            reason = "a process has this clone asset open"
+            category, disposition = "held_copy", "HELD"
+        elif process_open is None:
+            reason = "open-file status is UNKNOWN"
+            category, disposition = "held_copy", "HELD"
+        elif recent:
+            reason = "clone assets or containing directory had activity within 48 hours"
+            category, disposition = "held_copy", "HELD"
+        elif extents_by_path is not None and any(
+            (extent := extents_by_path.get(str(item.path))) is None
+            or extent.extents is None
+            for item in items
+        ):
+            reason = "physical extent map is UNKNOWN; clone cannot enter the delete list"
+            category, disposition = "unknown_copy", "UNKNOWN"
+        else:
+            reason = "clone is unchanged or holder-released; msa_delete preview required"
+            category, disposition = original.category, "DELETE"
+        for status in statuses:
+            if status[0] is None:
+                reason += "; lsof could not confirm every asset is closed"
+                break
+        for path, (opened, detail) in zip(assets, statuses, strict=True):
+            if opened is True:
+                reason += f"; open: {path} ({detail or 'unknown PID'})"
+                break
+        updates[clone_key] = (category, disposition, last_activity, process_open, reason)
+
+    result: list[Candidate] = []
+    for item in candidates:
+        update = updates.get(item.clone_key or "")
+        if update is None:
+            result.append(item)
+            continue
+        category, disposition, last_activity, process_open, group_reason = update
+        reason = f"{item.reason}; {group_reason}"
+        result.append(
+            replace(
+                item,
+                category=category,
+                disposition=disposition,
+                reason=reason,
+                last_activity=(last_activity.isoformat() if last_activity is not None else None),
+                process_open=process_open,
+            )
+        )
+    return result
+
 def _group_paths(candidates: Sequence[Candidate], *categories: str) -> set[str]:
     allowed = set(categories)
     return {str(item.path) for item in candidates if item.category in allowed}
+
+
+def _minimal_candidate_groups(
+    candidates: Sequence[Candidate], files: Sequence[ExtentFile]
+) -> list[dict[str, object]] | None:
+    """Group candidate files that share physical blocks into indivisible sets."""
+    candidate_categories = {
+        "expired_preview",
+        "old_backup",
+        "released_copy",
+        "unrecorded_copy",
+        "held_copy",
+    }
+    candidates_by_path = {
+        str(item.path): item for item in candidates if item.category in candidate_categories
+    }
+    if not candidates_by_path:
+        return []
+    file_by_path = {item.path: item for item in files}
+    target_files = [
+        file_by_path[path] for path in sorted(candidates_by_path) if path in file_by_path
+    ]
+    if len(target_files) != len(candidates_by_path) or any(
+        item.extents is None or item.device is None for item in target_files
+    ):
+        return None
+
+    paths = [item.path for item in target_files]
+    index_by_path = {path: index for index, path in enumerate(paths)}
+    parent = list(range(len(paths)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    clone_assets: dict[str, list[int]] = {}
+    for item in candidates_by_path.values():
+        if item.clone_key is not None:
+            clone_assets.setdefault(item.clone_key, []).append(index_by_path[str(item.path)])
+    for indexes in clone_assets.values():
+        if indexes:
+            for index in indexes[1:]:
+                union(indexes[0], index)
+
+    by_device: dict[int, list[ExtentFile]] = {}
+    for item in target_files:
+        by_device.setdefault(cast(int, item.device), []).append(item)
+
+    for device_files in by_device.values():
+        streams: list[Iterable[tuple[int, int, int]]] = []
+        for item in device_files:
+            file_index = index_by_path[item.path]
+            normalized = _normalized_ranges(cast(ExtentRanges, item.extents))
+            streams.append(_tagged_range_events(file_index, normalized))
+        events = iter(heapq.merge(*streams, key=lambda event: event[0]))
+        upcoming = next(events, None)
+        endings: list[tuple[int, int]] = []
+        active: set[int] = set()
+        while upcoming is not None:
+            start, end, file_index = upcoming
+            while endings and endings[0][0] <= start:
+                _end, ended_index = heapq.heappop(endings)
+                active.discard(ended_index)
+            if active:
+                # Every active file covers this coordinate and is already in one
+                # connected component: each later interval was unioned with an
+                # overlapping active interval when it started. One union is enough.
+                active_index = next(iter(active))
+                if active_index != file_index:
+                    union(file_index, active_index)
+            active.add(file_index)
+            heapq.heappush(endings, (end, file_index))
+            upcoming = next(events, None)
+
+    grouped: dict[int, list[str]] = {}
+    for path, index in index_by_path.items():
+        grouped.setdefault(find(index), []).append(path)
+
+    results: list[dict[str, object]] = []
+    for group_paths in grouped.values():
+        target_paths = set(group_paths)
+        reclaim = exact_reclaim_bytes(files, target_paths)
+        group_candidates = [candidates_by_path[path] for path in sorted(target_paths)]
+        blockers: list[dict[str, object]] = []
+        held_by_clone: dict[str, list[Candidate]] = {}
+        for item in group_candidates:
+            if item.category == "held_copy" and item.clone_key is not None:
+                held_by_clone.setdefault(item.clone_key, []).append(item)
+        for clone_key, assets in sorted(held_by_clone.items()):
+            blocker_paths = {str(item.path) for item in assets}
+            keep_only_reclaim = exact_reclaim_bytes(files, target_paths - blocker_paths)
+            blockers.append(
+                {
+                    "path": clone_key,
+                    "holder": assets[0].holder,
+                    "holder_status": assets[0].holder_status,
+                    "last_activity": assets[0].last_activity,
+                    "process_open": assets[0].process_open,
+                    "reclaim_if_this_is_the_only_blocker_bytes": keep_only_reclaim,
+                    "candidate_paths": sorted(blocker_paths),
+                    "release_command": (
+                        None
+                        if assets[0].holder is None
+                        else "cd "
+                        + shlex.quote(str(PROJECT_ROOT))
+                        + " && "
+                        + shlex.quote(str(PROJECT_ROOT / ".venv/bin/python"))
+                        + " -B tools/msa_scratch_clone_guard.py release --clone "
+                        + shlex.quote(clone_key)
+                        + " --holder "
+                        + shlex.quote(assets[0].holder)
+                    ),
+                }
+            )
+        results.append(
+            {
+                "file_count": len(target_paths),
+                "reclaim_bytes": reclaim,
+                "paths": sorted(target_paths),
+                "blockers": blockers,
+            }
+        )
+    return sorted(
+        results,
+        key=lambda item: (
+            -(
+                item["reclaim_bytes"]
+                if isinstance(item["reclaim_bytes"], int)
+                else -1
+            ),
+            cast(list[str], item["paths"])[0],
+        ),
+    )
 
 
 def _format_gib(value: object) -> str:
@@ -690,7 +1106,21 @@ def build_report(
 ) -> dict[str, object]:
     file_by_path = {item.path: item for item in files}
     formal_paths = _group_paths(candidates, "formal_database")
-    immediate_paths = _group_paths(candidates, "expired_preview", "old_backup", "released_copy")
+    immediate_paths = _group_paths(
+        candidates, "expired_preview", "old_backup", "released_copy", "unrecorded_copy"
+    )
+    all_candidate_paths = _group_paths(
+        candidates,
+        "expired_preview",
+        "old_backup",
+        "released_copy",
+        "unrecorded_copy",
+        "held_copy",
+    )
+    uncertain_inventory = (
+        any(item.extents is None for item in files)
+        or (discovery is not None and discovery.get("scratch_inventory_complete") is False)
+    )
     formal_records = [file_by_path[path] for path in sorted(formal_paths) if path in file_by_path]
     exact_metrics = _known_group_metrics(candidates, files)
     known_union = (
@@ -700,7 +1130,7 @@ def build_report(
     )
     total_exact = (
         known_union
-        if files and all(item.extents is not None for item in files)
+        if not uncertain_inventory and files and all(item.extents is not None for item in files)
         else None
     )
     formal_exact = (
@@ -719,10 +1149,18 @@ def build_report(
         else None
     )
     immediate_exact = (
-        cast(int, exact_metrics["immediately_reclaimable_group_bytes"])
-        if exact_metrics is not None
-        else exact_reclaim_bytes(files, immediate_paths)
+        None
+        if uncertain_inventory
+        else (
+            cast(int, exact_metrics["immediately_reclaimable_group_bytes"])
+            if exact_metrics is not None
+            else exact_reclaim_bytes(files, immediate_paths)
+        )
     )
+    all_candidates_reclaim = (
+        None if uncertain_inventory else exact_reclaim_bytes(files, all_candidate_paths)
+    )
+    minimal_groups = None if uncertain_inventory else _minimal_candidate_groups(candidates, files)
 
     category_summaries: dict[str, object] = {}
     categories = sorted({item.category for item in candidates})
@@ -736,9 +1174,13 @@ def build_report(
         category_summaries[category] = {
             "file_count": len(paths),
             "reclaim_if_this_group_alone_is_deleted_bytes": (
-                category_reclaim_bytes[category]
-                if exact_metrics is not None
-                else exact_reclaim_bytes(files, paths)
+                None
+                if uncertain_inventory
+                else (
+                    category_reclaim_bytes[category]
+                    if exact_metrics is not None
+                    else exact_reclaim_bytes(files, paths)
+                )
             ),
             "paths": sorted(paths),
         }
@@ -769,7 +1211,25 @@ def build_report(
                 "path": clone_key,
                 "holder": assets[0].holder,
                 "holder_status": assets[0].holder_status,
+                "last_activity": assets[0].last_activity,
+                "process_open": assets[0].process_open,
                 "additional_reclaim_if_released_bytes": extra,
+                "reclaim_if_this_is_the_only_blocker_bytes": (
+                    None
+                    if uncertain_inventory
+                    else exact_reclaim_bytes(files, all_candidate_paths - paths)
+                ),
+                "release_command": (
+                    None
+                    if assets[0].holder is None
+                    else _official_command(
+                        PROJECT_ROOT,
+                        "tools/msa_scratch_clone_guard.py release --clone "
+                        + shlex.quote(clone_key)
+                        + " --holder "
+                        + shlex.quote(assets[0].holder),
+                    )
+                ),
                 "candidate_paths": sorted(paths),
             }
         )
@@ -783,6 +1243,8 @@ def build_report(
             "reason": item.reason,
             "holder": item.holder,
             "holder_status": item.holder_status,
+            "last_activity": item.last_activity,
+            "process_open": item.process_open,
         }
         for item in candidates
     ]
@@ -804,9 +1266,11 @@ def build_report(
                         "formal_database_extent_union_bytes": formal_exact,
                         "old_files_additional_occupancy_bytes": old_extra,
                         "immediately_reclaimable_group_bytes": immediate_exact,
+                        "all_candidates_reclaimable_after_blockers_bytes": all_candidates_reclaim,
                         "unknown_file_count": len(unknown_files),
                     },
                     "groups": category_summaries,
+                    "minimal_groups": minimal_groups,
                     "held_copies": held_results,
                     "files": [item.as_dict() for item in files],
                     "candidates": candidate_rows,
@@ -821,7 +1285,11 @@ def build_report(
 
 
 def _write_outputs(
-    output_dir: Path, report: dict[str, object], candidates: Sequence[Candidate]
+    output_dir: Path,
+    report: dict[str, object],
+    candidates: Sequence[Candidate],
+    *,
+    project_root: Path = PROJECT_ROOT,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     normalized = json.loads(json.dumps(report, ensure_ascii=False, sort_keys=True))
@@ -832,7 +1300,7 @@ def _write_outputs(
     list_categories = {
         "expired-previews.list": {"expired_preview"},
         "old-backups.list": {"old_backup"},
-        "reclaimable-clones.list": {"released_copy"},
+        "reclaimable-clones.list": {"released_copy", "unrecorded_copy"},
     }
     for name, categories in list_categories.items():
         paths = sorted({str(item.path) for item in candidates if item.category in categories})
@@ -841,6 +1309,12 @@ def _write_outputs(
     totals = cast(dict[str, object], summary["totals"])
     groups = cast(dict[str, object], summary["groups"])
     held_copies = cast(list[dict[str, object]], summary["held_copies"])
+    minimal_groups_value = summary.get("minimal_groups")
+    minimal_groups = (
+        cast(list[dict[str, object]], minimal_groups_value)
+        if isinstance(minimal_groups_value, list)
+        else None
+    )
     lines = [
         "# 正式回放庫舊複本實體區塊報告",
         "",
@@ -851,6 +1325,7 @@ def _write_outputs(
         f"正式庫區塊聯集：{_format_gib(totals['formal_database_extent_union_bytes'])}",
         f"舊檔多占：{_format_gib(totals['old_files_additional_occupancy_bytes'])}",
         f"目前可回收 {_format_gib(totals['immediately_reclaimable_group_bytes'])}",
+        f"解除擋路檔後整組可回收：{_format_gib(totals['all_candidates_reclaimable_after_blockers_bytes'])}",
         "",
         "## 各類單獨刪除可回收",
         "",
@@ -876,12 +1351,48 @@ def _write_outputs(
     )
     if held_copies:
         for held in held_copies:
+            process_open = (
+                held.get("process_open") if held.get("process_open") is not None else "UNKNOWN"
+            )
             lines.append(
                 f"- {held.get('holder') or 'UNKNOWN'} — {held.get('path')}: "
                 f"+{_format_gib(held.get('additional_reclaim_if_released_bytes'))}"
             )
+            lines.append(
+                f"  - 若只留這份仍可回收 "
+                f"{_format_gib(held.get('reclaim_if_this_is_the_only_blocker_bytes'))}；"
+                f"狀態 {held.get('holder_status') or 'UNKNOWN'}；"
+                f"最後活動 {held.get('last_activity') or 'UNKNOWN'}；"
+                f"程序開啟 {process_open}"
+            )
     else:
         lines.append("- 目前沒有仍占用的正式庫複本。")
+    lines.extend(["", "## 需要一起處理的實體區塊組", ""])
+    if minimal_groups:
+        for index, group in enumerate(minimal_groups, start=1):
+            lines.append(
+                f"- 組 {index}：{group['file_count']} 份；整組可回收 "
+                f"{_format_gib(group['reclaim_bytes'])}。"
+            )
+            blockers_value = group.get("blockers")
+            if isinstance(blockers_value, list):
+                for blocker in cast(list[dict[str, object]], blockers_value):
+                    process_open = (
+                        blocker.get("process_open")
+                        if blocker.get("process_open") is not None
+                        else "UNKNOWN"
+                    )
+                    lines.append(
+                        f"  - 擋路：{blocker.get('holder') or 'UNKNOWN'} — "
+                        f"{blocker.get('path')}；若只留它，仍可回收 "
+                        f"{_format_gib(blocker.get('reclaim_if_this_is_the_only_blocker_bytes'))}；"
+                        f"最後活動 {blocker.get('last_activity') or 'UNKNOWN'}；"
+                        f"程序開啟 {process_open}"
+                    )
+    elif minimal_groups is None:
+        lines.append("- UNKNOWN：有檔案或 scratch 清單的區塊資訊讀不到。")
+    else:
+        lines.append("- 沒有已證明會釋出空間的實體區塊組。")
     lines.extend(
         [
             "",
@@ -895,6 +1406,106 @@ def _write_outputs(
         ]
     )
     (output_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (output_dir / "owner.md").write_text(
+        render_owner_md(output_dir, summary, candidates, project_root=project_root),
+        encoding="utf-8",
+    )
+
+
+def _official_command(project_root: Path, arguments: str) -> str:
+    python = shlex.quote(str(project_root / ".venv/bin/python"))
+    return f"cd {shlex.quote(str(project_root))} && {python} -B {arguments}"
+
+
+def render_owner_md(
+    output_dir: Path,
+    report: dict[str, object],
+    candidates: Sequence[Candidate],
+    *,
+    project_root: Path = PROJECT_ROOT,
+) -> str:
+    """Render the three safe Owner action stages in dependency order."""
+    totals = cast(dict[str, object], report["totals"])
+    lines = [
+        "# Owner 執行順序",
+        "",
+        "解除擋路檔後，整組預計釋出 "
+        f"{_format_gib(totals.get('all_candidates_reclaimable_after_blockers_bytes'))}。",
+        "只做其中一段幾乎不會釋出；每段都先由官方工具重新檢查，`--execute` 會要求 Owner 輸入 `y`。",
+        "",
+    ]
+    groups_value = report.get("minimal_groups")
+    release_commands: list[str] = []
+    if isinstance(groups_value, list):
+        for group in cast(list[dict[str, object]], groups_value):
+            blockers_value = group.get("blockers")
+            if not isinstance(blockers_value, list):
+                continue
+            for blocker in cast(list[dict[str, object]], blockers_value):
+                command = blocker.get("release_command")
+                if isinstance(command, str) and command not in release_commands:
+                    release_commands.append(command)
+    release_commands.sort()
+
+    stage = 1
+    if release_commands:
+        lines.extend(
+            [
+                f"## {stage}. 釋出擋路複本",
+                "",
+                "先由該任務 Owner 確認可釋出；此指令只會移除未修改且無程序開啟的 clone。",
+                "",
+                "```sh",
+                " && \\\n".join(release_commands),
+                "```",
+                "",
+            ]
+        )
+        stage += 1
+
+    clone_list = output_dir / "reclaimable-clones.list"
+    if clone_list.is_file() and clone_list.stat().st_size > 0:
+        command = _official_command(
+            project_root,
+            "tools/msa_delete.py --execute --from-list " + shlex.quote(str(clone_list)),
+        )
+        lines.extend(
+            [
+                f"## {stage}. 刪除複本",
+                "",
+                "先確認預覽逐項允許；只會處理清單內的 clone。",
+                "",
+                "```sh",
+                command,
+                "```",
+                "",
+            ]
+        )
+        stage += 1
+
+    if any(item.category == "old_backup" for item in candidates):
+        lines.extend(
+            [
+                f"## {stage}. 清舊備份",
+                "",
+                "保留最新一份備份；先確認預覽列出的舊備份。",
+                "",
+                "```sh",
+                _official_command(project_root, "tools/msa_backup_retention.py --execute"),
+                "```",
+                "",
+            ]
+        )
+    if stage == 1:
+        lines.extend(
+            [
+                "## 沒有可執行的清理步驟",
+                "",
+                "目前沒有已證明安全的擋路複本、複本或舊備份。",
+                "",
+            ]
+        )
+    return "\n".join(lines)
 
 
 def run(root: Path, output_dir: Path) -> dict[str, object]:
@@ -927,7 +1538,7 @@ def run(root: Path, output_dir: Path) -> dict[str, object]:
                 "immediately_reclaimable_group_bytes": None,
             }
         )
-        _write_outputs(output_dir, report, [])
+        _write_outputs(output_dir, report, [], project_root=root)
         return report
 
     candidates, discovery = discover_candidates(root, output_dir)
@@ -958,7 +1569,7 @@ def run(root: Path, output_dir: Path) -> dict[str, object]:
                 "immediately_reclaimable_group_bytes": None,
             }
         )
-        _write_outputs(output_dir, report, candidates)
+        _write_outputs(output_dir, report, candidates, project_root=root)
         return report
 
     if discovery.get("scratch_inventory_complete") is not True:
@@ -981,12 +1592,14 @@ def run(root: Path, output_dir: Path) -> dict[str, object]:
                 "immediately_reclaimable_group_bytes": None,
             }
         )
-        _write_outputs(output_dir, report, candidates)
+        _write_outputs(output_dir, report, candidates, project_root=root)
         return report
 
     paths = [item.path for item in candidates]
     started = time.perf_counter()
     files = measure_extent_files(paths)
+    candidates = classify_unrecorded_copies(candidates, files)
+    candidates = classify_copy_safety(candidates, output_dir, extent_files=files)
     after_issue = (
         msa_scratch_clone_guard._active_merge_write_issue(formal_path)  # pyright: ignore[reportPrivateUsage]
         or msa_scratch_clone_guard._active_wal_issue(formal_path)  # pyright: ignore[reportPrivateUsage]
@@ -1009,7 +1622,7 @@ def run(root: Path, output_dir: Path) -> dict[str, object]:
     report_discovery["report_calculation_seconds"] = round(
         time.perf_counter() - calculation_started, 3
     )
-    _write_outputs(output_dir, report, candidates)
+    _write_outputs(output_dir, report, candidates, project_root=root)
     return report
 
 

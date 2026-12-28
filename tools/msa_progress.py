@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import mmap
 import os
+import resource
 import sqlite3
 import subprocess
 import sys
@@ -20,8 +22,27 @@ from typing import cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    build_selection_bound_projection,
+    draw_upper_bound,
+    load_selection_ends,
+)
 from lottolab.application.native_replay_inventory import native_strategy_inventory
+from lottolab.application.replay_official_ranking import (
+    aggregate_ranking,
+    ranking_exclusion_reason,
+)
+from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
+from lottolab.application.strategy_source_parity import (
+    StrategySourceParityError,
+    load_strategy_source_parity,
+)
 from lottolab.domain.draws import LotteryType
+from lottolab.infrastructure.persistence.project_database_paths import (
+    project_database_environment,
+)
+from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
 
 Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
@@ -53,6 +74,18 @@ class StageSummary:
     identities_by_run: Mapping[str, frozenset[Identity]]
     issues: tuple[str, ...] = ()
     created_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FormalInventory:
+    """One read-only view of activation and imported run-level identities."""
+
+    activated: set[Identity]
+    imported_run_ids: set[str]
+    imported_identities_by_run: Mapping[str, frozenset[Identity]]
+    partial_run_ids: set[str]
+    unknown_run_ids: set[str]
+    database_stat: tuple[int, int, int, int]
 
 
 def resolve_origin_main(repo_root: Path) -> str:
@@ -191,11 +224,163 @@ def load_exclusions(path: Path) -> tuple[set[Identity], int]:
     return identities, len(cast(list[object], entries))
 
 
+def load_source_statuses(path: Path) -> dict[Identity, str]:
+    """Load validated per-version parity conclusions without assuming missing means SAME."""
+    try:
+        registry = load_strategy_source_parity(path)
+    except (OSError, StrategySourceParityError) as exc:
+        raise ProgressError(f"無法讀取原始來源對票清單：{path}: {exc}") from exc
+    return {key: value.conclusion for key, value in registry.entries.items()}
+
+
+def is_task_owned_formal_clone(database: Path, source_database: Path) -> bool:
+    """Accept a clone only when its guard sidecar binds it to this run and source."""
+    task_code = os.environ.get("MSA_TASK_CODE", "").strip()
+    main_root = resolve_main_checkout_root(Path(__file__).resolve().parents[1])
+    scratch_root = main_root / ".task-data" / "_scratch"
+    resolved = database.resolve()
+    if not task_code or not resolved.is_relative_to(scratch_root.resolve()):
+        return False
+    sidecar = Path(f"{resolved}.holder.json")
+    try:
+        sidecar_stat = sidecar.lstat()
+        if not sidecar.is_file() or sidecar.is_symlink():
+            return False
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+        clone_size = resolved.stat().st_size
+        source_size = source_database.resolve(strict=True).stat().st_size
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if sidecar_stat.st_size <= 0 or not isinstance(raw, dict):
+        return False
+    value = cast(dict[str, object], raw)
+    return (
+        value.get("holder") == task_code
+        and value.get("source_path") == str(source_database.resolve())
+        and value.get("source_size_bytes") == source_size == clone_size
+    )
+
+
+def read_official_full_ranked_identities(
+    database: Path,
+    *,
+    main_commit: str,
+) -> dict[str, object] | None:
+    """Read selection-bounded FULL ranking identities through the official store."""
+    configured = project_database_environment({}).get("LOTTOLAB_REPLAY_BACKFILL_DB")
+    selected = project_database_environment(os.environ).get("LOTTOLAB_REPLAY_BACKFILL_DB")
+    if configured is None or selected is None or Path(selected).resolve() != database.resolve():
+        return None
+    source_database = Path(configured).resolve()
+    if database.resolve() != source_database and not is_task_owned_formal_clone(
+        database, source_database
+    ):
+        return None
+    metadata = database.stat()
+    before = (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+    selection_ends = load_selection_ends()
+    inventory = load_replay_strategy_inventory().items
+    ranked: set[Identity] = set()
+    endpoints: dict[str, str] = {}
+    ranking_seconds_by_lottery: dict[str, float] = {}
+    process_started = time.perf_counter()
+    memory_before_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+    store = SQLiteBackfillStore(
+        database,
+        read_only=True,
+        ranking_read_mode=DrawReadMode.EXPERIMENT,
+    )
+    for lottery in LOTTERY_ORDER:
+        lottery_started = time.perf_counter()
+        selection_end = selection_ends.get(lottery)
+        if selection_end is None:
+            return None
+        projection = build_selection_bound_projection(
+            lottery_type=lottery,
+            selection_end_draw_id=selection_end,
+        )
+        names = {
+            (item.strategy_id, item.strategy_version or ""): item.display_name
+            for item in inventory
+            if item.lottery_type.value == lottery
+        }
+        with store.official_ranking_snapshot(
+            lottery,
+            "FULL",
+            selection_projection=projection,
+        ) as (targets, cells, lineage_resolutions):
+            rows = aggregate_ranking(
+                lottery,
+                "FULL",
+                targets,
+                cells,
+                names,
+                lineage_resolutions=lineage_resolutions,
+            )
+            for row in rows:
+                if ranking_exclusion_reason(row) is not None:
+                    continue
+                strategy_id = row.get("strategy_id")
+                strategy_version = row.get("strategy_version")
+                if isinstance(strategy_id, str) and isinstance(strategy_version, str):
+                    ranked.add((lottery, strategy_id, strategy_version))
+            target_ids = [
+                value
+                for target in targets
+                if isinstance(value := target.get("target_draw_id"), str)
+            ]
+            if target_ids:
+                endpoints[lottery] = max(target_ids, key=lambda item: (len(item), item))
+        ranking_seconds_by_lottery[lottery] = round(time.perf_counter() - lottery_started, 3)
+    after_metadata = database.stat()
+    after = (
+        after_metadata.st_dev,
+        after_metadata.st_ino,
+        after_metadata.st_size,
+        after_metadata.st_mtime_ns,
+    )
+    if before != after:
+        raise ProgressError("正式回放庫在排行快照讀取期間有變動；本次排行作廢。")
+    memory_after_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+    normalized_identities = json.loads(
+        json.dumps([list(identity) for identity in sorted(ranked)])
+    )
+    identity_sha256 = hashlib.sha256(
+        json.dumps(
+            normalized_identities,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return {
+        "selection_bounded_ranked_identities": normalized_identities,
+        "identity_sha256": identity_sha256,
+        "window": "FULL",
+        "database": str(database.resolve()),
+        "main_commit": main_commit,
+        "read_mode": "EXPERIMENT_SELECTION_BOUNDED",
+        "selection_end_by_lottery": selection_ends,
+        "last_target_by_lottery": endpoints,
+        "ranking_seconds_by_lottery": ranking_seconds_by_lottery,
+        "ranking_elapsed_seconds": round(time.perf_counter() - process_started, 3),
+        "peak_rss_before_mib": round(memory_before_mib, 1),
+        "peak_rss_after_mib": round(memory_after_mib, 1),
+        "peak_rss_delta_mib": round(max(0.0, memory_after_mib - memory_before_mib), 1),
+        "database_file_stat": list(before),
+        "lineage_verified": True,
+        "ui_comparable": False,
+        "ui_comparability_reason": (
+            "正式 UI FULL 使用 STANDARD；本次為遵守挑選期界線而使用 selection-bounded EXPERIMENT。"
+        ),
+    }
+
+
 def read_formal_inventory(
     database: Path,
     lease_path: Path,
-) -> tuple[set[Identity], set[str], tuple[int, int, int, int]]:
-    """Read activated identities and imported run ids through a read-only handle."""
+    selection_ends: Mapping[str, str],
+) -> FormalInventory:
+    """Read import state using target and cell counts bounded by selection end."""
     if lease_path.exists():
         raise ImportInProgressError(
             f"正式庫目前正在匯入（租約存在：{lease_path}）；未讀取正式庫，請稍後重跑。"
@@ -216,7 +401,14 @@ def read_formal_inventory(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )
         }
-        required = {"replay_backfill_execution_lineage", "replay_backfill_runs"}
+        required = {
+            "replay_backfill_execution_lineage",
+            "replay_backfill_runs",
+            "replay_backfill_targets",
+            "replay_backfill_strategy_inventory",
+            "replay_backfill_cells",
+            "replay_backfill_run_cells",
+        }
         if not required.issubset(tables):
             raise ProgressError("正式回放庫缺少啟用沿革或回放紀錄表")
         activated = {
@@ -227,9 +419,90 @@ def read_formal_inventory(
                 "WHERE decision_type='ACTIVATE'"
             )
         }
-        imported_run_ids = {
-            str(row[0]) for row in connection.execute("SELECT run_id FROM replay_backfill_runs")
+        if set(selection_ends) != set(LOTTERY_ORDER):
+            raise ProgressError("挑選期界線不完整，無法限制正式庫匯入統計")
+        expected_cells_by_run: dict[str, int] = {}
+        actual_cells_by_run: dict[str, int] = {}
+        unknown_run_ids: set[str] = set()
+        for lottery in LOTTERY_ORDER:
+            try:
+                configured_end = int(selection_ends[lottery])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ProgressError(f"{lottery} 挑選期界線無效") from exc
+            upper_bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+            if upper_bound is None or upper_bound <= 0 or upper_bound != configured_end:
+                raise ProgressError(f"{lottery} 挑選期界線無效")
+            target_counts = {
+                str(run_id): int(target_count)
+                for run_id, target_count in connection.execute(
+                    "SELECT run_id,COUNT(*) FROM replay_backfill_targets "
+                    "WHERE lottery_type=? "
+                    "AND CAST(target_draw_id AS INTEGER) <= ? GROUP BY run_id",
+                    (lottery, upper_bound),
+                )
+            }
+            strategy_counts = {
+                str(run_id): int(strategy_count)
+                for run_id, strategy_count in connection.execute(
+                    "SELECT run_id,COUNT(*) FROM replay_backfill_strategy_inventory "
+                    "WHERE lottery_type=? GROUP BY run_id",
+                    (lottery,),
+                )
+            }
+            for run_id, target_count in target_counts.items():
+                strategy_count = strategy_counts.get(run_id, 0)
+                if target_count <= 0 or strategy_count <= 0:
+                    unknown_run_ids.add(run_id)
+                    continue
+                if run_id in expected_cells_by_run:
+                    unknown_run_ids.add(run_id)
+                    continue
+                expected_cells_by_run[run_id] = target_count * strategy_count
+            for run_id, cell_count in connection.execute(
+                "SELECT rc.run_id,COUNT(*) FROM replay_backfill_run_cells AS rc "
+                "JOIN replay_backfill_cells AS c USING(cell_identity) "
+                "WHERE c.lottery_type=? "
+                "AND CAST(c.target_draw_id AS INTEGER) <= ? GROUP BY rc.run_id",
+                (lottery, upper_bound),
+            ):
+                run_key = str(run_id)
+                if run_key in actual_cells_by_run:
+                    unknown_run_ids.add(run_key)
+                else:
+                    actual_cells_by_run[run_key] = int(cell_count)
+        unknown_run_ids.update(set(actual_cells_by_run) - set(expected_cells_by_run))
+        unknown_run_ids.update(
+            run_id
+            for run_id, actual_count in actual_cells_by_run.items()
+            if actual_count > expected_cells_by_run.get(run_id, 0)
+        )
+        scoped_run_ids = set(expected_cells_by_run) - unknown_run_ids
+        imported_run_ids = scoped_run_ids
+        partial_run_ids = {
+            run_id
+            for run_id in scoped_run_ids
+            if actual_cells_by_run.get(run_id, 0) != expected_cells_by_run[run_id]
         }
+        imported_identities_by_run: dict[str, set[Identity]] = {}
+        for lottery in LOTTERY_ORDER:
+            upper_bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
+            if upper_bound is None:
+                raise ProgressError(f"{lottery} 挑選期界線無效")
+            for run_id, scoped_lottery, strategy_id, strategy_version in connection.execute(
+                "SELECT DISTINCT i.run_id,i.lottery_type,i.strategy_id,i.strategy_version "
+                "FROM replay_backfill_strategy_inventory AS i "
+                "WHERE i.lottery_type=? AND EXISTS ("
+                "SELECT 1 FROM replay_backfill_targets AS t "
+                "WHERE t.run_id=i.run_id AND t.lottery_type=i.lottery_type "
+                "AND CAST(t.target_draw_id AS INTEGER) <= ?) ",
+                (lottery, upper_bound),
+            ):
+                run_key = str(run_id)
+                if run_key not in scoped_run_ids:
+                    continue
+                imported_identities_by_run.setdefault(run_key, set()).add(
+                    (str(scoped_lottery), str(strategy_id), str(strategy_version))
+                )
     except (OSError, sqlite3.Error) as exc:
         raise ProgressError(f"無法唯讀查詢正式回放庫：{exc}") from exc
     finally:
@@ -246,7 +519,17 @@ def read_formal_inventory(
     after = (after_stat.st_dev, after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns)
     if before != after:
         raise ProgressError("正式回放庫在唯讀檢查期間有變動；本次結果作廢，請重跑。")
-    return activated, imported_run_ids, before
+    return FormalInventory(
+        activated=activated,
+        imported_run_ids=imported_run_ids,
+        imported_identities_by_run={
+            run_id: frozenset(identities)
+            for run_id, identities in imported_identities_by_run.items()
+        },
+        partial_run_ids=partial_run_ids,
+        unknown_run_ids=unknown_run_ids,
+        database_stat=before,
+    )
 
 
 def _skip_json_value(text: str, position: int, decoder: json.JSONDecoder) -> int:
@@ -767,6 +1050,16 @@ def inspect_stage_manifest(
             (f"未完成 run：{', '.join(incomplete_runs)}",),
             str(manifest.get("created_at", "")),
         )
+    if imported_run_ids is not None and set(run_ids) <= imported_run_ids:
+        return StageSummary(
+            path,
+            "已匯入",
+            frozenset(run_ids),
+            frozenset(identities),
+            {run_id: frozenset(values) for run_id, values in identities_by_run.items()},
+            (),
+            str(manifest.get("created_at", "")),
+        )
     return StageSummary(
         path,
         "待匯入",
@@ -874,6 +1167,10 @@ def build_report(
     imported_run_ids: set[str],
     stage_summaries: Sequence[StageSummary],
     ranking_snapshot: Mapping[str, object] | None = None,
+    imported_identities_by_run: Mapping[str, frozenset[Identity]] | None = None,
+    partial_run_ids: set[str] | None = None,
+    unknown_run_ids: set[str] | None = None,
+    source_statuses: Mapping[Identity, str] | None = None,
 ) -> dict[str, object]:
     """Build the same normalized report used by text and JSON output."""
     matched_exclusions = executable & exclusions
@@ -883,14 +1180,14 @@ def build_report(
     known_pending: set[Identity] = set()
     files: list[dict[str, object]] = []
     issues: list[dict[str, object]] = []
+    unknown_import_runs = unknown_run_ids or set()
+    known_imported_runs = imported_run_ids - unknown_import_runs
     ordered = sorted(stage_summaries, key=lambda row: (row.created_at, row.path.as_posix()))
     for stage in ordered:
-        not_imported = stage.run_ids - imported_run_ids
         if stage.status in {"不屬於回放匯入", "已匯入"}:
-            continue
-        if stage.status != "待匯入":
-            if stage.run_ids and not not_imported:
+            if stage.status == "不屬於回放匯入":
                 continue
+        elif stage.status not in {"待匯入", "回放未完成"}:
             issues.append(
                 {
                     "file": stage.path.name,
@@ -900,28 +1197,69 @@ def build_report(
                 }
             )
             continue
-        if not not_imported:
-            continue
-        run_id_to_identity: set[Identity] = set()
-        for run_id in sorted(not_imported):
-            run_id_to_identity.update(stage.identities_by_run.get(run_id, frozenset()))
-        unknown: set[Identity] = run_id_to_identity - executable
-        excluded: set[Identity] = run_id_to_identity & exclusions & executable
-        known: set[Identity] = run_id_to_identity & denominator_identities
-        already_enabled: set[Identity] = known & enabled
-        already_pending: set[Identity] = known & known_pending
-        additions: set[Identity] = known - enabled - known_pending
-        known_pending.update(known)
+        all_stage_identities = set(stage.identities)
+        if not all_stage_identities:
+            for identities in stage.identities_by_run.values():
+                all_stage_identities.update(identities)
+        unknown_runs_for_stage = stage.run_ids & unknown_import_runs
+        not_imported = stage.run_ids - known_imported_runs - unknown_runs_for_stage
+        imported_runs_for_stage = stage.run_ids & known_imported_runs
+        pending_identities: set[Identity] = set()
+        if stage.status == "待匯入":
+            for run_id in sorted(not_imported):
+                pending_identities.update(stage.identities_by_run.get(run_id, frozenset()))
+        formal_for_stage: set[Identity] = set()
+        if imported_identities_by_run is not None:
+            for run_id in stage.run_ids & known_imported_runs:
+                formal_for_stage.update(imported_identities_by_run.get(run_id, frozenset()))
+        all_stage_identities.update(formal_for_stage)
+        unknown: set[Identity] = all_stage_identities - executable
+        excluded: set[Identity] = all_stage_identities & exclusions & executable
+        known_pending_for_file = pending_identities & denominator_identities
+        already_enabled: set[Identity] = known_pending_for_file & enabled
+        already_pending: set[Identity] = known_pending_for_file & known_pending
+        additions: set[Identity] = known_pending_for_file - enabled - known_pending
+        known_pending.update(known_pending_for_file)
+        source_counts = {"SAME": 0, "DIFFERENT": 0, "UNRESOLVED": 0, "UNREGISTERED": 0}
+        if source_statuses is not None:
+            for identity in all_stage_identities:
+                status = source_statuses.get(identity)
+                if status is None:
+                    source_counts["UNREGISTERED"] += 1
+                elif status in source_counts:
+                    source_counts[status] += 1
+                else:
+                    source_counts["UNRESOLVED"] += 1
+        imported_not_enabled = formal_for_stage - enabled
+        partially_imported_runs: set[str] = set()
+        if partial_run_ids is not None:
+            partially_imported_runs = partially_imported_runs | (
+                stage.run_ids & partial_run_ids & known_imported_runs
+            )
+        partial_imported: set[Identity] = set()
+        if imported_identities_by_run is not None:
+            for run_id in partially_imported_runs:
+                partial_imported.update(imported_identities_by_run.get(run_id, frozenset()))
         files.append(
             {
                 "file": stage.path.name,
                 "path": str(stage.path),
+                "status": stage.status,
                 "run_count_pending": len(not_imported),
-                "strategy_count_in_file": len(run_id_to_identity),
+                "strategy_count_in_file": len(all_stage_identities),
                 "new_strategy_count": len(additions),
                 "already_enabled_count": len(already_enabled),
                 "already_pending_count": len(already_pending),
                 "excluded_count": len(excluded),
+                "imported_strategy_count": len(formal_for_stage),
+                "imported_enabled_count": len(formal_for_stage & enabled),
+                "imported_not_enabled_count": len(imported_not_enabled),
+                "file_mixed_import_state": bool(imported_runs_for_stage and not_imported),
+                "import_state_unknown_run_count": len(unknown_runs_for_stage),
+                "partial_import_run_count": len(partially_imported_runs),
+                "partial_import_count": len(partial_imported),
+                "partial_import_not_enabled_count": len(partial_imported - enabled),
+                "source_status_counts": source_counts,
                 "outside_current_list": sorted(
                     {identity[1] for identity in unknown}
                 ),
@@ -940,12 +1278,61 @@ def build_report(
                     "issues": sorted({identity[1] for identity in unknown}),
                 }
             )
+        if stage.status == "回放未完成":
+            issues.append(
+                {
+                    "file": stage.path.name,
+                    "path": str(stage.path),
+                    "status": stage.status,
+                    "issues": list(stage.issues),
+                }
+            )
+        if unknown_runs_for_stage:
+            issues.append(
+                {
+                    "file": stage.path.name,
+                    "path": str(stage.path),
+                    "status": "UNKNOWN：正式庫缺少可比較的挑選期分母",
+                    "issues": sorted(unknown_runs_for_stage),
+                }
+            )
     uncovered = denominator_identities - enabled - known_pending
     ranked: dict[str, object] | None = None
+    selection_bounded_preview: dict[str, object] | None = None
     snapshot_status = "沒有目前有效的排行快照；只顯示已啟用進度。"
+    snapshot_source: dict[str, object] | None = None
     if ranking_snapshot is not None:
+        snapshot_source = {
+            key: ranking_snapshot[key]
+            for key in (
+                "database",
+                "database_file_stat",
+                "window",
+                "main_commit",
+                "read_mode",
+                "selection_end_by_lottery",
+                "last_target_by_lottery",
+                "lineage_verified",
+                "ui_comparable",
+                "ui_comparability_reason",
+                "identity_sha256",
+                "ranking_seconds_by_lottery",
+                "ranking_elapsed_seconds",
+                "peak_rss_before_mib",
+                "peak_rss_after_mib",
+                "peak_rss_delta_mib",
+            )
+            if key in ranking_snapshot
+        }
+        snapshot_source["exclusion_entry_count"] = exclusion_entry_count
+        ranking_is_current = (
+            ranking_snapshot.get("window") == "FULL"
+            and ranking_snapshot.get("main_commit") == main_commit
+            and ranking_snapshot.get("lineage_verified") is True
+            and ranking_snapshot.get("ui_comparable") is True
+        )
         raw_ranked = ranking_snapshot.get("ranked_identities")
-        if isinstance(raw_ranked, list):
+        if ranking_is_current and isinstance(raw_ranked, list):
             ranked_ids: set[Identity] = set()
             for value in cast(list[object], raw_ranked):
                 if not isinstance(value, list):
@@ -963,6 +1350,36 @@ def build_report(
                 },
             }
             snapshot_status = "已讀取排行快照。"
+        else:
+            snapshot_status = "UNKNOWN：排行快照缺漏、過期、非 FULL、來源不符或無法對上 UI。"
+        preview_is_current = (
+            ranking_snapshot.get("window") == "FULL"
+            and ranking_snapshot.get("main_commit") == main_commit
+            and ranking_snapshot.get("lineage_verified") is True
+            and ranking_snapshot.get("read_mode") == "EXPERIMENT_SELECTION_BOUNDED"
+        )
+        raw_preview = ranking_snapshot.get("selection_bounded_ranked_identities")
+        if preview_is_current and isinstance(raw_preview, list):
+            preview_ids: set[Identity] = set()
+            for value in cast(list[object], raw_preview):
+                if not isinstance(value, list):
+                    continue
+                parts = cast(list[object], value)
+                if len(parts) != 3 or not all(isinstance(part, str) for part in parts):
+                    continue
+                preview_ids.add(
+                    (cast(str, parts[0]), cast(str, parts[1]), cast(str, parts[2]))
+                )
+            preview_ids &= denominator_identities
+            selection_bounded_preview = {
+                "status": "UNKNOWN：安全挑選期預覽尚未證明等同 UI FULL。",
+                "count": len(preview_ids),
+                "identity_sha256": ranking_snapshot.get("identity_sha256"),
+                "by_lottery": {
+                    lottery: sum(identity[0] == lottery for identity in preview_ids)
+                    for lottery in LOTTERY_ORDER
+                },
+            }
     enabled_by_lottery = {
         lottery: sum(identity[0] == lottery for identity in enabled)
         for lottery in LOTTERY_ORDER
@@ -1022,6 +1439,8 @@ def build_report(
         "ranking_snapshot": {
             "status": snapshot_status,
             "ranked": ranked,
+            "selection_bounded_preview": selection_bounded_preview,
+            "source": snapshot_source,
         },
         "pending_files": files,
         "issues": issues,
@@ -1070,13 +1489,64 @@ def render_text(report: Mapping[str, object]) -> str:
         ),
         f"名次：{snapshot['status']}",
     ]
-    for item in cast(list[dict[str, object]], report["pending_files"]):
+    preview = snapshot.get("selection_bounded_preview")
+    if isinstance(preview, dict):
+        by_lottery = cast(dict[str, int], preview["by_lottery"])
+        raw_timing = snapshot.get("source")
+        timing_line = ""
+        if isinstance(raw_timing, dict):
+            timing = cast(dict[str, object], raw_timing)
+            raw_seconds = timing.get("ranking_seconds_by_lottery")
+            if not isinstance(raw_seconds, dict):
+                raw_seconds = {}
+            seconds = cast(dict[str, float], raw_seconds)
+            timing_line = (
+                f"計時秒數大樂透 {seconds.get('BIG_LOTTO', 0):.3f}、"
+                f"今彩539 {seconds.get('DAILY_539', 0):.3f}、"
+                f"威力彩 {seconds.get('POWER_LOTTO', 0):.3f}；"
+                f"整體 {cast(float, timing.get('ranking_elapsed_seconds', 0.0)):.3f} 秒，"
+                f"RSS 峰值差 {cast(float, timing.get('peak_rss_delta_mib', 0.0)):.1f} MiB。"
+            )
         lines.append(
-            f"待匯入 {item['file']}：新增 {item['new_strategy_count']} 組；"
-            f"已啟用 {item['already_enabled_count']} 組、排除 {item['excluded_count']} 組；"
-            f"和前面檔案重複 {item['already_pending_count']} 組；"
-            f"匯入後 {item['cumulative_enabled']}／{denominator['count']}＝"
-            f"{_pct_text(item['cumulative_percent'])}。"
+            f"  挑選期界線內 FULL 預覽 {preview['count']} 組，"
+            f"大樂透 {by_lottery['BIG_LOTTO']}、今彩539 {by_lottery['DAILY_539']}、"
+            f"威力彩 {by_lottery['POWER_LOTTO']}；UI FULL 對照仍為 UNKNOWN。 {timing_line}"
+        )
+    for item in cast(list[dict[str, object]], report["pending_files"]):
+        if item["status"] == "待匯入":
+            lines.append(
+                f"待匯入 {item['file']}：單檔淨新增 {item['new_strategy_count']} 組；"
+                f"已啟用重疊 {item['already_enabled_count']} 組、排除 {item['excluded_count']} 組；"
+                f"和前面檔案重疊 {item['already_pending_count']} 組；"
+                f"匯入後 {item['cumulative_enabled']}／{denominator['count']}＝"
+                f"{_pct_text(item['cumulative_percent'])}。"
+            )
+            if item["file_mixed_import_state"]:
+                lines.append(
+                    f"  同檔匯入狀態混合：已有 {item['imported_strategy_count']} 組入庫，"
+                    f"仍有 {item['run_count_pending']} 個 run 待匯入。"
+                )
+        else:
+            lines.append(
+                f"{item['status']} {item['file']}：正式庫匯入 "
+                f"{item['imported_strategy_count']} 組，"
+                f"已啟用 {item['imported_enabled_count']} 組、已匯入未啟用 "
+                f"{item['imported_not_enabled_count']} 組；部分匯入 "
+                f"{item['partial_import_run_count']} 個 run、"
+                f"{item['partial_import_count']} 組，其中未啟用 "
+                f"{item['partial_import_not_enabled_count']} 組。"
+            )
+        unknown_run_count = item.get("import_state_unknown_run_count", 0)
+        if isinstance(unknown_run_count, int) and unknown_run_count > 0:
+            lines.append(
+                f"  匯入狀態 UNKNOWN：{unknown_run_count} 個 run 的挑選期分母無法可靠判定；"
+                "未計入已匯入或待匯入。"
+            )
+        source_counts = cast(dict[str, int], item["source_status_counts"])
+        lines.append(
+            f"  原始來源對票：DIFFERENT {source_counts['DIFFERENT']}、"
+            f"UNRESOLVED {source_counts['UNRESOLVED']}、"
+            f"未登記 {source_counts['UNREGISTERED']}、SAME {source_counts['SAME']}。"
         )
         outside = cast(list[str], item["outside_current_list"])
         if outside:
@@ -1124,17 +1594,72 @@ def collect_report(repo_root: Path) -> dict[str, object]:
     exclusions, exclusion_entry_count = load_exclusions(
         repo_root / "config" / "ranking_coverage_exclusions.json"
     )
-    database = main_root / "data" / "databases" / "replay-backfill.sqlite3"
-    enabled_from_database, imported_run_ids, _database_stat = read_formal_inventory(database, lease)
+    configured_database = project_database_environment({}).get("LOTTOLAB_REPLAY_BACKFILL_DB")
+    selected_database = project_database_environment(os.environ).get("LOTTOLAB_REPLAY_BACKFILL_DB")
+    if configured_database is None or selected_database is None:
+        raise ProgressError("找不到正式回放庫設定")
+    source_database = Path(configured_database).resolve()
+    database = Path(selected_database).resolve()
+    if database != source_database and not is_task_owned_formal_clone(database, source_database):
+        raise ProgressError("指定回放庫不是正式庫或本任務受管 APFS 複本")
+    selection_ends = load_selection_ends()
+    formal = read_formal_inventory(database, lease, selection_ends)
+    source_statuses = load_source_statuses(repo_root / "config" / "strategy_source_parity.json")
     scratch_root = main_root / ".task-data" / "_scratch"
     manifest_paths = discover_manifests(scratch_root)
     manifest_stats = {
         path: (path.stat().st_size, path.stat().st_mtime_ns) for path in manifest_paths
     }
     stage_summaries = [
-        inspect_stage_manifest(path, imported_run_ids=imported_run_ids)
+        inspect_stage_manifest(path, imported_run_ids=formal.imported_run_ids)
         for path in manifest_paths
     ]
+    if lease.exists():
+        raise ImportInProgressError(
+            f"正式庫匯入租約在讀取期間出現（{lease}）；本次結果作廢，請重跑。"
+        )
+    try:
+        database_metadata = database.stat()
+    except OSError as exc:
+        raise ProgressError(f"正式回放庫讀取後無法確認檔案狀態：{database}: {exc}") from exc
+    database_stat = (
+        database_metadata.st_dev,
+        database_metadata.st_ino,
+        database_metadata.st_size,
+        database_metadata.st_mtime_ns,
+    )
+    if database_stat != formal.database_stat:
+        raise ProgressError("正式回放庫在整段進度讀取期間有變動；本次結果作廢，請重跑。")
+    ranking_snapshot: dict[str, object] | None
+    try:
+        ranking_snapshot = read_official_full_ranked_identities(
+            database,
+            main_commit=main_commit,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+        ranking_snapshot = {
+            "window": "FULL",
+            "main_commit": main_commit,
+            "lineage_verified": False,
+            "ui_comparable": False,
+            "status": f"UNKNOWN：{type(exc).__name__}: {exc}",
+        }
+    if lease.exists():
+        raise ImportInProgressError(
+            f"正式庫匯入租約在排行讀取期間出現（{lease}）；本次結果作廢，請重跑。"
+        )
+    try:
+        database_metadata = database.stat()
+    except OSError as exc:
+        raise ProgressError(f"排行讀取後無法確認正式回放庫狀態：{database}: {exc}") from exc
+    database_stat = (
+        database_metadata.st_dev,
+        database_metadata.st_ino,
+        database_metadata.st_size,
+        database_metadata.st_mtime_ns,
+    )
+    if database_stat != formal.database_stat:
+        raise ProgressError("正式回放庫在排行讀取期間有變動；本次結果作廢，請重跑。")
     for path, before in manifest_stats.items():
         metadata = path.stat()
         if (metadata.st_size, metadata.st_mtime_ns) != before:
@@ -1144,9 +1669,14 @@ def collect_report(repo_root: Path) -> dict[str, object]:
         executable=executable,
         exclusions=exclusions,
         exclusion_entry_count=exclusion_entry_count,
-        enabled_from_database=enabled_from_database,
-        imported_run_ids=imported_run_ids,
+        enabled_from_database=formal.activated,
+        imported_run_ids=formal.imported_run_ids,
         stage_summaries=stage_summaries,
+        ranking_snapshot=ranking_snapshot,
+        imported_identities_by_run=formal.imported_identities_by_run,
+        partial_run_ids=formal.partial_run_ids,
+        unknown_run_ids=formal.unknown_run_ids,
+        source_statuses=source_statuses,
     )
     for section in ("pending_files", "issues"):
         entries = cast(list[dict[str, object]], report[section])

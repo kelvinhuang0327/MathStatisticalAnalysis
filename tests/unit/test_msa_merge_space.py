@@ -17,6 +17,16 @@ from tools import msa_merge_space, msa_space_lease
 GIB = 1024**3
 
 
+def test_promoted_preview_does_not_reserve_a_rollback_journal() -> None:
+    old = msa_merge_space.estimate_space(GIB, 100_000, 100_000, floor_bytes=0)
+    promoted = msa_merge_space.estimate_space(
+        GIB, 100_000, 100_000, floor_bytes=0, promote_preview=True
+    )
+    assert promoted.journal_bytes == 0
+    assert promoted.required_bytes == promoted.preview_peak_bytes + GIB
+    assert old.required_bytes - promoted.required_bytes == old.rewrite_bytes
+
+
 def _other_lease(root: Path, need_gib: float) -> None:
     root.mkdir(parents=True, exist_ok=True)
     (root / "other-task.json").write_text(

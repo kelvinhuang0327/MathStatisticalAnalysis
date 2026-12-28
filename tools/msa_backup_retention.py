@@ -402,9 +402,9 @@ def _read_changelog(path: Path) -> tuple[list[_ChangelogBackup], int]:
         kind = kind_value if isinstance(kind_value, str) else None
         time_value = record.get("time_utc")
         parsed = _parse_time(time_value)
-        if kind == "apfs_clone" and parsed is None:
+        if kind in {"apfs_clone", "atomic_exchange"} and parsed is None:
             raise RetentionError(
-                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 apfs_clone，但 time_utc 缺少或"
+                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 {kind}，但 time_utc 缺少或"
                 "無法解析；無法判斷哪一份最新，整批停止。"
             )
         entry = _ChangelogBackup(
@@ -514,11 +514,11 @@ def _classify_changelog_entry(entry: _ChangelogBackup, runtime: Runtime) -> tupl
     name_reason = _name_skip_reason(path.name)
     if name_reason is not None:
         return _row(path, "SKIP", name_reason, runtime, info=info, entry=entry), False
-    if entry.kind != "apfs_clone":
+    if entry.kind not in {"apfs_clone", "atomic_exchange"}:
         reason = (
             "changelog 標示 full_copy 備份，不處理"
             if entry.kind == "full_copy"
-            else f"changelog 的 backup_kind={entry.kind!r}，不是 apfs_clone，不處理"
+            else f"changelog 的 backup_kind={entry.kind!r}，不是受支援的備份類型，不處理"
         )
         return _row(path, "SKIP", reason, runtime, info=info, entry=entry), False
     if not _name_is_backup_shaped(path.name):
@@ -767,7 +767,7 @@ def print_plan(plan: Plan, output: TextIO) -> None:
     output.write(f"備份資料夾：{plan.backups_dir}\n")
     output.write(
         f"MERGE_CHANGELOG.jsonl 共 {plan.changelog_rows} 筆；"
-        f"只留最新 {plan.keep} 份 apfs_clone 備份\n"
+        f"只留最新 {plan.keep} 份 apfs_clone／atomic_exchange 備份\n"
     )
     for row in plan.rows:
         if row.change_counter is not None:

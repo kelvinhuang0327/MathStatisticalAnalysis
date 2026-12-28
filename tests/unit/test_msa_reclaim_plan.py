@@ -810,6 +810,122 @@ def test_adaptive_worker_count_reduces_parallelism_under_load() -> None:
     assert msa_reclaim_plan.adaptive_worker_count(8, load_1m=16, cpu_count=8) == 2
 
 
+def test_worktree_fingerprints_batch_50_paths_with_bounded_concurrency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main = tmp_path / "main"
+    protected_path = tmp_path / "protected"
+    locked_path = tmp_path / "locked"
+    records: list[tuple[Path, str | None]] = [
+        (tmp_path / f"worktree-{index:02d}", None) for index in range(50)
+    ]
+    records.extend(((main, None), (protected_path, None), (locked_path, "owner lock")))
+    details = {
+        os.path.normpath(str(path)): {"HEAD": f"{index:040x}", "branch": f"branch-{index}"}
+        for index, (path, _lock_reason) in enumerate(records)
+    }
+    extras = {
+        key: {"recent": False, "recent_error": None, "busy_branch": False}
+        for key in details
+    }
+    protected = msa_delete.ProtectionSnapshot(
+        paths=[msa_delete.ProtectedPath(protected_path, "synthetic protected path")]
+    )
+    active = 0
+    maximum = 0
+    call_count = 0
+    lock = threading.Lock()
+
+    def fingerprint(path: Path, *_args: object, **_kwargs: object) -> str:
+        nonlocal active, maximum, call_count
+        with lock:
+            active += 1
+            call_count += 1
+            maximum = max(maximum, active)
+        try:
+            time.sleep(0.005)
+            return f"fingerprint:{path.name}"
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(msa_reclaim_plan, "_worktree_state_fingerprint", fingerprint)
+    result = msa_reclaim_plan._worktree_state_fingerprints(  # pyright: ignore[reportPrivateUsage]
+        records,
+        main_checkout=main,
+        record_details=details,
+        extras_by_path=extras,
+        protected=protected,
+        reuse_context_available=True,
+        worker_count=6,
+    )
+
+    assert call_count == 50
+    assert 1 < maximum <= 6
+    assert len(result) == 53
+    assert result[os.path.normpath(str(main))] is None
+    assert result[os.path.normpath(str(protected_path))] is None
+    assert result[os.path.normpath(str(locked_path))] is None
+    assert result[os.path.normpath(str(records[0][0]))] == "fingerprint:worktree-00"
+
+
+def test_parallel_worktree_fingerprints_match_serial_results_for_50_trees(
+    tmp_path: Path,
+) -> None:
+    main = tmp_path / "main"
+    records: list[tuple[Path, str | None]] = []
+    details: dict[str, dict[str, str]] = {}
+    extras: dict[str, dict[str, object]] = {}
+    for index in range(50):
+        path = tmp_path / f"tree-{index:02d}"
+        nested = path / "nested"
+        nested.mkdir(parents=True)
+        (path / "tracked.txt").write_text(f"tree {index}", encoding="utf-8")
+        (nested / "ignored.cache").write_text(f"cache {index}", encoding="utf-8")
+        key = os.path.normpath(str(path))
+        records.append((path, None))
+        details[key] = {"HEAD": f"{index:040x}", "branch": f"branch-{index}"}
+        extras[key] = {
+            "recent": index % 2 == 0,
+            "recent_error": None,
+            "busy_branch": index % 3 == 0,
+        }
+    records.extend(((main, None), (tmp_path / "locked", "owner lock")))
+    protected = msa_delete.ProtectionSnapshot(
+        paths=[msa_delete.ProtectedPath(tmp_path / "protected", "protected fixture")]
+    )
+    records.append((tmp_path / "protected", None))
+
+    def serial_fingerprint(record: tuple[Path, str | None]) -> tuple[str, str | None]:
+        path, lock_reason = record
+        key = os.path.normpath(str(path))
+        if path == main or lock_reason is not None or path.name == "protected":
+            return key, None
+        extra = extras[key]
+        return key, msa_reclaim_plan._worktree_state_fingerprint(  # pyright: ignore[reportPrivateUsage]
+            path,
+            details[key]["HEAD"],
+            details[key]["branch"],
+            lock_reason,
+            recent=extra["recent"] is True,
+            recent_error=None,
+            busy_branch=extra["busy_branch"] is True,
+        )
+
+    expected = dict(serial_fingerprint(record) for record in records)
+    actual = msa_reclaim_plan._worktree_state_fingerprints(  # pyright: ignore[reportPrivateUsage]
+        records,
+        main_checkout=main,
+        record_details=details,
+        extras_by_path=extras,
+        protected=protected,
+        reuse_context_available=True,
+        worker_count=7,
+    )
+
+    assert actual == expected
+
+
 def test_build_plan_never_invokes_execute_or_salvage_prepare(tmp_path: Path) -> None:
     root = tmp_path / "project"
     root.mkdir()

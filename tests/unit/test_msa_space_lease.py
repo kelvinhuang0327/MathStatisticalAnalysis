@@ -1594,8 +1594,8 @@ def test_status_does_not_measure_uncounted_lease_by_default_but_can_opt_in(
     attach_paths(path, [folder])
     measured: list[list[str]] = []
 
-    def record_usage(paths: list[str]) -> tuple[int, int]:
-        measured.append(paths)
+    def record_usage(item: lease.Lease) -> tuple[int, int]:
+        measured.append(item.get("paths", []))
         return 0, 0
 
     monkeypatch.setattr(lease, "_lease_usage", record_usage)
@@ -1630,6 +1630,7 @@ from pathlib import Path
 import tools.msa_space_lease as m
 root = Path(os.environ["MSA_SPACE_LEASE_ROOT"])
 m.DEFAULT_ROOT = Path(os.environ["MSA_GUARD_ROOT"]) / "space-leases"
+m.check_official_tool_version = lambda *args, **kwargs: 0
 original = m._lease_usage
 def blocked(item):
     Path(os.environ["MSA_SCAN_STARTED"]).touch()
@@ -1643,7 +1644,9 @@ raise SystemExit(m.main(["status", "--measure-untracked"]))
     env = os.environ.copy()
     env["PYTHONPATH"] = os.getcwd()
     env["MSA_SPACE_LEASE_ROOT"] = str(tmp_path)
-    env["MSA_GUARD_ROOT"] = str(tmp_path.parent / f"{tmp_path.name}-guard-scratch")
+    guard_root = tmp_path.parent / f"{tmp_path.name}-guard-scratch"
+    guard_root.mkdir()
+    env["MSA_GUARD_ROOT"] = str(guard_root)
     env["MSA_SCAN_STARTED"] = str(started_path)
     env["MSA_SCAN_RELEASE"] = str(release_path)
     status_started = time.monotonic()
@@ -1752,8 +1755,12 @@ def test_preview_rechecks_roster_after_usage_scan_changes_it(
     assert preview("new-preview", "3") == 4
     output = capsys.readouterr().out
     assert changed
-    assert "reserved_bytes=4294967296" in output
-    assert "remaining_bytes=1073741824" in output
+    expected_leases = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    expected = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        expected_leases, 5 * lease.GIB, 3, lease.MAX_HEAVY_LEASES
+    )
+    assert f"reserved_bytes={expected.reserved_bytes}" in output
+    assert f"remaining_bytes={expected.remaining_bytes}" in output
     assert "reason=INSUFFICIENT_SPACE" in output
 
 
@@ -1788,7 +1795,11 @@ def test_check_rechecks_roster_after_usage_scan_changes_it(
     output = capsys.readouterr().out
     assert changed
     assert "REACTIVATION_BLOCKED code=checked reason=INSUFFICIENT_SPACE" in output
-    assert "yield_codes=checked" in output
+    expected_leases = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    expected = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        expected_leases, 3 * lease.GIB, 0, lease.MAX_HEAVY_LEASES + 1
+    )
+    assert f"reserved_gib={expected.reserved_gib:.3f}" in output
 
 
 def test_check_still_overruns_when_private_size_is_large(

@@ -4682,10 +4682,11 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         )
         lease_paths = (backup, Path(f"{target}-journal"))
         with import_space_lease(estimate, space_root, paths=lease_paths) as space_code:
+            if _sha256(target) != target_snapshot.sha256:
+                raise ValueError("target changed after integrity check; repeat the merge preview")
             if (
                 source_database_hash(source) != stage_hash
                 or _sha256(manifest_path) != manifest_hash
-                or _sha256(target) != target_snapshot.sha256
             ):
                 raise ValueError("target, stage or manifest changed while waiting for import space")
             fallback_required = full_copy_space_requirement(target.stat().st_size)

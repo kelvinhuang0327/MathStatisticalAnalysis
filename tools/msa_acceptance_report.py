@@ -240,7 +240,9 @@ def structural_payload(database: Path) -> dict[str, Any] | None:
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None, *, pre_import_notice: str | None = None
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -317,6 +319,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     out_dir = cast(Path, args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if pre_import_notice:
+        snapshot["pre_import_backup"] = pre_import_notice
     (out_dir / "snapshot.json").write_text(
         json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -327,6 +331,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         comparison=comparison,
         strict=args.strict,
     )
+    if pre_import_notice:
+        report = f"> {pre_import_notice}\n\n{report}"
     (out_dir / "report.md").write_text(report + "\n", encoding="utf-8")
     print(f"wrote {out_dir / 'report.md'} and {out_dir / 'snapshot.json'}")
     return 0 if comparison is None else comparison[0]

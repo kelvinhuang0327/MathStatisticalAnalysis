@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import sys
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import cast
 
@@ -28,7 +28,15 @@ if not __package__:
 from lottolab.infrastructure.persistence.database_registry import RegistryError, verify_registry
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
 from tools import msa_acceptance_report, msa_ranking_acceptance
-from tools.msa_scratch_clone_guard import TemporaryApfsReadonlyScratchDbClone
+from tools.msa_scratch_clone_guard import (
+    ActiveMergeWriteError,
+    TemporaryApfsReadonlyScratchDbClone,
+    pre_import_hint,
+)
+
+
+class WriterBusyError(PermissionError):
+    """The registered database is exclusively locked."""
 
 
 def _checked_path(path: Path, *, directory: bool = False) -> os.stat_result:
@@ -109,7 +117,7 @@ def _shared_writer_lock(
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise PermissionError(f"writer lock is held: {lock}") from exc
+            raise WriterBusyError(f"writer lock is held: {lock}") from exc
         try:
             yield fd, lock, _signature(opened)
         finally:
@@ -124,7 +132,7 @@ def _no_lease(source: Path, root: Path) -> None:
         lease.lstat()
     except FileNotFoundError:
         return
-    raise RuntimeError(f"writer lease exists: {lease}")
+    raise ActiveMergeWriteError(f"writer lease exists: {lease}")
 
 
 def _new_output(root: Path, output: Path) -> Path:
@@ -150,31 +158,49 @@ def run(args: argparse.Namespace, *, root: Path) -> int:
     output = _new_output(root, cast(Path, args.out_dir))
     output_identity = _signature(_checked_path(output, directory=True))[:2]
     with ExitStack() as stack:
-        with _shared_writer_lock(source, root) as (fd, lock, lock_identity):
-            _no_lease(source, root)
-            current_source, current_hash = _source(root)
-            source_before = _signature(_checked_path(source))
-            if source_before != initial_source:
-                raise ValueError("source identity changed before clone")
-            if (current_source, current_hash) != (source, registry_hash):
-                raise ValueError("registered source changed")
-            clone = stack.enter_context(
-                TemporaryApfsReadonlyScratchDbClone(
-                    source, output, purpose="single acceptance report"
-                )
-            )
-            if _signature(_checked_path(source)) != source_before:
-                raise ValueError("source identity changed during clone")
-            if (
-                _signature(os.fstat(fd)) != lock_identity
-                or _signature(_checked_path(lock)) != lock_identity
-            ):
-                raise ValueError("writer lock identity changed during clone")
-            if _source(root) != (source, registry_hash):
-                raise ValueError("registered source changed during clone")
-            if _signature(_checked_path(output, directory=True))[:2] != output_identity:
-                raise ValueError("output directory changed during clone")
-            _no_lease(source, root)
+        lease = source.parent / "locks" / f"{source.name}.lease.json"
+        use_backup = getattr(args, "allow_pre_import_backup", False) and os.path.lexists(lease)
+        context = TemporaryApfsReadonlyScratchDbClone(
+            source, output, purpose="single acceptance report", allow_pre_import_backup=use_backup
+        )
+        try:
+            if use_backup:
+                clone = stack.enter_context(context)
+                if context.backup is None:
+                    raise ValueError("lease disappeared before backup selection")
+                if _source(root) != (source, registry_hash):
+                    raise ValueError("registered source changed during clone")
+                if _signature(_checked_path(output, directory=True))[:2] != output_identity:
+                    raise ValueError("output directory changed during clone")
+            else:
+                with _shared_writer_lock(source, root) as (fd, lock, lock_identity):
+                    _no_lease(source, root)
+                    current_source, current_hash = _source(root)
+                    source_before = _signature(_checked_path(source))
+                    if source_before != initial_source:
+                        raise ValueError("source identity changed before clone")
+                    if (current_source, current_hash) != (source, registry_hash):
+                        raise ValueError("registered source changed")
+                    clone = stack.enter_context(context)
+                    if _signature(_checked_path(source)) != source_before:
+                        raise ValueError("source identity changed during clone")
+                    if (
+                        _signature(os.fstat(fd)) != lock_identity
+                        or _signature(_checked_path(lock)) != lock_identity
+                    ):
+                        raise ValueError("writer lock identity changed during clone")
+                    if _source(root) != (source, registry_hash):
+                        raise ValueError("registered source changed during clone")
+                    if _signature(_checked_path(output, directory=True))[:2] != output_identity:
+                        raise ValueError("output directory changed during clone")
+                    _no_lease(source, root)
+        except (OSError, RuntimeError, ValueError):
+            stack.close()
+            # Allow the suggested command to reuse this new output name.
+            with suppress(OSError):
+                if _signature(_checked_path(output, directory=True))[:2] == output_identity:
+                    output.rmdir()
+            raise
         report_args = ["--db", str(clone), "--out-dir", str(output)]
         for name in ("lottery", "window"):
             for value in cast(list[str] | None, getattr(args, name)) or []:
@@ -187,6 +213,9 @@ def run(args: argparse.Namespace, *, root: Path) -> int:
             report_args.append("--strict")
         if args.base is None and not args.strict:
             print("Report only: no baseline comparison was requested.")
+        if context.backup:
+            print(context.backup.notice, flush=True)
+            return msa_acceptance_report.main(report_args, pre_import_notice=context.backup.notice)
         return msa_acceptance_report.main(report_args)
 
 
@@ -198,6 +227,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--window", choices=msa_ranking_acceptance.WINDOWS, action="append")
     parser.add_argument("--skip-structural", action="store_true")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument(
+        "--allow-pre-import-backup", action="store_true",
+        help="use the verified pre-import state during a merge lease",
+    )
     args = parser.parse_args(argv)
     if args.strict and not args.window:
         print("NOT COMPARABLE: --strict requires an explicit --window", file=sys.stderr)
@@ -206,6 +239,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run(args, root=canonical_project_root())
     except (OSError, RuntimeError, sqlite3.Error, ValueError, RegistryError) as exc:
         print(f"ACCEPTANCE ERROR: {exc}", file=sys.stderr)
+        if not args.allow_pre_import_backup and isinstance(
+            exc, (WriterBusyError, ActiveMergeWriteError)
+        ):
+            pre_import_hint(__file__, sys.argv[1:] if argv is None else argv)
         return 2
 
 

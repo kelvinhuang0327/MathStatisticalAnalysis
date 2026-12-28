@@ -13,9 +13,6 @@ CI_SHARD_GATE = REPO_ROOT / "tools" / "msa_ci_shard_gate.py"
 ACCEPTANCE_TITLE_WORKFLOW = (
     REPO_ROOT / ".github" / "workflows" / "acceptance-title.yml"
 )
-BACKEND_CONDITION = (
-    "if: ${{ always() }}"
-)
 
 
 def _backend_job() -> str:
@@ -40,11 +37,26 @@ def _backend_aggregation_script() -> str:
     return "\n".join(script)
 
 
-def test_backend_gate_runs_after_failed_or_cancelled_dependency() -> None:
-    backend_job = _backend_job()
-    assert BACKEND_CONDITION in backend_job
-
-    assert "always()" in backend_job
+@pytest.mark.parametrize(
+    ("dependency_result", "expected_returncode"),
+    [("success", 0), ("failure", 1), ("cancelled", 1),
+     ("skipped", 1), ("timed_out", 1), ("", 1)],
+)
+def test_backend_aggregation_requires_every_dependency_to_succeed(
+    dependency_result: str, expected_returncode: int,
+) -> None:
+    env = {
+        "INTEGRITY_RESULT": "success",
+        "LINT_RESULT": "success",
+        "CERTIFICATE_RESULT": "success",
+        **{f"SHARD_{shard}_RESULT": "success" for shard in range(1, SHARD_COUNT + 1)},
+    }
+    env["SHARD_6_RESULT"] = dependency_result
+    result = subprocess.run(
+        ["bash", "-c", _backend_aggregation_script()],
+        check=False, capture_output=True, env=env, text=True,
+    )
+    assert result.returncode == expected_returncode
 
 
 def test_backend_shard_gate_reads_only_current_run_logs_and_stays_read_only() -> None:

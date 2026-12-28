@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -17,6 +19,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 10 * 60
+DEFAULT_REMOVE_LIMIT = 25
+REMOVE_SCAN_WORKERS = 4
 
 
 def send_macos_notification(message: str) -> None:
@@ -723,7 +727,7 @@ def _load_msa_delete_module() -> Any:
     return msa_delete
 
 
-def _merged_clean_worktrees(main_checkout: Path) -> list[Path]:
+def _merged_clean_worktrees(main_checkout: Path, *, workers: int = 1) -> list[Path]:
     msa_delete = _load_msa_delete_module()
     listing = _git_output(["worktree", "list", "--porcelain"], main_checkout)
     second_parents, first_parent_chain = _recent_merge_second_parents(main_checkout)
@@ -735,7 +739,7 @@ def _merged_clean_worktrees(main_checkout: Path) -> list[Path]:
     )
     prepared_protections = msa_delete.prepare_protected_paths(protected)
     primary = main_checkout.resolve()
-    candidates: list[Path] = []
+    unchecked: list[Path] = []
     for record in _parse_worktrees(listing):
         raw_path = record.get("worktree")
         head = record.get("HEAD")
@@ -750,9 +754,12 @@ def _merged_clean_worktrees(main_checkout: Path) -> list[Path]:
             continue
         if msa_delete.protected_overlap(path, protected, prepared_protections) is not None:
             continue
-        if _clean_worktree_status(path, main_checkout):
-            candidates.append(path)
-    return sorted(candidates, key=str)
+        unchecked.append(path)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        clean = list(
+            executor.map(lambda path: _clean_worktree_status(path, main_checkout), unchecked)
+        )
+    return sorted((path for path, ok in zip(unchecked, clean, strict=True) if ok), key=str)
 
 
 def _worktree_du_bytes(path: Path) -> int | None:
@@ -844,6 +851,185 @@ def _hint_only(main_checkout: Path | None, stdout: TextIO) -> int:
             return 0
     _safe_print_reclaim_hint(main_checkout, stdout)
     return 0
+
+
+class _ConfirmationInput:
+    """Pass the confirmation through and note free space when it arrives."""
+
+    def __init__(self, stream: TextIO, volume: Path) -> None:
+        self.stream = stream
+        self.volume = volume
+        self.free_at_confirmation: int | None = None
+
+    def isatty(self) -> bool:
+        return self.stream.isatty()
+
+    def readline(self) -> str:
+        line = self.stream.readline()
+        self.free_at_confirmation = shutil.disk_usage(self.volume).free
+        return line
+
+
+def _ranked_by_private_size(msa_delete: Any, candidates: list[Path]) -> list[tuple[Path, Any]]:
+    with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
+        sizes = list(executor.map(msa_delete.measure_private_size, candidates))
+    return sorted(
+        zip(candidates, sizes, strict=True),
+        key=lambda item: (-(item[1].bytes or 0), str(item[0])),
+    )
+
+
+def _remove_merged_locked(
+    msa_delete: Any,
+    main_checkout: Path,
+    runtime: Any,
+    guard: Any,
+    *,
+    limit: int,
+    stdin: TextIO,
+    stdout: TextIO,
+) -> None:
+    candidates = _merged_clean_worktrees(main_checkout, workers=REMOVE_SCAN_WORKERS)
+    if not candidates:
+        print("沒有已合併且乾淨的工作樹可移除。", file=stdout)
+        return
+    print(f"檢查已合併且乾淨的工作樹: {len(candidates)} 棵...", file=stdout, flush=True)
+
+    # Same judgments as an msa_delete preview: shared protection data may be
+    # reused here, and every item is checked again after the confirmation.
+    manager = msa_delete.DeleteManager(runtime, guard)
+    manager._batch_cache_enabled = True
+    names = [str(path) for path in candidates]
+    manager._superseded_batch = list(candidates)
+    manager.prepare_recent_conversation_paths(names)
+    targets: list[str] = []
+    decisions: list[Any] = []
+    blocked = 0
+    for path, size in _ranked_by_private_size(msa_delete, candidates):
+        if len(targets) >= limit:
+            break
+        target = str(path)
+        manager.cache_recent_use_assessment(target, msa_delete.assess_recent_use(manager, target))
+        decision = manager.evaluate(target)
+        manager.private_sizes[target] = size
+        if manager.record(decision, "PREVIEW_ONLY" if decision.allowed else "BLOCKED") == 2:
+            print("WARN: 刪除紀錄寫入失敗; 沒有移除任何工作樹", file=sys.stderr)
+            return
+        if decision.allowed:
+            targets.append(target)
+            decisions.append(decision)
+        else:
+            blocked += 1
+
+    if not targets:
+        print(f"沒有可移除的工作樹 (安全判斷擋下 {blocked} 棵)。", file=stdout)
+        return
+
+    files: dict[tuple[int, int], int] = {}
+    for target in targets:
+        files.update(manager.private_sizes[target].files or {})
+    print(
+        f"可移除 {len(targets)} 棵 (一次最多 {limit} 棵; 本次檢查另擋下 {blocked} 棵), "
+        f"預期至少釋出 {msa_delete._format_size(sum(files.values()))}",
+        file=stdout,
+    )
+    print("獨占空間前 10 大:", file=stdout)
+    for target in targets[:10]:
+        size = manager.private_sizes[target].bytes
+        print(f"  {msa_delete._format_size(size)}  {target}", file=stdout)
+
+    listing = _write_reclaim_list(main_checkout, [Path(target) for target in targets])
+    print(f"List: {listing}", file=stdout)
+    snapshot, _ = msa_delete._snapshot_target_list(listing)
+    manager._batch_cache_enabled = False
+    manager._superseded_hashes.clear()
+    confirmation = _ConfirmationInput(stdin, main_checkout)
+    try:
+        msa_delete._execute_batch(
+            manager, listing, snapshot, targets, decisions, confirmation, stdout
+        )
+    finally:
+        removed = sum(1 for target in targets if not os.path.lexists(target))
+        before = confirmation.free_at_confirmation
+        released = 0 if before is None else shutil.disk_usage(main_checkout).free - before
+        listed = _git_output(["worktree", "list", "--porcelain"], main_checkout)
+        linked = len(_parse_worktrees(listed))
+        print(
+            f"實際移除 {removed} 棵; df 可用量差值 {released:+d} B; "
+            f"已合併且乾淨的還剩 {len(candidates) - removed} 棵, "
+            f"工作樹共剩 {linked - 1} 棵",
+            file=stdout,
+        )
+
+
+def _remove_merged_worktrees(
+    main_checkout: Path, *, limit: int, stdin: TextIO, stdout: TextIO
+) -> None:
+    msa_delete = _load_msa_delete_module()
+    runtime = msa_delete.default_runtime()
+    action = ["--execute", "--from-list"]
+    if msa_delete.check_official_tool_version(
+        "msa_delete",
+        action,
+        tool_path=Path(msa_delete.__file__),
+        stdout=stdout,
+        stderr=stdout,
+    ):
+        return
+    guard = msa_delete._capture_execution_guard(runtime)
+    if msa_delete.check_main_freshness(
+        "msa_delete", action, repo_path=main_checkout, stdout=stdout, stderr=stdout
+    ):
+        return
+    runtime.log_root.mkdir(parents=True, exist_ok=True)
+    lock_path = runtime.log_root / "msa_delete.execute.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("另一份 msa_delete --execute 正在執行; 這次不移除工作樹。", file=stdout)
+            return
+        lock_file.seek(0)
+        lock_file.truncate()
+        lock_file.write(f"pid={os.getpid()}, 開始時間={datetime.now(UTC).isoformat()}")
+        lock_file.flush()
+        previous = os.environ.get("GIT_OPTIONAL_LOCKS")
+        os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+        try:
+            _remove_merged_locked(
+                msa_delete,
+                main_checkout,
+                runtime,
+                guard,
+                limit=limit,
+                stdin=stdin,
+                stdout=stdout,
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("GIT_OPTIONAL_LOCKS", None)
+            else:
+                os.environ["GIT_OPTIONAL_LOCKS"] = previous
+
+
+def _after_update(
+    main_checkout: Path,
+    *,
+    remove_limit: int | None,
+    no_reclaim_hint: bool,
+    stdin: TextIO,
+    stdout: TextIO,
+) -> None:
+    """Run the optional cleanup or the hint; neither changes the update result."""
+    if remove_limit is not None and stdin.isatty() and stdout.isatty():
+        try:
+            _remove_merged_worktrees(main_checkout, limit=remove_limit, stdin=stdin, stdout=stdout)
+        except KeyboardInterrupt:
+            print("WARN: worktree removal interrupted", file=sys.stderr)
+        except Exception as exc:
+            print(f"WARN: worktree removal failed: {exc}", file=sys.stderr)
+    elif not no_reclaim_hint:
+        _safe_print_reclaim_hint(main_checkout, stdout)
 
 
 def _format_confirmation_timeout(timeout_seconds: int) -> str:
@@ -975,6 +1161,7 @@ def main(
     arguments = list(argv or ())
     usage = (
         "usage: msa_update_main.py [-h] [--no-reclaim-hint | --reclaim-hint-only] "
+        "[--remove-merged [--remove-limit N]] "
         "[--confirmation-timeout-seconds SECONDS] "
         "(default: 600 seconds / 10 minutes)"
     )
@@ -1003,6 +1190,19 @@ def main(
                 parse_error = "error: --confirmation-timeout-seconds requires a positive integer"
             else:
                 del arguments[timeout_index : timeout_index + 2]
+    remove_limit: int | None = None
+    if parse_error is None and "--remove-limit" in arguments:
+        limit_index = arguments.index("--remove-limit")
+        raw_limit = arguments[limit_index + 1] if limit_index + 1 < len(arguments) else ""
+        if not re.fullmatch(r"[1-9][0-9]*", raw_limit):
+            parse_error = "error: --remove-limit requires a positive integer"
+        elif "--remove-merged" not in arguments:
+            parse_error = "error: --remove-limit requires --remove-merged"
+        else:
+            remove_limit = int(raw_limit)
+            del arguments[limit_index : limit_index + 2]
+    if "--remove-merged" in arguments and remove_limit is None:
+        remove_limit = DEFAULT_REMOVE_LIMIT
     no_reclaim_hint = "--no-reclaim-hint" in arguments
     reclaim_hint_only = "--reclaim-hint-only" in arguments
     if parse_error is not None:
@@ -1016,12 +1216,13 @@ def main(
         unknown = [
             argument
             for argument in arguments
-            if argument not in {"--no-reclaim-hint", "--reclaim-hint-only"}
+            if argument
+            not in {"--no-reclaim-hint", "--reclaim-hint-only", "--remove-merged"}
         ]
         if (
             unknown
             or len(arguments) != len(set(arguments))
-            or (no_reclaim_hint and reclaim_hint_only)
+            or (reclaim_hint_only and (no_reclaim_hint or remove_limit is not None))
         ):
             message = (
                 f"error: unrecognized arguments: {' '.join(unknown)}"
@@ -1070,8 +1271,13 @@ def main(
         return 1
     if pending_update is None:
         print(f"已是最新: HEAD={before} origin/main={remote_after_fetch}", file=output_stream)
-        if not no_reclaim_hint:
-            _safe_print_reclaim_hint(main_checkout, output_stream)
+        _after_update(
+            main_checkout,
+            remove_limit=remove_limit,
+            no_reclaim_hint=no_reclaim_hint,
+            stdin=input_stream,
+            stdout=output_stream,
+        )
         return 0
 
     if not _confirm_idle_processes(
@@ -1103,8 +1309,13 @@ def main(
         return 1
     if latest_pending_update is None:
         print(f"已是最新: HEAD={before} origin/main={latest_remote}", file=output_stream)
-        if not no_reclaim_hint:
-            _safe_print_reclaim_hint(main_checkout, output_stream)
+        _after_update(
+            main_checkout,
+            remove_limit=remove_limit,
+            no_reclaim_hint=no_reclaim_hint,
+            stdin=input_stream,
+            stdout=output_stream,
+        )
         return 0
     if latest_remote != remote_after_fetch:
         if not _confirm_idle_processes(
@@ -1137,8 +1348,13 @@ def main(
         f"Fast-forward complete: before={before} after={after} changed_files={changed_count}",
         file=output_stream,
     )
-    if not no_reclaim_hint:
-        _safe_print_reclaim_hint(main_checkout, output_stream)
+    _after_update(
+        main_checkout,
+        remove_limit=remove_limit,
+        no_reclaim_hint=no_reclaim_hint,
+        stdin=input_stream,
+        stdout=output_stream,
+    )
     return 0
 
 

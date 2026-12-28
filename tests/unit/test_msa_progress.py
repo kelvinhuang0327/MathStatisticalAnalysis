@@ -9,6 +9,7 @@ from collections.abc import Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -1151,20 +1152,76 @@ def test_unknown_formal_run_is_not_reported_pending_or_complete(tmp_path: Path) 
     )
 
 
-def test_stale_checkout_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    def failed_git_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(
-            args=["git", "merge-base"], returncode=1, stdout="", stderr=""
+def test_stale_checkout_with_unchanged_inputs_is_allowed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def git_run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "merge-base" in args:
+            return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="")
+        if "rev-list" in args:
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="3\n", stderr="")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="a" * 40, stderr="")
+
+    monkeypatch.setattr(progress.subprocess, "run", git_run)
+    def check_unaffected(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(status="UNAFFECTED", changed_inputs=(), unknown_reasons=())
+
+    monkeypatch.setattr(progress, "check_job_inputs", check_unaffected)
+
+    result = progress.ensure_source_matches_origin_main(tmp_path, "c" * 40)
+
+    assert result == {
+        "status": "UNCHANGED_INPUTS",
+        "computed_at_commit": "a" * 40,
+        "compared_to_commit": "c" * 40,
+        "behind_commits": 3,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "changed", "unknown", "reported"),
+    [
+        (
+            "AFFECTED",
+            ("config/strategy_source_parity.json",),
+            (),
+            "config/strategy_source_parity.json",
+        ),
+        (
+            "UNKNOWN",
+            (),
+            ("dynamic input at tools/msa_progress.py",),
+            "dynamic input at tools/msa_progress.py",
+        ),
+    ],
+)
+def test_stale_checkout_rejects_changed_or_unknown_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    status: str,
+    changed: tuple[str, ...],
+    unknown: tuple[str, ...],
+    reported: str,
+) -> None:
+    def git_run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "merge-base" in args:
+            return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="")
+        if "rev-list" in args:
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="3\n", stderr="")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="a" * 40, stderr="")
+
+    monkeypatch.setattr(progress.subprocess, "run", git_run)
+    def check_inputs(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            status=status, changed_inputs=changed, unknown_reasons=unknown
         )
 
-    monkeypatch.setattr(
-        progress.subprocess,
-        "run",
-        failed_git_run,
-    )
+    monkeypatch.setattr(progress, "check_job_inputs", check_inputs)
 
-    with pytest.raises(progress.ProgressError, match="尚未包含最新 origin/main"):
+    with pytest.raises(progress.ProgressError, match=reported) as caught:
         progress.ensure_source_matches_origin_main(tmp_path, "c" * 40)
+
+    assert "msa_update_main.py" in str(caught.value)
 
 
 def test_replacement_pairs_use_only_documented_suffixes() -> None:

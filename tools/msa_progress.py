@@ -26,6 +26,8 @@ from typing import cast
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lottolab.application.holdout.promotion import (
+    BOUNDARIES,
+    LEGACY,
     DrawReadMode,
     build_selection_bound_projection,
     draw_upper_bound,
@@ -46,6 +48,7 @@ from lottolab.infrastructure.persistence.project_database_paths import (
     project_database_environment,
 )
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
+from tools.msa_job_inputs_check import check_job_inputs
 
 Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
@@ -153,8 +156,8 @@ def resolve_main_checkout_root(repo_root: Path) -> Path:
     return main_root
 
 
-def ensure_source_matches_origin_main(repo_root: Path, main_commit: str) -> None:
-    """Refuse to count until this checkout contains the latest origin/main commit."""
+def ensure_source_matches_origin_main(repo_root: Path, main_commit: str) -> dict[str, object]:
+    """Allow a lagging checkout only when every progress input is unchanged."""
     result = subprocess.run(
         [
             "git",
@@ -172,13 +175,71 @@ def ensure_source_matches_origin_main(repo_root: Path, main_commit: str) -> None
         text=True,
     )
     if result.returncode == 1:
-        raise ProgressError(
-            "目前 checkout 尚未包含最新 origin/main；"
-            "請先更新到列出的提交後重跑。"
-        )
+        try:
+            head_result = subprocess.run(
+                ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "HEAD"],
+                cwd=repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if head_result.returncode != 0 or not head_result.stdout.strip():
+                raise ValueError(head_result.stderr.strip() or "HEAD is unavailable")
+            head_commit = head_result.stdout.strip()
+            comparison = check_job_inputs(
+                repo_root,
+                computed_at=head_commit,
+                compared_to=main_commit,
+                entry_points=["tools/msa_progress.py"],
+                extra_inputs=[
+                    "config/ranking_coverage_exclusions.json",
+                    "config/strategy_source_parity.json",
+                    (Path("config") / BOUNDARIES.name).as_posix(),
+                    (Path("config") / LEGACY.name).as_posix(),
+                ],
+            )
+            count_result = subprocess.run(
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "rev-list",
+                    "--count",
+                    f"{head_commit}..{main_commit}",
+                ],
+                cwd=repo_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if count_result.returncode != 0:
+                raise ValueError(count_result.stderr.strip() or "cannot count commits")
+            behind_count = int(count_result.stdout.strip())
+        except (OSError, ValueError, TypeError) as exc:
+            raise ProgressError(
+                "無法判斷落後提交是否影響進度工具；"
+                f"請先更新：cd {repo_root} && .venv/bin/python -B "
+                f"tools/msa_update_main.py；原因：{exc}"
+            ) from exc
+        if comparison.status != "UNAFFECTED":
+            details = list(comparison.changed_inputs) or list(comparison.unknown_reasons)
+            detail_text = "；".join(details) if details else "沒有可列出的相依檔"
+            raise ProgressError(
+                "目前 checkout 落後 origin/main，且進度工具輸入有變或無法判斷："
+                f"{detail_text}。請先更新：cd {repo_root} && .venv/bin/python -B "
+                "tools/msa_update_main.py"
+            )
+        return {
+            "status": "UNCHANGED_INPUTS",
+            "computed_at_commit": head_commit,
+            "compared_to_commit": main_commit,
+            "behind_commits": behind_count,
+        }
     if result.returncode != 0:
         detail = result.stderr.strip() or f"git diff exited {result.returncode}"
         raise ProgressError(f"無法確認策略來源是否等於 origin/main：{detail}")
+    return {}
 
 
 def executable_identities() -> set[Identity]:
@@ -1808,7 +1869,7 @@ def collect_report(repo_root: Path, *, with_ranking: bool = False) -> dict[str, 
             f"正式庫目前正在匯入（租約存在：{lease}）；未讀取正式庫，請稍後重跑。"
         )
     main_commit = resolve_origin_main(repo_root)
-    ensure_source_matches_origin_main(repo_root, main_commit)
+    freshness = ensure_source_matches_origin_main(repo_root, main_commit)
     executable = executable_identities()
     exclusions, exclusion_entry_count = load_exclusions(
         repo_root / "config" / "ranking_coverage_exclusions.json"
@@ -1903,6 +1964,7 @@ def collect_report(repo_root: Path, *, with_ranking: bool = False) -> dict[str, 
         unknown_run_ids=formal.unknown_run_ids,
         source_statuses=source_statuses,
     )
+    report["source_freshness"] = freshness
     for section in ("pending_files", "issues"):
         entries = cast(list[dict[str, object]], report[section])
         for item in entries:
@@ -1940,6 +2002,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(render_text(report))
         print(f"來源：origin/main {cast(dict[str, object], report['strategy_source'])['commit']}")
+        freshness = cast(dict[str, object], report["source_freshness"])
+        if freshness["status"] == "UNCHANGED_INPUTS":
+            print(
+                "本 checkout 落後但輸入未變："
+                f"{freshness['behind_commits']} 個提交；比較 "
+                f"{freshness['computed_at_commit']} → {freshness['compared_to_commit']}"
+            )
         print(f"耗時：{report['elapsed_seconds']} 秒")
     return 0
 

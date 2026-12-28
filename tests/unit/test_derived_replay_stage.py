@@ -189,6 +189,26 @@ def _derive(tmp_path: Path, *, source: Path | None = None) -> tuple[Path, dict[s
     return Path(result["database"]), result
 
 
+def _rebuilt_merge_manifest(
+    stage: Path, *, derived_slice: dict[str, Any] | None
+) -> tuple[dict[str, Any], str]:
+    stage_hash = _sha256(stage)
+    with sqlite3.connect(stage.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        manifest = build_stage_merge_manifest(
+            connection,
+            task_id="F4SLICE_SYNTHETIC",
+            db_path=str(stage),
+            db_sha256=stage_hash,
+            store_commit="a" * 40,
+            created_at="2026-01-04T00:00:00Z",
+        )
+    if derived_slice is not None:
+        manifest["derived_slice"] = derived_slice
+    return manifest, stage_hash
+
+
 @pytest.mark.synthetic
 def test_derived_stage_preserves_exact_subset_and_distinct_lineage(tmp_path: Path) -> None:
     source = _source_stage(tmp_path / "source.sqlite3")
@@ -355,6 +375,104 @@ def test_merge_manifest_rejects_source_bytes_changed_after_derivation(tmp_path: 
         connection.execute("PRAGMA query_only=ON")
         connection.execute("BEGIN")
         with pytest.raises(ValueError, match="source bytes changed"):
+            validate_stage_merge_manifest(connection, manifest, db_sha256=stage_hash)
+
+
+@pytest.mark.synthetic
+def test_merge_manifest_rejects_removed_outer_derived_slice_proof(tmp_path: Path) -> None:
+    derived, _result = _derive(tmp_path)
+    manifest = json.loads((derived.parent / "MERGE_PENDING.json").read_text(encoding="utf-8"))
+    stage_hash = _sha256(derived)
+    manifest.pop("derived_slice")
+    with sqlite3.connect(derived.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        with pytest.raises(ValueError, match=r"derived.*outer slice proof"):
+            validate_stage_merge_manifest(connection, manifest, db_sha256=stage_hash)
+
+
+@pytest.mark.synthetic
+def test_merge_manifest_rejects_removed_inner_derived_slice_proof(tmp_path: Path) -> None:
+    derived, _result = _derive(tmp_path)
+    manifest_path = derived.parent / "MERGE_PENDING.json"
+    original_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    with sqlite3.connect(derived) as connection:
+        raw_run_manifest = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id=?",
+            (original_manifest["derived_slice"]["derived_run_id"],),
+        ).fetchone()[0]
+        run_manifest = json.loads(raw_run_manifest)
+        run_manifest.pop("derived_slice")
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+            (
+                json.dumps(run_manifest, sort_keys=True, separators=(",", ":")),
+                original_manifest["derived_slice"]["derived_run_id"],
+            ),
+        )
+    manifest, stage_hash = _rebuilt_merge_manifest(
+        derived, derived_slice=original_manifest["derived_slice"]
+    )
+    with sqlite3.connect(derived.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        with pytest.raises(ValueError, match="derived outer proof"):
+            validate_stage_merge_manifest(connection, manifest, db_sha256=stage_hash)
+
+
+@pytest.mark.synthetic
+def test_merge_manifest_rejects_removed_outer_and_inner_proof_for_derived_run_id(
+    tmp_path: Path,
+) -> None:
+    derived, result = _derive(tmp_path)
+    with sqlite3.connect(derived) as connection:
+        raw_run_manifest = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id=?",
+            (result["derived_run_id"],),
+        ).fetchone()[0]
+        run_manifest = json.loads(raw_run_manifest)
+        run_manifest.pop("derived_slice")
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+            (
+                json.dumps(run_manifest, sort_keys=True, separators=(",", ":")),
+                result["derived_run_id"],
+            ),
+        )
+    manifest, stage_hash = _rebuilt_merge_manifest(derived, derived_slice=None)
+    with sqlite3.connect(derived.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        with pytest.raises(ValueError, match="derived run is missing"):
+            validate_stage_merge_manifest(connection, manifest, db_sha256=stage_hash)
+
+
+@pytest.mark.synthetic
+def test_merge_manifest_rejects_rewritten_inner_derived_identity(tmp_path: Path) -> None:
+    derived, result = _derive(tmp_path)
+    manifest_path = derived.parent / "MERGE_PENDING.json"
+    outer_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    with sqlite3.connect(derived) as connection:
+        raw_run_manifest = connection.execute(
+            "SELECT manifest_json FROM replay_backfill_runs WHERE run_id=?",
+            (result["derived_run_id"],),
+        ).fetchone()[0]
+        run_manifest = json.loads(raw_run_manifest)
+        run_manifest["derived_slice"]["source_run_manifest_sha256"] = "f" * 64
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+            (
+                json.dumps(run_manifest, sort_keys=True, separators=(",", ":")),
+                result["derived_run_id"],
+            ),
+        )
+    manifest, stage_hash = _rebuilt_merge_manifest(
+        derived, derived_slice=outer_manifest["derived_slice"]
+    )
+    with sqlite3.connect(derived.as_uri() + "?mode=ro", uri=True) as connection:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        with pytest.raises(ValueError, match=r"derived run ID|source lineage"):
             validate_stage_merge_manifest(connection, manifest, db_sha256=stage_hash)
 
 

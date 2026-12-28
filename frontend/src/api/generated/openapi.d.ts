@@ -4646,6 +4646,7 @@ export interface components {
           "NO_MANIFEST": number
           "CUTOFF_UNKNOWN": number
           "SOURCE_UNKNOWN": number
+          "CONFIRMED_FUTURE_PARAMETERS"?: number
         }
     "OfficialRankingFamilyVerdict": {
           "verdict": "PREDICTION_SIGNIFICANT" | "LAYOUT_ONLY" | "NO_EDGE" | "NOT_ENOUGH_DATA"
@@ -4732,7 +4733,7 @@ export interface components {
           "run_outcome_conflict"?: boolean
           "comparison_p_holm"?: number | null
           "comparison_note"?: "NOT_RANKED" | "SINGLE_ROW_GROUP" | "DUPLICATE_STRATEGY" | "DRAW_EVIDENCE_MISMATCH" | "DRAW_EVIDENCE_UNVERIFIED" | "TICKET_EVIDENCE_UNVERIFIED" | null
-          "ranking_exclusion_reason"?: "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN" | null
+          "ranking_exclusion_reason"?: "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN" | "CONFIRMED_FUTURE_PARAMETERS" | null
         }
     "OfficialRankingRunDiagnostic": {
           "kind": string
@@ -4962,7 +4963,7 @@ export interface components {
           "lottery_type": string
           "evaluation_window": string
           "run_id": string
-          "exclusion_reason": "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN"
+          "exclusion_reason": "NO_MANIFEST" | "CUTOFF_UNKNOWN" | "SOURCE_UNKNOWN" | "CONFIRMED_FUTURE_PARAMETERS"
         }
     "RankingExclusionImportRequest": {
           "items": Array<components['schemas']["RankingExclusionImportRecord"]>

@@ -155,3 +155,16 @@ def test_merge_preflight_without_takeover_does_not_install_rank_gate() -> None:
     hooks = msa_merge._source_preflight_hooks(take_over_lineage=False)
 
     assert hooks.takeover is None
+
+
+def test_confirmed_future_strategy_without_rank_is_not_a_takeover_loss() -> None:
+    """A listed strategy has no official rank, so losing its matrix is not import-caused."""
+    listed = gate.RankLoss(
+        "BIG_LOTTO",
+        "legacy_biglotto__predict_biglotto_elite7__eb46a9856446",
+        "v0.1",
+        "中間缺期",
+        ("100",),
+    )
+    unlisted_connection = None  # never touched: the registry check returns first
+    assert gate._candidate_has_current_rank(unlisted_connection, listed) is False  # type: ignore[arg-type]

@@ -1064,15 +1064,30 @@ def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
             return subprocess.CompletedProcess(args, 0, comm_output, "")
         if args == ["ps", "-axo", "pid=,args="]:
             return subprocess.CompletedProcess(args, 0, args_output, "")
+        if args == ["ps", "-axo", "pid=,etime="]:
+            return subprocess.CompletedProcess(
+                args, 0, "101 00:10\n102 00:10\n103 00:10\n104 00:10\n105 00:10", ""
+            )
         if args[:3] == ["ps", "eww", "-p"]:
-            return subprocess.CompletedProcess(args, 0, "PYTHONPATH=", "")
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                "\n".join(f"{pid} PYTHONPATH=" for pid in (101, 102, 103, 104, 105)),
+                "",
+            )
+        if args[:5] == ["lsof", "-a", "-d", "cwd", "-Fn"]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                "\n".join(
+                    f"p{pid}\nn{main_checkout if pid in {101, 103, 104, 105} else tmp_path}"
+                    for pid in (101, 102, 103, 104, 105)
+                ),
+                "",
+            )
         raise AssertionError(f"unexpected command: {args}")
 
-    def fake_cwd(pid: int) -> Path | None:
-        return main_checkout if pid in {101, 103, 104, 105} else tmp_path
-
     monkeypatch.setattr(module, "_run", fake_run)
-    monkeypatch.setattr(module, "_cwd_for_pid", fake_cwd)
 
     processes = module.list_relevant_processes(main_checkout)
 

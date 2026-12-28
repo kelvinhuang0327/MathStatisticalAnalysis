@@ -11,7 +11,11 @@ import pty
 import select
 import sqlite3
 import subprocess
+import sys
 import threading
+import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +36,9 @@ from tools import (
 )
 from tools import (
     msa_merge_lineage_takeover as takeover,
+)
+from tools import (
+    msa_merge_space as merge_space,
 )
 
 from lottolab.application.holdout.promotion import DrawReadMode
@@ -249,6 +256,11 @@ def test_three_imports_match_single_imports(
 
     monkeypatch.setattr(sqlite3, "connect", fixed_connect)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 0
+    run_snapshot = queue._status_snapshot()
+    assert run_snapshot["status"] == "COMPLETED"
+    assert run_snapshot["current_run"]["phase"] == "COMPLETED"
+    assert all(item["state"] == "完成" for item in run_snapshot["items"])
+    assert run_snapshot["latest_result"]["run_id"] == run_snapshot["current_run"]["run_id"]
     queued = _rows(target)
     backups = list(target.parent.glob(f"{target.name}.*.sqlite3"))
     assert backups == [items[-1].backup_path]
@@ -327,6 +339,9 @@ def test_write_failure_rolls_back_second_import(
     assert calls == 2
     assert _hash(target) == first_hash
     assert items[1].backup_path is not None and items[1].backup_path.is_file()
+    failed = queue._status_snapshot()["current_run"]
+    assert failed["phase"] == "FAILED"
+    assert [item["state"] for item in failed["items"]] == ["完成", "停止", "未開始"]
 
 
 @pytest.mark.parametrize("answer", [b"n\n", b"\n"])
@@ -336,6 +351,68 @@ def test_other_terminal_answers_do_not_write(
     target, _, items = _prepare(tmp_path, monkeypatch)
     before = _hash(target)
     assert _run_with_answer(monkeypatch, target, items, answer) == 1
+    assert _hash(target) == before
+    assert queue._status_snapshot()["current_run"]["phase"] == "REJECTED"
+    assert not queue._state_path().exists()
+
+
+def test_waiting_owner_status_is_visible_before_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+    observed: list[str] = []
+
+    def refuse(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        observed.append(str(queue._status_snapshot()["status"]))
+        return "n"
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_low_battery", lambda: False)
+    monkeypatch.setattr(queue, "send_macos_notification", no_notification)
+    monkeypatch.setattr(queue, "confirm_owner_write", refuse)
+
+    assert queue._run(items, target, target) == 1
+    assert observed == ["WAITING_OWNER"]
+    assert queue._status_snapshot()["current_run"]["phase"] == "REJECTED"
+    assert _hash(target) == before
+    assert not queue._state_path().exists()
+
+
+def test_queue_lock_conflict_has_its_own_status_and_does_not_overwrite_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    previous = {"items": [{"source": "old.sqlite3", "state": "完成"}], "reason": None, "pid": 9}
+    queue._write_state(previous)
+    old_bytes = queue._state_path().read_bytes()
+    lock_path = queue._state_path().with_name("queue.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    before = _hash(target)
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    def approve(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        return "y"
+
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_low_battery", lambda: False)
+    monkeypatch.setattr(queue, "send_macos_notification", no_notification)
+    monkeypatch.setattr(queue, "confirm_owner_write", approve)
+
+    with lock_path.open("a+b") as lock_stream:
+        queue.fcntl.flock(lock_stream.fileno(), queue.fcntl.LOCK_EX | queue.fcntl.LOCK_NB)
+        assert queue._run(items, target, target) == 1
+
+    assert queue._status_snapshot()["current_run"]["phase"] == "LOCK_CONFLICT"
+    assert queue._status_snapshot()["latest_result"] == previous
+    assert queue._state_path().read_bytes() == old_bytes
     assert _hash(target) == before
 
 
@@ -368,6 +445,8 @@ def test_nonterminal_and_pipe_do_not_write(
     finally:
         os.close(master)
     assert _hash(target) == before
+    assert queue._status_snapshot()["current_run"]["phase"] == "TERMINAL_MISMATCH"
+    assert not queue._state_path().exists()
 
 
 def test_overlapping_sources_are_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -468,12 +547,20 @@ def test_space_shortage_between_imports_preserves_first(
     remaining_hashes = [_hash(item.source) for item in items[1:]]
     first_hash = ""
     calls = 0
+    now = 0.0
 
     class Usage:
         free = 0
 
     def empty_disk(_path: object) -> Usage:
         return Usage()
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
 
     def capture(*args: object, **kwargs: object) -> int:
         nonlocal calls, first_hash
@@ -483,6 +570,8 @@ def test_space_shortage_between_imports_preserves_first(
         monkeypatch.setattr(queue.shutil, "disk_usage", empty_disk)
         return result
 
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
     assert calls == 1
@@ -577,3 +666,582 @@ def test_unknown_power_source_is_refused(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(queue.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="power state"):
         power_guard()
+
+
+def test_status_is_read_only_without_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+
+    def fail_plan(*_args: object, **_kwargs: object) -> tuple[list[queue.Item], list[str]]:
+        raise AssertionError("status ran a preflight")
+
+    monkeypatch.setattr(
+        queue, "_plan", fail_plan
+    )
+
+    assert queue.main(["status"]) == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    assert snapshot["status"] == "IDLE"
+    assert snapshot["items"] == []
+    assert snapshot["latest_result"] is None
+    assert not state_path.exists()
+    assert not state_path.with_name("runs").exists()
+
+
+def test_status_lists_overlapping_preflight_runs_without_replacing_last_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    previous: dict[str, Any] = {
+        "items": [{"source": "prior.sqlite3", "state": "完成"}],
+        "reason": None,
+        "pid": 321,
+    }
+    queue._write_state(previous)
+    old_bytes = state_path.read_bytes()
+
+    first = queue._new_run_state([tmp_path / "one.sqlite3", tmp_path / "two.sqlite3"])
+    second = queue._new_run_state([tmp_path / "three.sqlite3", tmp_path / "four.sqlite3"])
+    first["phase"] = "WAITING_OWNER"
+    first["items"] = [{"source": "one.sqlite3", "state": "未開始"}]
+    second["phase"] = "PREFLIGHT"
+    queue._write_run_state(first)
+    queue._write_run_state(second)
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] in {"WAITING_OWNER", "PREFLIGHT"}
+    assert {run["run_id"] for run in snapshot["active_runs"]} == {
+        first["run_id"], second["run_id"]
+    }
+    assert snapshot["latest_result"] == previous
+    assert state_path.read_bytes() == old_bytes
+
+
+def test_status_marks_reused_pid_as_unknown_not_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    run = queue._new_run_state([])
+    run.update(pid=7654321, pid_start="old process start", phase="RUNNING")
+    queue._write_run_state(run)
+
+    def alive(_pid: int) -> bool:
+        return True
+
+    def different_start(_pid: int) -> str:
+        return "new process start"
+
+    monkeypatch.setattr(queue, "_process_is_alive", alive)
+    monkeypatch.setattr(queue, "_process_start_token", different_start)
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "PID_REUSED"
+    assert snapshot["active_runs"] == []
+    assert snapshot["uncertain_runs"][0]["observed_phase"] == "PID_REUSED"
+
+
+def test_status_marks_dead_preconfirmation_process_as_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    run = queue._new_run_state([])
+    run.update(pid=7654321, pid_start="old process start", phase="WAITING_OWNER")
+    queue._write_run_state(run)
+
+    def dead(_pid: int) -> bool:
+        return False
+
+    monkeypatch.setattr(queue, "_process_is_alive", dead)
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "INTERRUPTED"
+    assert snapshot["active_runs"] == []
+    assert snapshot["current_run"]["observed_phase"] == "INTERRUPTED"
+
+
+def test_status_exposes_corrupt_run_state_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    run_id = "a" * 32
+    run_path = state_path.with_name("runs") / run_id / "state.json"
+    run_path.parent.mkdir(parents=True)
+    run_path.write_text("{not json", encoding="utf-8")
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "UNKNOWN"
+    assert snapshot["current_run"]["run_id"] == run_id
+    assert snapshot["uncertain_runs"][0]["phase"] == "UNKNOWN"
+
+
+@contextmanager
+def _tty_stdin(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    master, slave = pty.openpty()
+    try:
+        with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            patch.setattr("sys.stdin", terminal)
+            yield
+    finally:
+        os.close(master)
+
+
+def _write_other_lease(
+    lease_dir: Path, code: str, need_gib: float, *, pid: int | None = None
+) -> Path:
+    lease_dir.mkdir(parents=True, exist_ok=True)
+    now = msa_space_lease._now_taipei()
+    lease_path = lease_dir / f"{code}.json"
+    lease_path.write_text(
+        json.dumps(
+            {
+                "code": code,
+                "need_gib": need_gib,
+                "pid": os.getpid() if pid is None else pid,
+                "created_at": now.isoformat(),
+                "expires_at": (now + msa_space_lease.dt.timedelta(hours=2)).isoformat(),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return lease_path
+
+
+def test_k1_waits_for_other_reservation_after_confirmation_and_completes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, sources, _ = _prepare(tmp_path, monkeypatch)
+    lease_dir = merge_space.lease_root(merge.canonical_project_root())
+    free_bytes = 5 * 1024**3
+
+    class TightDisk:
+        total = 20 * 1024**3
+        used = 15 * 1024**3
+        free = free_bytes
+
+    def tight_disk(_path: object) -> TightDisk:
+        return TightDisk()
+
+    monkeypatch.setattr(queue.shutil, "disk_usage", tight_disk)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free_bytes)
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+
+    plan_calls = 0
+    real_plan = queue._plan
+
+    def counting_plan(*args: Any, **kwargs: Any) -> tuple[list[queue.Item], list[str]]:
+        nonlocal plan_calls
+        plan_calls += 1
+        return real_plan(*args, **kwargs)
+
+    other_lease: Path | None = None
+    observed_during_confirm: list[dict[str, Any]] = []
+
+    def confirm_then_block(_prompt: str, *, notification_message: str) -> str:
+        nonlocal other_lease
+        del notification_message
+        observed_during_confirm.append(queue._status_snapshot())
+        # Another task reserves 4.5 GiB right after Owner answers y.
+        other_lease = _write_other_lease(lease_dir, "other-task-k1", 4.5)
+        return "y"
+
+    now = 0.0
+    slept: list[float] = []
+    observed_wait_snapshots: list[dict[str, Any]] = []
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        slept.append(seconds)
+        observed_wait_snapshots.append(queue._status_snapshot())
+        now += seconds
+        if len(slept) == 2 and other_lease is not None:
+            other_lease.unlink(missing_ok=True)
+
+    monkeypatch.setattr(queue, "_plan", counting_plan)
+    monkeypatch.setattr(queue, "confirm_owner_write", confirm_then_block)
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
+
+    argv = ["run", "--clone-target", str(target)]
+    for source in sources:
+        argv.extend(["--source", str(source)])
+    with _tty_stdin(monkeypatch):
+        assert queue.main(argv) == 0
+
+    stdout = capsys.readouterr().out
+    assert plan_calls == 1
+    assert slept == [60.0, 60.0]
+    assert observed_during_confirm[0]["status"] == "WAITING_OWNER"
+    assert observed_during_confirm[0]["status_label"] == "等 Owner"
+    assert observed_wait_snapshots[0]["status"] == "WAITING_SPACE"
+    assert observed_wait_snapshots[0]["status_label"] == "等空間"
+    assert observed_wait_snapshots[0]["current_item"] == 1
+    assert observed_wait_snapshots[0]["total_items"] == 3
+    assert observed_wait_snapshots[0]["item_progress"] == "1/3"
+    assert "SPACE_WAIT" in stdout
+    assert "RESERVED_BY other-task-k1" in stdout
+
+    final_snapshot = queue._status_snapshot()
+    assert final_snapshot["status"] == "COMPLETED"
+    assert final_snapshot["status_label"] == "完成"
+    assert final_snapshot["item_progress"] == "3/3"
+    assert all(item["state"] == "完成" for item in final_snapshot["items"])
+    reserved, holders = merge_space.reserved_by_others(lease_dir, free_bytes)
+    assert reserved == 0 and holders == []
+
+
+@pytest.mark.parametrize("mutation", ["source", "manifest", "target", "backup"])
+def test_k2_mutation_during_space_wait_is_rejected_with_zero_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    lease_dir = merge_space.lease_root(merge.canonical_project_root())
+    free_bytes = 5 * 1024**3
+
+    class TightDisk:
+        total = 20 * 1024**3
+        used = 15 * 1024**3
+        free = free_bytes
+
+    def tight_disk(_path: object) -> TightDisk:
+        return TightDisk()
+
+    monkeypatch.setattr(queue.shutil, "disk_usage", tight_disk)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free_bytes)
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+
+    other_lease: Path | None = None
+    merge_calls = 0
+
+    def fail_if_merge_called(*_args: object, **_kwargs: object) -> int:
+        nonlocal merge_calls
+        merge_calls += 1
+        return 0
+
+    def confirm_then_block(_prompt: str, *, notification_message: str) -> str:
+        nonlocal other_lease
+        del notification_message
+        other_lease = _write_other_lease(lease_dir, "other-task-k2", 4.5)
+        return "y"
+
+    now = 0.0
+    post_mutation_target_hash = ""
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now, post_mutation_target_hash
+        now += seconds
+        if mutation == "source":
+            with items[0].source.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                byte = stream.read(1)
+                stream.seek(-1, os.SEEK_END)
+                stream.write(bytes([byte[0] ^ 1]))
+        elif mutation == "manifest":
+            manifest_path = items[0].source.parent / "MERGE_PENDING.json"
+            manifest_path.write_text(
+                manifest_path.read_text(encoding="utf-8") + " ", encoding="utf-8"
+            )
+        elif mutation == "target":
+            with sqlite3.connect(target) as connection:
+                connection.execute("CREATE TABLE IF NOT EXISTS k2_probe (id INTEGER)")
+                connection.execute("INSERT INTO k2_probe VALUES (1)")
+        elif mutation == "backup":
+            extra_backup = target.parent / f"{target.name}.20260101T000001Z.{'a' * 32}.sqlite3"
+            extra_backup.write_bytes(target.read_bytes())
+            changelog = target.parent / "clone-merge-changelog.jsonl"
+            changelog.write_text(
+                json.dumps(
+                    {
+                        "time_utc": "2026-01-01T00:00:01Z",
+                        "backup": str(extra_backup),
+                        "backup_kind": "apfs_clone",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        post_mutation_target_hash = _hash(target)
+        if other_lease is not None:
+            other_lease.unlink(missing_ok=True)
+
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", fail_if_merge_called)
+    monkeypatch.setattr(queue, "confirm_owner_write", confirm_then_block)
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
+
+    assert queue._run(items, target, target) == 1
+    assert merge_calls == 0
+    assert post_mutation_target_hash
+    assert _hash(target) == post_mutation_target_hash
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "FAILED"
+    assert snapshot["status_label"] == "失敗"
+    reserved, holders = merge_space.reserved_by_others(lease_dir, free_bytes)
+    assert reserved == 0 and holders == []
+
+
+def test_k3_timeout_releases_lease_and_preserves_first_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    lease_dir = merge_space.lease_root(merge.canonical_project_root())
+    free_bytes = 5 * 1024**3
+
+    class TightDisk:
+        total = 20 * 1024**3
+        used = 15 * 1024**3
+        free = free_bytes
+
+    def tight_disk(_path: object) -> TightDisk:
+        return TightDisk()
+
+    monkeypatch.setattr(queue.shutil, "disk_usage", tight_disk)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free_bytes)
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    def approve_yes(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        return "y"
+
+    monkeypatch.setattr(queue, "confirm_owner_write", approve_yes)
+
+    real_merge = merge._merge_and_activate_single_version_cohorts
+    first_hash = ""
+    calls = 0
+
+    def after_first_block(*args: object, **kwargs: object) -> int:
+        nonlocal calls, first_hash
+        result = real_merge(*args, **kwargs)  # type: ignore[arg-type]
+        calls += 1
+        first_hash = _hash(target)
+        _write_other_lease(lease_dir, "other-task-k3-timeout", 4.5)
+        return result
+
+    now = 0.0
+    sleep_count = 0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now, sleep_count
+        sleep_count += 1
+        now += seconds
+
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", after_first_block)
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
+
+    with _tty_stdin(monkeypatch):
+        assert queue._run(items, target, target) == 1
+    assert calls == 1
+    assert sleep_count == 60
+    assert _hash(target) == first_hash
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "FAILED"
+    assert [item["state"] for item in snapshot["items"]] == ["完成", "未開始", "未開始"]
+    assert not (lease_dir / f"msa-import-queue-{os.getpid()}.json").exists()
+    _, holders = merge_space.reserved_by_others(lease_dir, free_bytes)
+    assert all("msa-import-queue-" not in holder for holder in holders)
+
+
+def test_k3_ctrl_c_releases_lease_and_preserves_first_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    lease_dir = merge_space.lease_root(merge.canonical_project_root())
+    free_bytes = 5 * 1024**3
+
+    class TightDisk:
+        total = 20 * 1024**3
+        used = 15 * 1024**3
+        free = free_bytes
+
+    def tight_disk(_path: object) -> TightDisk:
+        return TightDisk()
+
+    monkeypatch.setattr(queue.shutil, "disk_usage", tight_disk)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: free_bytes)
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    def approve_yes(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        return "y"
+
+    monkeypatch.setattr(queue, "confirm_owner_write", approve_yes)
+
+    real_merge = merge._merge_and_activate_single_version_cohorts
+    first_hash = ""
+    calls = 0
+
+    def after_first_block(*args: object, **kwargs: object) -> int:
+        nonlocal calls, first_hash
+        result = real_merge(*args, **kwargs)  # type: ignore[arg-type]
+        calls += 1
+        first_hash = _hash(target)
+        _write_other_lease(lease_dir, "other-task-k3-ctrlc", 4.5)
+        return result
+
+    def interrupt_sleep(_seconds: float) -> None:
+        raise KeyboardInterrupt("simulated Ctrl-C")
+
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", after_first_block)
+    monkeypatch.setattr(queue, "_space_wait_sleep", interrupt_sleep)
+
+    with _tty_stdin(monkeypatch):
+        assert queue._run(items, target, target) == 1
+    assert calls == 1
+    assert _hash(target) == first_hash
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "INTERRUPTED"
+    assert snapshot["status_label"] == "中斷"
+    assert [item["state"] for item in snapshot["items"]] == ["完成", "未開始", "未開始"]
+    assert not (lease_dir / f"msa-import-queue-{os.getpid()}.json").exists()
+    _, holders = merge_space.reserved_by_others(lease_dir, free_bytes)
+    assert all("msa-import-queue-" not in holder for holder in holders)
+
+
+def test_k3_sigkill_uncounts_lease_and_preserves_first_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    # Complete item 1 first so we can verify its committed data survives SIGKILL.
+    with _tty_stdin(monkeypatch):
+        assert merge._merge_and_activate_single_version_cohorts(
+            items[0].source,
+            execute=True,
+            clone_target=target,
+            allow_identical_overlap=False,
+            accept_activated_holds=False,
+            confirmation=lambda value: value == items[0].approval,
+            backup_path=items[0].backup_path,
+        ) == 0
+    first_hash = _hash(target)
+
+    lease_dir = merge_space.lease_root(merge.canonical_project_root())
+    lease_dir.mkdir(parents=True, exist_ok=True)
+    ready_file = tmp_path / "child-ready"
+    state_path = queue._state_path()
+    child_code = f"""
+import json, os, time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tools import msa_import_queue as queue
+
+pid = os.getpid()
+lease_dir = Path({str(lease_dir)!r})
+now = datetime.now(UTC)
+(lease_dir / f"msa-import-queue-{{pid}}.json").write_text(
+    json.dumps({{
+        "code": f"msa-import-queue-{{pid}}",
+        "need_gib": 2.0,
+        "pid": pid,
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(hours=2)).isoformat(),
+    }}) + "\\n",
+    encoding="utf-8",
+)
+queue._state_path = lambda: Path({str(state_path)!r})
+run_state = queue._new_run_state([Path({str(items[0].source)!r}), Path({str(items[1].source)!r})])
+run_state["phase"] = "WAITING_SPACE"
+run_state["current_item"] = 2
+run_state["total_items"] = 2
+run_state["item_progress"] = "2/2"
+run_state["items"] = [
+    {{"source": {str(items[0].source)!r}, "state": "完成"}},
+    {{"source": {str(items[1].source)!r}, "state": "等空間"}},
+]
+queue._write_run_state(run_state)
+Path({str(ready_file)!r}).write_text("ready", encoding="utf-8")
+time.sleep(60)
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": (
+            f"{Path(__file__).resolve().parents[2]}:"
+            f"{Path(__file__).resolve().parents[2] / 'src'}"
+        ),
+    }
+    proc = subprocess.Popen([sys.executable, "-c", child_code], env=env)
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ready_file.exists()
+
+        free_bytes = 10 * 1024**3
+        reserved_alive, holders_alive = merge_space.reserved_by_others(lease_dir, free_bytes)
+        assert reserved_alive > 0
+        assert any(f"msa-import-queue-{proc.pid}" in holder for holder in holders_alive)
+        alive_snapshot = queue._status_snapshot()
+        assert alive_snapshot["status"] == "WAITING_SPACE"
+        assert alive_snapshot["status_label"] == "等空間"
+        assert alive_snapshot["item_progress"] == "2/2"
+
+        proc.kill()
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    reserved_after, holders_after = merge_space.reserved_by_others(lease_dir, free_bytes)
+    assert reserved_after == 0
+    assert holders_after == []
+    dead_snapshot = queue._status_snapshot()
+    assert dead_snapshot["status"] == "INTERRUPTED"
+    assert dead_snapshot["status_label"] == "中斷"
+    assert _hash(target) == first_hash
+
+
+def test_preflight_holds_largest_item_lease_deducts_own_usage_and_releases_on_reject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, sources, _ = _prepare(tmp_path, monkeypatch)
+    lease_dir = merge_space.lease_root(merge.canonical_project_root())
+    free_bytes = 10 * 1024**3
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+
+    observed_reserved_before_usage: list[int] = []
+    observed_reserved_after_usage: list[int] = []
+
+    def inspect_and_reject(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        lease_file = lease_dir / f"msa-import-queue-{os.getpid()}.json"
+        assert lease_file.is_file()
+        lease_data = json.loads(lease_file.read_text(encoding="utf-8"))
+        paths = [Path(p) for p in lease_data.get("paths", [])]
+        assert any(p.name.endswith("-journal") for p in paths)
+        reserved_before, _ = merge_space.reserved_by_others(lease_dir, free_bytes)
+        observed_reserved_before_usage.append(reserved_before)
+        # Simulate own written bytes on a tracked lease path; reservation must deduct it.
+        journal_path = next(p for p in paths if p.name.endswith("-journal"))
+        journal_path.write_bytes(b"x" * (4 * 1024 * 1024))
+        reserved_after, _ = merge_space.reserved_by_others(lease_dir, free_bytes)
+        observed_reserved_after_usage.append(reserved_after)
+        journal_path.unlink(missing_ok=True)
+        return "n"
+
+    monkeypatch.setattr(queue, "confirm_owner_write", inspect_and_reject)
+    argv = ["run", "--clone-target", str(target)]
+    for source in sources:
+        argv.extend(["--source", str(source)])
+    assert queue.main(argv) == 1
+
+    assert observed_reserved_before_usage and observed_reserved_after_usage
+    assert observed_reserved_after_usage[0] < observed_reserved_before_usage[0]
+    reserved_final, holders_final = merge_space.reserved_by_others(lease_dir, free_bytes)
+    assert reserved_final == 0 and holders_final == []
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "REJECTED"
+    assert snapshot["status_label"] == "拒絕"

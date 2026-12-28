@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -911,20 +912,75 @@ def _open_identity(path: Path) -> OpenIdentity | None:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
-    """Parse complete NUL-delimited ``-F0n`` output without stripping paths."""
-    if not stdout or not stdout.endswith("\0") or "\ufffd" in stdout:
+def _parse_lsof_names(stdout: str) -> tuple[tuple[int, str | None, str], ...] | None:
+    """Parse complete ``-F0pcfn`` rows, including lsof's single separator LF."""
+    if not stdout:
         return None
-    fields = stdout[:-1].split("\0")
-    names: list[str] = []
+    if "\r" in stdout or "\ufffd" in stdout:
+        return None
+    normalized = stdout.replace("\0\n", "\0")
+    if not normalized.endswith("\0") or "\n" in normalized:
+        return None
+    fields = normalized[:-1].split("\0")
+    rows: list[tuple[int, str | None, str]] = []
+    pid: int | None = None
+    command: str | None = None
+    have_fd = False
+    have_name = False
     for field in fields:
-        if not field.startswith("n") or len(field) == 1:
+        if not field:
             return None
-        name = field[1:]
-        if not Path(name).is_absolute():
+        key, value = field[0], field[1:]
+        if key == "p":
+            if pid is not None and (not have_fd or not have_name):
+                return None
+            if not value.isascii() or not value.isdecimal() or int(value) < 1:
+                return None
+            pid = int(value)
+            command = None
+            have_fd = False
+            have_name = False
+        elif key == "c":
+            if pid is None or command is not None or have_fd or not value:
+                return None
+            if any(unicodedata.category(character) == "Cc" for character in value):
+                return None
+            command = value
+        elif key == "f":
+            if pid is None or not value or (have_fd and not have_name):
+                return None
+            have_fd = True
+            have_name = False
+        elif key == "n":
+            if (
+                pid is None
+                or not have_fd
+                or have_name
+                or not value
+                or not Path(value).is_absolute()
+            ):
+                return None
+            if any(unicodedata.category(character) == "Cc" for character in value):
+                return None
+            rows.append((pid, command, value))
+            have_name = True
+        else:
             return None
-        names.append(name)
-    return tuple(names)
+    if pid is not None and (not have_fd or not have_name):
+        return None
+    return tuple(rows)
+
+
+def _format_lsof_open_reason(records: Sequence[tuple[int, str | None, str]]) -> str:
+    processes: dict[int, str | None] = {}
+    for pid, command, _name in records:
+        if pid not in processes or (processes[pid] is None and command is not None):
+            processes[pid] = command
+    labels = [
+        f"PID {pid}（{command}）" if command is not None else f"PID {pid}"
+        for pid, command in sorted(processes.items())
+    ]
+    return f"lsof 顯示目標檔案仍被開啟：{'、'.join(labels)}；等它結束後重跑"
 
 
 def _unknown_open_observations(paths: Sequence[Path], reason: str) -> dict[str, OpenObservation]:
@@ -971,7 +1027,7 @@ def _open_reasons(
         query_paths = tuple(path for path in batch if str(path) in identities)
         if not query_paths:
             continue
-        command = [lsof, "-nP", "-F0n", "--", *[str(path) for path in query_paths]]
+        command = [lsof, "-nP", "-F0pcfn", "--", *[str(path) for path in query_paths]]
         try:
             result = _runner(runtime)(command, cwd=runtime.repo, timeout=180)
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -991,37 +1047,43 @@ def _open_reasons(
         if len(output_bytes) > _MAX_LSOF_OUTPUT_BYTES:
             detail = "lsof 輸出超過安全上限，完整性 UNKNOWN，不處理"
             return _unknown_open_observations(paths, detail), None
-        names = _parse_lsof_names(result.stdout)
-        if result.returncode != 0 or names is None or not names:
+        records = _parse_lsof_names(result.stdout)
+        if result.returncode != 0 or records is None or not records:
             if result.returncode != 0:
                 detail = f"lsof 無匹配或查詢錯誤（exit {result.returncode}），狀態 UNKNOWN，不處理"
-            elif names is None:
+            elif records is None:
                 detail = "lsof 輸出格式無效或遭截斷，完整性 UNKNOWN，不處理"
             else:
                 detail = "lsof exit 0 但沒有完整記錄，狀態 UNKNOWN，不處理"
             return _unknown_open_observations(paths, detail), None
 
-        opened: set[str] = set()
-        for name in names:
+        openers: dict[str, dict[int, str | None]] = {}
+        for pid, process_name, name in records:
             if name in identities:
-                opened.add(name)
-                continue
-            try:
-                alias_info = Path(name).stat()
-            except OSError:
-                detail = "lsof 列出無法核對身分的路徑，狀態 UNKNOWN，不處理"
-                return _unknown_open_observations(paths, detail), None
-            alias_identity = alias_info.st_dev, alias_info.st_ino
-            matched = {
-                target
-                for target, identity in identities.items()
-                if identity[0] == alias_identity[0] and identity[1] == alias_identity[1]
-            }
-            if not matched:
-                detail = "lsof 列出與查詢目標無法比對的路徑，狀態 UNKNOWN，不處理"
-                return _unknown_open_observations(paths, detail), None
-            opened.update(matched)
+                matched = {name}
+            else:
+                try:
+                    alias_info = Path(name).stat()
+                except OSError:
+                    detail = "lsof 列出無法核對身分的路徑，狀態 UNKNOWN，不處理"
+                    return _unknown_open_observations(paths, detail), None
+                alias_identity = alias_info.st_dev, alias_info.st_ino
+                matched = {
+                    target
+                    for target, identity in identities.items()
+                    if identity[0] == alias_identity[0] and identity[1] == alias_identity[1]
+                }
+                if not matched:
+                    detail = "lsof 列出與查詢目標無法比對的路徑，狀態 UNKNOWN，不處理"
+                    return _unknown_open_observations(paths, detail), None
+            for target in matched:
+                processes = openers.setdefault(target, {})
+                if pid not in processes or (
+                    processes[pid] is None and process_name is not None
+                ):
+                    processes[pid] = process_name
 
+        opened = set(openers)
         for path in query_paths:
             key = str(path)
             after = _open_identity(path)
@@ -1029,7 +1091,13 @@ def _open_reasons(
                 detail = "lsof 查詢期間目標身分或狀態改變，狀態 UNKNOWN，不處理"
                 results[key] = OpenObservation("UNKNOWN", detail, after)
             elif key in opened:
-                results[key] = OpenObservation("OPEN", "lsof 顯示目標檔案仍被開啟", after)
+                records_for_path = [
+                    (pid, process_name, key)
+                    for pid, process_name in sorted(openers[key].items())
+                ]
+                results[key] = OpenObservation(
+                    "OPEN", _format_lsof_open_reason(records_for_path), after
+                )
 
         unmatched = tuple(path for path in query_paths if str(path) not in opened)
         if not unmatched:

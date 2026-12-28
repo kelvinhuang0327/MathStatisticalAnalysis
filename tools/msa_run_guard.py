@@ -575,11 +575,7 @@ def _owner_incomplete_exit(reason: str | None, next_step: str | None, next_by: s
 def _print_duplicate(path: Path) -> None:
     print(f"DUPLICATE_RUN={path}")
     _print_existing(path)
-    print("WARN=不要執行 --finish。重複不等於有人在做。先判斷原任務狀態。")
-    print(
-        "NEXT=在主 checkout 執行 .venv/bin/python -B tools/msa_duplicate_state.py "
-        f"{shlex.quote(str(path))} 再依 DO 停止或接續。"
-    )
+    print("WARN=不要執行 --finish。由原登記對話處理。")
 
 
 def _parse_error_duplicate(args: _GuardArguments, argv: list[str]) -> Path | None:
@@ -1272,6 +1268,11 @@ def _legacy_goalless_records(
             continue
         for path in children:
             if path.name.startswith(("goal-", "branch-", "pr-")):
+                continue
+            if re.fullmatch(
+                r"continued-[0-9a-f]{64}-(?:goal|branch|pr)-[0-9a-f]{64}",
+                path.name,
+            ) or re.fullmatch(r"output-root-[0-9a-f]{64}", path.name):
                 continue
             if (
                 path.is_symlink()

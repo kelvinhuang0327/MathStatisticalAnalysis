@@ -297,8 +297,8 @@ def test_path_outside_the_guard_folders_is_refused(tmp_path: Path) -> None:
         _judge(tmp_path, str(tmp_path / "elsewhere"))
 
 
-def test_blocked_registration_names_the_tool_and_its_command_registers(tmp_path: Path) -> None:
-    """Run the real guard: blocked, judged, then continued with the printed command."""
+def test_blocked_registration_can_be_judged_and_continued(tmp_path: Path) -> None:
+    """Run the real guard: blocked, judged by path, then continued by the printed command."""
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     environment = {
@@ -327,7 +327,6 @@ def test_blocked_registration_names_the_tool_and_its_command_registers(tmp_path:
         line for line in blocked.stdout.splitlines() if line.startswith("DUPLICATE_RUN=")
     )
     assert blocked.returncode == 3
-    assert "tools/msa_duplicate_state.py" in blocked.stdout
 
     judged = run("msa_duplicate_state.py", later, printed)
     assert judged.returncode == 0, judged.stderr

@@ -42,6 +42,11 @@ else:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.strategy_source_parity import (
+    StrategySourceParity,
+    StrategySourceParityRegistry,
+    load_strategy_source_parity,
+)
 from lottolab.infrastructure.persistence.database_registry import verify_registry
 from lottolab.infrastructure.persistence.project_database_paths import (
     canonical_project_root,
@@ -107,6 +112,7 @@ from tools.msa_merge_lineage_takeover import (
     TakeoverBatchPlan,
     plan_stage_takeover,
     record_run_takeover,
+    transaction_draw_cache,
     verify_stage_selection_bounds,
 )
 from tools.msa_merge_lineage_terminal import (
@@ -115,9 +121,15 @@ from tools.msa_merge_lineage_terminal import (
     record_terminal_evidence_chains,
 )
 from tools.msa_merge_runtime import (
+    MergeExecutionStatus,
     ProgressReporter,
     configure_cache,
+    confirm_owner_write,
+    format_merge_status,
     interrupt_cleanup_notice,
+    notification_text,
+    prevent_idle_sleep,
+    send_macos_notification,
     sha256_file,
     writer_lock,
 )
@@ -508,7 +520,10 @@ def _clear_stale_lease(
         if not execute:
             print("Preview only; the lease was not changed. Add --execute to clear it.")
             return 0
-        if input("Clear this stale lease? [y/N] ") != "y":
+        if confirm_owner_write(
+            "Clear this stale lease? [y/N] ",
+            notification_message=notification_text(0, 0),
+        ) != "y":
             print("Cancelled")
             return 1
         if _stale_lease_evidence(target, lease, log) != evidence:
@@ -814,11 +829,21 @@ def _import_and_take_over(
                 transaction=lambda: nullcontext(connection),
                 allow_identical_overlap=False,
             )
+            draw_cache = transaction_draw_cache(connection)
+            selection_ends: dict[str, int] = {}
+            for plan in takeover.runs:
+                selection_ends[plan.lottery_type] = max(
+                    selection_ends.get(plan.lottery_type, plan.selection_end),
+                    plan.selection_end,
+                )
+            for lottery_type, selection_end in selection_ends.items():
+                draw_cache.draws_for(lottery_type, selection_end)
             for plan in takeover.runs:
                 recorded = record_run_takeover(
                     connection,
                     plan.source_path.parent,
                     run_id=plan.run_id,
+                    draw_cache=draw_cache,
                 )
                 if recorded != plan:
                     raise ValueError(
@@ -1031,7 +1056,10 @@ def _merge_repair_delta(source: Path) -> int:
         f"Full-copy fallback: {fallback_required} bytes"
     )
     print(require_space(estimate, available_space, space_root, label="the repair delta"))
-    if input("Continue? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Continue? [y/N] ",
+        notification_message=notification_text(0, counts.get("replay_backfill_cells", 0)),
+    ) != "y":
         print("Cancelled")
         return 1
     lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
@@ -1822,7 +1850,10 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Install lineage schema? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Install lineage schema? [y/N] ",
+        notification_message=notification_text(0, 0),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -1954,6 +1985,137 @@ class _StrategySelection(NamedTuple):
     exclude: tuple[str, ...] = ()
 
 
+class _SourceParityGuardResult(NamedTuple):
+    skipped: tuple[StrategySourceParity, ...] = ()
+    allowed: tuple[StrategySourceParity, ...] = ()
+
+    @property
+    def skipped_keys(self) -> list[str]:
+        return ["|".join(entry.key) for entry in self.skipped]
+
+    @property
+    def allowed_keys(self) -> list[str]:
+        return ["|".join(entry.key) for entry in self.allowed]
+
+
+def _source_parity_registry_snapshot() -> tuple[StrategySourceParityRegistry, str]:
+    registry = load_strategy_source_parity()
+    return registry, registry.source_sha256
+
+
+def _verify_source_parity_snapshot(
+    registry: StrategySourceParityRegistry, expected_sha256: str
+) -> None:
+    if _sha256(registry.source_path) != expected_sha256:
+        raise ValueError("strategy source parity registry changed after preview")
+
+
+def _source_parity_name_matches(name: str, key: tuple[str, str, str]) -> bool:
+    return name in (key[1], "|".join(key))
+
+
+def _guard_source_parity_candidates(
+    candidates: Iterable[Any],
+    registry: StrategySourceParityRegistry,
+    *,
+    allow_names: tuple[str, ...],
+    batch: bool,
+    should_guard: Callable[[Any], bool] | None = None,
+) -> tuple[tuple[Any, ...], _SourceParityGuardResult]:
+    """Apply the source-parity rule before any activation confirmation or write."""
+    kept: list[Any] = []
+    skipped: list[StrategySourceParity] = []
+    allowed: list[StrategySourceParity] = []
+    matched_allow_names: set[str] = set()
+    rejected: list[str] = []
+    for candidate in candidates:
+        key = cast(tuple[str, str, str], candidate.cohort_key)
+        if should_guard is not None and not should_guard(candidate):
+            kept.append(candidate)
+            continue
+        parity = registry.resolve(*key)
+        if parity is None or not parity.blocks_activation:
+            kept.append(candidate)
+            continue
+        matching_names = [name for name in allow_names if _source_parity_name_matches(name, key)]
+        if matching_names:
+            matched_allow_names.update(matching_names)
+            allowed.append(parity)
+            kept.append(candidate)
+            continue
+        if batch:
+            skipped.append(parity)
+            continue
+        repair = parity.repaired_strategy_id or "none"
+        rejected.append(
+            f"{'|'.join(key)}|{parity.conclusion}|{parity.reason}|repair={repair}"
+        )
+
+    unused = [name for name in allow_names if name not in matched_allow_names]
+    if unused:
+        raise ValueError(
+            "--allow-source-mismatch did not match a blocked activation candidate: "
+            + ", ".join(unused)
+        )
+    if rejected:
+        raise ValueError(
+            "source parity blocks explicit activation; repeat with "
+            "--allow-source-mismatch for each strategy: "
+            + "; ".join(rejected)
+        )
+    return tuple(kept), _SourceParityGuardResult(tuple(skipped), tuple(allowed))
+
+
+def _guard_source_parity_plan(
+    plan: Any,
+    registry: StrategySourceParityRegistry,
+    *,
+    allow_names: tuple[str, ...],
+    batch: bool,
+    should_guard: Callable[[Any], bool] | None = None,
+) -> tuple[Any, _SourceParityGuardResult]:
+    candidates, result = _guard_source_parity_candidates(
+        plan.candidates,
+        registry,
+        allow_names=allow_names,
+        batch=batch,
+        should_guard=should_guard,
+    )
+    return dataclass_replace(plan, candidates=candidates), result
+
+
+def _guard_takeover_source_parity_plan(
+    plan: TakeoverBatchPlan,
+    registry: StrategySourceParityRegistry,
+    *,
+    allow_names: tuple[str, ...],
+) -> _SourceParityGuardResult:
+    cohorts = tuple(item for run in plan.runs for item in run.cohorts)
+    _kept, result = _guard_source_parity_candidates(
+        cohorts,
+        registry,
+        allow_names=allow_names,
+        batch=False,
+    )
+    return result
+
+
+def _print_source_parity_guard(result: _SourceParityGuardResult) -> None:
+    print(f"Skipped by source parity: {len(result.skipped)}")
+    for entry in result.skipped:
+        print(
+            "SKIPPED_SOURCE_PARITY "
+            f"{'|'.join(entry.key)}|{entry.conclusion}|{entry.reason}|"
+            f"repair={entry.repaired_strategy_id or 'none'}"
+        )
+    for entry in result.allowed:
+        print(
+            "ALLOWED_SOURCE_MISMATCH "
+            f"{'|'.join(entry.key)}|{entry.conclusion}|{entry.reason}|"
+            f"repair={entry.repaired_strategy_id or 'none'}"
+        )
+
+
 def _select_activation_candidates(
     plan: ActivationPlan, selection: _StrategySelection
 ) -> ActivationPlan:
@@ -2011,8 +2173,10 @@ def _activate_single_version_cohorts(
     execute: bool,
     clone_target: Path | None,
     selection: _StrategySelection = _ALL_STRATEGIES,
+    allow_source_mismatch: tuple[str, ...] = (),
 ) -> int:
     root = canonical_project_root()
+    parity_registry, parity_sha256 = _source_parity_registry_snapshot()
     registry_sha256: str | None = None
     if clone_target is None:
         registry = verify_registry(root)
@@ -2052,9 +2216,16 @@ def _activate_single_version_cohorts(
         full_plan = plan_single_version_activations(
             connection, evidence_directory, selection_bounds=bounds
         )
-    plan = _select_activation_candidates(full_plan, selection)
+    selected_plan = _select_activation_candidates(full_plan, selection)
+    plan, source_parity_guard = _guard_source_parity_plan(
+        selected_plan,
+        parity_registry,
+        allow_names=allow_source_mismatch,
+        batch=not bool(selection.only),
+    )
     print(f"Target: {target}")
     _print_activation_plan(plan)
+    _print_source_parity_guard(source_parity_guard)
     excluded = sorted(
         "|".join(item.cohort_key)
         for item in full_plan.candidates
@@ -2083,7 +2254,12 @@ def _activate_single_version_cohorts(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write single-version ACTIVATE decisions? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write single-version ACTIVATE decisions? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2113,6 +2289,7 @@ def _activate_single_version_cohorts(
         _acquire_writer_lock(target),
     ):
         _check_recovery_needed(target)
+        _verify_source_parity_snapshot(parity_registry, parity_sha256)
         if clone_target is None:
             verified = verify_registry(root)
             if (
@@ -2123,10 +2300,21 @@ def _activate_single_version_cohorts(
                 raise ValueError("registry changed after confirmation")
         with _timed_step("locked re-planning"), closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
-            locked_plan = plan_single_version_activations(
+            locked_full_plan = plan_single_version_activations(
                 connection, evidence_directory, selection_bounds=bounds
             )
-        if _activation_plan_identity(locked_plan) != _activation_plan_identity(full_plan):
+        if _activation_plan_identity(locked_full_plan) != _activation_plan_identity(full_plan):
+            raise ValueError("cohort activation plan changed after confirmation")
+        locked_plan, locked_guard = _guard_source_parity_plan(
+            _select_activation_candidates(locked_full_plan, selection),
+            parity_registry,
+            allow_names=allow_source_mismatch,
+            batch=not bool(selection.only),
+        )
+        if (
+            _activation_plan_identity(locked_plan) != _activation_plan_identity(plan)
+            or locked_guard != source_parity_guard
+        ):
             raise ValueError("cohort activation plan changed after confirmation")
 
         with _timed_step("backup (hashes, clone, quick_check)"):
@@ -2150,7 +2338,12 @@ def _activate_single_version_cohorts(
                     evidence_directory,
                     decision_actor="msa_merge",
                     selection_bounds=bounds,
-                    select=lambda fresh: _select_activation_candidates(fresh, selection),
+                    select=lambda fresh: _guard_source_parity_plan(
+                        _select_activation_candidates(fresh, selection),
+                        parity_registry,
+                        allow_names=allow_source_mismatch,
+                        batch=not bool(selection.only),
+                    )[0],
                 )
             if _activation_plan_identity(recorded) != _activation_plan_identity(plan):
                 raise ValueError("ACTIVATE readback differs from the approved plan")
@@ -2173,6 +2366,8 @@ def _activate_single_version_cohorts(
                     "multi_version_cohorts_not_activated": len(recorded.multi_version_cohorts),
                     "authorization": "interactive terminal confirmation",
                     **selection_record,
+                    "source_parity_skipped": source_parity_guard.skipped_keys,
+                    "source_parity_allowed": source_parity_guard.allowed_keys,
                 },
             )
         except BaseException:
@@ -2189,9 +2384,15 @@ def _activate_single_version_cohorts(
 
 
 def _activate_explicit_run(
-    *, run_id: str, lottery_type: str, execute: bool, clone_target: Path | None
+    *,
+    run_id: str,
+    lottery_type: str,
+    execute: bool,
+    clone_target: Path | None,
+    allow_source_mismatch: tuple[str, ...] = (),
 ) -> int:
     root = canonical_project_root()
+    parity_registry, parity_sha256 = _source_parity_registry_snapshot()
     registry_sha256: str | None = None
     if clone_target is None:
         registry = verify_registry(root)
@@ -2226,10 +2427,16 @@ def _activate_explicit_run(
                 selection_end=upper_bound,
             )
 
-    candidates = plan()
+    candidates, source_parity_guard = _guard_source_parity_candidates(
+        plan(),
+        parity_registry,
+        allow_names=allow_source_mismatch,
+        batch=False,
+    )
     print(f"Target: {target}\nRun: {run_id}\nNew ACTIVATE decisions: {len(candidates)}")
     for candidate in candidates:
         print(f"ACTIVATE {'|'.join(candidate.cohort_key)}|{candidate.execution_version}")
+    _print_source_parity_guard(source_parity_guard)
     if not execute or not candidates:
         print("Preview only; no new decisions written.")
         return 0
@@ -2242,7 +2449,12 @@ def _activate_explicit_run(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write ACTIVATE decisions for this run? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write ACTIVATE decisions for this run? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
     backup_directory.mkdir(parents=True, exist_ok=True)
@@ -2253,11 +2465,18 @@ def _activate_explicit_run(
         _acquire_writer_lock(target),
     ):
         _check_recovery_needed(target)
+        _verify_source_parity_snapshot(parity_registry, parity_sha256)
         if clone_target is None:
             verified = verify_registry(root)
             if verified.status != "OK" or verified.registry_sha256 != registry_sha256:
                 raise ValueError("registry changed after confirmation")
-        if plan() != candidates:
+        locked_candidates, locked_guard = _guard_source_parity_candidates(
+            plan(),
+            parity_registry,
+            allow_names=allow_source_mismatch,
+            batch=False,
+        )
+        if locked_candidates != candidates or locked_guard != source_parity_guard:
             raise ValueError("activation plan changed after confirmation")
         backup_artifact = _backup(
             target, backup, workload_bytes=0, preserve_failed=clone_target is not None
@@ -2294,6 +2513,8 @@ def _activate_explicit_run(
                     "backup_kind": backup_artifact.kind,
                     "activated_cohorts": len(recorded),
                     "authorization": "interactive terminal confirmation",
+                    "source_parity_skipped": source_parity_guard.skipped_keys,
+                    "source_parity_allowed": source_parity_guard.allowed_keys,
                 },
             )
         except BaseException:
@@ -2477,6 +2698,7 @@ def _commit_lineage_plan[LineagePlan](
     task_id: str,
     operation: str,
     confirmation: str,
+    notification_message: str,
     plan_changed_error: str,
     details: Callable[[LineagePlan], dict[str, Any]],
     summary: Callable[[LineagePlan], str],
@@ -2492,7 +2714,10 @@ def _commit_lineage_plan[LineagePlan](
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input(confirmation) != "y":
+    if confirm_owner_write(
+        confirmation,
+        notification_message=notification_message,
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2556,8 +2781,14 @@ def _commit_lineage_plan[LineagePlan](
     return 0
 
 
-def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
+def _extend_existing_chains(
+    *,
+    execute: bool,
+    clone_target: Path | None,
+    allow_source_mismatch: tuple[str, ...] = (),
+) -> int:
     root = canonical_project_root()
+    parity_registry, parity_sha256 = _source_parity_registry_snapshot()
     registry_sha256: str | None = None
     registered_target = _registered_backfill_database()
     if clone_target is None:
@@ -2605,9 +2836,19 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
 
     with closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
-        plan = plan_existing_chain_extensions(connection, evidence_directory)
+        raw_plan = plan_existing_chain_extensions(connection, evidence_directory)
+    plan, source_parity_guard = _guard_source_parity_plan(
+        raw_plan,
+        parity_registry,
+        allow_names=allow_source_mismatch,
+        batch=True,
+        should_guard=lambda candidate: any(
+            decision.action == "SUPERSEDE" for decision in candidate.decisions
+        ),
+    )
     print(f"Target: {target}")
     _print_extension_plan(plan)
+    _print_source_parity_guard(source_parity_guard)
     if not execute:
         if clone_target is not None:
             print("Clone freshness relative to the registered database: UNKNOWN.")
@@ -2618,9 +2859,19 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
         return 0
 
     def replan_extension() -> ExtensionPlan:
+        _verify_source_parity_snapshot(parity_registry, parity_sha256)
         with closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
-            return plan_existing_chain_extensions(connection, evidence_directory)
+            raw = plan_existing_chain_extensions(connection, evidence_directory)
+        return _guard_source_parity_plan(
+            raw,
+            parity_registry,
+            allow_names=allow_source_mismatch,
+            batch=True,
+            should_guard=lambda candidate: any(
+                decision.action == "SUPERSEDE" for decision in candidate.decisions
+            ),
+        )[0]
 
     def extension_details(recorded: ExtensionPlan) -> dict[str, Any]:
         return {
@@ -2636,6 +2887,8 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
                 for decision in item.decisions
             ),
             "skipped_cohorts": len(recorded.skipped),
+        "source_parity_skipped": source_parity_guard.skipped_keys,
+        "source_parity_allowed": source_parity_guard.allowed_keys,
         }
 
     return _commit_lineage_plan(
@@ -2656,11 +2909,25 @@ def _extend_existing_chains(*, execute: bool, clone_target: Path | None) -> int:
         plan_identity=_extension_plan_identity,
         replan=replan_extension,
         record=lambda connection: record_existing_chain_extensions(
-            connection, evidence_directory, decision_actor="msa_merge"
+            connection,
+            evidence_directory,
+            decision_actor="msa_merge",
+            select=lambda fresh: _guard_source_parity_plan(
+                fresh,
+                parity_registry,
+                allow_names=allow_source_mismatch,
+                batch=True,
+                should_guard=lambda candidate: any(
+                    decision.action == "SUPERSEDE" for decision in candidate.decisions
+                ),
+            )[0],
         ),
         task_id="extend-existing-lineage-chains",
         operation="extend_existing_lineage_chains",
         confirmation="Extend existing lineage chains? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
         plan_changed_error="existing-chain extension plan changed after confirmation",
         details=extension_details,
         summary=lambda recorded: (
@@ -2676,8 +2943,10 @@ def _chain_terminal_evidence_cohorts(
     clone_target: Path | None,
     allow_leading_warmup: bool = False,
     only_strategy: tuple[str, ...] = (),
+    allow_source_mismatch: tuple[str, ...] = (),
 ) -> int:
     root = canonical_project_root()
+    parity_registry, parity_sha256 = _source_parity_registry_snapshot()
     registry_sha256: str | None = None
     if clone_target is None:
         registry = verify_registry(root)
@@ -2734,9 +3003,17 @@ def _chain_terminal_evidence_cohorts(
 
     with closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
-        plan = plan_terminal(connection)
+        raw_plan = plan_terminal(connection)
+    plan, source_parity_guard = _guard_source_parity_plan(
+        raw_plan,
+        parity_registry,
+        allow_names=allow_source_mismatch,
+        batch=not bool(only_strategy),
+        should_guard=lambda candidate: candidate.activate_terminal,
+    )
     print(f"Target: {target}")
     _print_terminal_plan(plan)
+    _print_source_parity_guard(source_parity_guard)
     if not execute:
         if clone_target is not None:
             print("Clone freshness relative to the registered database: UNKNOWN.")
@@ -2747,9 +3024,17 @@ def _chain_terminal_evidence_cohorts(
         return 0
 
     def replan_terminal() -> TerminalEvidencePlan:
+        _verify_source_parity_snapshot(parity_registry, parity_sha256)
         with closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
-            return plan_terminal(connection)
+            raw = plan_terminal(connection)
+        return _guard_source_parity_plan(
+            raw,
+            parity_registry,
+            allow_names=allow_source_mismatch,
+            batch=not bool(only_strategy),
+            should_guard=lambda candidate: candidate.activate_terminal,
+        )[0]
 
     def record_terminal(connection: sqlite3.Connection) -> TerminalEvidencePlan:
         if allow_leading_warmup or only_strategy:
@@ -2760,9 +3045,25 @@ def _chain_terminal_evidence_cohorts(
                 allow_leading_warmup=allow_leading_warmup,
                 only_strategy=only_strategy,
                 verify_undecided_activation_compatibility=True,
+                select=lambda fresh: _guard_source_parity_plan(
+                    fresh,
+                    parity_registry,
+                    allow_names=allow_source_mismatch,
+                    batch=not bool(only_strategy),
+                    should_guard=lambda candidate: candidate.activate_terminal,
+                )[0],
             )
         return record_terminal_evidence_chains(
-            connection, evidence_directory, decision_actor="msa_merge"
+            connection,
+            evidence_directory,
+            decision_actor="msa_merge",
+            select=lambda fresh: _guard_source_parity_plan(
+                fresh,
+                parity_registry,
+                allow_names=allow_source_mismatch,
+                batch=not bool(only_strategy),
+                should_guard=lambda candidate: candidate.activate_terminal,
+            )[0],
         )
 
     def terminal_details(recorded: TerminalEvidencePlan) -> dict[str, Any]:
@@ -2771,6 +3072,8 @@ def _chain_terminal_evidence_cohorts(
             "activated_terminals": sum(1 for item in recorded.candidates if item.activate_terminal),
             "retired_versions": sum(len(item.priors) for item in recorded.candidates),
             "skipped_cohorts": len(recorded.skipped),
+            "source_parity_skipped": source_parity_guard.skipped_keys,
+            "source_parity_allowed": source_parity_guard.allowed_keys,
         }
 
     return _commit_lineage_plan(
@@ -2793,6 +3096,9 @@ def _chain_terminal_evidence_cohorts(
         task_id="chain-multi-version-cohorts-terminal-evidence",
         operation="chain_multi_version_cohorts_terminal_evidence",
         confirmation="Write terminal-evidence lineage decisions? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
         plan_changed_error="terminal-evidence plan changed after confirmation",
         details=terminal_details,
         summary=lambda recorded: (
@@ -2810,6 +3116,7 @@ def _chain_multi_version_cohorts(
     terminal_evidence_only: bool = False,
     allow_leading_warmup: bool = False,
     only_strategy: tuple[str, ...] = (),
+    allow_source_mismatch: tuple[str, ...] = (),
 ) -> int:
     if terminal_evidence_only:
         return _chain_terminal_evidence_cohorts(
@@ -2817,8 +3124,10 @@ def _chain_multi_version_cohorts(
             clone_target=clone_target,
             allow_leading_warmup=allow_leading_warmup,
             only_strategy=only_strategy,
+            allow_source_mismatch=allow_source_mismatch,
         )
     root = canonical_project_root()
+    parity_registry, parity_sha256 = _source_parity_registry_snapshot()
     registry_sha256: str | None = None
     if clone_target is None:
         registry = verify_registry(root)
@@ -2850,9 +3159,16 @@ def _chain_multi_version_cohorts(
         raise PermissionError(f"target is not writable: {target}")
     with closing(_readonly(target)) as connection:
         verify_execution_lineage_schema(connection)
-        plan = plan_latest_complete_chains(connection, evidence_directory)
+        raw_plan = plan_latest_complete_chains(connection, evidence_directory)
+    plan, source_parity_guard = _guard_source_parity_plan(
+        raw_plan,
+        parity_registry,
+        allow_names=allow_source_mismatch,
+        batch=True,
+    )
     print(f"Target: {target}")
     _print_chain_plan(plan)
+    _print_source_parity_guard(source_parity_guard)
     if not execute:
         print("Preview only; no database or evidence files were written.")
         return 0
@@ -2869,7 +3185,12 @@ def _chain_multi_version_cohorts(
     if not sys.stdin.isatty():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
-    if input("Write latest-complete lineage chains? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Write latest-complete lineage chains? [y/N] ",
+        notification_message=notification_text(
+            len({candidate.cohort_key[1] for candidate in plan.candidates}), 0
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -2902,9 +3223,18 @@ def _chain_multi_version_cohorts(
                 raise ValueError("registry changed after confirmation")
         with closing(_readonly(target)) as connection:
             verify_execution_lineage_schema(connection)
-            locked_plan = plan_latest_complete_chains(connection, evidence_directory)
+            raw_locked_plan = plan_latest_complete_chains(connection, evidence_directory)
+        locked_plan, locked_guard = _guard_source_parity_plan(
+            raw_locked_plan,
+            parity_registry,
+            allow_names=allow_source_mismatch,
+            batch=True,
+        )
         if _chain_plan_identity(locked_plan) != _chain_plan_identity(plan):
             raise ValueError("lineage chain plan changed after confirmation")
+        if locked_guard != source_parity_guard:
+            raise ValueError("source parity activation plan changed after confirmation")
+        _verify_source_parity_snapshot(parity_registry, parity_sha256)
 
         backup_artifact = _backup(
             target, backup, workload_bytes=0, preserve_failed=clone_target is not None
@@ -2916,6 +3246,12 @@ def _chain_multi_version_cohorts(
                     connection,
                     evidence_directory,
                     decision_actor="msa_merge",
+                    select=lambda fresh: _guard_source_parity_plan(
+                        fresh,
+                        parity_registry,
+                        allow_names=allow_source_mismatch,
+                        batch=True,
+                    )[0],
                 )
             if _chain_plan_identity(recorded) != _chain_plan_identity(plan):
                 raise ValueError("lineage chain readback differs from the approved plan")
@@ -2937,6 +3273,8 @@ def _chain_multi_version_cohorts(
                     "superseded_versions": sum(len(item.links) - 1 for item in recorded.candidates),
                     "skipped_cohorts": len(recorded.skipped),
                     "authorization": "interactive terminal confirmation",
+                    "source_parity_skipped": source_parity_guard.skipped_keys,
+                    "source_parity_allowed": source_parity_guard.allowed_keys,
                 },
             )
         except BaseException:
@@ -3274,7 +3612,10 @@ def _clean_stale_previews(*, execute: bool, clone_target: Path | None) -> int:
         return 0
     if not stale:
         return 0
-    if input(f"Delete these {len(stale)} files? [y/N] ") != "y":
+    if confirm_owner_write(
+        f"Delete these {len(stale)} files? [y/N] ",
+        notification_message=notification_text(0, 0),
+    ) != "y":
         print("Cancelled")
         return 1
     failed = 0
@@ -3390,9 +3731,11 @@ def _merge_and_activate_single_version_cohorts(
     clone_target: Path | None,
     allow_identical_overlap: bool,
     accept_activated_holds: bool,
+    allow_source_mismatch: tuple[str, ...] = (),
 ) -> int:
     """Merge one stage and activate its eligible single-version cohorts atomically."""
     root = canonical_project_root()
+    parity_registry, parity_sha256 = _source_parity_registry_snapshot()
     registry = verify_registry(root)
     if registry.status != "OK":
         raise ValueError(f"registry verification is {registry.status}")
@@ -3458,7 +3801,7 @@ def _merge_and_activate_single_version_cohorts(
     else:
         target_before_rows = prepared_target_snapshot.rows
     with _interrupt_to_exception():
-        predicted_result, predicted_plan, predicted_pending = _preview_atomic_import(
+        predicted_result, raw_predicted_plan, predicted_pending = _preview_atomic_import(
             source,
             target,
             evidence_directory,
@@ -3466,12 +3809,19 @@ def _merge_and_activate_single_version_cohorts(
             stage_run_ids=stage_run_ids,
             target_before_rows=target_before_rows,
         )
+    predicted_plan, source_parity_guard = _guard_source_parity_plan(
+        raw_predicted_plan,
+        parity_registry,
+        allow_names=allow_source_mismatch,
+        batch=True,
+    )
 
     print(f"Target: {target}")
     print(f"Stage: {source}")
     print(f"Predicted import counts: {json.dumps(predicted_result, sort_keys=True)}")
     print("Predicted post-import activation plan:")
     _print_activation_plan(predicted_plan)
+    _print_source_parity_guard(source_parity_guard)
     for lottery_type, strategy_id, strategy_version, run_id in predicted_pending:
         print(f"PENDING_OUTSIDE_STAGE {lottery_type}|{strategy_id}|{strategy_version}|run={run_id}")
     if activated_holds:
@@ -3519,7 +3869,13 @@ def _merge_and_activate_single_version_cohorts(
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
     print(f"Backup: {backup}")
-    if input("Continue? [y/N] ") != "y":
+    if confirm_owner_write(
+        "Continue? [y/N] ",
+        notification_message=notification_text(
+            len(manifest.get("strategies", [])),
+            manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+        ),
+    ) != "y":
         print("Cancelled")
         return 1
 
@@ -3553,7 +3909,8 @@ def _merge_and_activate_single_version_cohorts(
             raise ValueError("stage overlap changed after confirmation")
         if _activated_holds(target, source) != activated_holds:
             raise ValueError("activated cohort holds changed after confirmation")
-        locked_result, locked_plan, locked_pending = _preview_atomic_import(
+        _verify_source_parity_snapshot(parity_registry, parity_sha256)
+        locked_result, raw_locked_plan, locked_pending = _preview_atomic_import(
             source,
             target,
             evidence_directory,
@@ -3561,8 +3918,15 @@ def _merge_and_activate_single_version_cohorts(
             stage_run_ids=stage_run_ids,
             target_before_rows=target_before_rows,
         )
+        locked_plan, locked_guard = _guard_source_parity_plan(
+            raw_locked_plan,
+            parity_registry,
+            allow_names=allow_source_mismatch,
+            batch=True,
+        )
         if (
             _activation_plan_identity(locked_plan) != _activation_plan_identity(predicted_plan)
+            or locked_guard != source_parity_guard
             or locked_result != predicted_result
             or locked_pending != predicted_pending
         ):
@@ -3622,6 +3986,12 @@ def _merge_and_activate_single_version_cohorts(
                     decision_actor="msa_merge",
                     selection_bounds=bounds,
                     eligible_run_ids=stage_run_ids,
+                    select=lambda fresh: _guard_source_parity_plan(
+                        fresh,
+                        parity_registry,
+                        allow_names=allow_source_mismatch,
+                        batch=True,
+                    )[0],
                 )
                 if _activation_plan_identity(recorded) != _activation_plan_identity(predicted_plan):
                     raise ValueError("ACTIVATE readback differs from the approved plan")
@@ -3664,6 +4034,8 @@ def _merge_and_activate_single_version_cohorts(
                 "multi_version_cohorts_not_activated": len(recorded.multi_version_cohorts),
                 "activation_skipped_cohorts": len(recorded.skipped),
                 "authorization": "interactive terminal confirmation",
+                "source_parity_skipped": source_parity_guard.skipped_keys,
+                "source_parity_allowed": source_parity_guard.allowed_keys,
             }
             if activated_holds:
                 record["accepted_activated_holds"] = ["|".join(hold) for hold in activated_holds]
@@ -3705,7 +4077,7 @@ def _merge_and_activate_single_version_cohorts(
     return 0
 
 
-def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
     version_status = check_official_tool_version("msa_merge", argv, tool_path=Path(__file__))
     if version_status:
         return version_status
@@ -3714,6 +4086,9 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     mode.add_argument("--source", type=Path, help="Stage DB in project scratch")
     mode.add_argument(
         "--recover-check", action="store_true", help="Inspect recovery evidence without writing"
+    )
+    mode.add_argument(
+        "--status", action="store_true", help="Show the latest merge execution status"
     )
     mode.add_argument(
         "--install-lineage-schema",
@@ -3784,10 +4159,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
     parser.add_argument(
         "--execute",
         action="store_true",
-        help=(
-            "Request the interactive confirmation before writing cohort decisions "
-            "or deleting stale previews"
-        ),
+        help="Enable the interactive confirmation for a write operation",
     )
     parser.add_argument(
         "--clone-target",
@@ -3830,6 +4202,16 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             "ACTIVATE decisions for eligible single-version cohorts"
         ),
     )
+    parser.add_argument(
+        "--allow-source-mismatch",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help=(
+            "With an activation mode, allow one audited DIFFERENT or UNRESOLVED strategy; "
+            "repeatable. NAME is a strategy_id or LOTTERY|strategy_id|strategy_version"
+        ),
+    )
     strategy_choice = parser.add_mutually_exclusive_group()
     for option, meaning in (("--only-strategy", "only these"), ("--exclude-strategy", "all but")):
         strategy_choice.add_argument(
@@ -3843,6 +4225,17 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             ),
         )
     args = parser.parse_args(argv)
+    if args.status:
+        print(
+            format_merge_status(
+                canonical_project_root()
+                / ".task-data"
+                / "_scratch"
+                / "msa_merge_status"
+                / "latest.json"
+            )
+        )
+        return 0
     named_selection_mode = args.activate_single_version_cohorts or (
         args.chain_multi_version_cohorts and args.terminal_evidence_only
     )
@@ -3876,6 +4269,15 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             )
     if args.and_activate_single_version_cohorts and args.source is None:
         parser.error("--and-activate-single-version-cohorts requires --source")
+    if args.allow_source_mismatch and not (
+        args.activate_single_version_cohorts
+        or args.chain_multi_version_cohorts
+        or args.activate_run
+        or args.and_activate_single_version_cohorts
+        or args.extend_existing_chains
+        or args.take_over_lineage
+    ):
+        parser.error("--allow-source-mismatch requires an activation mode")
     if args.terminal_evidence_only and not args.chain_multi_version_cohorts:
         parser.error("--terminal-evidence-only requires --chain-multi-version-cohorts")
     if args.allow_leading_warmup and not args.terminal_evidence_only:
@@ -3906,6 +4308,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         or args.and_activate_single_version_cohorts
         or args.clean_stale_previews
         or args.clear_stale_lease
+        or args.source is not None
     ):
         parser.error("--execute requires an activation mode or --clean-stale-previews")
     if bool(args.activate_run) != bool(args.lottery_type):
@@ -4024,6 +4427,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 clone_target=args.clone_target,
                 allow_identical_overlap=args.allow_identical_overlap,
                 accept_activated_holds=args.accept_activated_holds,
+                allow_source_mismatch=tuple(args.allow_source_mismatch),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -4042,6 +4446,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 selection=_StrategySelection(
                     tuple(args.only_strategy), tuple(args.exclude_strategy)
                 ),
+                allow_source_mismatch=tuple(args.allow_source_mismatch),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -4054,6 +4459,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 terminal_evidence_only=args.terminal_evidence_only,
                 allow_leading_warmup=args.allow_leading_warmup,
                 only_strategy=tuple(args.only_strategy),
+                allow_source_mismatch=tuple(args.allow_source_mismatch),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -4063,6 +4469,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             return _extend_existing_chains(
                 execute=args.execute,
                 clone_target=args.clone_target,
+                allow_source_mismatch=tuple(args.allow_source_mismatch),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -4074,6 +4481,7 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                 lottery_type=args.lottery_type,
                 execute=args.execute,
                 clone_target=args.clone_target,
+                allow_source_mismatch=tuple(args.allow_source_mismatch),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -4142,12 +4550,22 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         print(require_space(estimate, available_space, space_root, label="the import"))
         activated_holds = _activated_holds(target, source)
         takeover: TakeoverBatchPlan | None = None
+        takeover_parity_registry: StrategySourceParityRegistry | None = None
+        takeover_parity_sha256: str | None = None
+        takeover_parity_guard = _SourceParityGuardResult()
         if args.take_over_lineage:
+            takeover_parity_registry, takeover_parity_sha256 = _source_parity_registry_snapshot()
             takeover = _plan_takeover(
                 target,
                 source,
                 _takeover_evidence_directory(root, target, args.clone_target),
             )
+            takeover_parity_guard = _guard_takeover_source_parity_plan(
+                takeover,
+                takeover_parity_registry,
+                allow_names=tuple(args.allow_source_mismatch),
+            )
+            _print_source_parity_guard(takeover_parity_guard)
             for line in (*format_activated_holds(activated_holds), *_format_takeover(takeover)):
                 print(line)
         elif activated_holds:
@@ -4172,7 +4590,13 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         )
         _announce_pre_confirmation_check()
         target_snapshot = _prepare_import_target(target)
-        if input("Continue? [y/N] ") != "y":
+        if confirm_owner_write(
+            "Continue? [y/N] ",
+            notification_message=notification_text(
+                len(manifest.get("strategies", [])),
+                manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+            ),
+        ) != "y":
             print("Cancelled")
             return 1
         lease_directory = (
@@ -4203,16 +4627,26 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
             )
             if _activated_holds(target, source) != activated_holds:
                 raise ValueError("activated cohort holds changed after confirmation")
-            if (
-                takeover is not None
-                and _plan_takeover(
+            if takeover is not None:
+                if takeover_parity_registry is None or takeover_parity_sha256 is None:
+                    raise ValueError("source parity registry snapshot is missing")
+                _verify_source_parity_snapshot(
+                    takeover_parity_registry, takeover_parity_sha256
+                )
+                locked_takeover = _plan_takeover(
                     target,
                     source,
                     takeover.runs[0].source_path.parent,
                 )
-                != takeover
-            ):
-                raise ValueError("lineage takeover changed after confirmation")
+                if locked_takeover != takeover:
+                    raise ValueError("lineage takeover changed after confirmation")
+                locked_guard = _guard_takeover_source_parity_plan(
+                    locked_takeover,
+                    takeover_parity_registry,
+                    allow_names=tuple(args.allow_source_mismatch),
+                )
+                if locked_guard != takeover_parity_guard:
+                    raise ValueError("lineage takeover changed after confirmation")
             require_space(
                 estimate,
                 shutil.disk_usage(target.parent).free,
@@ -4316,6 +4750,8 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
                             for run in takeover.runs
                         ]
                     }
+                    record["source_parity_skipped"] = takeover_parity_guard.skipped_keys
+                    record["source_parity_allowed"] = takeover_parity_guard.allowed_keys
                 elif activated_holds:
                     record["accepted_activated_holds"] = [
                         "|".join(hold) for hold in activated_holds
@@ -4350,9 +4786,100 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         return 1
 
 
+def _owner_execution_request(arguments: list[str]) -> tuple[bool, str]:
+    """Recognize only interactive --execute paths that can reach a write prompt."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--clone-target", type=Path)
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--install-lineage-schema", action="store_true")
+    parser.add_argument("--activate-single-version-cohorts", action="store_true")
+    parser.add_argument("--chain-multi-version-cohorts", action="store_true")
+    parser.add_argument("--extend-existing-chains", action="store_true")
+    parser.add_argument("--activate-run")
+    parser.add_argument("--and-activate-single-version-cohorts", action="store_true")
+    parser.add_argument("--clean-stale-previews", action="store_true")
+    parser.add_argument("--clear-stale-lease", action="store_true")
+    try:
+        args, _ = parser.parse_known_args(arguments)
+    except SystemExit:
+        return False, "lottolab.db"
+    write_mode = bool(
+        args.source
+        or args.install_lineage_schema
+        or args.activate_single_version_cohorts
+        or args.chain_multi_version_cohorts
+        or args.extend_existing_chains
+        or args.activate_run
+        or args.and_activate_single_version_cohorts
+        or args.clean_stale_previews
+        or args.clear_stale_lease
+    )
+    eligible = bool(
+        args.execute
+        and write_mode
+        and not args.clone_target
+        and not args.check
+        and not args.status
+        and _owner_cli_execution
+        and sys.stdin.isatty()
+    )
+    source_filename = args.source.name if args.source is not None else "lottolab.db"
+    return eligible, source_filename
+
+
+def _execution_result_message(status: MergeExecutionStatus, result: int) -> str:
+    counts = status.last_notification_message.split("; 請回", maxsplit=1)[0]
+    if result == 0:
+        reason = "匯入完成: 檢查與異動紀錄已完成."
+    elif status.confirmation_rejected:
+        reason = "未寫入: Owner 未輸入小寫 y."
+    else:
+        reason = "匯入失敗: 檢查或寫入未完成."
+    return f"{counts}; {reason}"
+
+
+def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
+    arguments = list(sys.argv[1:]) if argv is None else argv
+    eligible, source_filename = _owner_execution_request(arguments)
+    if not eligible:
+        return _main_impl(argv, warn_stale_previews=warn_stale_previews)
+
+    status_path = (
+        canonical_project_root()
+        / ".task-data"
+        / "_scratch"
+        / "msa_merge_status"
+        / "latest.json"
+    )
+    execution = MergeExecutionStatus(status_path, source_filename)
+    execution.safe_update("預覽中")
+    try:
+        prevent_idle_sleep(execution.pid)
+    except Exception as exc:
+        print(f"msa_merge: could not start caffeinate: {exc}", file=sys.stderr, flush=True)
+    restore_status = execution.activate()
+    try:
+        try:
+            result = _main_impl(argv, warn_stale_previews=warn_stale_previews)
+        except BaseException:
+            execution.safe_update("失敗")
+            send_macos_notification(_execution_result_message(execution, 1))
+            raise
+        execution.safe_update("完成" if result == 0 else "失敗")
+        send_macos_notification(_execution_result_message(execution, result))
+        return result
+    finally:
+        restore_status()
+
+
 _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001
+_owner_cli_execution = False
 
 
 if __name__ == "__main__":
+    _owner_cli_execution = True
     with owner_confirmation_power_reminder():
         raise SystemExit(main(warn_stale_previews=True))

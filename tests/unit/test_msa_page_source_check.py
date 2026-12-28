@@ -141,7 +141,7 @@ def test_csv_covers_all_routes_and_has_no_empty_fields(
     with output.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(source_check.csv.DictReader(handle))
     assert tuple(row["route_name"] for row in rows) == source_check.ROUTE_NAMES
-    assert len(rows) == 28
+    assert len(rows) == 29
     fields = ("page", "endpoint", "http_status", "data_count", "seconds", "判定")
     assert all(all(row[field] for field in fields) for row in rows)
     missing_page = next(row for row in rows if row["route_name"] == "historical-success-windows")

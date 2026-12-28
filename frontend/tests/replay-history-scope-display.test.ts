@@ -199,6 +199,7 @@ function installDefaultApi(overrides: {
   inventoryStatus?: number
   coverage?: (url: URL) => unknown
   coverageStatus?: number
+  coverageSummary?: (url: URL) => unknown
   strategyRuns?: (url: URL) => unknown
   strategyRunsStatus?: number
   predictions?: (url: URL) => unknown
@@ -226,6 +227,19 @@ function installDefaultApi(overrides: {
         overrides.coverage?.(url) ?? coverage(),
         overrides.coverageStatus ?? 200,
       ))
+    }
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      const summary = overrides.coverageSummary?.(url) ?? coverage()
+      return Promise.resolve(apiResponse({
+        lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+        expected_strategy_count: coverage().expected_strategy_count,
+        expected_target_count: coverage().expected_target_count,
+        expected_cell_count: coverage().expected_cell_count,
+        run_id: url.searchParams.get('run_id') ?? 'cov-run-1',
+        selection_end_draw_id: 115000011,
+        hidden_after_selection_count: 0,
+        ...summary,
+      }))
     }
     if (url.pathname === '/api/v1/replay-backfill/strategy-runs') {
       return Promise.resolve(apiResponse(
@@ -312,10 +326,13 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
   it('AC2: shows mismatch warning when predictions run and coverage run differ, without mixing them', async () => {
     installDefaultApi({
       coverage: () => coverage('RUN-COV-AAA'),
+      coverageSummary: () => coverage('RUN-COV-AAA'),
       predictions: () => predictionPage([], 0, null, 'RUN-PRED-BBB'),
     })
     const wrapper = await openBackfillPage()
     await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-testid="backfill-coverage-calculate-all"]').trigger('click')
     await flushPromises()
 
     const mismatchAlert = wrapper.get('[data-testid="backfill-run-mismatch"]')
@@ -393,6 +410,10 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
         expected_cell_count: 500,
         completed_cell_count: 300,
       }),
+      coverageSummary: () => coverage('cov-run', {
+        expected_target_count: 50,
+        expected_cell_count: 500,
+      }),
       predictions: () => predictionPage([], 0),
     })
 
@@ -414,6 +435,8 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
     expect(wrapper.get('[data-testid="backfill-prediction-count"]').text()).toContain('0')
 
     // 4. Coverage counts: cell count is distinct from expected draw periods, not called unique observation periods
+    await wrapper.get('[data-testid="backfill-coverage-calculate-all"]').trigger('click')
+    await flushPromises()
     const coverageCounts = wrapper.get('[data-testid="backfill-coverage-counts"]')
     expect(coverageCounts.text()).toContain('預期期數')
     expect(coverageCounts.text()).toContain('50')
@@ -519,6 +542,17 @@ describe('Replay history scope display and empty results (AC1 - AC7)', () => {
       }
       if (url.pathname === '/api/v1/replay-backfill/strategies') {
         return Promise.resolve(apiResponse(strategyPage()))
+      }
+      if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+        return Promise.resolve(apiResponse({
+          lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+          expected_strategy_count: coverage().expected_strategy_count,
+          expected_target_count: coverage().expected_target_count,
+          expected_cell_count: coverage().expected_cell_count,
+          run_id: url.searchParams.get('run_id') ?? 'cov-default',
+          selection_end_draw_id: 115000011,
+          hidden_after_selection_count: 0,
+        }))
       }
       if (url.pathname === '/api/v1/replay-backfill/coverage') {
         return Promise.resolve(apiResponse(coverage(url.searchParams.get('run_id') ?? 'cov-default')))

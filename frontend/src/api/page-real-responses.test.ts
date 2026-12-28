@@ -5,7 +5,7 @@ import { queryStrategyMatrixStructural } from './strategyMatrixStructural'
 import { listReplayBackfillStrategies } from './replayBackfill'
 import { listP638Runs } from './p638Historical'
 import { listT539Runs } from './t539Historical'
-import { listDraws } from './drawData'
+import { listDraws, listIngestionRuns, type IngestionRunPage } from './drawData'
 import { getT539MultiWindowSuccessWindows } from './multiWindowSuccessWindows'
 import { getOptimalReplayPortfolioRankings } from './replayPortfolioRankings'
 import { getReplayScoringOverallAggregate } from './replayScoringProjections'
@@ -108,6 +108,52 @@ describe('page loaders accept shared backend responses', () => {
         dateTo: '',
       }),
     )
+    expect(result).toEqual(response)
+  })
+
+  it.each([
+    'OFFICIAL_SCHEDULE_SYNC',
+    'MANUAL_FUTURE_IDENTITY_SUPPLEMENT',
+    'MANUAL_SCHEDULE_CERTIFICATE',
+  ] as const)('loads ingestion runs with the %s operation type', async (operationType) => {
+    const response: IngestionRunPage = {
+      records: [
+        {
+          run_id: 'synthetic-ingestion-run',
+          operation_type: operationType,
+          status: 'SUCCESS',
+          lottery_type: null,
+          source_filename: 'synthetic schedule metadata',
+          source_sha256: '0'.repeat(64),
+          parser_version: 'synthetic-v1',
+          trigger: operationType,
+          provider: null,
+          provider_version: null,
+          requested_start: null,
+          requested_end: null,
+          resolved_start: null,
+          resolved_end: null,
+          fetched_count: 0,
+          total_count: 0,
+          inserted_count: 0,
+          skipped_count: 0,
+          conflict_count: 0,
+          failed_count: 0,
+          first_draw_number: null,
+          last_draw_number: null,
+          started_at: '2026-01-01T00:00:00Z',
+          completed_at: '2026-01-01T00:00:00Z',
+          error_summary: null,
+        },
+      ],
+      page: 1,
+      page_size: 25,
+      total_count: 1,
+      total_pages: 1,
+      sort: ['started_at DESC'],
+    }
+
+    const result = await withBackendResponse(response, () => listIngestionRuns())
     expect(result).toEqual(response)
   })
 

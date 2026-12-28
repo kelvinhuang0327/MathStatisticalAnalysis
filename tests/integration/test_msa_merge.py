@@ -631,6 +631,19 @@ def test_no_confirmation_no_backup(monkeypatch: pytest.MonkeyPatch, case: MergeC
     assert not (case.database_dir / "backups").exists()
 
 
+@pytest.mark.parametrize("answer", ["n", "", "Y"])
+def test_non_exact_y_confirmation_keeps_database_hash(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, answer: str
+) -> None:
+    before_hash = merge._sha256(case.target)
+
+    assert run_interactive(monkeypatch, case, answer) == 1
+
+    assert merge._sha256(case.target) == before_hash
+    assert not (case.database_dir / "backups").exists()
+    assert not (case.database_dir / "MERGE_CHANGELOG.jsonl").exists()
+
+
 def test_repair_delta_repin_after_unrelated_lottery_write_then_apply(
     monkeypatch: pytest.MonkeyPatch,
     case: MergeCase,

@@ -12,9 +12,12 @@ import {
 } from '../../api/rankingMatrix'
 import { queryLayoutDecisionTable } from '../../api/layoutWinProbability'
 import { renderBestTest, renderFamilyVerdict } from './familyVerdictText'
+import { buildReplayHistoryHref } from '../replay-history/replayHistoryLink'
 import {
   calculateLayoutUpgrade,
   calculateLuckLine,
+  expectedExpectationLossByPredictiveLeader,
+  sortByExactExpectation,
   withinGroupOnlyWarningRows,
   type LuckLine,
 } from './rankingComparison'
@@ -29,7 +32,7 @@ const initialTicketFilter = params.get('tickets') ?? 'ALL'
 const ticketFilter = ref(initialTicketFilter === 'ALL' || /^[1-9]\d*$/.test(initialTicketFilter) ? initialTicketFilter : 'ALL')
 const parameterSourceFilter = ref<'ALL' | 'CONFIRMED_NO_FUTURE'>('ALL')
 const search = ref('')
-const sortBy = ref<'default' | 'rate' | 'predictive_gain' | 'evaluated'>('default')
+const sortBy = ref<'default' | 'rate' | 'predictive_gain' | 'exact_expectation' | 'evaluated'>('default')
 const showReplacedOriginals = ref(true)
 const showRepresentedRuns = ref(false)
 const rows = ref<OfficialRankingRow[]>([])
@@ -177,6 +180,7 @@ const defaultSortedRows = computed(() => matchedRows.value.slice().sort((a, b) =
   || a.strategy_id.localeCompare(b.strategy_id)))
 const visibleRows = computed(() => {
   if (sortBy.value === 'default') return defaultSortedRows.value
+  if (sortBy.value === 'exact_expectation') return sortByExactExpectation(matchedRows.value)
   const value = (row: OfficialRankingRow): number | null => sortBy.value === 'rate'
     ? row.rate : sortBy.value === 'predictive_gain' ? row.predictive_gain : row.evaluated
   return defaultSortedRows.value.slice().sort((a, b) => {
@@ -186,6 +190,17 @@ const visibleRows = computed(() => {
     if (bv === null) return -1
     return bv - av
   })
+})
+const predictiveGainPassed = computed(() => {
+  return (familyVerdict.value?.holm_significant ?? 0) > 0
+})
+const predictiveGainWarning = computed(() => {
+  if (sortBy.value !== 'predictive_gain' || loading.value || error.value) return ''
+  const loss = expectedExpectationLossByPredictiveLeader(matchedRows.value)
+  const status = predictiveGainPassed.value ? '有策略通過檢定' : '目前沒有策略通過預測力檢定'
+  if (loss.maximumLoss === null) return `${status}；目前畫面沒有足夠的完整資料計算各組最大差距。`
+  const incomplete = loss.incompleteGroupCount > 0 ? `，另有 ${loss.incompleteGroupCount} 組資料不完整` : ''
+  return `${status}；照預測增益挑選時，畫面上各比較組第一名比同組最高精確期望最多少 ${(loss.maximumLoss * 100).toFixed(2)} 個百分點${incomplete}。`
 })
 const fullWindowMax = computed(() => rows.value.reduce((max, row) => Math.max(max, row.evaluated), 0))
 const shortHistoryRows = computed(() => windowSize.value === 'FULL'
@@ -204,6 +219,14 @@ function rankingCellText(row: OfficialRankingRow): string {
   if (rank !== null && size !== null) return `第 ${rank} 名／共 ${size} 個`
   if (size === 1 || row.comparison_note === 'DRAW_EVIDENCE_UNVERIFIED') return '無法比較'
   return row.rank === null || row.rank === undefined ? '未排名' : '無比較資料'
+}
+function replayHistoryHref(row: OfficialRankingRow): string {
+  return buildReplayHistoryHref(window.location.href, {
+    lotteryType: lottery.value,
+    strategyId: row.strategy_id,
+    strategyVersion: row.strategy_version,
+    runId: row.run_id,
+  })
 }
 function comparisonNoteText(row: OfficialRankingRow): string {
   switch (row.comparison_note) {
@@ -294,17 +317,19 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <label>注數 <select v-model="ticketFilter"><option value="ALL">全部</option><option v-for="count in ticketCounts" :key="count" :value="String(count)">{{ count }}</option></select></label>
     <label>參數稽核 <select v-model="parameterSourceFilter" data-testid="parameter-source-filter"><option value="ALL">全部</option><option value="CONFIRMED_NO_FUTURE">只看確認沒用到未來資料</option></select></label>
     <label>搜尋 <input v-model="search" data-testid="ranking-search" type="search" placeholder="策略名稱或識別碼"></label>
-    <label>排序 <select v-model="sortBy" data-testid="ranking-sort"><option value="default">預設</option><option value="rate">成功率</option><option value="predictive_gain">預測增益</option><option value="evaluated">可評估期數</option></select></label>
+    <label>排序 <select v-model="sortBy" data-testid="ranking-sort"><option value="default">預設</option><option value="rate">成功率</option><option value="predictive_gain">預測增益</option><option value="exact_expectation">精確期望成功率（建議）</option><option value="evaluated">可評估期數</option></select></label>
     <button type="button" data-testid="ranking-refresh" @click="refreshRanking">重新整理</button>
     <small v-if="loadedAt" data-testid="ranking-loaded-at">取得時間：{{ loadedAt }}</small>
     <label v-if="replacedOriginalCount"><input v-model="showReplacedOriginals" type="checkbox" data-testid="show-replaced-originals"> 也顯示有結構版的原版（{{ replacedOriginalCount }} 列）</label>
     <label v-if="representedRunCount"><input v-model="showRepresentedRuns" type="checkbox" data-testid="show-represented-runs"> 顯示已由較長紀錄代表的 {{ representedRunCount }} 列</label>
     <p v-if="exclusionWarning" data-testid="ranking-exclusion-warning" role="status">排除紀錄沒有存到，排行不受影響（{{ exclusionWarning }}）</p>
+    <p v-if="predictiveGainWarning" data-testid="predictive-gain-warning" role="note">{{ predictiveGainWarning }}</p>
+    <p v-if="sortBy === 'rate' && windowSize === 'RECENT_50'" data-testid="short-rate-warning" role="note">期數少，成功率受運氣影響大。</p>
     <p v-if="windowSize === 'FULL' && !loading && !error" data-testid="short-history-summary" role="note">全期中歷史較短：全部 {{ allShortHistoryCount }} 列；目前顯示 {{ shortHistoryRows.length }} 列（低於最長可評估期數的 {{ Math.round(SHORT_HISTORY_THRESHOLD * 100) }}%）。</p>
     <p v-if="!loading && !error && rowsWithoutExact" data-testid="gain-fallback" role="note">{{ rowsWithoutExact }} 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。</p>
     <p v-if="loading">載入中…<template v-if="elapsedSeconds >= 5"> 已等 {{ elapsedSeconds }} 秒；第一次計算可能需要數分鐘。</template></p><p v-else-if="error" role="alert">{{ error }}</p>
     <div v-else class="table-wrap"><table><thead><tr><th :style="rankingScopeCellStyle">同組排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>精確期望</th><th>改用最佳排法</th><th>結構增益</th><th>預測增益</th><th>預測增益 95% 區間</th><th>p 值 / 組內 Holm 校正</th><th>收縮後預測增益</th><th>最小可偵測增益</th><th>未知原因</th></tr></thead><tbody>
-      <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><tr><td data-testid="ranking-cell" :style="rankingScopeCellStyle"><strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br><small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small><br v-if="comparisonNoteText(row)"><small v-if="comparisonNoteText(row)" data-testid="comparison-note">{{ comparisonNoteText(row) }}</small><br v-if="groupOnlyWarningRows.has(row)"><small v-if="groupOnlyWarningRows.has(row)" data-testid="within-group-only-warning">只通過組內校正，全彩種未通過</small></td><td>{{ row.strategy_name }} ({{ row.strategy_id }}) <span v-if="row.same_tickets_as" data-testid="same-tickets">與 {{ row.same_tickets_as }} 同票</span> <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong> <strong v-if="!row.registered">未登記</strong> <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br><small data-testid="parameter-source-text">{{ row.parameter_source_text }}</small><br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span><br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br v-if="row.represented_by_run_id"><span v-if="row.represented_by_run_id" data-testid="represented-by-run">由 Run {{ row.represented_by_run_id }} 代表</span><br v-if="row.run_outcome_conflict"><strong v-if="row.run_outcome_conflict" data-testid="run-outcome-conflict">重疊期成敗不一致</strong><br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td data-testid="layout-upgrade">{{ layoutUpgradeText(row) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td><td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr><tr v-if="sortBy === 'default' && isLastVisibleComparisonRow(row, index)" class="luck-line-row" data-testid="luck-line-row"><td colspan="25" data-testid="luck-line">{{ luckLineText(row.comparison_group_id) }}</td></tr></template>
+      <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><tr><td data-testid="ranking-cell" :style="rankingScopeCellStyle"><strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br><small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small><br v-if="comparisonNoteText(row)"><small v-if="comparisonNoteText(row)" data-testid="comparison-note">{{ comparisonNoteText(row) }}</small><br v-if="groupOnlyWarningRows.has(row)"><small v-if="groupOnlyWarningRows.has(row)" data-testid="within-group-only-warning">只通過組內校正，全彩種未通過</small></td><td><a :href="replayHistoryHref(row)">{{ row.strategy_name }} ({{ row.strategy_id }})</a> <span v-if="row.same_tickets_as" data-testid="same-tickets">與 {{ row.same_tickets_as }} 同票</span> <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong> <strong v-if="!row.registered">未登記</strong> <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br><small data-testid="parameter-source-text">{{ row.parameter_source_text }}</small><br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span><br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br v-if="row.represented_by_run_id"><span v-if="row.represented_by_run_id" data-testid="represented-by-run">由 Run {{ row.represented_by_run_id }} 代表</span><br v-if="row.run_outcome_conflict"><strong v-if="row.run_outcome_conflict" data-testid="run-outcome-conflict">重疊期成敗不一致</strong><br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td data-testid="layout-upgrade">{{ layoutUpgradeText(row) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td><td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr><tr v-if="sortBy === 'default' && isLastVisibleComparisonRow(row, index)" class="luck-line-row" data-testid="luck-line-row"><td colspan="25" data-testid="luck-line">{{ luckLineText(row.comparison_group_id) }}</td></tr></template>
     </tbody></table><p v-if="!visibleRows.length">沒有結果。</p></div>
   </section>
 </template>

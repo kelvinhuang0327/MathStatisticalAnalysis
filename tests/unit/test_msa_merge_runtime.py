@@ -1,15 +1,30 @@
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import io
+import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
+import tools.msa_merge as msa_merge
 from tools import msa_merge_runtime
+
+
+class _InteractiveTerminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _ignore_notification(_message: str) -> None:
+    return None
 
 
 def test_configure_cache_uses_512_mib_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,3 +86,276 @@ def test_os_writer_lock_releases_after_sigkill(tmp_path: Path) -> None:
         if process.poll() is None:
             process.kill()
             process.wait(timeout=5)
+
+
+def test_confirmation_sends_reminder_until_input_then_stops(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sent: list[str] = []
+    prompts: list[str] = []
+    monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", sent.append)
+    status = msa_merge_runtime.MergeExecutionStatus(tmp_path / "latest.json", "stage.sqlite3")
+    restore = status.activate()
+
+    def answer(prompt: str = "") -> str:
+        prompts.append(prompt)
+        time.sleep(0.025)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answer)
+    try:
+        response = msa_merge_runtime.confirm_owner_write(
+            "Continue? [y/N] ",
+            notification_message="1 策略; 2 格; 請回終端機輸入 y.",
+            reminder_interval_seconds=0.005,
+            reminder_limit=3,
+        )
+    finally:
+        restore()
+    count_after_input = len(sent)
+    time.sleep(0.03)
+    assert response == "y"
+    assert prompts == ["Continue? [y/N] "]
+    assert 2 <= count_after_input <= 4
+    assert len(sent) == count_after_input
+    assert json.loads((tmp_path / "latest.json").read_text())["stage"] == "寫入中"
+
+
+@pytest.mark.parametrize("answer", ["n", "", "Y"])
+def test_confirmation_keeps_the_existing_exact_y_rule(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str
+) -> None:
+    monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", _ignore_notification)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": answer)
+    status = msa_merge_runtime.MergeExecutionStatus(tmp_path / f"{answer or 'enter'}.json", "x.db")
+    restore = status.activate()
+    try:
+        response = msa_merge_runtime.confirm_owner_write(
+            "Continue? [y/N] ", notification_message=msa_merge_runtime.notification_text(0, 0)
+        )
+    finally:
+        restore()
+    assert response == answer
+    assert status.confirmation_rejected
+    assert json.loads(status.path.read_text())["stage"] == "等 y"
+
+
+def test_notification_command_keeps_message_out_of_applescript() -> None:
+    message = '3 策略; 400 格; 請回終端機輸入 y.'
+    command = msa_merge_runtime._notification_command(message)
+    assert command[-1] == message
+    assert message not in command[2]
+    assert "display notification" in command[2]
+    assert "sound name" in command[2]
+
+
+def test_notification_worker_finishes_before_cli_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_options: dict[str, object] = {}
+
+    class Worker:
+        def __init__(self, **kwargs: object) -> None:
+            worker_options.update(kwargs)
+
+        def start(self) -> None:
+            return None
+
+    monkeypatch.setattr(msa_merge_runtime.threading, "Thread", Worker)
+    msa_merge_runtime.send_macos_notification("0 策略; 0 格; 請回終端機輸入 y.")
+
+    assert worker_options["daemon"] is False
+
+
+def test_notification_failure_does_not_block_or_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = iter(
+        [
+            ["msa-notification-command-does-not-exist"],
+            [sys.executable, "-c", "raise SystemExit(1)"],
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+        ]
+    )
+    def next_command(_message: str) -> list[str]:
+        return next(commands)
+
+    monkeypatch.setattr(msa_merge_runtime, "_notification_command", next_command)
+    started = time.monotonic()
+    for _ in range(3):
+        msa_merge_runtime.send_macos_notification("0 策略; 0 格; 請回終端機輸入 y.")
+    assert time.monotonic() - started < 0.5
+
+
+def test_caffeinate_watches_the_merge_pid(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    command: list[str] = []
+
+    class Process:
+        pass
+
+    def popen(args: list[str], **_kwargs: object) -> Process:
+        command.extend(args)
+        return Process()
+
+    monkeypatch.setattr(msa_merge_runtime.subprocess, "Popen", popen)
+    assert msa_merge_runtime.prevent_idle_sleep(2468)
+    assert command == ["caffeinate", "-i", "-w", "2468"]
+    assert "闔上筆電仍會睡眠" in capsys.readouterr().err
+
+
+def test_dead_execution_status_is_reported_as_interrupted(tmp_path: Path) -> None:
+    path = tmp_path / "latest.json"
+    path.write_text(
+        json.dumps(
+            {
+                "pid": 2**30,
+                "source_filename": "stage.sqlite3",
+                "stage": "寫入中",
+                "entered_at": "2026-12-26T00:00:00+00:00",
+            }
+        )
+    )
+    shown = msa_merge_runtime.format_merge_status(path)
+    assert "階段: 已中斷" in shown
+    assert "程序: 已結束" in shown
+
+
+def test_sigkill_releases_caffeinate_and_status_reports_interrupted(tmp_path: Path) -> None:
+    if shutil.which("caffeinate") is None:
+        pytest.skip("caffeinate is unavailable on this host")
+    status_path = tmp_path / "latest.json"
+    code = (
+        "import os,sys,time; from pathlib import Path; "
+        "from tools.msa_merge_runtime import MergeExecutionStatus,prevent_idle_sleep; "
+        "status=MergeExecutionStatus(Path(sys.argv[1]),'stage.sqlite3'); "
+        "status.safe_update('等 y'); prevent_idle_sleep(os.getpid()); "
+        "print('READY',flush=True); time.sleep(60)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-c", code, str(status_path)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    caffeinate_pid: int | None = None
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "READY"
+        deadline = time.monotonic() + 2
+        while caffeinate_pid is None and time.monotonic() < deadline:
+            process_list = subprocess.run(
+                ["ps", "-Ao", "pid=,command="], capture_output=True, text=True, check=False
+            )
+            needle = f"caffeinate -i -w {process.pid}"
+            for line in process_list.stdout.splitlines():
+                if needle in line:
+                    caffeinate_pid = int(line.split(maxsplit=1)[0])
+                    break
+            if caffeinate_pid is None:
+                time.sleep(0.02)
+        assert caffeinate_pid is not None
+        process.send_signal(signal.SIGKILL)
+        process.wait(timeout=2)
+        deadline = time.monotonic() + 5
+        while msa_merge_runtime._process_is_alive(caffeinate_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not msa_merge_runtime._process_is_alive(caffeinate_pid)
+        shown = msa_merge_runtime.format_merge_status(status_path)
+        assert "階段: 已中斷" in shown
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=2)
+
+
+def test_status_cli_is_read_only_and_reports_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+
+    def allow_version(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr(msa_merge, "check_official_tool_version", allow_version)
+    monkeypatch.setattr(msa_merge, "canonical_project_root", lambda: tmp_path)
+    path = tmp_path / ".task-data" / "_scratch" / "msa_merge_status" / "latest.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "pid": 2**30,
+                "source_filename": "stage.sqlite3",
+                "stage": "等 y",
+                "entered_at": "2026-12-26T00:00:00+00:00",
+            }
+        )
+    )
+    before = path.read_bytes()
+    assert msa_merge.main(["--status"]) == 0
+    assert "階段: 已中斷" in capsys.readouterr().out
+    assert path.read_bytes() == before
+
+
+def test_preview_check_and_clone_execution_do_not_start_owner_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    starts: list[int] = []
+    notifications: list[str] = []
+
+    def no_idle_sleep(_pid: int) -> None:
+        starts.append(_pid)
+
+    def fake_main(
+        _arguments: list[str] | None = None, *, warn_stale_previews: bool = False
+    ) -> int:
+        del _arguments, warn_stale_previews
+        return 0
+
+    def capture_notification(message: str) -> None:
+        notifications.append(message)
+
+    monkeypatch.setattr(msa_merge, "_owner_cli_execution", True)
+    monkeypatch.setattr(msa_merge, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(msa_merge, "prevent_idle_sleep", no_idle_sleep)
+    monkeypatch.setattr(msa_merge, "send_macos_notification", capture_notification)
+    monkeypatch.setattr(msa_merge, "_main_impl", fake_main)
+    monkeypatch.setattr("sys.stdin", _InteractiveTerminal())
+
+    calls = (
+        ["--source", "stage.sqlite3"],
+        ["--source", "stage.sqlite3", "--check"],
+        [
+            "--source",
+            "stage.sqlite3",
+            "--and-activate-single-version-cohorts",
+            "--execute",
+            "--clone-target",
+            "clone.sqlite3",
+        ],
+    )
+    for arguments in calls:
+        assert msa_merge.main(arguments) == 0
+
+    assert starts == []
+    assert notifications == []
+    assert not (tmp_path / ".task-data" / "_scratch" / "msa_merge_status" / "latest.json").exists()
+
+
+def test_lineage_schema_execute_is_an_owner_write_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(msa_merge, "_owner_cli_execution", True)
+    monkeypatch.setattr("sys.stdin", _InteractiveTerminal())
+
+    assert msa_merge._owner_execution_request(["--install-lineage-schema", "--execute"]) == (
+        True,
+        "lottolab.db",
+    )
+    assert msa_merge._owner_execution_request(["--install-lineage-schema"]) == (
+        False,
+        "lottolab.db",
+    )
+
+
+def test_merge_has_no_direct_confirmation_input_calls() -> None:
+    source = Path(msa_merge.__file__).read_text(encoding="utf-8")
+    assert "input(" not in source
+    assert source.count("confirm_owner_write(") == 10

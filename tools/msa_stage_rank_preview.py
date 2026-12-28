@@ -27,6 +27,20 @@ LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 WINDOWS = ("FULL", "RECENT_750", "RECENT_300", "RECENT_50")
 _WINDOW_LIMITS = {"FULL": None, "RECENT_750": 750, "RECENT_300": 300, "RECENT_50": 50}
 _DEFAULT_FIXED_EXPECTATION = ranking.BigLottoExpectations(Fraction(1, 100), Fraction(1, 50))
+_PREVIEW_METRIC_FIELDS = (
+    "exact_expectation",
+    "structural_gain",
+    "predictive_gain",
+    "predictive_gain_ci_low",
+    "predictive_gain_ci_high",
+    "predictive_gain_p_value",
+    "predictive_gain_p_holm",
+    "predictive_gain_shrunk",
+    "minimum_detectable_gain",
+    "zero_predictive_gain",
+    "comparison_p_holm",
+)
+_PREVIEW_METRICS_STATUS = "預覽未計算"
 
 StrategyKey = tuple[str, str]
 # (lottery type, strategy id, strategy version): the unit a take-over replaces.
@@ -241,7 +255,10 @@ def preview_database_with_expectation(
                 )
                 window_rows[window] = rows
                 if window == "FULL":
-                    full_reference_rows.extend({"lottery": lottery, **row} for row in rows)
+                    full_reference_rows.extend(
+                        _preview_reference_row(lottery, row)
+                        for row in rows
+                    )
                 window_cells[window] = selected_cells
                 strategy_keys.update(
                     (str(row["strategy_id"]), str(row.get("strategy_version") or ""))
@@ -310,7 +327,11 @@ def preview_database_with_expectation(
                     }
                 )
             lottery_results.append({"lottery_type": lottery, "strategies": strategies})
-        result: dict[str, Any] = {"database": database.name, "lotteries": lottery_results}
+        result: dict[str, Any] = {
+            "database": database.name,
+            "lotteries": lottery_results,
+            "big_lotto_gain_metrics_status": _PREVIEW_METRICS_STATUS,
+        }
         if include_recount_reference:
             result["recount_reference_rows"] = full_reference_rows
         return result
@@ -324,6 +345,14 @@ def preview_database(
         _DEFAULT_FIXED_EXPECTATION,
         include_recount_reference=include_recount_reference,
     )
+
+
+def _preview_reference_row(lottery: str, row: dict[str, Any]) -> dict[str, Any]:
+    result = {"lottery": lottery, **row}
+    if lottery == "BIG_LOTTO":
+        result.update(dict.fromkeys(_PREVIEW_METRIC_FIELDS))
+        result["gain_metrics_status"] = _PREVIEW_METRICS_STATUS
+    return result
 
 
 def _standing(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -624,7 +653,10 @@ def _summary(results: list[dict[str, Any]]) -> tuple[int, int]:
 
 
 def _render_text(results: list[dict[str, Any]], ranked: int, total: int) -> str:
-    lines = [f"會有 FULL 名次 {ranked}/{total}"]
+    lines = [
+        f"會有 FULL 名次 {ranked}/{total}",
+        "大樂透精確期望、增益、信賴區間與 p 值: 預覽未計算",
+    ]
     for result in results:
         lines.append(f"資料庫: {result['database']}")
         for lottery in result["lotteries"]:
@@ -732,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         payload = {
             "summary": f"會有 FULL 名次 {ranked}/{total}",
+            "big_lotto_gain_metrics_status": _PREVIEW_METRICS_STATUS,
             "databases": results,
             "assertion_passed": assertion_passed,
         }

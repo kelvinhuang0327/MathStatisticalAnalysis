@@ -1246,6 +1246,29 @@ def test_contract_api_uses_bounded_stable_pages_and_recomputed_coverage(tmp_path
     assert coverage.json()["closed_cell_count"] == 2
     assert coverage.json()["missing_strategy_ids"] == ["two-tickets"]
 
+    summary = client.get(root + "/coverage/summary", params={"lottery_type": "BIG_LOTTO"})
+    assert summary.status_code == 200
+    assert summary.json()["run_id"] == coverage.json()["run_id"]
+    assert summary.json()["expected_cell_count"] == coverage.json()["expected_cell_count"]
+    assert summary.json()["expected_target_count"] == coverage.json()["expected_target_count"]
+    assert "completed_cell_count" not in summary.json()
+
+    one_strategy = client.get(
+        root + "/coverage/summary",
+        params={"lottery_type": "BIG_LOTTO", "strategy_id": "two-tickets", "period": "50"},
+    )
+    assert one_strategy.status_code == 200
+    assert one_strategy.json()["expected_strategy_count"] == 1
+    assert one_strategy.json()["expected_target_count"] == 12
+    assert one_strategy.json()["expected_cell_count"] == 12
+
+    scoped_coverage = client.get(
+        root + "/coverage",
+        params={"lottery_type": "BIG_LOTTO", "strategy_id": "two-tickets", "period": "50"},
+    )
+    assert scoped_coverage.status_code == 200
+    assert scoped_coverage.json()["expected_cell_count"] == 12
+
 
 def test_missing_database_is_not_created_by_api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

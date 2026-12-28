@@ -18,6 +18,7 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 DEFAULT_LOOKBACK_DAYS = 7
 MAX_ATTEMPT_LOG_BYTES = 64 * 1024 * 1024
 MAX_RETURNED_ATTEMPTS = 20
+MAX_BATCH_CODES = 100
 
 
 def _safe_code(value: str) -> str:
@@ -65,24 +66,26 @@ def _read_json_object(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     return cast(dict[str, Any], loaded), None
 
 
-def _read_attempts(path: Path, code: str) -> tuple[list[dict[str, Any]], int, str | None]:
+def _read_attempts_for_codes(
+    path: Path, codes: set[str]
+) -> tuple[dict[str, list[dict[str, Any]]], int, str | None]:
+    found_by_code: dict[str, list[dict[str, Any]]] = {code: [] for code in codes}
     kind = _lstat_kind(path)
     if kind == "missing":
-        return [], 0, None
+        return found_by_code, 0, None
     if kind != "file":
-        return [], 0, f"attempt_log_{kind}"
+        return found_by_code, 0, f"attempt_log_{kind}"
     try:
         if path.stat().st_size > MAX_ATTEMPT_LOG_BYTES:
-            return [], 0, "attempt_log_exceeds_64_mib_bound"
+            return found_by_code, 0, "attempt_log_exceeds_64_mib_bound"
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
-        return [], 0, f"attempt_log_cannot_open:{exc}"
+        return found_by_code, 0, f"attempt_log_cannot_open:{exc}"
 
-    found: list[dict[str, Any]] = []
     malformed = 0
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            return [], 0, "attempt_log_not_regular_file"
+            return found_by_code, 0, "attempt_log_not_regular_file"
         with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
             descriptor = -1
             for line_number, line in enumerate(stream, start=1):
@@ -95,9 +98,10 @@ def _read_attempts(path: Path, code: str) -> tuple[list[dict[str, Any]], int, st
                     malformed += 1
                     continue
                 record = cast(dict[str, Any], loaded)
-                if record.get("code") != code:
+                record_code = record.get("code")
+                if not isinstance(record_code, str) or record_code not in found_by_code:
                     continue
-                found.append(
+                found_by_code[record_code].append(
                     {
                         "line": line_number,
                         "ts": record.get("ts"),
@@ -108,11 +112,17 @@ def _read_attempts(path: Path, code: str) -> tuple[list[dict[str, Any]], int, st
                     }
                 )
     except (OSError, UnicodeDecodeError) as exc:
-        return [], malformed, f"attempt_log_read_error:{exc}"
+        empty_by_code: dict[str, list[dict[str, Any]]] = {code: [] for code in codes}
+        return empty_by_code, malformed, f"attempt_log_read_error:{exc}"
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    return found, malformed, None
+    return found_by_code, malformed, None
+
+
+def _read_attempts(path: Path, code: str) -> tuple[list[dict[str, Any]], int, str | None]:
+    found_by_code, malformed, error = _read_attempts_for_codes(path, {code})
+    return found_by_code[code], malformed, error
 
 
 def _dated_roots(scratch_root: Path, as_of: date, days: int) -> list[tuple[date, Path]]:
@@ -125,12 +135,72 @@ def _dated_roots(scratch_root: Path, as_of: date, days: int) -> list[tuple[date,
     ]
 
 
-def status_for_code(
+def _progress_evidence(
+    owner: dict[str, Any], scratch_root: Path
+) -> tuple[dict[str, Any], str | None]:
+    """Observe only the declared progress file; it never proves task completion."""
+    raw_path = owner.get("output_root_path")
+    normalized = owner.get("output_root_normalized")
+    if isinstance(raw_path, str) and raw_path:
+        output_root = Path(raw_path)
+    elif isinstance(normalized, str) and normalized:
+        output_root = scratch_root.parent / normalized
+    else:
+        return {"status": "NOT_RECORDED", "path": None}, None
+
+    if not output_root.is_absolute() or ".." in output_root.parts:
+        return {"status": "UNKNOWN", "path": str(output_root)}, "owner_output_root_invalid"
+
+    root = Path(os.path.abspath(os.fspath(scratch_root)))
+    candidate = Path(os.path.abspath(os.fspath(output_root)))
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_outside_scratch"
+
+    current = root
+    for part in relative.parts:
+        current = current / part
+        kind = _lstat_kind(current)
+        if kind == "symlink":
+            return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_symlink"
+        if kind.startswith("error:"):
+            return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_unreadable"
+        if kind not in {"directory", "missing"}:
+            return {"status": "UNKNOWN", "path": str(candidate)}, "owner_output_root_not_directory"
+
+    progress_path = candidate / "progress.md"
+    kind = _lstat_kind(progress_path)
+    if kind == "missing":
+        return {"status": "MISSING", "path": str(progress_path)}, None
+    if kind != "file":
+        return {"status": "UNKNOWN", "path": str(progress_path), "file_kind": kind}, (
+            "progress_file_not_regular"
+        )
+    try:
+        metadata = progress_path.lstat()
+    except OSError:
+        return {"status": "UNKNOWN", "path": str(progress_path), "file_kind": "error"}, (
+            "progress_file_stat_failed"
+        )
+    return {
+        "status": "PRESENT",
+        "path": str(progress_path),
+        "size_bytes": metadata.st_size,
+        "mtime_epoch_seconds": metadata.st_mtime,
+    }, None
+
+
+BatchAttemptData = tuple[str, dict[str, list[dict[str, Any]]], int, str | None]
+
+
+def _status_for_code(
     scratch_root: Path,
     code: str,
     *,
     as_of: date | None = None,
     days: int = DEFAULT_LOOKBACK_DAYS,
+    batch_attempt_data: dict[date, BatchAttemptData] | None = None,
 ) -> dict[str, Any]:
     """Return a bounded status summary; absence is never evidence of completion."""
     code = _safe_code(code)
@@ -170,6 +240,7 @@ def status_for_code(
                         branch = owner.get("branch")
                         goal = owner.get("goal")
                         created_at = owner.get("created_at")
+                        progress, progress_issue = _progress_evidence(owner, scratch_root)
                         owners.append(
                             {
                                 "path": str(owner_path),
@@ -177,8 +248,11 @@ def status_for_code(
                                 "branch": branch if isinstance(branch, str) else None,
                                 "goal": goal if isinstance(goal, str) else None,
                                 "created_at": created_at if isinstance(created_at, str) else None,
+                                "progress_evidence": progress,
                             }
                         )
+                        if progress_issue is not None:
+                            issues.append(f"{progress_issue}:{owner_path}")
                 elif owner_error == "missing":
                     issues.append(f"owner_missing:{owner_path}")
 
@@ -191,16 +265,28 @@ def status_for_code(
                         issues.append(f"marker_{marker_kind}:{marker_path}")
 
         attempt_root = scratch_root / "msa-guard-attempts"
-        attempt_root_kind = _lstat_kind(attempt_root)
-        if attempt_root_kind == "directory":
-            attempt_path = attempt_root / f"{day:%Y%m%d}.jsonl"
-            dated_attempts, malformed, attempt_error = _read_attempts(attempt_path, code)
-            attempts.extend({**event, "path": str(attempt_path)} for event in dated_attempts)
-            malformed_attempt_lines += malformed
-            if attempt_error is not None:
-                issues.append(f"{attempt_error}:{attempt_path}")
-        elif attempt_root_kind != "missing":
-            issues.append(f"attempt_root_{attempt_root_kind}:{attempt_root}")
+        if batch_attempt_data is None:
+            attempt_root_kind = _lstat_kind(attempt_root)
+            if attempt_root_kind == "directory":
+                attempt_path = attempt_root / f"{day:%Y%m%d}.jsonl"
+                dated_attempts, malformed, attempt_error = _read_attempts(attempt_path, code)
+                attempts.extend({**event, "path": str(attempt_path)} for event in dated_attempts)
+                malformed_attempt_lines += malformed
+                if attempt_error is not None:
+                    issues.append(f"{attempt_error}:{attempt_path}")
+            elif attempt_root_kind != "missing":
+                issues.append(f"attempt_root_{attempt_root_kind}:{attempt_root}")
+        else:
+            attempt_root_kind, dated_by_code, malformed, attempt_error = batch_attempt_data[day]
+            if attempt_root_kind == "directory":
+                attempt_path = attempt_root / f"{day:%Y%m%d}.jsonl"
+                dated_attempts = dated_by_code[code]
+                attempts.extend({**event, "path": str(attempt_path)} for event in dated_attempts)
+                malformed_attempt_lines += malformed
+                if attempt_error is not None:
+                    issues.append(f"{attempt_error}:{attempt_path}")
+            elif attempt_root_kind != "missing":
+                issues.append(f"attempt_root_{attempt_root_kind}:{attempt_root}")
 
     claim_attempts = [
         event
@@ -292,6 +378,81 @@ def status_for_code(
     }
 
 
+def status_for_code(
+    scratch_root: Path,
+    code: str,
+    *,
+    as_of: date | None = None,
+    days: int = DEFAULT_LOOKBACK_DAYS,
+) -> dict[str, Any]:
+    """Return a bounded status summary; absence is never evidence of completion."""
+    return _status_for_code(scratch_root, code, as_of=as_of, days=days)
+
+
+def status_for_codes(
+    scratch_root: Path,
+    codes: list[str],
+    *,
+    as_of: date | None = None,
+    days: int = DEFAULT_LOOKBACK_DAYS,
+) -> dict[str, Any]:
+    """Reconcile a bounded explicit code list without scanning or changing claims."""
+    if not codes:
+        raise ValueError("at least one code is required")
+    if len(codes) > MAX_BATCH_CODES:
+        raise ValueError(f"batch is limited to {MAX_BATCH_CODES} codes")
+    safe_codes = [_safe_code(code) for code in codes]
+    if len(set(safe_codes)) != len(safe_codes):
+        raise ValueError("batch codes must be unique")
+    if as_of is None:
+        as_of = datetime.now(TAIPEI).date()
+    if not 1 <= days <= DEFAULT_LOOKBACK_DAYS:
+        raise ValueError(f"days must be between 1 and {DEFAULT_LOOKBACK_DAYS}")
+    root_kind = _lstat_kind(scratch_root)
+    if root_kind != "directory":
+        raise OSError(f"scratch root must be a real directory, got {root_kind}: {scratch_root}")
+
+    attempt_root = scratch_root / "msa-guard-attempts"
+    attempt_root_kind = _lstat_kind(attempt_root)
+    batch_attempt_data: dict[date, BatchAttemptData] = {}
+    for day, _ in _dated_roots(scratch_root, as_of, days):
+        if attempt_root_kind == "directory":
+            attempt_path = attempt_root / f"{day:%Y%m%d}.jsonl"
+            dated_by_code, malformed, attempt_error = _read_attempts_for_codes(
+                attempt_path, set(safe_codes)
+            )
+        else:
+            dated_by_code, malformed, attempt_error = {}, 0, None
+        batch_attempt_data[day] = (
+            attempt_root_kind,
+            dated_by_code,
+            malformed,
+            attempt_error,
+        )
+
+    results = [
+        _status_for_code(
+            scratch_root,
+            code,
+            as_of=as_of,
+            days=days,
+            batch_attempt_data=batch_attempt_data,
+        )
+        for code in safe_codes
+    ]
+    counts: dict[str, int] = {}
+    for result in results:
+        status = str(result["status"])
+        counts[status] = counts.get(status, 0) + 1
+    return {
+        "as_of": as_of.isoformat(),
+        "lookback_days": days,
+        "requested_codes": safe_codes,
+        "status_counts": dict(sorted(counts.items())),
+        "results": results,
+    }
+
+
 def _default_scratch_root() -> Path:
     repository = Path(__file__).resolve().parents[1]
     result = subprocess.run(
@@ -320,7 +481,12 @@ def _positive_days(value: str) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--code", required=True, help="one exact msa_run_guard code")
+    parser.add_argument(
+        "--code",
+        action="append",
+        required=True,
+        help="one exact msa_run_guard code; repeat for a bounded explicit batch",
+    )
     parser.add_argument("--days", type=_positive_days, default=DEFAULT_LOOKBACK_DAYS)
     parser.add_argument(
         "--scratch-root",
@@ -333,10 +499,11 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        result = status_for_code(
-            args.scratch_root or _default_scratch_root(),
-            args.code,
-            days=args.days,
+        scratch_root = args.scratch_root or _default_scratch_root()
+        result = (
+            status_for_code(scratch_root, args.code[0], days=args.days)
+            if len(args.code) == 1
+            else status_for_codes(scratch_root, args.code, days=args.days)
         )
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR={exc}", file=sys.stderr)

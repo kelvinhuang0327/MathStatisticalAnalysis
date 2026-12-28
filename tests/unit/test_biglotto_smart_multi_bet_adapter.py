@@ -9,6 +9,7 @@ import sqlite3
 from typing import cast
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.legacy_history_native_portfolios import LegacyHistoryDraw
 from lottolab.application.legacy_source_native_portfolios_wave17 import (
@@ -192,7 +193,7 @@ def test_malformed_insufficient_and_unsupported_input_fail_closed() -> None:
 
 def test_catalog_registry_and_generation_dispatch_preserve_portfolio() -> None:
     catalog = production_catalog()
-    descriptor = catalog.get(STRATEGY_ID)
+    descriptor = registered_descriptor(catalog, STRATEGY_ID)
     adapter = BigLottoSmartMultiBetAdapter()
 
     assert (

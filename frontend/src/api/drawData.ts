@@ -547,6 +547,9 @@ function isIngestionRun(value: unknown): boolean {
     'MISSING_DRAW_SCAN',
     'BOUNDED_BACKFILL',
     'SCHEDULED_SYNC',
+    'OFFICIAL_SCHEDULE_SYNC',
+    'MANUAL_FUTURE_IDENTITY_SUPPLEMENT',
+    'MANUAL_SCHEDULE_CERTIFICATE',
   ]
   return (
     isRecord(value) &&

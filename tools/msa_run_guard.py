@@ -774,6 +774,11 @@ def _inferred_done(path: Path, owner: dict[str, object]) -> bool:
     )
 
 
+def inferred_done_for_status(path: Path, owner: dict[str, object]) -> bool:
+    """Expose the shared merge inference to read-only status tooling."""
+    return _inferred_done(path, owner)
+
+
 def _entry_is_done(path: Path, roots: list[Path]) -> bool:
     if _entry_is_explicitly_done(path, roots):
         return True
@@ -1916,6 +1921,7 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         return 2
     marker = path / "DONE"
     explicit_done = os.path.lexists(marker)
+    inferred_done_before_finish = False
     amend_done = False
     if explicit_done:
         if registered_conversation is None:
@@ -1931,13 +1937,20 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         else:
             print(f"ALREADY_DONE={path}")
             return 0
-    elif _entry_is_done(path, roots):
-        if args.amend:
-            print("ERROR=--amend requires an existing DONE marker", file=sys.stderr)
-            return 2
-        print(f"ALREADY_DONE={path}")
-        return 0
-    elif args.amend:
+    else:
+        inferred_done_before_finish = _inferred_done(path, owner)
+        inferred_without_explicit_record = (
+            inferred_done_before_finish
+            and registered_conversation is not None
+            and not _entry_is_explicitly_done(path, roots)
+        )
+        if _entry_is_done(path, roots) and not inferred_without_explicit_record:
+            if args.amend:
+                print("ERROR=--amend requires an existing DONE marker", file=sys.stderr)
+                return 2
+            print(f"ALREADY_DONE={path}")
+            return 0
+    if not explicit_done and args.amend:
         print("ERROR=--amend requires an existing DONE marker", file=sys.stderr)
         return 2
 
@@ -1981,6 +1994,8 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         "free_bytes_at_finish": free_bytes_at_finish,
         "large_files": [],
     }
+    if inferred_done_before_finish:
+        record["pr_merged_before_finish"] = True
     if review_paths:
         record["review_paths"] = review_paths
     if current_conversation is not None:

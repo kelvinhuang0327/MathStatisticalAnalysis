@@ -6,10 +6,13 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO, cast
@@ -18,6 +21,222 @@ MAX_CACHE_KIB = 512 * 1024
 LOW_MEMORY_CACHE_KIB = 128 * 1024
 LOW_MEMORY_BYTES = 2 * 1024**3
 PROGRESS_INTERVAL_SECONDS = 30.0
+CONFIRMATION_REMINDER_SECONDS = 10 * 60.0
+CONFIRMATION_REMINDER_LIMIT = 6
+NOTIFICATION_TIMEOUT_SECONDS = 1.0
+NOTIFICATION_SCRIPT = (
+    'on run argv\n'
+    '    display notification (item 1 of argv) with title "LottoLab" sound name "Glass"\n'
+    'end run'
+)
+
+_active_execution_status: MergeExecutionStatus | None = None
+
+
+def _notification_command(message: str) -> list[str]:
+    """Build a fixed AppleScript invocation with user text passed as an argument."""
+    return ["osascript", "-e", NOTIFICATION_SCRIPT, message]
+
+
+def _run_notification(command: Sequence[str]) -> None:
+    with suppress(Exception):
+        subprocess.run(
+            list(command),
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=NOTIFICATION_TIMEOUT_SECONDS,
+        )
+
+
+def send_macos_notification(message: str) -> None:
+    """Send a best-effort notification without making the caller wait for osascript."""
+    with suppress(Exception):
+        worker = threading.Thread(
+            target=_run_notification,
+            args=(_notification_command(message),),
+            name="msa-merge-notification",
+            # Let the final notification finish before the CLI process exits.
+            # _run_notification bounds osascript to one second.
+            daemon=False,
+        )
+        worker.start()
+
+
+def notification_text(strategy_count: int, cell_count: int) -> str:
+    """Return the deliberately limited Owner notification text."""
+    return f"{strategy_count} 策略; {cell_count} 格; 請回終端機輸入 y."
+
+
+class MergeExecutionStatus:
+    """Atomically expose the active stage of one interactive merge execution."""
+
+    def __init__(self, path: Path, source_filename: str) -> None:
+        self.path = path
+        self.source_filename = source_filename
+        self.pid = os.getpid()
+        self.confirmation_rejected = False
+        self.last_notification_message = notification_text(0, 0)
+
+    def update(self, stage: str) -> None:
+        payload = {
+            "pid": self.pid,
+            "source_filename": self.source_filename,
+            "stage": stage,
+            "entered_at": datetime.now(UTC).isoformat(),
+        }
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def safe_update(self, stage: str) -> None:
+        try:
+            self.update(stage)
+        except Exception as exc:
+            print(f"msa_merge: could not update status: {exc}", file=sys.stderr, flush=True)
+
+    def activate(self) -> Callable[[], None]:
+        global _active_execution_status
+        previous = _active_execution_status
+        _active_execution_status = self
+
+        def restore() -> None:
+            global _active_execution_status
+            _active_execution_status = previous
+
+        return restore
+
+
+def prevent_idle_sleep(pid: int) -> bool:
+    """Ask macOS to inhibit idle sleep while the given process remains alive."""
+    try:
+        subprocess.Popen(
+            ["caffeinate", "-i", "-w", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except Exception as exc:
+        print(f"msa_merge: caffeinate could not start: {exc}", file=sys.stderr, flush=True)
+        return False
+    print(
+        "msa_merge: 已防止閒置睡眠, 闔上筆電仍會睡眠.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return True
+
+
+def _remind_until_input(
+    stop: threading.Event,
+    message: str,
+    interval_seconds: float,
+    reminder_limit: int,
+) -> None:
+    for _ in range(reminder_limit):
+        if stop.wait(interval_seconds):
+            return
+        send_macos_notification(message)
+
+
+def confirm_owner_write(
+    prompt: str,
+    *,
+    notification_message: str,
+    reminder_interval_seconds: float | None = None,
+    reminder_limit: int | None = None,
+) -> str:
+    """Read the existing confirmation verbatim and add best-effort Owner notices."""
+    status = _active_execution_status
+    reminders_stopped = threading.Event()
+    reminder_worker: threading.Thread | None = None
+    if status is not None:
+        status.last_notification_message = notification_message
+        status.safe_update("等 y")
+        send_macos_notification(notification_message)
+        reminder_worker = threading.Thread(
+            target=_remind_until_input,
+            args=(
+                reminders_stopped,
+                notification_message,
+                CONFIRMATION_REMINDER_SECONDS
+                if reminder_interval_seconds is None
+                else reminder_interval_seconds,
+                CONFIRMATION_REMINDER_LIMIT if reminder_limit is None else reminder_limit,
+            ),
+            name="msa-merge-confirmation-reminders",
+            daemon=True,
+        )
+        try:
+            reminder_worker.start()
+        except Exception:
+            reminder_worker = None
+    try:
+        response = input(prompt)
+    finally:
+        reminders_stopped.set()
+        if reminder_worker is not None:
+            reminder_worker.join(timeout=0.1)
+    if status is not None:
+        if response == "y":
+            status.safe_update("寫入中")
+        else:
+            status.confirmation_rejected = True
+    return response
+
+
+def _process_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def format_merge_status(path: Path) -> str:
+    """Read status without changing it and distinguish an interrupted process."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "目前沒有匯入狀態。"
+    except (OSError, json.JSONDecodeError):
+        return "匯入狀態檔無法讀取。"
+    if not isinstance(data, dict):
+        return "匯入狀態檔格式錯誤。"
+    status_data = cast(dict[str, object], data)
+    pid = status_data.get("pid")
+    source_filename = status_data.get("source_filename", "未知")
+    stage = status_data.get("stage", "未知")
+    entered_at = status_data.get("entered_at", "未知")
+    if not isinstance(pid, int):
+        return "匯入狀態檔格式錯誤。"
+    alive = _process_is_alive(pid)
+    if not alive and isinstance(stage, str) and stage in {"預覽中", "等 y", "寫入中"}:
+        stage = "已中斷"
+    source_label = source_filename if isinstance(source_filename, str) else "未知"
+    stage_label = stage if isinstance(stage, str) else "未知"
+    entered_label = entered_at if isinstance(entered_at, str) else "未知"
+    process_label = "執行中" if alive else "已結束"
+    return (
+        f"PID: {pid}\n來源檔名: {source_label}\n階段: {stage_label}\n"
+        f"進入時間: {entered_label}\n程序: {process_label}"
+    )
 
 
 def available_memory_bytes() -> int:

@@ -3,18 +3,42 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from datetime import date
 from pathlib import Path
 
+import pytest
 from tools import msa_weekly_forward_sources
+
+from lottolab.application.holdout.promotion import DrawReadMode
 
 
 def test_collect_forward_sources_uses_one_database_and_keeps_sources_separate(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     database = tmp_path / "draws.sqlite3"
-    database.touch()
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO draws VALUES (?, ?, ?)",
+            [
+                ("BIG_LOTTO", "115000010", "2026-12-25"),
+                ("DAILY_539", "115000100", "2026-12-25"),
+                ("POWER_LOTTO", "114000064", "2026-12-25"),
+            ],
+        )
+    def fake_draw_upper_bound(lottery: str, _mode: DrawReadMode) -> int:
+        return {
+            "BIG_LOTTO": 115000011,
+            "DAILY_539": 115000102,
+            "POWER_LOTTO": 114000065,
+        }[lottery]
+
+    monkeypatch.setattr(msa_weekly_forward_sources, "draw_upper_bound", fake_draw_upper_bound)
     loop_root = tmp_path / "loop"
     loop_root.mkdir()
     run_root = tmp_path / "run"
@@ -134,3 +158,28 @@ def test_collect_forward_sources_uses_one_database_and_keeps_sources_separate(
     assert "| DAILY_539 | candidate-a | 無（尚無已評估期） |" in result.sections
     assert "以上三個區塊各自統計，不可加總" in result.sections
     assert "同一期不同串流的票面可能重疊" in result.sections
+    assert result.draw_through == (
+        ("BIG_LOTTO", "115000010"),
+        ("DAILY_539", "115000100"),
+        ("POWER_LOTTO", "114000064"),
+    )
+    document = json.loads(
+        json.dumps(
+            result.as_document(
+                generated_at="2026-12-26T10:00:00+08:00", run_mode="preview"
+            )
+        )
+    )
+    weekly = document["sources"][0]
+    assert isinstance(weekly, dict)
+    assert weekly["rows"][0] == [
+        "DAILY_539",
+        "weekly_any_prize_budget_100twd",
+        "1",
+        "無（尚無已評估期）",
+        "無（尚無已評估期）",
+        "0",
+        "1",
+        "無（尚無已評估期）",
+        "11.3973%",
+    ]

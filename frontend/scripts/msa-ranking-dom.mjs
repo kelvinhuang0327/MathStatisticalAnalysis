@@ -283,7 +283,8 @@ export function captureOfficialRankingDom(request) {
       if (child.nodeType === 3) directText += child.nodeValue || ''
       else if (child.nodeType === 1) break
     }
-    const display = normalize(directText)
+    const directAnchor = Array.from(cell.children).find(child => child.nodeName === 'A')
+    const display = normalize(directText) || normalize(directAnchor?.textContent)
     const match = /^(.+?)\s+\(([^()]+)\)$/.exec(display)
     return match
       ? { display, name: normalize(match[1]), id: normalize(match[2]) }

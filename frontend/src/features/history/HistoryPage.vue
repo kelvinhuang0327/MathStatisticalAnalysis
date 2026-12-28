@@ -141,7 +141,8 @@ async function loadHistoricalImports(): Promise<void> {
     if (unmounted || generation !== importsGeneration || isAbort(error)) return
     imports.value = null
     importsState.value =
-      error instanceof HistoricalImportsRequestError && error.errorCode === 'NOT_CONFIGURED'
+      error instanceof HistoricalImportsRequestError &&
+      error.errorCode?.toUpperCase().includes('NOT_CONFIGURED') === true
         ? 'not-configured'
         : 'error'
     importsMessage.value =
@@ -207,7 +208,7 @@ onBeforeUnmount(() => {
       <form class="panel filter-panel" @submit.prevent="loadIngestionRuns">
         <div class="filter-grid">
           <label><span>Status</span><select v-model="runFilters.status"><option value="">All</option><option>RUNNING</option><option>SUCCESS</option><option>FAILED</option></select></label>
-          <label><span>Trigger</span><select v-model="runFilters.operationType"><option value="">All</option><option>DRAW_CSV_IMPORT</option><option>MANUAL_SYNC</option><option>MISSING_DRAW_SCAN</option><option>BOUNDED_BACKFILL</option><option>SCHEDULED_SYNC</option></select></label>
+          <label><span>Trigger</span><select v-model="runFilters.operationType"><option value="">All</option><option>DRAW_CSV_IMPORT</option><option>MANUAL_SYNC</option><option>MISSING_DRAW_SCAN</option><option>BOUNDED_BACKFILL</option><option>SCHEDULED_SYNC</option><option>OFFICIAL_SCHEDULE_SYNC</option><option>MANUAL_FUTURE_IDENTITY_SUPPLEMENT</option><option>MANUAL_SCHEDULE_CERTIFICATE</option></select></label>
           <label><span>Provider or filename</span><input v-model="runFilters.source" maxlength="255" /></label>
           <label><span>Date from</span><input v-model="runFilters.dateFrom" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="runDateFromError ? 'true' : undefined" :aria-describedby="runDateFromError ? 'run-date-from-error' : undefined" /><small v-if="runDateFromError" id="run-date-from-error" class="date-validation-error" role="alert">{{ runDateFromError }}</small></label>
           <label><span>Date to</span><input v-model="runFilters.dateTo" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="runDateToError ? 'true' : undefined" :aria-describedby="runDateToError ? 'run-date-to-error' : undefined" /><small v-if="runDateToError" id="run-date-to-error" class="date-validation-error" role="alert">{{ runDateToError }}</small></label>

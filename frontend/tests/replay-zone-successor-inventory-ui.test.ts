@@ -225,6 +225,17 @@ function installSyntheticFetch(
         run_id: null,
       })
     }
+    if (url.pathname === '/api/v1/replay-backfill/coverage/summary') {
+      return jsonResponse({
+        lottery_type: url.searchParams.get('lottery_type') ?? 'BIG_LOTTO',
+        expected_strategy_count: 0,
+        expected_target_count: 0,
+        expected_cell_count: 0,
+        run_id: null,
+        selection_end_draw_id: 115000011,
+        hidden_after_selection_count: 0,
+      })
+    }
     if (url.pathname === '/api/v1/replay-backfill/k3-comparison') {
       return jsonResponse({
         run_id: 'synthetic-k3-run',

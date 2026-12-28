@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import fcntl
+import inspect
 import json
 import os
 import signal
 import sqlite3
 import subprocess
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -30,6 +33,7 @@ from lottolab.interfaces.cli import replay_backfill as replay_backfill_cli
 
 SOCIAL_STRATEGY = "biglotto_social_wisdom_anti_popularity"
 LAYOUT_STRATEGY = "legacy_biglotto__biglotto_2bet_final__7eaedb330a07_layout"
+EVOLUTION_STRATEGY = "legacy_biglotto__evolution_engine__3df019c31ce4"
 
 
 @pytest.fixture(autouse=True)
@@ -107,6 +111,54 @@ def _resume_args(source: Path, database: Path, *strategy_ids: str) -> list[str]:
 
 def _database_digest(database: Path) -> str:
     return replay_backfill_cli.source_database_hash(database)
+
+
+@pytest.mark.parametrize("excluded", [EVOLUTION_STRATEGY, EVOLUTION_STRATEGY + "_layout"])
+@pytest.mark.parametrize("run", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_excluded_evolution_is_rejected_before_writing(
+    excluded: str,
+    run: bool,
+    mixed: bool,
+    project_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _source_database(tmp_path)
+    database = _output_database(project_root, "exclusion")
+    database.write_bytes(b"unchanged")
+    before = database.read_bytes()
+    strategies = (excluded, SOCIAL_STRATEGY) if mixed else (excluded,)
+    args = _resume_args(source, database, *strategies)
+    if run:
+        args.append("--run")
+    calls: list[object] = []
+
+    def record_call(*args: object) -> None:
+        calls.append(args)
+
+    monkeypatch.setattr(resume, "_execute_missing_segment", record_call)
+    assert resume.main(args) == 1
+    assert database.read_bytes() == before
+    assert calls == []
+    captured = capsys.readouterr()
+    assert excluded in captured.err
+    assert "ADR-0006" in captured.err
+    assert "segments" not in captured.out
+
+
+def test_exclusion_applies_only_to_big_lotto(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def selection_reached(_: object) -> None:
+        raise resume.ResumeError("selection reached")
+
+    monkeypatch.setattr(resume, "_selection_from_args", selection_reached)
+    args = ["--lottery-type", LotteryType.DAILY_539.value, "--source-database", "/missing",
+            "--database", "/missing-output", "--strategy-id", EVOLUTION_STRATEGY, "--all-draws"]
+    assert resume.main(args) == 1
+    assert "selection reached" in capsys.readouterr().err
 
 
 def _table_rows_without_time_columns(
@@ -294,6 +346,151 @@ def test_identity_or_lock_mismatch_refuses_without_changing_database(
     assert _database_digest(database) == before
 
 
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    (
+        ("fingerprint", "strategy version/fingerprint mismatch"),
+        ("missing_strategy", "strategy version/fingerprint mismatch in stored run manifest"),
+        ("missing_manifest", "stored cell has no run manifest"),
+        ("duplicate_cell", "multiple stored cells share a requested strategy and target"),
+        ("malformed_payload", "Expecting value"),
+        ("non_object_payload", "stored cell payload is malformed"),
+    ),
+)
+def test_existing_cell_rejections_remain_fail_closed(
+    mutation: str,
+    message: str,
+    project_root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _source_database(tmp_path, draw_count=8)
+    database = _output_database(project_root, f"reject-{mutation}")
+    assert replay_backfill_cli.main(_cli_args(source, database, max_cells=1)) == 2
+    connection = sqlite3.connect(database)
+    row = connection.execute(
+        "SELECT cell_identity,lottery_type,strategy_id,strategy_version,execution_version,"
+        "dataset_identity,target_draw_id,target_draw_date,execution_status,result_identity,"
+        "payload_json FROM replay_backfill_cells LIMIT 1"
+    ).fetchone()
+    assert row is not None
+    cell_id = str(row[0])
+    if mutation == "fingerprint":
+        payload = json.loads(str(row[10]))
+        payload["strategy_fingerprint"] = "changed-fingerprint"
+        connection.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+            (json.dumps(payload), cell_id),
+        )
+    elif mutation == "missing_strategy":
+        run_id, raw_manifest = connection.execute(
+            "SELECT r.run_id,r.manifest_json FROM replay_backfill_runs r "
+            "JOIN replay_backfill_run_cells rc USING(run_id) WHERE rc.cell_identity=?",
+            (cell_id,),
+        ).fetchone()
+        manifest = json.loads(str(raw_manifest))
+        manifest["strategies"] = []
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+            (json.dumps(manifest), run_id),
+        )
+    elif mutation == "missing_manifest":
+        connection.execute(
+            "DELETE FROM replay_backfill_run_cells WHERE cell_identity=?", (cell_id,)
+        )
+    elif mutation == "duplicate_cell":
+        duplicate = list(row)
+        duplicate[0] = "duplicate-cell-identity"
+        duplicate[3] = "duplicate-version"
+        connection.execute(
+            "INSERT INTO replay_backfill_cells(cell_identity,lottery_type,strategy_id,"
+            "strategy_version,execution_version,dataset_identity,target_draw_id,target_draw_date,"
+            "execution_status,result_identity,payload_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            duplicate,
+        )
+    else:
+        payload_json = "not-json" if mutation == "malformed_payload" else "[]"
+        connection.execute(
+            "UPDATE replay_backfill_cells SET payload_json=? WHERE cell_identity=?",
+            (payload_json, cell_id),
+        )
+    connection.commit()
+    connection.close()
+
+    assert resume.main(_resume_args(source, database, SOCIAL_STRATEGY)) == 1
+    assert message in capsys.readouterr().err
+
+
+def test_existing_manifest_is_decoded_once_for_many_cells_and_run_cells_is_scanned_once(
+    project_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = _source_database(tmp_path, draw_count=2000)
+    database = _output_database(project_root, "manifest-once-2000")
+    assert replay_backfill_cli.main(_cli_args(source, database)) == 2
+    assert SQLiteBackfillStore(database, read_only=True).query()["total_count"] == 2000
+    capsys.readouterr()
+
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    try:
+        manifest_json = str(
+            connection.execute(
+                "SELECT manifest_json FROM replay_backfill_runs LIMIT 1"
+            ).fetchone()[0]
+        )
+    finally:
+        connection.close()
+
+    original_loads = json.loads
+    manifest_decodes = 0
+    loader_manifest_decodes = 0
+    run_cell_queries: list[str] = []
+    original_read_connection = SQLiteBackfillStore.read_connection
+
+    @contextmanager
+    def trace_read_connection(
+        store: SQLiteBackfillStore,
+    ) -> Generator[sqlite3.Connection]:
+        with original_read_connection(store) as traced_connection:
+            traced_connection.set_trace_callback(run_cell_queries.append)
+            try:
+                yield traced_connection
+            finally:
+                traced_connection.set_trace_callback(None)
+
+    monkeypatch.setattr(SQLiteBackfillStore, "read_connection", trace_read_connection)
+
+    def count_manifest_decodes(value: str, *args: object, **kwargs: object) -> object:
+        nonlocal loader_manifest_decodes, manifest_decodes
+        if value == manifest_json:
+            manifest_decodes += 1
+            if inspect.stack()[1].function == "_load_existing_cells":
+                loader_manifest_decodes += 1
+        return original_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(resume.json, "loads", count_manifest_decodes)
+    assert resume.main(_resume_args(source, database, SOCIAL_STRATEGY)) == 0
+    capsys.readouterr()
+    assert manifest_decodes == 2
+    assert loader_manifest_decodes == 1
+    assert sum(
+        statement.strip().casefold()
+        == "select run_id,cell_identity from replay_backfill_run_cells"
+        for statement in run_cell_queries
+    ) == 1
+
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+    try:
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT run_id,cell_identity FROM replay_backfill_run_cells"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert sum("SCAN replay_backfill_run_cells" in str(row[3]) for row in plan) == 1
+
+
 def test_layout_warmup_existing_cell_breaks_direct_replay_but_resume_skips_it(
     project_root: Path,
     tmp_path: Path,
@@ -396,6 +593,7 @@ def gate(self, request):
     return result
 HistoricalReplayController.execute = gate
 import msa_backfill_resume
+msa_backfill_resume.check_official_tool_version = lambda *_args, **_kwargs: 0
 raise SystemExit(msa_backfill_resume.main({argv_literal}))
 """
     repository_root = Path(resume.__file__).resolve().parents[1]

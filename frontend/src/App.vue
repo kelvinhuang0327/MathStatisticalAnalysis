@@ -25,6 +25,7 @@ type Page =
   | 'historical-success-windows'
   | 'b649-replay'
   | 'b649-current-forecast'
+  | 'forward-results'
   | 'strategy-forecast-research'
   | 'b649-multi-ticket-records'
   | 'b649-owner-ranking'
@@ -61,6 +62,7 @@ const pageLoaders = {
   'historical-success-windows': lazyPage(() => import('./features/historical-success-windows/HistoricalSuccessWindowsPage.vue')),
   'b649-replay': lazyPage(() => import('./features/b649-replay/B649ReplayPage.vue')),
   'b649-current-forecast': lazyPage(() => import('./features/b649-current-forecast/B649CurrentForecastPage.vue')),
+  'forward-results': lazyPage(() => import('./features/forward-results/ForwardResultsPage.vue')),
   'strategy-forecast-research': lazyPage(() => import('./features/strategy-forecast-research/StrategyForecastResearchPage.vue')),
   'b649-multi-ticket-records': lazyPage(() => import('./features/b649-multi-ticket-records/B649MultiTicketRecordsPage.vue')),
   'b649-owner-ranking': lazyPage(() => import('./features/b649-owner-ranking/B649OwnerRankingPage.vue')),
@@ -109,6 +111,7 @@ const navGroups: NavGroup[] = [
     label: '目前預測',
     links: [
       { label: 'B649 目前預測', href: '#/b649-current-forecast', routes: ['b649-current-forecast'] },
+      { label: '前瞻成績', href: '#/forward-results', routes: ['forward-results'] },
       { label: '預測研究', href: '#/strategy-forecast-research', routes: ['strategy-forecast-research'] },
     ],
   },
@@ -145,6 +148,7 @@ const pageNavGroup: Record<Page, NavGroupId | 'ranking'> = {
   'historical-success-windows': 'unconnected',
   'b649-replay': 'history',
   'b649-current-forecast': 'forecast',
+  'forward-results': 'forecast',
   'strategy-forecast-research': 'forecast',
   'b649-multi-ticket-records': 'history',
   'b649-owner-ranking': 'history',
@@ -211,6 +215,7 @@ function pageFromHash(): Page {
   if (route === 'historical-success-windows') return 'historical-success-windows'
   if (route === 'b649-replay') return 'b649-replay'
   if (route === 'b649-current-forecast') return 'b649-current-forecast'
+  if (route === 'forward-results') return 'forward-results'
   if (route === 'strategy-forecast-research') return 'strategy-forecast-research'
   if (route === 'b649-multi-ticket-records') return 'b649-multi-ticket-records'
   if (route === 'b649-owner-ranking') return 'b649-owner-ranking'

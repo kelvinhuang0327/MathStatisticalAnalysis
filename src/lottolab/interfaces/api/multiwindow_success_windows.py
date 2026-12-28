@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import (
     MAX_EMAX,
     MAX_PREC,
@@ -14,12 +15,14 @@ from decimal import (
     localcontext,
 )
 from functools import cache
+from pathlib import Path as FilePath
 from typing import Annotated
 
 from fastapi import APIRouter, Path
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.application.multiwindow_success_windows import (
     ExactRational,
     MultiWindowAnalysis,
@@ -32,10 +35,19 @@ from lottolab.application.multiwindow_success_windows import (
     analyze_multiwindow_success_windows,
 )
 from lottolab.application.ports import MultiWindowSuccessSourceReaderFactory
+from lottolab.infrastructure.persistence.multiwindow_success_windows_result_cache import (
+    MultiWindowSuccessWindowsResultCache,
+    multiwindow_success_windows_program_digest,
+)
 from lottolab.interfaces.api.draw_data import ApiErrorResponse, ApiValidationErrorResponse
 from lottolab.interfaces.api.strategy_catalog import API_PREFIX
 
 _FROZEN_RESPONSE = ConfigDict(frozen=True)
+_PROJECT_ROOT = FilePath(__file__).resolve().parents[4]
+_DEFAULT_RESULT_CACHE = MultiWindowSuccessWindowsResultCache(
+    _PROJECT_ROOT / ".task-data" / "_scratch" / "multiwindow-success-windows-cache",
+    program_digest=lambda: multiwindow_success_windows_program_digest(_PROJECT_ROOT),
+)
 CanonicalSignedInteger = Annotated[
     str,
     Field(pattern=r"^-?(?:0|[1-9][0-9]*)$"),
@@ -307,8 +319,14 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
 def create_multiwindow_success_windows_router(
     t539_source_reader_factory: MultiWindowSuccessSourceReaderFactory | None,
     p638_source_reader_factory: MultiWindowSuccessSourceReaderFactory | None,
+    *,
+    result_cache: MultiWindowSuccessWindowsResultCache | None = None,
+    cache_enabled: bool = True,
 ) -> APIRouter:
     router = APIRouter(tags=["multiwindow-success-windows"])
+    selected_cache = result_cache if result_cache is not None else _DEFAULT_RESULT_CACHE
+    if not cache_enabled:
+        selected_cache = None
 
     @router.get(
         f"{API_PREFIX}/t539-historical/runs/{{run_id}}/success-windows",
@@ -329,6 +347,7 @@ def create_multiwindow_success_windows_router(
             not_found_code="T539_RUN_NOT_FOUND",
             unavailable_code="T539_HISTORICAL_UNAVAILABLE",
             unavailable_message="T539 Historical Results are unavailable.",
+            result_cache=selected_cache,
         )
 
     @router.get(
@@ -350,6 +369,7 @@ def create_multiwindow_success_windows_router(
             not_found_code="P638_CURRENT_RUN_NOT_FOUND",
             unavailable_code="P638_HISTORICAL_UNAVAILABLE",
             unavailable_message="P638 Historical Results are unavailable.",
+            result_cache=selected_cache,
         )
 
     return router
@@ -364,22 +384,88 @@ def _query(
     not_found_code: str,
     unavailable_code: str,
     unavailable_message: str,
+    result_cache: MultiWindowSuccessWindowsResultCache | None,
 ) -> MultiWindowSuccessWindowsResponse | JSONResponse:
     if source_reader_factory is None:
         return _json_error(503, not_configured_code, not_configured_message)
     try:
-        source = source_reader_factory().load_source(run_id)
-        if source is None:
-            return _json_error(404, not_found_code, "The requested replay run was not found.")
-        if not source.selection_end_draw_id:
-            return _json_error(503, unavailable_code, unavailable_message)
-        return MultiWindowSuccessWindowsResponse.from_value(
-            analyze_multiwindow_success_windows(source),
-            selection_end_draw_id=source.selection_end_draw_id,
-            hidden_draw_count=source.hidden_draw_count,
-        )
+        source_reader = source_reader_factory()
     except (MultiWindowSuccessQueryError, ValueError):
         return _json_error(503, unavailable_code, unavailable_message)
+
+    def query_source() -> MultiWindowSuccessWindowsResponse | JSONResponse:
+        try:
+            source = source_reader.load_source(run_id)
+            if source is None:
+                return _json_error(404, not_found_code, "The requested replay run was not found.")
+            if not source.selection_end_draw_id:
+                return _json_error(503, unavailable_code, unavailable_message)
+            return MultiWindowSuccessWindowsResponse.from_value(
+                analyze_multiwindow_success_windows(source),
+                selection_end_draw_id=source.selection_end_draw_id,
+                hidden_draw_count=source.hidden_draw_count,
+            )
+        except (MultiWindowSuccessQueryError, ValueError):
+            return _json_error(503, unavailable_code, unavailable_message)
+
+    if result_cache is None:
+        return query_source()
+    cache_context = _result_cache_context(result_cache, source_reader, run_id)
+    if cache_context is None:
+        return query_source()
+    key, key_is_current = cache_context
+    try:
+        return result_cache.get_or_compute(
+            key,
+            compute=query_source,
+            encode=lambda value: (
+                value.model_dump(mode="json")
+                if isinstance(value, MultiWindowSuccessWindowsResponse)
+                else None
+            ),
+            decode=MultiWindowSuccessWindowsResponse.model_validate,
+            key_is_current=key_is_current,
+        )
+    except (OSError, TypeError, ValueError):
+        return query_source()
+
+
+def _result_cache_context(
+    result_cache: MultiWindowSuccessWindowsResultCache, source_reader: object, run_id: str
+) -> tuple[str, Callable[[], bool]] | None:
+    database = getattr(source_reader, "database", None)
+    lottery_type = getattr(source_reader, "lottery_type", None)
+    selection_ends_path = getattr(source_reader, "selection_ends_path", None)
+    if (
+        not isinstance(database, FilePath)
+        or not isinstance(lottery_type, str)
+        or lottery_type not in {"DAILY_539", "POWER_LOTTO"}
+        or (selection_ends_path is not None and not isinstance(selection_ends_path, FilePath))
+    ):
+        return None
+
+    def current_key() -> str:
+        selection_key = "DAILY_539" if lottery_type == "DAILY_539" else "POWER_LOTTO"
+        selection_ends = (
+            load_selection_ends()
+            if selection_ends_path is None
+            else load_selection_ends(selection_ends_path)
+        )
+        selection_end = selection_ends[selection_key]
+        return result_cache.key(database, lottery_type, run_id, str(selection_end))
+
+    try:
+        key = current_key()
+    except (KeyError, OSError, TypeError, ValueError, MultiWindowSuccessQueryError):
+        return None
+
+    def key_is_current() -> bool:
+        try:
+            return current_key() == key
+        except (KeyError, OSError, TypeError, ValueError, MultiWindowSuccessQueryError):
+            return False
+
+    return key, key_is_current
 
 
 def _optional_view(value: ExactRational | None) -> ExactRationalView | None:

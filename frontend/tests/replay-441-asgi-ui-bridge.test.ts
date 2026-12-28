@@ -97,9 +97,57 @@ function selectRecordedResponse(url: URL): CapturedResponse {
         return capturedRecord('predictions_ui_limit50')
       }
       break
-    case '/api/v1/replay-backfill/coverage':
-      if (lotteryType === 'BIG_LOTTO') return capturedRecord('coverage_ui_big_lotto')
-      if (lotteryType === 'POWER_LOTTO') return capturedRecord('coverage_ui_power_lotto')
+    case '/api/v1/replay-backfill/coverage/summary': {
+      if (lotteryType !== 'BIG_LOTTO' && lotteryType !== 'POWER_LOTTO') break
+      const coverageName = lotteryType === 'BIG_LOTTO'
+        ? 'coverage_ui_big_lotto'
+        : 'coverage_ui_power_lotto'
+      const coverage = capturedRecord(coverageName).body as {
+        lottery_type: 'BIG_LOTTO' | 'POWER_LOTTO'
+        expected_strategy_count: number
+        expected_target_count: number
+        expected_cell_count: number
+        run_id: string | null
+        selection_end_draw_id?: number | null
+        hidden_after_selection_count?: number
+      }
+      const body = {
+        lottery_type: coverage.lottery_type,
+        expected_strategy_count: coverage.expected_strategy_count,
+        expected_target_count: coverage.expected_target_count,
+        expected_cell_count: coverage.expected_cell_count,
+        run_id: coverage.run_id,
+        selection_end_draw_id: coverage.selection_end_draw_id ?? null,
+        hidden_after_selection_count: coverage.hidden_after_selection_count ?? 0,
+      }
+      return {
+        request: {
+          method: 'GET',
+          path: url.pathname,
+          query: Object.fromEntries(url.searchParams.entries()),
+          url: url.toString(),
+        },
+        status_code: 200,
+        headers: { 'content-type': 'application/json' },
+        raw_body: JSON.stringify(body),
+        body,
+      }
+    }
+    case '/api/v1/replay-backfill/coverage': {
+      if (lotteryType !== 'BIG_LOTTO' && lotteryType !== 'POWER_LOTTO') break
+      const coverageName = lotteryType === 'BIG_LOTTO'
+        ? 'coverage_ui_big_lotto'
+        : 'coverage_ui_power_lotto'
+      const record = capturedRecord(coverageName)
+      return {
+        ...record,
+        request: {
+          ...record.request,
+          query: Object.fromEntries(url.searchParams.entries()),
+          url: url.toString(),
+        },
+      }
+    }
       break
   }
   throw new Error(`No captured ASGI response for ${url.pathname}${url.search}`)
@@ -251,6 +299,9 @@ describe('fixture-run-53 recorded ASGI response bridge', () => {
     await queryForm.get('input[name="to_date"]').setValue('2026-02-22')
     await queryForm.get('select[name="period"]').setValue('ALL')
     await queryForm.trigger('submit')
+    await flushPromises()
+
+    await backfill.get('[data-testid="backfill-coverage-calculate-all"]').trigger('click')
     await flushPromises()
 
     const firstRow = backfill.get('[data-testid="backfill-row-202600001-fixture-biglotto-native"]')

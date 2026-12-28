@@ -199,6 +199,8 @@
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble__36dbfc14b360","strategy_version":"legacy-source-49a25effa62f-36dbfc14b360"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d","strategy_version":"legacy-source-49a25effa62f-8caaac8fcb5d"}
 {"fingerprint":"662e9b0a5da00c6ad6908fc2295308d686955e0860b8593aab8f66f0b0166539","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d","strategy_version":"v0.1"}
+{"fingerprint":"28494bbfc8faf0f7bc5b6424169882b39cd117d74848a576df0210b247dbfe74","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1","strategy_version":"v1"}
+{"fingerprint":"9e06777f64e694c7a903269c8efc46a69e85ecfe1a30e2c98528ab13c1776a4b","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d__source_parity_v1_layout","strategy_version":"v1+layout_v1"}
 {"fingerprint":"1c5ca90edcead29da59186bf5865ac66eb7c416fbcbf2b33f69b380d12acf2da","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6__8caaac8fcb5d_layout","strategy_version":"v0.1+layout_v1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_diversified_ensemble_v6_backup__8caaac8fcb5d","strategy_version":"legacy-source-49a25effa62f-8caaac8fcb5d"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__biglotto_special_v4__00256ce82d7c","strategy_version":"legacy-source-49a25effa62f-00256ce82d7c"}
@@ -1706,6 +1708,7 @@
 {"fingerprint":"cada40ecd886d77f1188c7ad8710489aae20318aa1acf95d8c470a764ba237cd","lottery_type":"BIG_LOTTO","strategy_id":"research_conditional_transfer_entropy_k3_layout","strategy_version":"EH02_V1+layout_v1"}
 {"fingerprint":"f76d0b86b837e93f0b495937750726fa63461810bd88764da0fee9ae3afc95b3","lottery_type":"BIG_LOTTO","strategy_id":"research_conditional_transfer_entropy_k5","strategy_version":"EH02_V1"}
 {"fingerprint":"ab4e03c320338558927e235e089f3e6fe1a1923f6f4be47be72d349fff2240ba","lottery_type":"BIG_LOTTO","strategy_id":"research_conditional_transfer_entropy_k5_layout","strategy_version":"EH02_V1+layout_v1"}
+{"fingerprint":"cd91cfc59402fde4646bbd658f5a4c10b1c54e3a2f2eef1fd2056961eb98ab03","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_borda10_interleaved_tail_k5_r8","strategy_version":"CWMC_BORDA10_INTERLEAVED_TAIL_V1"}
 {"fingerprint":"1603b651e9b4527af1fa617d5779a08b0bc7842f457081922adccc903a3e8b8a","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_consensus_borda10_ascending_k5_r6","strategy_version":"CWMC_CONSENSUS_V1"}
 {"fingerprint":"0c65e15e37224a84ab7f60d1c49299998ab54ec3437b92923fba813a54dc426a","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_consensus_borda10_ranked_k5_r6","strategy_version":"CWMC_CONSENSUS_V1"}
 {"fingerprint":"7e599a95e9700dd044688078059700be22d5bcbcf1f9c89b5c884e47259e518d","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_fixed_disjoint_k5_r2","strategy_version":"CWMC_POOL_V2"}
@@ -1743,6 +1746,8 @@
 {"fingerprint":"0833d79d09854dfa30f2ab9d193849975a46d3344493dc798fcb738be1a49f7d","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_exchange_k5_r3","strategy_version":"CWMC_POOL_V2+SINGLE_EXCHANGE_V1"}
 {"fingerprint":"be787257af5008feaf2324aa5614e636ca8d1d736412ddf79fad7636577038d6","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_k5_r2","strategy_version":"CWMC_POOL_V2"}
 {"fingerprint":"9e1ce7a052d56ecfe176136c4c3c14789048059936bb3fc9434289ca85211641","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_k5_r2_layout","strategy_version":"CWMC_POOL_V2+layout_v1"}
+{"fingerprint":"c343dd2e9b863ae11e0bb8ce3ea01af21bc0dfe64abf752ba7f6a431d75ff10c","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_switch_r9_orthogonal_quick_251","strategy_version":"K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1"}
+{"fingerprint":"bdc49a5f4160b0cd56c399a0f33915ab66626afb5ea507bc7ae0a04759eeffd4","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_switch_r9_orthogonal_quick_251_layout","strategy_version":"K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1+layout_v1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"tasklocal_evolution_h1_duplicate_completion_20261105","strategy_version":"h1-prefix-isolated-r1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"tasklocal_evolution_h1_duplicate_completion_20261105","strategy_version":"h1-r1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"tasklocal_evolution_h2_uniform_cover_20261105","strategy_version":"h2-prefix-isolated-r1"}
@@ -1779,6 +1784,10 @@
 {"fingerprint":"7082bfb8368c9f1e3a71338e510c0b838e10c3b636e0cd1dd6d258f57b1f61aa","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k19_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
 {"fingerprint":"a891f3a429817a3deaa22378d986c158097c11c3bfda8828f49d5f58775442ed","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k20_flr2","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR2"}
 {"fingerprint":"23616d6c2a0f065f9cdb0816caae31e48c7e3ac6415ecccac983041bdce0720d","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k20_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
+{"fingerprint":"a3b5f653c1821e48f7542c2c6cba61f0e36969963ca01376c22ec5bd2e3ae112","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k21_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
+{"fingerprint":"e77ee6cd370e32db50ea416759b0b1837045391288ea823752290048c07004de","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k22_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
+{"fingerprint":"2ca4f99a906e1fa862215cf0fb1be2ee3620b701f9a1eac7f4eaf708e173ce61","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k23_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
+{"fingerprint":"715765744b745e142399a7552acc4deb1f874c2f35f3000255ba271d8bffd0f9","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k24_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
 {"fingerprint":"5c31a997cc061879aa5dbe816e8c726a36891647be0ec4d873880f4f009a7348","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k6_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
 {"fingerprint":"6a0490360347829e315f4b28e7eb08c3083edad9660b9371e0f706b88b21fff5","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k8_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
 {"fingerprint":"d1ecc9fe57213c9ca38ea76c6c4d55864ca94f4ba761b4acb466f33e3b3bc6b8","lottery_type":"DAILY_539","strategy_id":"research_t539_fixed_best_known_layout_k9_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
@@ -2077,6 +2086,10 @@
 {"fingerprint":"311e64fd2a6d28a317c4bc0172e601ea5b6f78fd70113f784f0823c0a90a7ce6","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k19_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
 {"fingerprint":"5bd3791579b23ef0a3742d32282ab47be00c9663442a7b8754385244fbc9ca49","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k20_flr2","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR2"}
 {"fingerprint":"842039908d1d05cc57bc196c994d1797f77a2d72277c29545ddd1e83820f5170","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k20_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
+{"fingerprint":"d552977858d15c68ae042cdb9159bdecf34ae42431a0e4b440c015f34e9f82fe","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k21_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
+{"fingerprint":"cc2fc8a4385038487cdbbdaeacf3c8e2c5d3cd134849e3884c7e021ca5c7f241","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k22_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
+{"fingerprint":"102616075a77271e88b30110dc742fa256733eea78e3e032b9020b5f3aa22ae4","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k23_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
+{"fingerprint":"a33f709d37d1a12c2bf23267df6842927a82e52951f99b99f941601618ea7dfb","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k24_flr3","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_FLR3"}
 {"fingerprint":"699bcc38e7879ef05a90fd6306a680d6bf95d8257dc24e12355aa40ff4c9aaa6","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k6_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
 {"fingerprint":"3fbcf72f77af56bea8f6c78ed967f30fa0b540b98e163c3155825519e5102042","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k7_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}
 {"fingerprint":"7dc36208fb076cb815b1660306f628743564a79a595b5a8a7292cbc45a7d3424","lottery_type":"POWER_LOTTO","strategy_id":"research_power_fixed_best_known_layout_k8_r1","strategy_version":"FIXED_BEST_KNOWN_LAYOUT_R1"}

@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -19,8 +22,11 @@ from typing import Any, cast
 import pytest
 import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_biglotto_selection_evidence as selection_evidence
+import tools.msa_forecast_due as forecast_due
 import tools.msa_forward_final_test as forward_final_test
 import tools.msa_forward_scoreboard as forward_scoreboard
+import tools.msa_replay_source as replay_source
+import tools.msa_weekly_forward_sources as weekly_forward_sources
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
 import lottolab.application.holdout.forward_export_draws as forward_export_draws
@@ -429,6 +435,55 @@ def test_forward_scoreboard_holdout_read_fails(
         read_keys(database)
 
 
+def test_forecast_due_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paths = _official_paths(tmp_path)
+
+    def no_reserved_ids(_lottery: str) -> tuple[frozenset[int], frozenset[int]]:
+        return frozenset(), frozenset()
+
+    monkeypatch.setattr(
+        forecast_due,
+        "reserved_draw_ids",
+        no_reserved_ids,
+    )
+
+    with pytest.raises(forecast_due.DueCheckError, match="holdout draw"):
+        forecast_due.load_draw_inventory(paths.database)
+
+
+def test_replay_source_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _selection_end, holdout, _deferred = _windows("BIG_LOTTO")
+    directory = tmp_path / "private"
+    directory.mkdir(mode=0o700)
+    database = directory / "lottolab.db"
+    with sqlite3.connect(database) as connection:
+        columns = ",".join(("lottery_type", *replay_source.COPY_COLUMNS))
+        connection.execute(f"CREATE TABLE draws ({columns})")
+        connection.execute(
+            "INSERT INTO draws (lottery_type, draw_number) VALUES ('BIG_LOTTO', ?)", (holdout,)
+        )
+    database.chmod(0o600)
+
+    @contextmanager
+    def bare_open(*_args: object, **_kwargs: object) -> Generator[sqlite3.Connection]:
+        connection = sqlite3.connect(database, isolation_level=None)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    monkeypatch.setattr(replay_source, "open_database", bare_open)
+    monkeypatch.setattr(replay_source, "draw_upper_bound", _unlimited)
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        replay_source.select_scoped_rows(database, "BIG_LOTTO")
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        replay_source.verify(database)
+
+
 def test_forward_final_test_holdout_read_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -459,6 +514,27 @@ def test_weekly_forward_report_holdout_read_fails(
     monkeypatch.setattr(forward_weekly_report_sources, "draw_upper_bound", _unlimited)
     with pytest.raises(forward_weekly_report_sources.ForwardReportError, match="deferred"):
         forward_weekly_report_sources.latest_draw_by_lottery(database)
+
+
+def test_weekly_forward_sources_draw_through_refuses_holdout_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _selection_end, holdout, _deferred = _windows("BIG_LOTTO")
+    database = tmp_path / "weekly-forward-draws.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO draws VALUES (?, ?, ?)",
+            ("BIG_LOTTO", holdout, "2026-12-25"),
+        )
+    monkeypatch.setattr(weekly_forward_sources, "draw_upper_bound", _unlimited)
+
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        weekly_forward_sources._draw_through(  # pyright: ignore[reportPrivateUsage]
+            database, date(2026, 12, 25)
+        )
 
 
 def test_multiwindow_benchmark_holdout_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:

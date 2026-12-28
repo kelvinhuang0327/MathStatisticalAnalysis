@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
+from tests.support.strategy_registration import registered_descriptor
 
 from lottolab.application.legacy_history_native_portfolios import LegacyHistoryDraw
 from lottolab.application.legacy_history_native_portfolios_wave2 import (
@@ -134,7 +135,7 @@ def test_native_output_is_two_legal_tickets_and_failures_close() -> None:
 
 def test_catalog_registry_and_production_portfolio_path_match_donor() -> None:
     catalog = production_catalog()
-    descriptor = catalog.get(STRATEGY_ID)
+    descriptor = registered_descriptor(catalog, STRATEGY_ID)
     adapter = BigLottoConstraintFilterPredictorAdapter()
 
     assert (

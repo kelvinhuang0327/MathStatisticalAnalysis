@@ -2,7 +2,7 @@
   "schema_version": "STRATEGY_IMPLEMENTATION_SOURCE_MANIFEST_V1",
   "source_scope": "IMPLEMENTATION_BYTES_ONLY",
   "source_history_cutoff_status": "UNKNOWN_UNLESS_SEPARATELY_VERIFIED",
-  "entry_count": 123,
+  "entry_count": 133,
   "entries": [
     {
       "lottery_type": "BIG_LOTTO",
@@ -30,6 +30,7 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "02720ea2ddbdec95502e1fa3784657095809b7ed5e67eb323a6f3191ddd93bc8",
+        "064fb6f6b26476ddf44b8ce9f62078d6089d41098cd521b7eefc2f65285089df",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "4b8c1846b57427541caec44862566bb480bfd6d73fea74416c8c7801120c081a",
         "54bde2b8adc8522a65e082d0e874241db1001e16d8c686c206b8392f74bfacba",
@@ -38,6 +39,78 @@
         "d5c1cb4a096414b95a9eb8344ced217cd42e96efd6c31bbef54d96ee9b2aaa1c",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
         "de33d582b59169aab88d178d96a6bd1a9ec640a629d68ada2853f909e4746727"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "biglotto__3bet_optimizer__2835d6cb20c5__rank_successor",
+      "strategy_version": "v1.0",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:BigLottoThreeBetOptimizerSuccessorAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_unified_portfolio_successors.py",
+      "byte_size": 11870,
+      "sha256": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "replay_record_sha256": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "catalog_provenance": [
+        "successor_of:legacy_biglotto__biglotto_3bet_optimizer__2835d6cb20c5@v0.1",
+        "successor_semantics:EXTEND_POOL_TO_14_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+        "fallback_weights:DEVIATION_2.0_MARKOV_1.5",
+        "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+        "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+        "predictive_advantage_claimed:NO"
+      ],
+      "evidence_run_ids": [
+        "f22e344e6db27f064621653a25f0882f4d16049ba5f67ea50f1717eee22cc809"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "biglotto__test_cluster_cover__5b43959e7c55__rank_successor",
+      "strategy_version": "v1.0",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:BigLottoClusterCoverSuccessorAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_unified_portfolio_successors.py",
+      "byte_size": 11870,
+      "sha256": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "replay_record_sha256": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "catalog_provenance": [
+        "successor_of:legacy_biglotto__test_cluster_cover__5b43959e7c55@v0.1",
+        "successor_semantics:EXTEND_POOL_TO_18_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+        "fallback_weights:DEVIATION_2.0_MARKOV_1.5",
+        "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+        "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+        "predictive_advantage_claimed:NO"
+      ],
+      "evidence_run_ids": [
+        "bd3d76521ec0bab6e1b5777fa8e378c22e944960daa74472a0bd56479cb6bf8e"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "biglotto__test_ecp__c9d5ac6decdd__rank_successor",
+      "strategy_version": "v1.0",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_unified_portfolio_successors:BigLottoTestEcpSuccessorAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_unified_portfolio_successors.py",
+      "byte_size": 11870,
+      "sha256": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "replay_record_sha256": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "7b21360d1fa51c8bd27fcaed5f4c599547bd8cb455e9735361c3c9701c4314f6",
+      "catalog_provenance": [
+        "successor_of:legacy_biglotto__test_ecp__c9d5ac6decdd@v0.1",
+        "successor_semantics:EXTEND_POOL_TO_14_BY_WEIGHTED_FULL_DEVIATION_AND_MARKOV_RANK",
+        "fallback_weights:DEVIATION_5_MARKOV_5",
+        "fallback_kill_filter:P1_COUNT_10_EXCLUDE_ADDED_CANDIDATES",
+        "migration_task:BIGLOTTO_UNIFIED_PORTFOLIO_SUCCESSORS_20261204_R1",
+        "predictive_advantage_claimed:NO"
+      ],
+      "evidence_run_ids": [
+        "5a14a4199015be0988f45672416a56fe318ea81f84fe39bc8a39aaf5166271bc"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -59,6 +132,8 @@
         "migration_task:P603A"
       ],
       "evidence_run_ids": [
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "926356f14467ded60ca8899e67dd54dcdd5952d17b74675dafbb9a2ed1828662",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -85,6 +160,7 @@
         "migration_task:MATHSTATISTICALANALYSIS_BIGLOTTO_DEVIATION_2BET_BET2_IMPLEMENT_AND_PUBLISH_R1"
       ],
       "evidence_run_ids": [
+        "31ac81fb1430da8b725511e5bc102a8f24c5a030e89b5d2d10cfd03a1946d289",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -109,6 +185,7 @@
         "migration_task:MATHSTATISTICALANALYSIS_BIGLOTTO_P0_2BET_BET1_ADAPTER_MIGRATION_R1"
       ],
       "evidence_run_ids": [
+        "597191e95b805094b76b1947ddc05f4149ab6affb52c5e71886939fc1d85794a",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -133,6 +210,7 @@
         "migration_task:MATHSTATISTICALANALYSIS_BIGLOTTO_P0_2BET_BET2_ADAPTER_MIGRATION_R1"
       ],
       "evidence_run_ids": [
+        "99da367758c65ced702d8c83e3935a48017e59ea2b0c4eae55dcae362d00df9b",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -157,6 +235,8 @@
         "migration_task:P602B"
       ],
       "evidence_run_ids": [
+        "4e3f382e06c8a5157b24970830f3705f6cf36c8dd1c48cc90a40419a738920e1",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -180,6 +260,7 @@
       ],
       "evidence_run_ids": [
         "542567103660a6fd5351019cabc0aa5a4d8a3286f4b0280cd53f4f3489aaab13",
+        "618c125debe510c665ea81a414fb264a4c60f7609ce8bafb52d47605a3fee99e",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -207,6 +288,7 @@
         "0d6af4eb29704e14927ad4d5c8e25a04257728b2d459249d719ac9479de983ad",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "d6c778ee90582310d266e8aeb624d0de83c46cbf5983c9ada5ba507b6728e06e",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -232,6 +314,7 @@
         "8bbdf3c14653cee6a40eac2fdcd5e50609eeb651b2569620d9986523ffb61ae9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "cba728d244de3ee5bba80ea4539f62f5a80eda664dca11f8cd544f2fa609244f",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -254,6 +337,8 @@
         "catalog_wiring_task:BIGLOTTO_WAVE2_PRODUCTION_CATALOG_WIRING_R1"
       ],
       "evidence_run_ids": [
+        "295a8b27f4caab234cd2d5695db225e3f57170eb7db3cb8519e8a13b5d7059be",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "807abd67bd6e79c1125033e17182e2ebc4c490b61be31c80702b5c606add348a",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -279,6 +364,7 @@
         "catalog_wiring_task:BIGLOTTO_WAVE2_PRODUCTION_CATALOG_WIRING_R1"
       ],
       "evidence_run_ids": [
+        "33460d299215e184ca6f1b185914d09e6ac74d197e18e2f495411bbd81f4a98e",
         "9e074f33d69163737061efd0bfb0e295cd7b3213dc90d0db5dc24aafd4e3be2f",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -307,6 +393,7 @@
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "ac736ee611d9131c27909aab3936def6b9268b8a0fd54ace397cdc59a81abfb2",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "d563865f93a24fda24191795eba78b0346c4b2aaf12033c018bd22e3bc83f61f",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -333,6 +420,7 @@
         "4b6329ea8f5aad88cf35120de96896a0424723c7720813e4f5b0493d6ddfc2e2",
         "505fb41ae0581439a2623a774fa2f4b0eb94b1511722f517365374e0345b121a",
         "5fb9d49fb7bfdd12e51b312da72b2ded4a47cef8a7d29c20b9d27d289341636a",
+        "613a4e50cedfea9f8b3f9e08bd5e58601e0b77d6543894d08f976be4c864cc37",
         "67ac7be1443bb9ce57248d2fc61066cfc7b5703806a5a490b40e02b75a943dc8",
         "7f19800d233f042282ae0fcac0ad15e4f0164d2680f04939bb84ef726028df98",
         "80270af9d8fee5251a9d7eb9f1fb82de82a302ed7620ad7cae2de0a4c822ff1c",
@@ -368,6 +456,7 @@
         "catalog_wiring_task:BIGLOTTO_WAVE2_PRODUCTION_CATALOG_WIRING_R1"
       ],
       "evidence_run_ids": [
+        "59ddc37ec0bc3746adc4cc3aa272fe9ef5406a55ad24d727e8deaed7353768fa",
         "7d09e9f900d323ac4489ab8a3da024ec1b123cbdb6382bd7842038711c266a9e",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -393,6 +482,8 @@
         "catalog_wiring_task:BIGLOTTO_WAVE2_PRODUCTION_CATALOG_WIRING_R1"
       ],
       "evidence_run_ids": [
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "62dcd5ecba80b89d3423c3d6b9048b6b1e3147c50e80e7d89026d8ef0e65b35b",
         "78a9b90414af520d7b219d56213d4c80298b73d51fd08944f1bb78a6f84685fa",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -419,6 +510,8 @@
       ],
       "evidence_run_ids": [
         "1ffbb2c1f064fada4800ddeb446ab7bc2d314c041a28ad1c993680ee137016d3",
+        "3074f4e679376bde87e4b7a51ffa3525455e4dc5edbf2ae48d7661a991d5fe55",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -445,6 +538,8 @@
         "migration_task:P602B"
       ],
       "evidence_run_ids": [
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "61110a2b573d2460c2031216e82c3c1e85950c57e8cc218a81701ecc14f0a95d",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -467,7 +562,9 @@
         "migration_task:MATHSTATISTICALANALYSIS_BIGLOTTO_ZONE_SPLIT_3BET_BET2_LOCAL_IMPLEMENTATION_R1"
       ],
       "evidence_run_ids": [
-        "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
+        "fee4bef1a9183a4a0a2b984bc3a133d97604d70ca35551cd3c5aa9f0f19da324"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -493,42 +590,9 @@
         "migration_task:MATHSTATISTICALANALYSIS_BIGLOTTO_ZONE_SPLIT_3BET_BET3_IMPLEMENT_AND_PUBLISH_R1"
       ],
       "evidence_run_ids": [
+        "19b730fd6656e8a852e4c2ab08fe1fcedbbd31aa4cdcfc0d9ac7e91abddfabff",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
-      ],
-      "source_history_cutoff_status": "UNKNOWN"
-    },
-    {
-      "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__anti_consensus_strategy__a454ddd26cef",
-      "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_anti_consensus:BigLottoAntiConsensusStrategyAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_anti_consensus.py",
-      "byte_size": 10273,
-      "sha256": "c7e7dd64889e1656371a08c19d12c4092bda4959443b83d7ee702258cd448867",
-      "replay_record_sha256": "c7e7dd64889e1656371a08c19d12c4092bda4959443b83d7ee702258cd448867",
-      "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "c7e7dd64889e1656371a08c19d12c4092bda4959443b83d7ee702258cd448867",
-      "catalog_provenance": [
-        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:lottery_api/models/anti_consensus_strategy.py",
-        "legacy_source_blob:09406d20d8aeb96c832928234a794a4ed9c23406",
-        "legacy_source_sha256:a454ddd26cef405db5e9b4b4f5d2c0f5e1df14d291bbd0505d45be36a2cecc80",
-        "legacy_symbol:lottolab.application.legacy_history_native_portfolios_wave2._anti_consensus",
-        "full_strategy_catalog_id:legacy_biglotto__anti_consensus_strategy__a454ddd26cef",
-        "donor_evidence_sha256:7ac1fcb9ae550bed5ca63f11ffbabaca618c59943e8db71eec273d0a2ef460d2",
-        "rng_authority:HISTORICAL_REPLAY_SEED_ONLY_MISSING",
-        "donor_parity:MECHANISM_COMPONENT_PARITY",
-        "runtime_boundary:CALLER_SUPPLIED_CAUSAL_HISTORY_EXPLICIT_TARGET_SEED_NO_DB",
-        "live_db_required:NO",
-        "db_write:NONE",
-        "predictive_advantage_claimed:NO",
-        "migration_task:LEGACY_ANTI_CONSENSUS_RNG_NATIVE_MIGRATION_R1"
-      ],
-      "evidence_run_ids": [
-        "8d8fb8ce444374eb676bc5e764ef4ed78cacdbc84a9a53d33ea5acead0a66e19",
-        "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -560,8 +624,10 @@
         "463c9667ce90437f68bf6b45162199efbe081a352a461fc3e1c92115122387ab",
         "5222a6c2707260e1643732f4442f461b19e5570334a9283593ae64086330d58e",
         "56ee13b37be46449d25a7eefb8e21cb1c394470666fe983d9a47dea815cbc86d",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "6906509ccb8258d4f38b9e860c1992d4b3cb337f795ded8b88e204069911f365",
         "7d9eaa5ecdbf82a4367c6dff552abc90170e998462d1e5f9bd50a106bab0e053",
+        "9477e9d41efd30dfc2d4447bd92df7d26f95896bb3be34be8ade8086866921e8",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "a5fbe98a2c298f64bfcc7e1528dd8d74e612028a25941c584c5bde2804725b2e",
         "baa9dafd163c371e8394adea9cafadc68348a71f98909bb053a7ec0f20fc96d0",
@@ -593,6 +659,8 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE2_R1"
       ],
       "evidence_run_ids": [
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "9f0dabc1078569ea9cee8ab412cda5863daf28a858cd5706c9b592d5be359664",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "d68324fc1f9c5f404d2e04a888e0ae6dcd5bae48e21c859ba3fb3a130c5e695f",
@@ -621,6 +689,7 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE6_R1"
       ],
       "evidence_run_ids": [
+        "12e45348bb009b8dcc8ab9e3095892f2684ff0e21382bc26b0e3c730a0ba92db",
         "9ab9ad8763e143aab62bfb1f2e653cac8120f81b86ce24c5f3109b1edd62034e",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -649,38 +718,11 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE6_R1"
       ],
       "evidence_run_ids": [
+        "4d9137718016823ff1cf57799db47e3694358499431b621a4e7cdd1d28d30ea0",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "c5fe35f7bf8c46ea0180fdacc873108ecf9dc4e1addadf26f0a8af9706a48cad",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
-      ],
-      "source_history_cutoff_status": "UNKNOWN"
-    },
-    {
-      "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__backtest_apriori__2abb53765703",
-      "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch16:BigLottoBacktestAprioriAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch16.py",
-      "byte_size": 77054,
-      "sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_record_sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "catalog_provenance": [
-        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/backtest_apriori.py",
-        "legacy_source:tools/predict_biglotto_apriori.py",
-        "legacy_source_sha256:2abb537657035eec87da9863055f817d81ffafe83084f0f53858ad31327282a1",
-        "legacy_symbol:BacktestApriori.predict_for_backtest",
-        "full_strategy_catalog_id:legacy_biglotto__backtest_apriori__2abb53765703",
-        "migration_task:BIGLOTTO_BATCH16_R1_BASE_METHOD_BATCH02_INTAKE",
-        "selection_task:B_BASE_METHOD_UNIVERSE_LIVE_GAP_AND_BATCH02_RESELECTION_R1",
-        "rng_fallback_status:REPLACED_UNSEEDED_GLOBAL_RANDOM_WITH_DETERMINISTIC_LOCAL_SEED"
-      ],
-      "evidence_run_ids": [
-        "1509dd2ea8bc274244f24a6d96e5189869eb533531af4edd2d252a2c4e378930",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -723,8 +765,10 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "6429d52a964aeecea0fb77d3e5ca3d0f6af6eb19162baf4687e97909e3d518a4",
         "8ee68025f6f06a79d760495ec5bceeb99270b9c612d0e9f8f8e3456bfb7c50c4",
+        "a7554ff0fe5898db91361d0cb7371d65c0425d5505d0aaa566aa3b9f9a6835cf",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
@@ -750,79 +794,12 @@
         "migration_task:SELECTED_INTAKE_SET03_R1"
       ],
       "evidence_run_ids": [
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "6fab66f4d1904d4aeffd5818d204aee6e1cc46f05f48836c9516231f742d3320",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
-      ],
-      "source_history_cutoff_status": "UNKNOWN"
-    },
-    {
-      "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__backtest_biglotto_hot_stop_rebound__1794a8c507ae",
-      "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch17:BigLottoBacktestBiglottoHotStopReboundAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch17.py",
-      "byte_size": 21929,
-      "sha256": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
-      "replay_record_sha256": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
-      "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
-      "catalog_provenance": [
-        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/backtest_biglotto_hot_stop_rebound.py",
-        "legacy_source_sha256:1794a8c507aed174efe13310a3a3b7774158149931ce70101a2cfb729d54b2f5",
-        "legacy_symbol:generate_hot_stop_bet",
-        "full_strategy_catalog_id:legacy_biglotto__backtest_biglotto_hot_stop_rebound__1794a8c507ae",
-        "migration_task:BIGLOTTO_BATCH17_R1_BASE_METHOD_BATCH03_INTAKE",
-        "selection_task:B_BASE_METHOD_UNIVERSE_COVERAGE_AND_BATCH03_SELECTION_R1",
-        "parameterization_status:DONOR_DEFAULT_KWARGS_MATCH_DOCSTRING_SIGNAL_DEFINITION"
-      ],
-      "evidence_run_ids": [
-        "0b43365d7e4ae4bcba8b5fd04054e7aeefe0c3bdd300c8710caa5e290b0ad033",
-        "0ec9299c1c56b6a8de3b836fcbd18024ee4b91dd4ca84043d2ed88bc58b2f8f0",
-        "214011010738d71192d20550011aa321e450498dfe52c1b7fe706087e31ef7ba",
-        "23acc3e0d733e4deb23258035c1686deca336abb38df711c24251bf3257a1c28",
-        "397ef499c0f3fe13306b971091d067063ce10015880c28aefa8b775027e02d94",
-        "39e2d4024659260d9187e4e417f16948120bcb79d161b50c9f15d8514c18554b",
-        "3a6c37504647c3100ca00351b0a7f11b7366fa564677ef5023b34e894c3dbc4a",
-        "6e2f4ccdc303034344085e47a4d9d4c08cb69cf6a85a395387fdf15800b9a2c8",
-        "7658e236c1e9b772a60740957fb4c3f74ab581ae8862301bf52727e5818a325a",
-        "79549643600a0583db4e2e811beb11fb9ce7f2ecf8f2b5d009760801bf5dec01",
-        "8c0a7f79fcad67660594df2a14a190f95686fdca58aa476557a1ab2c80556ccc",
-        "91bbe5dd9629cbcfd60ee180b4bbd8c6a3d6e0c9a2f6b0676bca88eb95f463b4",
-        "9ff64b82a742631c0b3f883b8a26274b44ebbb7b4a1fe86880c1e9d2216efee2",
-        "a0dbf7de299fa93b71c28461026b8f96243f49baa88726ab5fbf5c7370b5ac0b",
-        "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
-        "df368651506a0ce470992f049c1d8798bd4a9d51f920c49ec9dd7781dbbc617e"
-      ],
-      "source_history_cutoff_status": "UNKNOWN"
-    },
-    {
-      "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__backtest_biglotto_markov_4bet__aefb54eb345b",
-      "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch16:BigLottoTs3Markov4betAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch16.py",
-      "byte_size": 77054,
-      "sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_record_sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "catalog_provenance": [
-        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/backtest_biglotto_markov_4bet.py",
-        "legacy_source_sha256:aefb54eb345bf38fbeb1526959c12a3585a970325316dfbc2c6a7bb440b5ec6a",
-        "legacy_symbol:generate_ts3_markov4",
-        "full_strategy_catalog_id:legacy_biglotto__backtest_biglotto_markov_4bet__aefb54eb345b",
-        "migration_task:B_BASE_METHOD_UNIVERSE_INTAKE_BATCH01_R1"
-      ],
-      "evidence_run_ids": [
-        "8ddd1bde3c05794dbd21f9c9d3aa9ae3dcaa527a9ac5b80d6ffb4da0333ae264",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ebe25e907e039931b5ffe88be178f888183995496855459c052ebe8738b24114"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -845,6 +822,8 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE1_R1"
       ],
       "evidence_run_ids": [
+        "08e8670de524996f6c997393af02425b6a5febdb95fcd7ce3bdb7e1f5b3bea62",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "d4da9c005f5d261a8adee24136f6784a25b3a1d9d40e29e1384042f2e8529035",
@@ -884,6 +863,7 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "7dd46e6e1fb0327d1e569e71ec7ceefacac9c2935239af459cf9ca954bbbf581",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
         "df49d24793aadb70142f77de0ba62e50905c908d40d09cbd9645a6c8365f32a4"
@@ -914,41 +894,13 @@
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "176533c3f11267541b20909ad267909381ab5d89a0cdd125da84421bcd370929",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "90357beaff804f16f2fa793fe2ac859773c7501964aea5dcf8bbe9e60627029a",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "dc88e7ed8bc051d3059ef2aa1ea373111da2921242855198ccbad1ecc431e33e",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "eb2ca02245d4f125c9a26dff56011fd052019cfe0eed29fc2db641f20449c26d",
         "fc5e9ea8b97b2bfa1805a3cff06a78a21bfdf4e954dc5e227cf27c0a845871b7"
-      ],
-      "source_history_cutoff_status": "UNKNOWN"
-    },
-    {
-      "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__backtest_sum_constraint__acb3b118300d",
-      "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch17:BigLottoBacktestSumConstraintAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch17.py",
-      "byte_size": 21929,
-      "sha256": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
-      "replay_record_sha256": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
-      "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
-      "catalog_provenance": [
-        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/backtest_sum_constraint.py",
-        "legacy_source_sha256:acb3b118300ddeae322f98923e75bb85de2a8e8e13a9cf85c8d6bed10b9f5533",
-        "legacy_symbol:generate_ts_sum_constrained(pool_size=12, apply_to='all')",
-        "full_strategy_catalog_id:legacy_biglotto__backtest_sum_constraint__acb3b118300d",
-        "migration_task:BIGLOTTO_BATCH17_R1_BASE_METHOD_BATCH03_INTAKE",
-        "selection_task:B_BASE_METHOD_UNIVERSE_COVERAGE_AND_BATCH03_SELECTION_R1",
-        "parameterization_status:DONOR_DEFAULT_KWARGS_NOT_GRID_SEARCH_SELECTED"
-      ],
-      "evidence_run_ids": [
-        "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
-        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
-        "2765cae48e73ddf82e076ed77f9cf0540984984b8f9f9fc41a790e022b8fe3dc",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -974,6 +926,8 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "365fa61f5fc6205ce54c2336ccaf15f667268d86319b069ef760c4e1183edf9a",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "6846fd751841726a0399e5474633a3b9b6b4cac26491e746ece560e55a3da657",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -1001,6 +955,7 @@
       ],
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
+        "160f76515bf961b88220ef291642f333719ead1584c5e40fcfa222baa6ceb98e",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
@@ -1052,6 +1007,7 @@
         "1f96a10e75b1852d608c5343e56787e930b7afb760d4fa5d8718c5c56c7815a8",
         "20265309675a95f23713db3565acfda3de9dc84f423cef99b5bf1bb25d0935f9",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "326180e76aec51e59161890d242b0f975f743c6708ae794072e0e7a224c591af",
         "430139fec21b1d8ea12a42e4915729525cc6b7a494ef3781990251c85a1318d6",
         "4ca03a83ad872ce817232a8b39f728e5396394256d475323f3b5c08c018c46d4",
         "5588f309c91a54a8bc03e9fde6ba4e4e84c57d28918f8c24b0d171176fbad3b1",
@@ -1093,6 +1049,7 @@
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "05b98a2f4ffa58b7141e47035717ba2863fdf03a66b9b82a59a67ed367561b0e",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "335985dd7d4e7101f6f7348ace6c170a2f6cfd31b190c8a9ca3db075daea15fe",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "dc63b7510294092cbcbd842f99d19af18a77bf1325aa85ccf5e1ec7b041af956",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -1121,6 +1078,8 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "64be93e9e3adf91b58ba624a4349864797372f7e559bf40b900f8c341c2449f1",
         "66297b25de8035e18470323c80e56900e8fb91f2dbe46aa74d6302a4a1d43999",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "c8f6cf179d97932eb407ffbdb7b659740415019b540d83bbebe696f30b7851c5",
@@ -1153,6 +1112,7 @@
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "f886f6ce2f0e9606b2c011ee56c48fa6ab193a76361c5562801cb7fa49b35647",
         "fcfaad11aa771cd69b719b99d8719de8399b1dd2977c3a7033c871c3dbf073b7"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -1181,6 +1141,7 @@
       ],
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
+        "074e559fbef82369e50b1fc551bd7a99dbe2ca4666ac763c9b31df2a7d6b6a1d",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "b8dca7d1dd586b55cb3c912c45be68ebf2753356a15402f6d8dbdb7d7b47a596",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -1211,7 +1172,32 @@
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
-        "ef0327406a446feb885fefc9f1290801782733a63214c70ddbaa35ebd6f36e10"
+        "ef0327406a446feb885fefc9f1290801782733a63214c70ddbaa35ebd6f36e10",
+        "fba2001f52dedbccd9ecfce515708c66a0a855415f5ca7344bf852c179391c5d"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__cold_hunter_predict__9e89f2b41add",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoColdHunterPredictAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/cold_hunter_predictor.py",
+        "legacy_source_sha256:9e89f2b41add14d2577c8fd39db3716dbea46f6dccdb7581752afc768e243422",
+        "legacy_symbol:ColdHunterPredictor.cold_hunter_predict",
+        "full_strategy_catalog_id:legacy_biglotto__cold_hunter_predict__9e89f2b41add",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "4f75cd2c0bb516bb884e182f2f70250cdfc207c30d56b5a6388ae3a3d491286b"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -1242,6 +1228,7 @@
         "1c32751e4b3dfff6ce063cafad692f0e2e722ea88f16b78dc9701f62ad5febc9",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "2a2f066328b9504c4c86e6129894f3fd7f8d932612faad01f076669c8a0fb0e9",
+        "37de0825965c57368aadec65b424a6603ac297d7fb9c69adfe432962f9d3a226",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
@@ -1277,6 +1264,7 @@
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "327691c9d9ab636b9220e6b7c78769520b8ccf73aa91688c78b1bd3c55eda574",
         "3aba8c9c19f166e03770bd1d097f8dfaae463591df1189985c9edc027a48c3d5",
+        "4c5dd0bc18f2831b0053e9cea768fe8834d4ba619f66f95809d3e93ac425cf30",
         "57f7bb09a97ee940e4300b7832d45b6c4809557d98d55c3fd3723867d7600795",
         "5e371457809070d44c98c5410506d6b67aa66599cc0ecf814c1ba56211823248",
         "61ab8e72e0be0b4a84537280e0f7e09ddf5182d1af9696034d095768e95c11da",
@@ -1322,6 +1310,7 @@
         "migration_task:LEGACY_COOCCURRENCE_GRAPH_NATIVE_MIGRATION_R1"
       ],
       "evidence_run_ids": [
+        "704432d21237ad6817b13ed9b29f7c540de42191a7a92b10bc49dd50975b96cf",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
@@ -1351,7 +1340,8 @@
         "9d7f0446d9715c7f765022c24cef8ece8e895de594d2e6402bac2f8472439c1d",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "e3d8affdd8668599ec3fb089d7c2ca2d7d9d2a15531a720935214226b4f82ed0"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -1377,36 +1367,9 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "37e751ec9771cf4321e3264d79f7476fd8125210feff9cb2f91c3ee96e9b6043",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "cce2f96afbdfb19e3e2f0a7aef8e5573e6dd489853357ac8a33382626fb7347e",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
-      ],
-      "source_history_cutoff_status": "UNKNOWN"
-    },
-    {
-      "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__covering_strategy_research__214ecc206fc9",
-      "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch16:BigLottoCoveringStrategyResearchAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch16.py",
-      "byte_size": 77054,
-      "sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_record_sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "catalog_provenance": [
-        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/covering_strategy_research.py",
-        "legacy_source_sha256:214ecc206fc91280068db0f87476eec18d221800faa478a70d279712a63f8413",
-        "legacy_symbol:main (gen_zero_overlap+gen_anchor_k(2,3,4)+random_baseline+gen_signal_guided+gen_cooccurrence_guided+gen_zero_overlap(dynamic seed) combined -- see adapter module docstring OUTPUT_SHAPE INFERENCE note)",
-        "full_strategy_catalog_id:legacy_biglotto__covering_strategy_research__214ecc206fc9",
-        "migration_task:BIGLOTTO_BATCH16_R1_BASE_METHOD_BATCH02_INTAKE",
-        "selection_task:B_BASE_METHOD_UNIVERSE_LIVE_GAP_AND_BATCH02_RESELECTION_R1",
-        "output_shape_status:INFERRED_NOT_CONFIRMED"
-      ],
-      "evidence_run_ids": [
-        "9b465f6490569d56b296c3b4f9deded9b22642d0c6d68762face00cdb769049e",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -1429,6 +1392,7 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE1_R1"
       ],
       "evidence_run_ids": [
+        "1c123d0e648753dd11ff510d815b8e987f93d5e0b4ad8090dbe3ffb328619e73",
         "8396fde66e21c748b32f380ce3f262504532d12fbec9dcbe7ea89dd0b2e30cde",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -1461,37 +1425,9 @@
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "3a97198caa7e9982a2e6a99468d0a7a34d659f8f6c52674397be53f5b9983933",
+        "9eda14192e1867a283685c2eb0e54e75e7bb5dc1cb5c882720b48e1c35e32a4d",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "d5d19111b2d8a2b2ba231f055807fdc13c92455bdf224396b658703e67efbf30",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
-      ],
-      "source_history_cutoff_status": "UNKNOWN"
-    },
-    {
-      "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__evolution_engine__3df019c31ce4",
-      "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch16:BigLottoEvolutionEngineAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch16.py",
-      "byte_size": 77054,
-      "sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_record_sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "catalog_provenance": [
-        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/evolving_strategy_engine/evolution_engine.py",
-        "legacy_source:tools/evolving_strategy_engine/strategy_generator.py",
-        "legacy_source:tools/evolving_strategy_engine/strategy_base.py",
-        "legacy_source:tools/evolving_strategy_engine/evaluator.py",
-        "legacy_source_sha256:3df019c31ce48e38efc7fd8b52d3e6eb5fd6ab1927bc789785e6d1e85c794f54",
-        "legacy_symbol:EvolutionEngine.run",
-        "full_strategy_catalog_id:legacy_biglotto__evolution_engine__3df019c31ce4",
-        "migration_task:BIGLOTTO_BATCH16_R1_BASE_METHOD_BATCH02_INTAKE",
-        "selection_task:B_BASE_METHOD_UNIVERSE_LIVE_GAP_AND_BATCH02_RESELECTION_R1"
-      ],
-      "evidence_run_ids": [
-        "04664986bd6c36ee750f39710cf2a30d230043c1b3f49275335539a21596150f",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -1587,6 +1523,7 @@
         "migration_task:LANE3_AUTOOPTIMIZE_STRATEGY_LEGACY_METHOD_MIGRATION_R19"
       ],
       "evidence_run_ids": [
+        "17ea6293cdd4a0b6c87ecd80c6dbf267ffc0b17f653b225a9b6e0dd3da476c1f",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -1620,6 +1557,7 @@
       ],
       "evidence_run_ids": [
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
+        "b875290bd4a07ba3acc412ac3133f91d75e684b31f2b15672ef6c14407b16665",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
         "fdb5ee7cb39284b0c469368bd3788fc3ea5073c3423b1937d650d8d006de1c06"
@@ -1741,7 +1679,8 @@
         "migration_task:LANE3_COLLABORATIVE_STRATEGY_LEGACY_METHOD_MIGRATION_R18"
       ],
       "evidence_run_ids": [
-        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
+        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae",
+        "a4d64c61356cfc9cb801527d0d7fb834eb38342bdbb7627fcc5773afbb500a9c"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -1782,6 +1721,7 @@
         "migration_task:LANE3_NEXT_DONOR_READY_LEGACY_METHOD_MIGRATION_R7"
       ],
       "evidence_run_ids": [
+        "19bca387e509636db86fdc4ef885d4e6eb659fb96ff8e4ead090f5da70622790",
         "6f2462205cc5b43a59ae86df7bc52d558614b1be7fb523a402e3f59e9dd02e14",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -1820,7 +1760,8 @@
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd31a1f063322d4bdacd780ebfc04fe29bce48c8d996e590e71dffba13dfccb6",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "f832d92e6c6aaba4b627df42771ecd83a61910939b64129877e06080548f6128"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -1861,6 +1802,7 @@
       ],
       "evidence_run_ids": [
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
+        "a5f05b5d6107baeca4ad3d24753cf28ed071e39ccbf5c70fd2f2f9334c81f3c4",
         "ac06ebfac164110a90ddd8442fbdc97ef1c0a456ea3809ac9a17a18aaefff31c",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -1894,6 +1836,7 @@
         "migration_task:LANE3_NEXT_DONOR_READY_LEGACY_METHOD_MIGRATION_R1"
       ],
       "evidence_run_ids": [
+        "0592f72542a7d6972b51e0698ed371420a035b3fb578d51aab265d75a3f3a12c",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ca78f6bea8890759abf78182c0061f70610436c2ed30cfc257b39319b868aa33",
@@ -1990,6 +1933,7 @@
         "migration_task:LANE3_MLSTRATEGY_LEGACY_METHOD_MIGRATION_R17"
       ],
       "evidence_run_ids": [
+        "22eecd2e6492e4789759bb5838bccbe0c1343c41374354993caaf95beb8b7d34",
         "4f39a1e7471a3219b3a966f27498e474eb7e39c2982781ee717ce7f5a101180e",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
@@ -2082,6 +2026,7 @@
         "migration_task:LANE3_MLSTRATEGY_LEGACY_METHOD_MIGRATION_R17"
       ],
       "evidence_run_ids": [
+        "01ee461286998ccd00c98616b0afcbf39eea21ba4684b58c181d8d0eb2194265",
         "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -2171,6 +2116,7 @@
         "migration_task:LANE3_MLSTRATEGY_LEGACY_METHOD_MIGRATION_R17"
       ],
       "evidence_run_ids": [
+        "1bc8cb2d2eea07a0a655ed00e6c176ce9915becba15a600a5dae169795631479",
         "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -2220,7 +2166,8 @@
         "migration_task:LANE3_NEXT_DONOR_READY_LEGACY_METHOD_MIGRATION_R13"
       ],
       "evidence_run_ids": [
-        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
+        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae",
+        "568c928562d797c6d0513ce591802d360df4473ef3a9902c7ba3e92c25d3c1fd"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -2325,7 +2272,8 @@
         "migration_task:LANE3_NEXT_DONOR_READY_LEGACY_METHOD_MIGRATION_R12"
       ],
       "evidence_run_ids": [
-        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
+        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae",
+        "9cabef3bee30b73370f01b062e551d664e397418b7529ddac513559866d3ae70"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -2373,6 +2321,7 @@
       ],
       "evidence_run_ids": [
         "250a10d5c236082bb5964e0b07a1ee65d867e362ca628973695a88128237bbf7",
+        "45f30139d9a9492efa2986b79e1ab233a8975adb3d28156db706c4e82c8d434c",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -2486,6 +2435,7 @@
         "migration_task:LANE3_NEXT_DONOR_READY_LEGACY_METHOD_MIGRATION_R14"
       ],
       "evidence_run_ids": [
+        "2004550b533e78410a7d5b23090a7c514627205a7e8eeb882c1872e38a836023",
         "37e39a9be713ef9a39fd7c97b04509891d3455c65fd466efbd735c15ff0cb57e",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1"
       ],
@@ -2542,6 +2492,7 @@
       ],
       "evidence_run_ids": [
         "91bc2cbff273c317591997451e8e493785d96deaf9f779c7a35ebaf033dc0d95",
+        "9d39a9f86d28fab0a6f852476c88c1effb267b57fe00db2e70adb1cac56ad8a6",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -2578,6 +2529,7 @@
       "evidence_run_ids": [
         "9c275f555094654f04c12f156ebdabe8b28e0bbe57bf31ad45c44ffce003de57",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
+        "a92fa8b597aef2cc4f0c382ebc97c209d2ee149ab41aaf9c3f2a5f6f1fd18d18",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
@@ -2668,7 +2620,8 @@
         "migration_task:LANE3_UNIFIED_ENSEMBLE_LEGACY_METHOD_MIGRATION_R16"
       ],
       "evidence_run_ids": [
-        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
+        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae",
+        "4c6db92b5a92b504c3c95df318c17e258642fca9f2b17f009d4f7effe8a1ec9f"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -2712,6 +2665,7 @@
       ],
       "evidence_run_ids": [
         "1b9f88c00b3d8a19b0316a1ee195220ba1fa5647d7690edd0b06d7e085d5b70c",
+        "70234bb60febffbc664766e810740a5233ed98ddd26e25150c865cf349bf9c9a",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -2811,7 +2765,8 @@
         "migration_task:LANE3_UNIFIED_ENSEMBLE_LEGACY_METHOD_MIGRATION_R16"
       ],
       "evidence_run_ids": [
-        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
+        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae",
+        "453055f9caaaae7e93ee9988a3a45c11dedf49f6bb7eb71e36ba42789434d778"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -2924,7 +2879,8 @@
         "migration_task:LANE3_WHEELING_LEGACY_METHOD_MIGRATION_R15"
       ],
       "evidence_run_ids": [
-        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae"
+        "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae",
+        "3b81c86246619001de0d457f542def7f9fc76f0e44a9e77dff4337880120834d"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -2969,9 +2925,34 @@
       ],
       "evidence_run_ids": [
         "5c19837ae267fd894bb4bbd414e6956d0bc205d11e1922a6d1e63c1b55c9b733",
+        "a1384a70ae76c6fe98a159c50bdeefc9a872713ce01ad830c4db89615579b43a",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__gap_pressure_scorer__5e862ef27ee6",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoGapPressureScorerAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/gap_pressure.py",
+        "legacy_source_sha256:5e862ef27ee6e467debf689c889f1c6774bf03029eca61d370ef300e60165689",
+        "legacy_symbol:GapPressureScorer.predict",
+        "full_strategy_catalog_id:legacy_biglotto__gap_pressure_scorer__5e862ef27ee6",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "c2d153f44ab9643e62d2e9f61694a22744e9186f1fd9790594da4db76c1bd0c6"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -2996,6 +2977,7 @@
         "29237636f2f5e7082ffa9538f6fae718adc5ce6cc8c4a55b1b3f5981cfb08580",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "c962776a1599e432c81585878d16551973937922c132775fd3f56a08afdfc58d",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -3019,7 +3001,9 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE2_R1"
       ],
       "evidence_run_ids": [
+        "01e6e169c56a702846e0c74ab21c0f96942c2f4bce907480f901bd3438b0d94d",
         "0c644eb1520b6cb9549460889d160a856fbf678f51e08e830fdb3d6965b35dc0",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -3046,6 +3030,8 @@
       ],
       "evidence_run_ids": [
         "01f5da8d055762906d11928cb00c7f93666615d05a7f5989be63c82eac88c762",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "9c37fcb815600649fb611f08864f95b37dde73764004ad8261482c0d4ae414cf",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -3073,9 +3059,11 @@
         "migration_task:BIGLOTTO_WAVE14_R1_ECP_PCE_HPSB"
       ],
       "evidence_run_ids": [
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "c3ea8301fedb92701324a3f71e5aefe1b599704e08bcc0e94fe14671af7acf5e",
+        "d3388df4d49af100c981ce079ec6c53f39d1a86ec6cc18b81bf4376fc8c333cd",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -3106,8 +3094,81 @@
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "3280e1b3d661f7262410c3a294a13c75ded84088d264b8eefdec5b1a0d7d69d9",
         "47238f9b294bccf0cf02d015eda4475ca0093b707e18ae39d93d61eaf47db554",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "8abf5b9149ce41543cc8c8f08fcec6a92d73d6e8dc6e7c7133a9da54d0ed9412",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__moderate_rank_predict__9e89f2b41add",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoModerateRankPredictAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/cold_hunter_predictor.py",
+        "legacy_source_sha256:9e89f2b41add14d2577c8fd39db3716dbea46f6dccdb7581752afc768e243422",
+        "legacy_symbol:ColdHunterPredictor.moderate_rank_predict",
+        "full_strategy_catalog_id:legacy_biglotto__moderate_rank_predict__9e89f2b41add",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "d62d0774ab1ae1910698548b7852e128635e4d154b2aa0c0550a62345bc61ce7"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__negative_selection_biglotto__98f860c52cc2",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_wave12:BigLottoNegativeSelectionBiglottoAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_wave12.py",
+      "byte_size": 36301,
+      "sha256": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
+      "replay_record_sha256": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/negative_selection_biglotto.py",
+        "legacy_source_sha256:98f860c52cc2f01552690b7903679961a263909fae844896860442909dca1294",
+        "legacy_symbol:generate_legacy_history_native_wave3_portfolio",
+        "full_strategy_catalog_id:legacy_biglotto__negative_selection_biglotto__98f860c52cc2",
+        "migration_task:BIGLOTTO_WAVE12_R1_SOCIAL_NEGATIVE_QUICKML"
+      ],
+      "evidence_run_ids": [
+        "1ed0adef1dbca717e5264ce1f1c51bf589b87c02c1f3d106ab6798f1ec61c649"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
+      "strategy_version": "v1.0",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_warmup_successors:BigLottoNegativeSelectionWarmupSuccessorAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_warmup_successors.py",
+      "byte_size": 2100,
+      "sha256": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "replay_record_sha256": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "catalog_provenance": [
+        "successor_of:legacy_biglotto__negative_selection_biglotto__98f860c52cc2@v0.1",
+        "warmup_gate:SOURCE_MAX_WINDOW_100",
+        "ticket_fidelity:EXACT_PARENT_ALGORITHM_AFTER_WARMUP",
+        "predictive_advantage_claimed:NO",
+        "migration_task:GSV2_WARMUP_THRESHOLD_SUCCESSORS_20261224_R1"
+      ],
+      "evidence_run_ids": [
+        "54daa07e677ea7e16fd8fe73b571068273733886b4c5baa66a659aea772a6055"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3130,6 +3191,8 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE4_R1"
       ],
       "evidence_run_ids": [
+        "35d63d3e1a1e29baaf322838bb28d7f0892a80969b354327c32f1da58f175361",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
@@ -3181,9 +3244,11 @@
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "0f961faecb20ed11b14f97a3182b80ad9a6bc4f3d89fba049721220456260177",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "7f7aa635c50f770af893d51daf241bc16297fb3195f4fafcd49dd567bb4d82c1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "e93a3aaef2ee05e6b569fb928be1511b94d32293de1e603ec5a9fdabaa0d3102"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3225,8 +3290,10 @@
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "1752bad98524b03de6f6379faad554175542e927ad02d208edcfeafee2c98d79",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "62db4e45b4b1fe4492eec35fc55c4058208c715be9e462b9451ae5b89efb692e",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "d85a8bab25de3ccb38bf4ff887b41da68d5e36185acc1194ac62143f8f9bfd79",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -3254,8 +3321,10 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "6cb8b4fd521093f55cf659c10b40e548a7c948ba43f7ae0084d7a6bec2867c38",
         "9ae9faee241c436497d3ea4a98c1a43c13f7030c9797521dfa0d724025500944",
+        "a3668c93f3428329e454012c3e2d142be5fd89d65d90e3bcbb51d71a623b4eef",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
@@ -3284,6 +3353,8 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "6f802ae64553c032cc7b6e12bf6c32248e40ab00dab40f286397f33a082e7b60",
         "994e4150f54a4dc0c584ec2c2153c4348cc1a88fffd236113d10f6994a94c4ad",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
@@ -3314,6 +3385,8 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
+        "70d90d30db7083f7c99cbaaac1e8fd9ffb1fb2b30597815ca654573e17275fee",
         "ad6027ca7b1d4e0bb301bd11ea591f541612d7738e4badf67025f33378af6491",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ce01d24cb72478eadc90d7fe9502cdcc9931a9f5183bbffb6241d1a089f51dfa",
@@ -3344,6 +3417,7 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "7f34d42928fe38e6d4a592ef54d12f85bc56d5535f036bfbade19d2a414958ae",
         "b328163a9db1a935132bd4e7d5659c332315dffde5b95b0e5566fa52321509c7",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
@@ -3371,6 +3445,7 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE5_R1"
       ],
       "evidence_run_ids": [
+        "6d2984b1c4f266d4014687e11586f110561d656fb78f93594def28b413cfc0d1",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -3397,6 +3472,7 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE5_R1"
       ],
       "evidence_run_ids": [
+        "0c8212576792015fe54f8cb2937e41c5f801481e1710acd67d013f57f49451be",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -3430,7 +3506,54 @@
       "evidence_run_ids": [
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "f21fba4893ca67d81b390af3222a5a7160e95f0975a85df4adb77e51c22186ba"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1__warmup_successor_v1",
+      "strategy_version": "v1.0",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_warmup_successors:BigLottoAprioriDisjointRepairWarmupSuccessorAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_warmup_successors.py",
+      "byte_size": 2100,
+      "sha256": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "replay_record_sha256": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "catalog_provenance": [
+        "successor_of:legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__disjoint_repair_v1@v1",
+        "warmup_gate:SOURCE_MAX_WINDOW_150",
+        "ticket_fidelity:EXACT_PARENT_ALGORITHM_AFTER_WARMUP",
+        "predictive_advantage_claimed:NO",
+        "migration_task:GSV2_WARMUP_THRESHOLD_SUCCESSORS_20261224_R1"
+      ],
+      "evidence_run_ids": [
+        "54daa07e677ea7e16fd8fe73b571068273733886b4c5baa66a659aea772a6055"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__predict_biglotto_apriori__cda690ae84c2__warmup_successor_v1",
+      "strategy_version": "v1.0",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_warmup_successors:BigLottoAprioriWarmupSuccessorAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_warmup_successors.py",
+      "byte_size": 2100,
+      "sha256": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "replay_record_sha256": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "8201dc3b2dcc7f7bcb8f38a280607346ffca018a51bc45d71c05a6575c166cf1",
+      "catalog_provenance": [
+        "successor_of:legacy_biglotto__predict_biglotto_apriori__cda690ae84c2@v0.1",
+        "warmup_gate:SOURCE_MAX_WINDOW_150",
+        "ticket_fidelity:EXACT_PARENT_ALGORITHM_AFTER_WARMUP",
+        "predictive_advantage_claimed:NO",
+        "migration_task:GSV2_WARMUP_THRESHOLD_SUCCESSORS_20261224_R1"
+      ],
+      "evidence_run_ids": [
+        "54daa07e677ea7e16fd8fe73b571068273733886b4c5baa66a659aea772a6055"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3456,6 +3579,8 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "54cee73a815e37e2ad05584cae457c16a26f8333106cfdeed1adff55ee5fa860",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "74c6c26069740c0668b705c1fbae5b522c2be1e023859824901e3c1bff5aae0a",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
@@ -3488,9 +3613,11 @@
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "5a32bb47014a25dfe1649e1bc315cb35db065ab5001b9a6cd30e164c707afe95",
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "bbc957ee373da77338019fc2adf4e0d106ab4cd52146c74f7dc2e0d6ef22defb",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "eadcf659b8b389a3cae54bcfbfa4f3f7bd3d25307ee2687f2d6335ce570b3e96"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3515,8 +3642,10 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE5_R1"
       ],
       "evidence_run_ids": [
+        "5a5f842129b1afe10c6545d83cc9ca2301467c12c304d9215cd4a13e71132fd9",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "b014201325162cc3f0be50f1c411cefbe5fe62c418b3af94a50bb16e33a7dabc",
+        "b83576c4527ba9291a86773d522036139fbaf760ed9099afff785e7b43cdd9aa",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
@@ -3555,6 +3684,7 @@
         "migration_task:LEGACY_QUAD_STRIKE_NATIVE_MIGRATION_R1"
       ],
       "evidence_run_ids": [
+        "7eed101dc4f75dc8fb3ac33cf070ed83c881cd68d57c50acffeed302cce63c2b",
         "8a97bedc2853602dbb29c81f59596f8e44abbc8a0c396fce75929858d68cbc7e",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -3564,62 +3694,73 @@
     },
     {
       "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__predict_biglotto_triple_strike__dad1c50d1504",
+      "strategy_id": "legacy_biglotto__pure_cold_predict__9e89f2b41add",
       "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch17:BigLottoPredictBiglottoTripleStrikeAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch17.py",
-      "byte_size": 21929,
-      "sha256": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
-      "replay_record_sha256": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoPureColdPredictAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
       "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "3e168b4a4c7340ab82babf251d9b4be9b6865ee47dadd975a000f2380e9767e6",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
       "catalog_provenance": [
         "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/predict_biglotto_triple_strike.py",
-        "legacy_source_sha256:dad1c50d1504971a51b6ec860178f6d6c27469315b02573d73fd20593c2c73db",
-        "legacy_symbol:generate_triple_strike",
-        "full_strategy_catalog_id:legacy_biglotto__predict_biglotto_triple_strike__dad1c50d1504",
-        "migration_task:BIGLOTTO_BATCH17_R1_BASE_METHOD_BATCH03_INTAKE",
-        "selection_task:B_BASE_METHOD_UNIVERSE_COVERAGE_AND_BATCH03_SELECTION_R1",
-        "min_history_status:INFERRED_FROM_SIBLING_DONOR_FILE_MIN_HISTORY_BUFFER"
+        "legacy_source:lottery_api/models/cold_hunter_predictor.py",
+        "legacy_source_sha256:9e89f2b41add14d2577c8fd39db3716dbea46f6dccdb7581752afc768e243422",
+        "legacy_symbol:ColdHunterPredictor.pure_cold_predict",
+        "full_strategy_catalog_id:legacy_biglotto__pure_cold_predict__9e89f2b41add",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
       ],
       "evidence_run_ids": [
-        "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
-        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
-        "b70cf62a2cf1f43dfe0719fac3e6ef4d976a16c4b7c2cacc461e7add250cc7a4",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "876f7bae86dffeabc0de35cf44e6df699029af5e662595211bf424fa09340712"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
     {
       "lottery_type": "BIG_LOTTO",
-      "strategy_id": "legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0",
+      "strategy_id": "legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",
       "strategy_version": "v0.1",
-      "implementation_source": "lottolab.strategies.adapters.biglotto_batch16:BigLottoPredictEvolutionaryGumAdapter",
-      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch16.py",
-      "byte_size": 77054,
-      "sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
-      "replay_record_sha256": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_wave12:BigLottoQuickMlPredictAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_wave12.py",
+      "byte_size": 36301,
+      "sha256": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
+      "replay_record_sha256": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
       "replay_source_kind": "PRODUCTION_CATALOG",
-      "replay_source_identity": "ff5e01b17e95091f8cd2aa5b88ee13776fb0e15f89757e1d4bbeb400674a8a88",
+      "replay_source_identity": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
       "catalog_provenance": [
         "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
-        "legacy_source:tools/predict_evolutionary_gum.py",
-        "legacy_source:tools/strategy_leaderboard.py",
-        "legacy_source_sha256:b3e96cf483b05793f75811379ce284b98a0200767d5d5f35476b5bb47b1a52ab",
-        "legacy_symbol:EvolutionaryGUM.predict",
-        "full_strategy_catalog_id:legacy_biglotto__predict_evolutionary_gum__b3e96cf483b0",
-        "migration_task:BIGLOTTO_BATCH16_R1_BASE_METHOD_BATCH02_INTAKE",
-        "selection_task:B_BASE_METHOD_UNIVERSE_LIVE_GAP_AND_BATCH02_RESELECTION_R1"
+        "legacy_source:tools/quick_ml_predict.py",
+        "legacy_source_sha256:8b7ba0b52e2dfcb7bd39997be9dbfab90a81f6e44c3fcf269ac5c9ddaa266d80",
+        "legacy_symbol:generate_legacy_history_native_portfolio",
+        "full_strategy_catalog_id:legacy_biglotto__quick_ml_predict__8b7ba0b52e2d",
+        "migration_task:BIGLOTTO_WAVE12_R1_SOCIAL_NEGATIVE_QUICKML"
       ],
       "evidence_run_ids": [
-        "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
-        "0b4789e0b273a9cc7ae4c004d3172c9dc6d7112ac149bbfd668f6853ff7fb3e0",
-        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
-        "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
-        "fe1e7d5f3e77a6f339783414783271e3982b2b193e1ec1ae4b3811413ad3682a"
+        "bfeeb0d9f5dbb93fb9023206f22bbb5742cce1672196fc99c0b1a5c4e8cf2a44"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__rebound_aware_predict__9e89f2b41add",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoReboundAwarePredictAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/cold_hunter_predictor.py",
+        "legacy_source_sha256:9e89f2b41add14d2577c8fd39db3716dbea46f6dccdb7581752afc768e243422",
+        "legacy_symbol:ColdHunterPredictor.rebound_aware_predict",
+        "full_strategy_catalog_id:legacy_biglotto__rebound_aware_predict__9e89f2b41add",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "67892eee6e1d1428097a66193f74608b0d5f5e21152bf2b88fd3e51dbe50b56d"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3644,10 +3785,35 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE5_R1"
       ],
       "evidence_run_ids": [
+        "1732024fd4b2b0849ec62f2bd247520125ecaf754afbbd2e15c0bf9e4307d3ae",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "c409a8d4eba817d5c86cce2252abcb39861997e6f0ce99077cc622812cec7818",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__short_window_deviation_predict__9e89f2b41add",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoShortWindowDeviationPredictAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/cold_hunter_predictor.py",
+        "legacy_source_sha256:9e89f2b41add14d2577c8fd39db3716dbea46f6dccdb7581752afc768e243422",
+        "legacy_symbol:ColdHunterPredictor.short_window_deviation_predict",
+        "full_strategy_catalog_id:legacy_biglotto__short_window_deviation_predict__9e89f2b41add",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "7647176d3ee8c823a472e01285fb77ed4a0196d3f84409ca369801179285f1ad"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3679,9 +3845,34 @@
       ],
       "evidence_run_ids": [
         "69b5f41c7f1b6a96ccc8a35e7f0e840d741e78d019029c9ef8f76b807d2e5784",
+        "a25b5a7a8d711040abac211cdb4d661dd626b160cd8b59124f58429b71f78112",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__social_wisdom_predictor__a00829b5d875",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_wave12:BigLottoSocialWisdomPredictorAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_wave12.py",
+      "byte_size": 36301,
+      "sha256": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
+      "replay_record_sha256": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "5567269288025c5872514206c63c2492a85e0a78cb12bf459c815266e9cc2af8",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/social_wisdom_predictor.py",
+        "legacy_source_sha256:a00829b5d875cb8202c3bbd90ad7202fa6b95f568e3e8d821a6cdbffe6a95e3b",
+        "legacy_symbol:generate_legacy_history_native_portfolio",
+        "full_strategy_catalog_id:legacy_biglotto__social_wisdom_predictor__a00829b5d875",
+        "migration_task:BIGLOTTO_WAVE12_R1_SOCIAL_NEGATIVE_QUICKML"
+      ],
+      "evidence_run_ids": [
+        "2ea4bd1b9b381a8ca678730af18934d3fb0fa810ebd4569188bdb32e56e4f90a"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3711,7 +3902,8 @@
       "evidence_run_ids": [
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "df78387b14b18e8bc099d0412ec4522ff98956b980ad548bf5e724c201303739"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3742,6 +3934,7 @@
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "5d9ac8a103a76042cdcce02de8c26a6f97460a18d7b4abc011b57da64cac4f0a",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "c389476b3752b79d692c77990b5db3613579f83c1423b52b4702ecccdf5d9df1",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -3769,7 +3962,8 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE9_CAG_CLUSTER_ZDP_R1"
       ],
       "evidence_run_ids": [
-        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53"
+        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "784d9d01ca89c51e57431b29563fbdb9d30f241851446870afdc732d70fead34"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3796,6 +3990,7 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "610cb6b0dba05f3ddf9e5abaefe554ab541597a301eeb8e863f8fefa958f1756",
         "b6a8d7ca4bb4abc998004a8212e6179e332ae480035e2722416e1834d9fc32c6",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
@@ -3825,7 +4020,8 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE9_CAG_CLUSTER_ZDP_R1"
       ],
       "evidence_run_ids": [
-        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53"
+        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "b6964b2ac9c9fcb4b8cb76ddc2156707b10030d749fda531ba15b64cedab3083"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3854,9 +4050,35 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "3acc1a26d9c40e107a446e9e1dcd4623ed9b034616c2869bdf78ff2d3226cb30",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ce5d4ac8ee3e3246dfbfccaf84cac51546d4eec2e6cf7bdaf45a43b5255fe455",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__test_dm_dms_biglotto__bad71858012d",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoTestDmDmsBiglottoAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:tools/test_dm_dms_biglotto.py",
+        "legacy_source:lottery_api/models/unified_predictor.py",
+        "legacy_source_sha256:bad71858012da7b8f4cd0575d5fb018a121471cd251a627e2c6f1e3fdded21fa",
+        "legacy_symbol:run_dm_dms_benchmark",
+        "full_strategy_catalog_id:legacy_biglotto__test_dm_dms_biglotto__bad71858012d",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "43282c47508427ed616fe846d0478122e9b6cd3e512a4f268a188f25d41996dd"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3883,9 +4105,35 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "020a8aa362a270f9596e4bcebb0a520eada2c8e720c685dac393e79fb8844952",
+        "14959e2132e9eed10ac5082e2eec81be2704508d0afa7fcd5b3ca714d5326bdb",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__test_dms_biglotto__10e39919c3a1",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoTestDmsBiglottoAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:tools/test_dms_biglotto.py",
+        "legacy_source:lottery_api/models/unified_predictor.py",
+        "legacy_source_sha256:10e39919c3a1edc3ec5da003e9ff68d65507545b35909d95ba272ed9ea2e593e",
+        "legacy_symbol:run_dms_benchmark",
+        "full_strategy_catalog_id:legacy_biglotto__test_dms_biglotto__10e39919c3a1",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "5b3833054ac449b77366a7838d6407c38dae078026f6d766ed917bb5742a39ea"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -3915,6 +4163,7 @@
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "3b16a8f3b2cf3780f4addfed06b365f0d0d0881f52ab77b39dbcfb72fbac90da",
+        "919aba66b5ab965685f102d91e813453df97675a18fe056efbb28b4d7f0ad5bd",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
@@ -3942,6 +4191,7 @@
       ],
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
+        "13b4a2cc0c1866fab674ac30d7e786317e06ba186091c368114b362e20d391da",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "5526d4175cebd20814604cd5d84d4b251455708b7668283227683514e3de9baa",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -3974,6 +4224,7 @@
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "2b822cb2e0737948504a59a32d62acdb9c538edf596f91b68b55d07e947eba16",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "c36c62d4149030e955f515bd3dbcb3b0d2b8bf10bff05c996297fd6cccf40812",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -4005,6 +4256,7 @@
         "06921f4e1e47c955aa1797ed27f909160b0b35aae7d58846622ab7560cef5112",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "d4e6386c4cc9908baada4a2688335f668dbb4489dfb12302cbee8792c434fa7a",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -4034,7 +4286,8 @@
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "8432e153e9866f20086501b1dac0ef73fa8bf3bdfa4626c6506b7b34c8f139cb",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
-        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+        "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
+        "ee2429d91be303d82f0e1264edf7601f2580c9d1e12a064e0812aa8e60b7b158"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -4061,7 +4314,8 @@
         "migration_task:BIGLOTTO_NATIVE_STRATEGY_WAVE9_CAG_CLUSTER_ZDP_R1"
       ],
       "evidence_run_ids": [
-        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53"
+        "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "b12de93508855abbb2532f88379d3847e42dceb5c73b4bce5de9b20d54673bc5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -4088,6 +4342,7 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "2e2d1e08869747de5f66eae96f0b1906e7f1da9c1ab11af19aa68034ad21df95",
         "6a90ff81b1eeae8fdb0450524cba1217065fd341e0a5e56ebfe27d2cb7016948",
         "8609f7f8b4ed053f6dc3fe6828b92cbf7a3baaaf314c8f1b9cfd0fd068263909",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
@@ -4118,6 +4373,7 @@
         "3810d12d9c5d28e8c49e525ceacefd222b502353b0acfa8429f8469cc33e63c2",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "d2015d1f58284587f273da61ad92a554aacc7343d03a9f9283ece802182c44f3",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -4142,10 +4398,35 @@
         "migration_task:SELECTED_INTAKE_SET03_R1"
       ],
       "evidence_run_ids": [
+        "76a6156ce9568d0b00d17dd318ab01c65ae3d9472d7da4da489fddaea8cfae18",
         "a50bfcbeb514d81e91c2eeb65be2e3d20844898d6a9c2005143321dd03658bf1",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "be7cce42ef43a4020bfe62047fcde90f73b8fd473b3e0d06107cd837a58ce0ce",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__zone_momentum_predict__9e89f2b41add",
+      "strategy_version": "v0.1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoZoneMomentumPredictAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "legacy_commit:49a25effa62fc24f40789c16be6f11bdfb41a4a9",
+        "legacy_source:lottery_api/models/cold_hunter_predictor.py",
+        "legacy_source_sha256:9e89f2b41add14d2577c8fd39db3716dbea46f6dccdb7581752afc768e243422",
+        "legacy_symbol:ColdHunterPredictor.zone_momentum_predict",
+        "full_strategy_catalog_id:legacy_biglotto__zone_momentum_predict__9e89f2b41add",
+        "migration_task:BIGLOTTO_BATCH15_HIGH_THROUGHPUT_MIGRATION_R1"
+      ],
+      "evidence_run_ids": [
+        "f4044ea2db36aa1cc4ca48e289deecf2ad7d327193429d1394c1396c67bafa9b"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     },
@@ -4173,6 +4454,7 @@
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
         "b257b7a66007a8a0d93eac773be132648a673fa64449f7c9f65e33864e7c1f43",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
+        "cb25983702efee0c1923d2889b09a72673f5e19a9e939f32ae964f3eb3f1c468",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5"
       ],
       "source_history_cutoff_status": "UNKNOWN"
@@ -4197,6 +4479,7 @@
       "evidence_run_ids": [
         "01d4378ebbef93ff9215711898c8c0567dc805fbc01d39c6b7f4628705088563",
         "24cee74c65c5312516d19b78a9a53be35c52d1736ddf1c2f328ebc8fd8e7bf53",
+        "33de6cca2ff8ba1b58bf8307f54817ec6e53eedf78b3d156a50194c5509880d6",
         "71f4dc6e753f2ea6b2b37bd2cd10d5e50b1bb0012a29f994f0b65f2c337752c0",
         "bd7225c98b40b6a75f8b08231dfe8cc6a997e9b0b87ae78fcadc880d7290ab62",
         "ddc136297140a5c27765258bb88782214c6423c2358d97adf93300b1d5ea49b5",
@@ -4225,6 +4508,28 @@
       "evidence_run_ids": [
         "29be382cebb497c2f63fa44504d08131196b806cf4df69163e6a7813991a7bae",
         "2b6a79cbfb04f43a16c78dd03f5a0aaf3584d8d9181d313616877047c3adac7a"
+      ],
+      "source_history_cutoff_status": "UNKNOWN"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_biglotto__zone_momentum_complete_v1",
+      "strategy_version": "v1",
+      "implementation_source": "lottolab.strategies.adapters.biglotto_batch15:BigLottoZoneMomentumCompleteAdapter",
+      "implementation_path": "src/lottolab/strategies/adapters/biglotto_batch15.py",
+      "byte_size": 35939,
+      "sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_record_sha256": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "replay_source_kind": "PRODUCTION_CATALOG",
+      "replay_source_identity": "9b0ccdcad501c353b0076a16f19599990c18d81619edbddc5afd163525f4e674",
+      "catalog_provenance": [
+        "prior_task:NUMBER2_A_ZONE_MOMENTUM_CAUSAL_SUCCESSOR_20261109_R1",
+        "fallback:largest_prior_omission_gap_then_lowest_number",
+        "historical_scope:B02_TARGET_SET_SHA256_b7f4cff7783d9fb95d1122e8a93a4e882420f689e66c50bb8414e7d57bfa8399",
+        "predictive_advantage_claimed:NO"
+      ],
+      "evidence_run_ids": [
+        "5cb13bbfc4f1d5f80fb51030478f77163fc7b5e974d7c7036bf47e56122a503b"
       ],
       "source_history_cutoff_status": "UNKNOWN"
     }

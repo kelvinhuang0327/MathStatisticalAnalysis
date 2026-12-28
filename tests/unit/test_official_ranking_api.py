@@ -1,4 +1,4 @@
-# pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false, reportPrivateUsage=false
+# pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false, reportUnknownLambdaType=false, reportPrivateUsage=false, reportUnusedFunction=false
 import hashlib
 import json
 import os
@@ -27,6 +27,9 @@ from lottolab.application.replay_official_ranking import (
     aggregate_ranking,
 )
 from lottolab.domain.draws import LotteryType
+from lottolab.infrastructure.persistence.official_ranking_result_cache import (
+    OfficialRankingResultCache,
+)
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageDecision,
     install_cell_lineage_schema,
@@ -39,6 +42,20 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_VERSION,
     SQLiteBackfillStore,
 )
+
+
+@pytest.fixture(autouse=True)
+def _use_synthetic_official_ranking_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        api_module,
+        "_official_ranking_cache",
+        OfficialRankingResultCache(
+            tmp_path / "official-ranking-cache",
+            program_digest=lambda: "synthetic-api-test-program",
+        ),
+    )
 
 
 def _normalized_rows(rows: list[dict[str, Any]]) -> list[str]:
@@ -1270,6 +1287,15 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     monkeypatch.setattr(
         api_module, "load_replay_strategy_inventory", lambda: SimpleNamespace(items=[])
     )
+    sorter_revision = [0]
+    monkeypatch.setattr(
+        api_module,
+        "_official_ranking_cache",
+        OfficialRankingResultCache(
+            tmp_path / "ranking-cache",
+            program_digest=lambda: f"synthetic-sorter-{sorter_revision[0]}",
+        ),
+    )
     store = SQLiteBackfillStore(database, read_only=True)
     app = FastAPI()
     app.include_router(api_module.create_replay_backfill_router(store))
@@ -1283,7 +1309,8 @@ def test_numeric_boundary_store_aggregate_api_and_twelve_windows(
     for lottery in ("BIG_LOTTO", "POWER_LOTTO", "DAILY_539"):
         for window in ("FULL", "RECENT_750", "RECENT_300", "RECENT_50"):
             variants = []
-            for key in (lambda d, i: (d, i), numeric_key):
+            for sorter_revision_value, key in enumerate((lambda d, i: (d, i), numeric_key)):
+                sorter_revision[0] = sorter_revision_value
                 monkeypatch.setattr(ranking, "ranking_target_sort_key", key)
                 monkeypatch.setattr(ranking_reads_module, "ranking_target_sort_key", key)
                 with store.official_ranking_data(lottery, window) as (targets, cells):

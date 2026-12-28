@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -23,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 if not __package__:
@@ -63,6 +64,8 @@ PR_SUMMARY_FIELDS = (
 )
 MAX_DIRECT_PR_DETAIL_READS = 20
 MAX_LINKED_PR_DETAIL_READS = 24
+MAX_PROGRESS_PR_REFERENCE_READS = 100
+PR_DETAIL_CACHE_MAX_AGE = timedelta(hours=1)
 JsonObject = dict[str, object]
 
 
@@ -470,15 +473,29 @@ def _linked_pr(
     *,
     prs: list[JsonObject] | None,
     scratch_root: Path,
+    fallback_pr: object = None,
+    fallback_branch: object = None,
+    fallback_ambiguous: bool = False,
 ) -> tuple[JsonObject | None, bool, bool]:
+    if fallback_ambiguous:
+        return None, True, True
     owner = _as_object(task.get("owner")) or {}
     number = owner.get("pr")
     branch = owner.get("branch")
-    if isinstance(number, int) and not isinstance(number, bool):
+    if _valid_pr_number(number):
         if prs is None:
             return None, True, True
         by_number, _by_branch = pr_lookup(prs)
-        return by_number.get(number), number not in by_number, True
+        number_int = cast(int, number)
+        return by_number.get(number_int), number_int not in by_number, True
+    if _valid_pr_number(fallback_pr):
+        if prs is None:
+            return None, True, True
+        by_number, _by_branch = pr_lookup(prs)
+        fallback_number = cast(int, fallback_pr)
+        return by_number.get(fallback_number), fallback_number not in by_number, True
+    if not isinstance(branch, str) or not branch:
+        branch = fallback_branch
     if isinstance(branch, str) and branch:
         if prs is None:
             return None, True, True
@@ -486,17 +503,11 @@ def _linked_pr(
         matches = [pr for pr in prs if pr.get("headRefName") == branch]
         if len(matches) > 1:
             return None, True, True
-        return by_branch.get(branch), False, True
-
-    task_pr, reference_unknown = _progress_pr_reference(task, scratch_root=scratch_root)
-    if reference_unknown:
-        return None, True, True
-    if task_pr is None:
-        return None, False, False
-    if prs is None:
-        return None, True, True
-    by_number, _by_branch = pr_lookup(prs)
-    return by_number.get(task_pr), task_pr not in by_number, True
+        linked_by_branch = by_branch.get(branch)
+        if linked_by_branch is not None:
+            return linked_by_branch, False, True
+        return None, False, True
+    return None, False, False
 
 
 def _progress_pr_reference(task: JsonObject, *, scratch_root: Path) -> tuple[int | None, bool]:
@@ -628,11 +639,27 @@ def apply_live_statuses(
     scratch_root: Path,
     prs: list[JsonObject] | None,
     pr_stale: bool,
+    progress_evidence: dict[str, int | None] | None = None,
+    progress_diagnostics: list[JsonObject] | None = None,
     worktree_paths: dict[str, Path] | None = None,
     activity_reader: Callable[[Path], tuple[float | None, bool]] = guard_output_activity,
     worktree_reader: Callable[[str, float], float | None] = guard_worktree_activity,
 ) -> list[JsonObject]:
     """Attach observed filesystem state to visible and recent task chains."""
+    if progress_evidence is None:
+        progress_evidence = {}
+        _linked_progress_pr_numbers(
+            records,
+            scratch_root=scratch_root,
+            now=now,
+            evidence=progress_evidence,
+        )
+    _apply_progress_pr_evidence(
+        records,
+        progress_evidence,
+        prs,
+        diagnostics=progress_diagnostics if progress_diagnostics is not None else [],
+    )
     cutoff = now.astimezone(UTC) - INTERRUPTED_WINDOW
     successors_by_code: dict[str, set[str]] = {}
     for chain in records:
@@ -690,7 +717,14 @@ def apply_live_statuses(
         code = task.get("code")
         owner = _as_object(task.get("owner")) or {}
         branch = owner.get("branch")
-        pr, pr_ambiguous, linked = _linked_pr(task, prs=prs, scratch_root=scratch_root)
+        pr, pr_ambiguous, linked = _linked_pr(
+            task,
+            prs=prs,
+            scratch_root=scratch_root,
+            fallback_pr=chain.get("pr"),
+            fallback_branch=chain.get("branch"),
+            fallback_ambiguous=chain.get("pr_link_ambiguous") is True,
+        )
         pr_unknown = pr_ambiguous or (pr_stale and linked)
         merged_pr = (
             not pr_unknown
@@ -749,7 +783,14 @@ def apply_live_statuses(
         if task is None:
             chain["live_status"] = "查不到"
             continue
-        pr, pr_ambiguous, linked = _linked_pr(task, prs=prs, scratch_root=scratch_root)
+        pr, pr_ambiguous, linked = _linked_pr(
+            task,
+            prs=prs,
+            scratch_root=scratch_root,
+            fallback_pr=chain.get("pr"),
+            fallback_branch=chain.get("branch"),
+            fallback_ambiguous=chain.get("pr_link_ambiguous") is True,
+        )
         owner = _as_object(task.get("owner")) or {}
         pr_unknown = pr_ambiguous or (pr_stale and linked)
         merged_pr = (
@@ -1047,6 +1088,92 @@ def is_mergeable_pr(pr: JsonObject) -> bool:
     )
 
 
+def _pr_repository_number(value: object) -> tuple[str, int] | None:
+    if not isinstance(value, dict):
+        return None
+    row = cast(JsonObject, value)
+    number = row.get("number")
+    url = row.get("url")
+    if (
+        not isinstance(number, int)
+        or isinstance(number, bool)
+        or number < 1
+        or not isinstance(url, str)
+    ):
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    pieces = [piece for piece in parsed.path.split("/") if piece]
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc.casefold() != "github.com"
+        or parsed.query
+        or parsed.fragment
+        or len(pieces) != 4
+        or pieces[2] != "pull"
+        or not pieces[3].isdecimal()
+        or int(pieces[3]) != number
+    ):
+        return None
+    return f"{pieces[0]}/{pieces[1]}".casefold(), number
+
+
+def _valid_pr_number(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _valid_check_rollup(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    for item in cast(list[object], value):
+        if not isinstance(item, dict):
+            return False
+        check = cast(JsonObject, item)
+        if not isinstance(check.get("status"), str):
+            return False
+        conclusion = check.get("conclusion")
+        if conclusion is not None and not isinstance(conclusion, str):
+            return False
+        check_head = check.get("headRefOid")
+        alias_head = check.get("headSha")
+        for candidate in (check_head, alias_head):
+            if candidate is not None and (not isinstance(candidate, str) or not candidate.strip()):
+                return False
+        if isinstance(check_head, str) and isinstance(alias_head, str) and check_head != alias_head:
+            return False
+    return True
+
+
+def _safe_replacement_references(value: object) -> list[JsonObject] | None:
+    if not isinstance(value, list):
+        return None
+    result: list[JsonObject] = []
+    for item in cast(list[object], value):
+        if not isinstance(item, dict):
+            return None
+        reference = cast(JsonObject, item)
+        relation = reference.get("relation")
+        number = reference.get("number")
+        repository = reference.get("repository")
+        if (
+            not isinstance(relation, str)
+            or " ".join(relation.casefold().split()) not in {"superseded by", "supersedes"}
+            or not _valid_pr_number(number)
+            or (repository is not None and not isinstance(repository, str))
+        ):
+            return None
+        result.append(
+            {
+                "relation": " ".join(relation.casefold().split()),
+                "number": number,
+                "repository": repository,
+            }
+        )
+    return result
+
+
 def _normalize_pr(value: object) -> JsonObject | None:
     if not isinstance(value, dict):
         return None
@@ -1055,8 +1182,31 @@ def _normalize_pr(value: object) -> JsonObject | None:
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         return None
     body = row.get("body")
-    detailed = "headRefOid" in row and "statusCheckRollup" in row
-    return {
+    raw_head = row.get("headRefOid")
+    alias_head = row.get("headSha")
+    raw_checks = row.get("statusCheckRollup")
+    has_check_field = "statusCheckRollup" in row and raw_checks is not None
+    has_head = isinstance(raw_head, str) and bool(raw_head.strip())
+    head_alias_valid = alias_head is None or (
+        isinstance(alias_head, str) and bool(alias_head.strip()) and alias_head == raw_head
+    )
+    checks_valid = has_check_field and _valid_check_rollup(raw_checks)
+    identity_valid = _pr_repository_number(row) is not None and has_head and head_alias_valid
+    detailed = identity_valid and checks_valid
+    safe_existing_references = _safe_replacement_references(row.get("replacementReferences"))
+    if isinstance(body, str):
+        references = parse_replacement_references(body)
+        references_status = "AVAILABLE"
+    elif (
+        safe_existing_references is not None
+        and row.get("replacementReferencesStatus") == "AVAILABLE"
+    ):
+        references = safe_existing_references
+        references_status = "AVAILABLE"
+    else:
+        references = []
+        references_status = "UNKNOWN"
+    normalized = {
         key: row.get(key)
         for key in (
             "number",
@@ -1075,13 +1225,32 @@ def _normalize_pr(value: object) -> JsonObject | None:
             "closedAt",
         )
     } | {
-        "replacementReferences": parse_replacement_references(body),
-        "replacementReferencesStatus": "AVAILABLE" if isinstance(body, str) else "UNKNOWN",
+        "checksHeadOid": alias_head if isinstance(alias_head, str) else None,
+        "replacementReferences": references,
+        "replacementReferencesStatus": references_status,
         "prDetailsStatus": "DETAILED" if detailed else "SUMMARY",
     }
+    observed_at = row.get("prDetailObservedAt")
+    if isinstance(observed_at, str):
+        normalized["prDetailObservedAt"] = observed_at
+    if not head_alias_valid:
+        normalized["prDetailsIssue"] = "HEAD_IDENTITY_MISMATCH"
+    elif has_check_field and not checks_valid:
+        normalized["prDetailsIssue"] = "MALFORMED_CHECKS"
+    elif "headRefOid" in row and not has_head:
+        normalized["prDetailsIssue"] = "HEAD_MISSING_OR_MALFORMED"
+    elif _pr_repository_number(row) is None:
+        normalized["prDetailsIssue"] = "REPOSITORY_IDENTITY_MISSING"
+    return normalized
 
 
-def _view_pr_details(repo_root: Path, number: int) -> JsonObject | None:
+def _view_pr_details(
+    repo_root: Path,
+    number: int,
+    *,
+    expected: JsonObject | None,
+    observed_at: datetime,
+) -> tuple[JsonObject | None, str | None]:
     try:
         result = subprocess.run(
             ["gh", "pr", "view", str(number), "--json", PR_DETAIL_FIELDS],
@@ -1093,26 +1262,136 @@ def _view_pr_details(repo_root: Path, number: int) -> JsonObject | None:
             check=False,
             timeout=15,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return None, "DETAIL_TIMEOUT"
+    except OSError:
+        return None, "GH_UNAVAILABLE"
+    except subprocess.SubprocessError:
+        return None, "DETAIL_QUERY_FAILED"
     if result.returncode != 0:
-        return None
+        error_text = f"{result.stderr}\n{result.stdout}".casefold()
+        reason = (
+            "RATE_LIMITED"
+            if "rate limit" in error_text or "429" in error_text
+            else "DETAIL_QUERY_FAILED"
+        )
+        return None, reason
     try:
         loaded: Any = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return None
+        return None, "DETAIL_INVALID_JSON"
     normalized = _normalize_pr(loaded)
     if normalized is None or normalized.get("number") != number:
-        return None
-    return normalized if normalized.get("prDetailsStatus") == "DETAILED" else None
+        return None, "DETAIL_PR_NUMBER_MISMATCH"
+    actual_identity = _pr_repository_number(normalized)
+    expected_identity = _pr_repository_number(expected) if expected is not None else None
+    if actual_identity is None or (
+        expected is not None and (expected_identity is None or actual_identity != expected_identity)
+    ):
+        return None, "DETAIL_REPOSITORY_IDENTITY_MISMATCH"
+    if expected is not None:
+        expected_head = expected.get("headRefOid")
+        actual_head = normalized.get("headRefOid")
+        if isinstance(expected_head, str) and expected_head != actual_head:
+            return None, "DETAIL_HEAD_CHANGED"
+    normalized["prDetailObservedAt"] = _stamp(observed_at.astimezone(UTC))
+    return normalized, None
+
+
+def _cached_pr_detail(
+    current: JsonObject | None,
+    cached_prs: list[JsonObject],
+    *,
+    now: datetime,
+) -> tuple[JsonObject | None, str]:
+    if current is None or current.get("prDetailsIssue") is not None:
+        return None, "CURRENT_SUMMARY_UNAVAILABLE"
+    identity = _pr_repository_number(current)
+    head = current.get("headRefOid")
+    if identity is None or not isinstance(head, str) or not head.strip():
+        return None, "CURRENT_IDENTITY_UNAVAILABLE"
+    same_number = [
+        cached
+        for cached in cached_prs
+        if isinstance(cached.get("number"), int)
+        and not isinstance(cached.get("number"), bool)
+        and cached.get("number") == identity[1]
+    ]
+    if len(same_number) > 1:
+        return None, "CACHE_DUPLICATE_NUMBER"
+    issue = "CACHE_MISS"
+    for cached in cached_prs:
+        cached_identity = _pr_repository_number(cached)
+        cached_head = cached.get("headRefOid")
+        observed = _parse_time(cached.get("prDetailObservedAt"))
+        references = _safe_replacement_references(cached.get("replacementReferences"))
+        if cached_identity != identity:
+            continue
+        if cached_head != head:
+            issue = "CACHE_HEAD_MISMATCH"
+            continue
+        if cached.get("updatedAt") != current.get("updatedAt"):
+            issue = "CACHE_UPDATED_AT_CHANGED"
+            continue
+        if (
+            cached.get("prDetailsStatus") != "DETAILED"
+            or cached.get("replacementReferencesStatus") != "AVAILABLE"
+            or references is None
+        ):
+            issue = "CACHE_NOT_DETAILED"
+            continue
+        if observed is None:
+            issue = "CACHE_AGE_UNKNOWN"
+            continue
+        age = now.astimezone(UTC) - observed.astimezone(UTC)
+        if age < timedelta(0):
+            issue = "CACHE_OBSERVED_IN_FUTURE"
+            continue
+        if age > PR_DETAIL_CACHE_MAX_AGE:
+            issue = "CACHE_EXPIRED"
+            continue
+        merged = dict(cached)
+        merged.update(current)
+        merged["replacementReferences"] = references
+        merged["replacementReferencesStatus"] = "AVAILABLE"
+        merged["prDetailObservedAt"] = _stamp(observed.astimezone(UTC))
+        current_checks = current.get("statusCheckRollup")
+        if current.get("state") == "OPEN":
+            if not _valid_check_rollup(current_checks):
+                return None, "CURRENT_CHECKS_UNAVAILABLE"
+            merged["statusCheckRollup"] = current_checks
+            merged["checksHeadOid"] = current.get("checksHeadOid")
+            merged["prDetailsStatus"] = "DETAILED"
+        elif current.get("state") == "MERGED":
+            if isinstance(current_checks, list):
+                if not _valid_check_rollup(cast(list[object], current_checks)):
+                    return None, "CURRENT_CHECKS_MALFORMED"
+                merged["statusCheckRollup"] = current_checks
+                merged["checksHeadOid"] = current.get("checksHeadOid")
+            elif _valid_check_rollup(cached.get("statusCheckRollup")):
+                merged["statusCheckRollup"] = cached.get("statusCheckRollup")
+                merged["checksHeadOid"] = cached.get("checksHeadOid")
+            else:
+                return None, "CACHE_CHECKS_MALFORMED"
+            merged["prDetailsStatus"] = "DETAILED"
+        else:
+            merged["prDetailsStatus"] = "SUMMARY"
+        return merged, "CACHE_HIT"
+    return None, issue
 
 
 def fetch_pull_requests(
     repo_root: Path,
     *,
     linked_pr_numbers: list[int] | None = None,
+    linked_pr_progress_numbers: list[int] | None = None,
     linked_pr_branches: list[str] | None = None,
+    cached_prs: list[JsonObject] | None = None,
+    now: datetime | None = None,
+    diagnostics: list[JsonObject] | None = None,
 ) -> tuple[list[JsonObject] | None, str | None]:
+    effective_now = now or datetime.now(UTC)
+
     def query(state: str, fields: str) -> tuple[list[JsonObject] | None, str | None]:
         try:
             result = subprocess.run(
@@ -1145,11 +1424,29 @@ def fetch_pull_requests(
             return None, "gh returned an incomplete PR list"
         return prs, None
 
+    def query_issue(error: str | None) -> str:
+        message = (error or "").casefold()
+        if "rate limit" in message or "429" in message:
+            return "RATE_LIMITED"
+        if "timeout" in message or "timed out" in message:
+            return "QUERY_TIMEOUT"
+        if "invalid json" in message or "non-list" in message or "incomplete pr list" in message:
+            return "MALFORMED_PR_RESPONSE"
+        return "PR_LIST_FAILED"
+
     all_prs, error = query("all", PR_SUMMARY_FIELDS)
     if all_prs is None:
+        if diagnostics is not None:
+            diagnostics.append(
+                {"status": "QUERY_FAILED", "query": "all", "reason": query_issue(error)}
+            )
         return None, error
     open_prs, error = query("open", PR_FIELDS)
     if open_prs is None:
+        if diagnostics is not None:
+            diagnostics.append(
+                {"status": "QUERY_FAILED", "query": "open", "reason": query_issue(error)}
+            )
         return None, error
     by_number = {
         cast(int, pr["number"]): pr
@@ -1162,6 +1459,25 @@ def fetch_pull_requests(
             by_number[number] = pr
 
     detail_reads: list[int] = []
+    cache_hit_numbers: set[int] = set()
+    cache_miss_reasons: Counter[str] = Counter()
+    detail_failure_reasons: Counter[str] = Counter()
+    cache = cached_prs or []
+    cached_number_set = {
+        cast(int, pr["number"]) for pr in cache if _valid_pr_number(pr.get("number"))
+    }
+    cache_reasons: dict[int, str] = {}
+    for number in cached_number_set:
+        current = by_number.get(number)
+        if current is None:
+            continue
+        cached_detail, cache_reason = _cached_pr_detail(current, cache, now=effective_now)
+        cache_reasons[number] = cache_reason
+        if cached_detail is not None:
+            by_number[number] = cached_detail
+            cache_hit_numbers.add(number)
+        else:
+            cache_miss_reasons[cache_reason] += 1
 
     def add_details(numbers: list[int]) -> None:
         pending: list[int] = []
@@ -1175,19 +1491,48 @@ def fetch_pull_requests(
                 and current.get("replacementReferencesStatus") == "AVAILABLE"
             ):
                 continue
+            cached_detail, cache_reason = (
+                (current, "CACHE_HIT")
+                if number in cache_hit_numbers and current is not None
+                else _cached_pr_detail(current, cache, now=effective_now)
+                if number not in cache_reasons
+                else (None, cache_reasons[number])
+            )
+            if cached_detail is not None and number not in cache_hit_numbers:
+                by_number[number] = cached_detail
+                cache_hit_numbers.add(number)
+            if number in cache_hit_numbers:
+                continue
+            if number not in cache_reasons:
+                cache_reasons[number] = cache_reason
+                cache_miss_reasons[cache_reason] += 1
             detail_reads.append(number)
             pending.append(number)
         if not pending:
             return
 
-        def view(number: int) -> JsonObject | None:
-            return _view_pr_details(repo_root, number)
+        def view(number: int) -> tuple[JsonObject | None, str | None]:
+            return _view_pr_details(
+                repo_root,
+                number,
+                expected=by_number.get(number),
+                observed_at=effective_now,
+            )
 
         with ThreadPoolExecutor(max_workers=min(4, len(pending))) as executor:
             details = list(executor.map(view, pending))
-        for number, detail in zip(pending, details, strict=True):
+        for number, (detail, issue) in zip(pending, details, strict=True):
             if detail is not None:
                 by_number[number] = detail
+                detail_issue = detail.get("prDetailsIssue")
+                if isinstance(detail_issue, str):
+                    detail_failure_reasons[detail_issue] += 1
+            elif number in by_number:
+                reason = issue or "DETAIL_NOT_CONFIRMED"
+                by_number[number]["prDetailsIssue"] = reason
+                detail_failure_reasons[reason] += 1
+            else:
+                detail_failure_reasons[issue or "DETAIL_NOT_CONFIRMED"] += 1
 
     branch_matches: dict[str, list[int]] = {}
     requested_branches = set(linked_pr_branches or [])
@@ -1207,28 +1552,81 @@ def fetch_pull_requests(
         for branch in linked_pr_branches or []
         if len(matches := branch_matches.get(branch, [])) == 1
     ]
+
+    def unique_numbers(values: list[int] | None) -> list[int]:
+        result: list[int] = []
+        seen: set[int] = set()
+        for number in values or []:
+            if _valid_pr_number(number) and number not in seen:
+                seen.add(number)
+                result.append(number)
+        return result
+
+    primary_numbers = unique_numbers(linked_pr_numbers)
+    progress_numbers = unique_numbers(linked_pr_progress_numbers)
+    branch_numbers = unique_numbers(branch_numbers)
     direct_numbers: list[int] = []
-    seen_direct: set[int] = set()
-    for number in [*(linked_pr_numbers or []), *branch_numbers]:
-        if number in seen_direct:
-            continue
-        seen_direct.add(number)
-        if len(direct_numbers) >= MAX_DIRECT_PR_DETAIL_READS:
-            break
-        direct_numbers.append(number)
+    selected_direct: set[int] = set()
+
+    def take(values: list[int], count: int) -> None:
+        for number in values:
+            if number in selected_direct or len(direct_numbers) >= MAX_DIRECT_PR_DETAIL_READS:
+                continue
+            if count <= 0:
+                break
+            direct_numbers.append(number)
+            selected_direct.add(number)
+            count -= 1
+
+    take(primary_numbers, 12)
+    take(progress_numbers, 4)
+    take(branch_numbers, 4)
+    for values in (primary_numbers, progress_numbers, branch_numbers):
+        take(values, MAX_DIRECT_PR_DETAIL_READS - len(direct_numbers))
     add_details(direct_numbers)
-    replacement_numbers = sorted(
-        {
-            cast(int, reference["number"])
-            for number in direct_numbers
-            if (pr := by_number.get(number)) is not None
-            for reference in _object_list(pr.get("replacementReferences"))
-            if reference.get("relation") == "superseded by"
-            and isinstance(reference.get("number"), int)
-            and not isinstance(reference.get("number"), bool)
-        }
+    replacement_numbers = cast(
+        list[int],
+        _rotated(
+            cast(
+                list[object],
+                sorted(
+                    {
+                        cast(int, reference["number"])
+                        for number in direct_numbers
+                        if (pr := by_number.get(number)) is not None
+                        for reference in _object_list(pr.get("replacementReferences"))
+                        if reference.get("relation") == "superseded by"
+                        and isinstance(reference.get("number"), int)
+                        and not isinstance(reference.get("number"), bool)
+                    }
+                ),
+            ),
+            now=effective_now,
+        ),
     )
     add_details(replacement_numbers)
+
+    if diagnostics is not None:
+        diagnostics.append(
+            {
+                "status": "AVAILABLE",
+                "observed_at": _stamp(effective_now.astimezone(UTC)),
+                "primary_candidates": len(primary_numbers),
+                "progress_candidates": len(progress_numbers),
+                "branch_candidates": len(branch_numbers),
+                "direct_selected": len(direct_numbers),
+                "replacement_candidates": len(replacement_numbers),
+                "detail_attempts": len(detail_reads),
+                "cache_hits": len(cache_hit_numbers),
+                "cache_miss_reasons": dict(sorted(cache_miss_reasons.items())),
+                "detail_failure_reasons": dict(sorted(detail_failure_reasons.items())),
+                "direct_budget": MAX_DIRECT_PR_DETAIL_READS,
+                "total_detail_budget": MAX_LINKED_PR_DETAIL_READS,
+                "max_parallel": 4,
+                "detail_failures": sum(detail_failure_reasons.values()),
+                "list_queries": 2,
+            }
+        )
 
     prs = list(by_number.values())
     serialized = _json_roundtrip(prs)
@@ -2378,40 +2776,263 @@ def _write_page(path: Path, text: str) -> bool:
     return True
 
 
-def _linked_pr_numbers(tasks: list[JsonObject], *, scratch_root: Path) -> list[int]:
+def _candidate_priority(task: JsonObject) -> int:
+    status = task.get("status")
+    next_step = task.get("next_step")
+    normalized_step = next_step.casefold() if isinstance(next_step, str) else ""
+    if (
+        isinstance(status, str)
+        and status.upper() in {"BLOCKED", "PARTIAL", "部分完成", "受阻"}
+        and "ci" in normalized_step
+        and any(word in normalized_step for word in ("等", "wait", "pending", "通過"))
+    ):
+        return 0
+    if _valid_pr_number(task.get("merged_pr_number")) or status == "PR 已合併但沒結案":
+        return 1
+    if task.get("replacement_pr") is not None or task.get("replacementReferences") is not None:
+        return 2
+    return 3
+
+
+def _rotated(values: list[object], *, now: datetime) -> list[object]:
+    ordered = sorted(values, key=str)
+    if len(ordered) < 2:
+        return ordered
+    step = min(24, len(ordered))
+    while math.gcd(step, len(ordered)) > 1:
+        step += 1
+    hourly_slot = int(now.astimezone(UTC).timestamp() // 3600)
+    offset = (hourly_slot * step) % len(ordered)
+    return ordered[offset:] + ordered[:offset]
+
+
+def _bounded_rotated_sample(
+    values: list[JsonObject], *, limit: int, now: datetime
+) -> list[JsonObject]:
+    if limit < 1:
+        return []
+    ordered = list(values)
+    if len(ordered) <= limit:
+        return ordered
+    step = max(1, math.ceil(len(ordered) / limit))
+    while math.gcd(step, len(ordered)) > 1:
+        step += 1
+    hourly_slot = int(now.astimezone(UTC).timestamp() // 3600)
+    offset = (hourly_slot * limit * step) % len(ordered)
+    return [ordered[(offset + index * step) % len(ordered)] for index in range(limit)]
+
+
+def _linked_pr_numbers(
+    tasks: list[JsonObject],
+    *,
+    scratch_root: Path,
+    now: datetime | None = None,
+) -> list[int]:
+    effective_now = now or datetime.now(TAIPEI)
+    priorities: dict[int, int] = {}
+    merged_counts = Counter(
+        cast(int, task["merged_pr_number"])
+        for task in tasks
+        if _valid_pr_number(task.get("merged_pr_number"))
+    )
+    for task in tasks:
+        priority = _candidate_priority(task)
+        members = _object_list(task.get("members")) or [task]
+        top_number = task.get("pr")
+        if _valid_pr_number(top_number):
+            top_number_int = cast(int, top_number)
+            priorities[top_number_int] = min(priorities.get(top_number_int, 99), priority)
+        merged_number = task.get("merged_pr_number")
+        if _valid_pr_number(merged_number) and merged_counts[cast(int, merged_number)] == 1:
+            merged_number_int = cast(int, merged_number)
+            priorities[merged_number_int] = min(priorities.get(merged_number_int, 99), 1)
+        chain_code = task.get("code")
+        for member in members:
+            owner = _as_object(member.get("owner")) or {}
+            number = owner.get("pr")
+            if _valid_pr_number(number):
+                number_int = cast(int, number)
+                member_priority = priority if member.get("code") == chain_code else priority + 1
+                priorities[number_int] = min(priorities.get(number_int, 99), member_priority)
+    ordered: list[int] = []
+    for priority in sorted(set(priorities.values())):
+        group = [number for number, value in priorities.items() if value == priority]
+        ordered.extend(cast(list[int], _rotated(cast(list[object], group), now=effective_now)))
+    return ordered
+
+
+def _linked_progress_pr_numbers(
+    tasks: list[JsonObject],
+    *,
+    scratch_root: Path,
+    now: datetime | None = None,
+    evidence: dict[str, int | None] | None = None,
+) -> list[int]:
+    effective_now = now or datetime.now(TAIPEI)
+    candidates: list[tuple[int, bool, JsonObject]] = []
+    for task in tasks:
+        members = _object_list(task.get("members")) or [task]
+        priority = _candidate_priority(task)
+        chain_code = task.get("code")
+        if _valid_pr_number(task.get("pr")) or _valid_pr_number(task.get("merged_pr_number")):
+            continue
+        member = next(
+            (item for item in members if item.get("code") == chain_code),
+            None,
+        )
+        if member is None:
+            continue
+        owner = _as_object(member.get("owner")) or {}
+        if _valid_pr_number(owner.get("pr")):
+            continue
+        branch = owner.get("branch") or task.get("branch")
+        has_branch = isinstance(branch, str) and bool(branch)
+        candidates.append((priority, has_branch, member))
+
+    def prioritized_group(has_branch: bool) -> list[JsonObject]:
+        priority_groups: list[list[JsonObject]] = []
+        for priority in sorted(
+            {value for value, branch_present, _member in candidates if branch_present == has_branch}
+        ):
+            group = sorted(
+                (
+                    member
+                    for value, branch_present, member in candidates
+                    if value == priority and branch_present == has_branch
+                ),
+                key=lambda member: str(member.get("code", "")),
+            )
+            priority_groups.append(group)
+        ordered: list[JsonObject] = []
+        for offset in range(max((len(group) for group in priority_groups), default=0)):
+            ordered.extend(group[offset] for group in priority_groups if offset < len(group))
+        return ordered
+
+    no_branch = prioritized_group(False)
+    with_branch = prioritized_group(True)
+    no_branch_sample = _bounded_rotated_sample(
+        no_branch, limit=(MAX_PROGRESS_PR_REFERENCE_READS * 4) // 5, now=effective_now
+    )
+    branch_sample = _bounded_rotated_sample(
+        with_branch,
+        limit=MAX_PROGRESS_PR_REFERENCE_READS - len(no_branch_sample),
+        now=effective_now,
+    )
+    prioritized = [*no_branch_sample, *branch_sample]
     numbers: list[int] = []
     seen: set[int] = set()
-    for task in reversed(tasks):
-        owner = _as_object(task.get("owner")) or {}
-        number = owner.get("pr")
-        if isinstance(number, int) and not isinstance(number, bool):
-            if number > 0 and number not in seen:
-                seen.add(number)
-                numbers.append(number)
-            continue
-        branch = owner.get("branch")
-        if isinstance(branch, str) and branch:
-            continue
-        progress_number, reference_unknown = _progress_pr_reference(task, scratch_root=scratch_root)
-        if not reference_unknown and progress_number is not None and progress_number not in seen:
-            seen.add(progress_number)
-            numbers.append(progress_number)
+    for member in prioritized:
+        number, unknown = _progress_pr_reference(member, scratch_root=scratch_root)
+        code = member.get("code")
+        if evidence is not None and isinstance(code, str):
+            evidence[code] = number if not unknown else None
+        if not unknown and number is not None and number not in seen:
+            seen.add(number)
+            numbers.append(number)
     return numbers
 
 
-def _linked_pr_branches(tasks: list[JsonObject]) -> list[str]:
-    branches: list[str] = []
-    seen: set[str] = set()
-    for task in reversed(tasks):
-        owner = _as_object(task.get("owner")) or {}
-        number = owner.get("pr")
-        if isinstance(number, int) and not isinstance(number, bool):
+def _apply_progress_pr_evidence(
+    chains: list[JsonObject],
+    evidence: dict[str, int | None],
+    prs: list[JsonObject] | None,
+    *,
+    diagnostics: list[JsonObject],
+) -> None:
+    current_prs = prs or []
+    _by_number, by_branch = pr_lookup(current_prs)
+    number_counts = Counter(
+        cast(int, pr["number"]) for pr in current_prs if _valid_pr_number(pr.get("number"))
+    )
+    branch_counts = Counter(
+        cast(str, pr["headRefName"])
+        for pr in current_prs
+        if isinstance(pr.get("headRefName"), str) and pr.get("headRefName")
+    )
+    ambiguous_numbers = {number for number, count in number_counts.items() if count > 1}
+    ambiguous_branches = {branch for branch, count in branch_counts.items() if count > 1}
+    for chain in chains:
+        code = chain.get("code")
+        if not isinstance(code, str) or code not in evidence:
             continue
-        branch = owner.get("branch")
-        if isinstance(branch, str) and branch and branch not in seen:
-            seen.add(branch)
-            branches.append(branch)
-    return branches
+        progress_pr = evidence[code]
+        if progress_pr is None:
+            diagnostics.append({"code": code, "source": "progress.md", "status": "UNKNOWN"})
+            continue
+        direct_pr = chain.get("pr")
+        branch = chain.get("branch")
+        branch_pr: JsonObject | None = (
+            cast(JsonObject, by_branch[branch])
+            if isinstance(branch, str) and branch in by_branch
+            else None
+        )
+        branch_number = branch_pr.get("number") if branch_pr is not None else None
+        conflict = (
+            (_valid_pr_number(direct_pr) and direct_pr != progress_pr)
+            or (
+                _valid_pr_number(chain.get("merged_pr_number"))
+                and chain.get("merged_pr_number") != progress_pr
+            )
+            or (
+                isinstance(branch, str)
+                and (
+                    branch in ambiguous_branches
+                    or (branch_pr is not None and branch_number != progress_pr)
+                )
+            )
+            or progress_pr in ambiguous_numbers
+        )
+        if conflict:
+            chain["pr_link_original_pr"] = direct_pr
+            chain["pr_link_original_branch"] = branch
+            chain["pr"] = None
+            chain["branch"] = None
+            chain["merged_pr_number"] = None
+            chain["pr_link_ambiguous"] = True
+            diagnostics.append(
+                {
+                    "code": code,
+                    "source": "progress.md",
+                    "progress_pr": progress_pr,
+                    "status": "AMBIGUOUS",
+                }
+            )
+            continue
+        if not _valid_pr_number(direct_pr) and branch_pr is None:
+            chain["pr"] = progress_pr
+            chain["pr_link_source"] = "progress.md"
+        diagnostics.append(
+            {
+                "code": code,
+                "source": "progress.md",
+                "progress_pr": progress_pr,
+                "status": "AVAILABLE",
+            }
+        )
+
+
+def _linked_pr_branches(tasks: list[JsonObject], *, now: datetime | None = None) -> list[str]:
+    effective_now = now or datetime.now(TAIPEI)
+    priorities: dict[str, int] = {}
+    for task in tasks:
+        priority = _candidate_priority(task)
+        members = _object_list(task.get("members")) or [task]
+        if not _valid_pr_number(task.get("pr")):
+            branch = task.get("branch")
+            if isinstance(branch, str) and branch:
+                priorities[branch] = min(priorities.get(branch, 99), priority)
+        for member in members:
+            owner = _as_object(member.get("owner")) or {}
+            if _valid_pr_number(owner.get("pr")):
+                continue
+            branch = owner.get("branch")
+            if isinstance(branch, str) and branch:
+                priorities[branch] = min(priorities.get(branch, 99), priority)
+    ordered: list[str] = []
+    for priority in sorted(set(priorities.values())):
+        group = [branch for branch, value in priorities.items() if value == priority]
+        ordered.extend(cast(list[str], _rotated(cast(list[object], group), now=effective_now)))
+    return ordered
 
 
 def update_page(
@@ -2477,11 +3098,28 @@ def update_page(
             legacy_no_owner_count,
             scan_issues,
         ) = scan_run_guard(scratch_root)
+        pr_lookup_diagnostics: list[JsonObject] = []
+        progress_evidence: dict[str, int | None] = {}
         if pr_fetcher is fetch_pull_requests:
             fresh_prs, _gh_error = fetch_pull_requests(
                 repo_root,
-                linked_pr_numbers=_linked_pr_numbers(scanned, scratch_root=resolved_scratch),
-                linked_pr_branches=_linked_pr_branches(scanned),
+                linked_pr_numbers=_linked_pr_numbers(
+                    scanned, scratch_root=resolved_scratch, now=effective_now
+                ),
+                linked_pr_progress_numbers=_linked_progress_pr_numbers(
+                    scanned,
+                    scratch_root=resolved_scratch,
+                    now=effective_now,
+                    evidence=progress_evidence,
+                ),
+                linked_pr_branches=_linked_pr_branches(scanned, now=effective_now),
+                cached_prs=(
+                    _object_list(cast(list[object], previous["pull_requests"]))
+                    if isinstance(previous.get("pull_requests"), list)
+                    else []
+                ),
+                now=effective_now,
+                diagnostics=pr_lookup_diagnostics,
             )
         else:
             fresh_prs, _gh_error = pr_fetcher(repo_root)
@@ -2507,6 +3145,7 @@ def update_page(
                 else _stamp(effective_now)
             )
             pr_stale = False
+        progress_diagnostics: list[JsonObject] = []
         boot_time = boot_time_reader()
         worktree_paths = scan_worktree_paths(repo_root)
         chains = apply_live_statuses(
@@ -2516,6 +3155,8 @@ def update_page(
             scratch_root=scratch_root,
             prs=prs,
             pr_stale=pr_stale,
+            progress_evidence=(progress_evidence if pr_fetcher is fetch_pull_requests else None),
+            progress_diagnostics=progress_diagnostics,
             worktree_paths=worktree_paths,
         )
         try:
@@ -2567,7 +3208,7 @@ def update_page(
             chains,
             items,
             scratch_root=scratch_root,
-            trusted=not plan_issue,
+            trusted=not plan_issue and not refresh_failed,
             worktrees=_worktree_branches(repo_root) if items else {},
         )
         cleanup_preview_issue = plan_issue
@@ -2626,6 +3267,14 @@ def update_page(
             "collapsed_rows": _collapsed_count(chains),
             "scan_issue_count": len(scan_issues),
             "pull_requests": prs if prs is not None else previous.get("pull_requests", []),
+            "pr_lookup_diagnostics": (
+                {
+                    "fetch": pr_lookup_diagnostics[0] if pr_lookup_diagnostics else None,
+                    "progress_links": progress_diagnostics,
+                }
+                if pr_fetcher is fetch_pull_requests
+                else previous.get("pr_lookup_diagnostics")
+            ),
             "pr_snapshot_at": pr_snapshot_at,
             "cleanup": cleanup,
             "alerts": alert_state,

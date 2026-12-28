@@ -5,14 +5,32 @@ from __future__ import annotations
 
 import os
 import re
+import select
 import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
+
+DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 10 * 60
+
+
+def send_macos_notification(message: str) -> None:
+    """Load the shared notification helper in package and direct-script modes."""
+    if __package__:
+        from .msa_merge_runtime import send_macos_notification as send_notification
+    else:
+        try:
+            from msa_merge_runtime import send_macos_notification as send_notification
+        except ModuleNotFoundError as exc:
+            if exc.name != "msa_merge_runtime":
+                raise
+            from tools.msa_merge_runtime import send_macos_notification as send_notification
+    send_notification(message)
 
 
 def _run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -93,8 +111,255 @@ def _parse_ps_column(output: str) -> dict[int, str]:
     return values
 
 
-def list_relevant_processes(main_checkout: Path) -> list[str]:
-    """List Python, pytest, and uvicorn processes touching the primary checkout."""
+@dataclass(frozen=True)
+class ProcessAssessment:
+    pid: int
+    kind: str
+    category: str
+    reason: str
+    files: tuple[str, ...] = ()
+    legacy_blocked: bool = False
+
+
+def _process_environment(pid: int, *, cwd: Path) -> str | None:
+    """Return only PYTHONPATH from ps output; never expose other environment values."""
+    result = _run(["ps", "eww", "-p", str(pid)], cwd=cwd)
+    if result.returncode != 0:
+        return None
+    matches = re.findall(r"(?:^|\s)PYTHONPATH=([^\s]+)", result.stdout)
+    if not matches:
+        return ""
+    match = re.search(r"(?:^|\s)PYTHONPATH=([^\s]+)", result.stdout)
+    assert match is not None
+    remainder = result.stdout[match.end() :].lstrip()
+    next_token = remainder.split(maxsplit=1)[0] if remainder else ""
+    if "\\" in match.group(1) or (next_token and "=" not in next_token):
+        return None
+    return matches[-1]
+
+
+def _module_file(module: str, roots: Sequence[Path]) -> Path | None:
+    if not module or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module):
+        return None
+    relative = Path(*module.split("."))
+    for root in roots:
+        for candidate in (root / relative.with_suffix(".py"), root / relative / "__init__.py"):
+            if candidate.is_file():
+                return candidate.resolve()
+    return None
+
+
+def _pth_project_path(main_checkout: Path, executable: str) -> Path | None:
+    executable_path = Path(executable).resolve()
+    venv = main_checkout / ".venv"
+    if not _is_inside(executable_path, venv):
+        return None
+    site_packages = venv / "lib"
+    try:
+        pth_files = sorted(site_packages.glob("python*/site-packages/lottolab.pth"))
+    except OSError:
+        return None
+    for pth_file in pth_files:
+        try:
+            lines = pth_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        for raw in lines:
+            value = raw.strip()
+            if not value or value.startswith("#") or value.startswith("import "):
+                continue
+            path = Path(value)
+            if not path.is_absolute():
+                path = pth_file.parent / path
+            return path.resolve()
+    return None
+
+
+def _script_and_module(command_line: str, cwd: Path) -> tuple[Path | None, str | None, str]:
+    try:
+        tokens = shlex.split(command_line)
+    except ValueError:
+        return None, None, "cannot parse process command"
+    if not tokens:
+        return None, None, "process command is empty"
+    script: Path | None = None
+    module: str | None = None
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--app-dir" and index + 1 < len(tokens):
+            index += 2
+            continue
+        if token == "-m" and index + 1 < len(tokens):
+            module = tokens[index + 1]
+            break
+        if token == "-c":
+            source = tokens[index + 1] if index + 1 < len(tokens) else ""
+            imports = re.findall(r"(?:^|[;\n])\s*(?:from|import)\s+([A-Za-z_]\w*)", source)
+            dynamic = re.search(r"import_module|__import__|exec\s*\(|eval\s*\(", source)
+            if imports and not dynamic and all(name in sys.stdlib_module_names for name in imports):
+                return None, None, "inline code imports standard-library modules only"
+            return None, None, "inline Python source; imported files cannot be enumerated"
+        if token.startswith("-"):
+            index += 1
+            continue
+        candidate = Path(token)
+        if candidate.suffix == ".py" or "/" in token or candidate.exists():
+            script = candidate if candidate.is_absolute() else cwd / candidate
+            return script.resolve(), None, "script path resolved from process cwd"
+        break
+    return None, module, "module invocation" if module else "entry point is not identifiable"
+
+
+def classify_process(
+    pid: int,
+    kind: str,
+    command_line: str,
+    main_checkout: Path,
+    cwd: Path | None,
+    pythonpath: str | None,
+) -> ProcessAssessment:
+    root = main_checkout.resolve()
+    if cwd is None:
+        return ProcessAssessment(pid, kind, "不明", "無法讀取工作目錄")
+    script, module, detail = _script_and_module(command_line, cwd)
+    if pythonpath is None:
+        return ProcessAssessment(pid, kind, "不明", "無法讀取 PYTHONPATH; " + detail)
+    roots = [Path(item).resolve() for item in pythonpath.split(os.pathsep) if item]
+    roots.append(cwd.resolve())
+    executable = command_line.split(maxsplit=1)[0] if command_line else ""
+    pth_path = _pth_project_path(root, executable) if not pythonpath else None
+    if pth_path is not None:
+        roots.append(pth_path)
+
+    if script is not None:
+        if _is_inside(script, root):
+            return ProcessAssessment(
+                pid,
+                kind,
+                "在用主 checkout 的程式",
+                f"腳本實際路徑在主 checkout: {script}",
+                (str(script),),
+            )
+        if _is_inside(script, root.parent):
+            if any(_is_inside(path, root) for path in roots):
+                return ProcessAssessment(
+                    pid,
+                    kind,
+                    "在用主 checkout 的程式",
+                    f"腳本在其他工作樹,Python 搜尋路徑包含主 checkout: {script}",
+                    (str(script),),
+                )
+            if pth_path is not None and _is_inside(pth_path, root):
+                return ProcessAssessment(
+                    pid,
+                    kind,
+                    "在用主 checkout 的程式",
+                    f"主 checkout 的 lottolab.pth 指向 {pth_path}",
+                    (str(script), str(pth_path)),
+                )
+            return ProcessAssessment(
+                pid,
+                kind,
+                "只用到虛擬環境或資料夾路徑",
+                f"腳本在其他工作樹,PYTHONPATH 未指向主 checkout: {script}",
+                (str(script),),
+            )
+        if any(_is_inside(path, root) for path in roots):
+            return ProcessAssessment(
+                pid, kind, "在用主 checkout 的程式", f"Python 搜尋路徑包含主 checkout; {detail}"
+            )
+        if pth_path is not None and _is_inside(pth_path, root):
+            return ProcessAssessment(
+                pid,
+                kind,
+                "在用主 checkout 的程式",
+                f"未設 PYTHONPATH,lottolab.pth 後備路徑為 {pth_path}",
+                (str(pth_path),),
+            )
+        return ProcessAssessment(
+            pid,
+            kind,
+            "只用到虛擬環境或資料夾路徑",
+            f"可辨識的腳本不在主 checkout,Python 搜尋路徑也不在主 checkout: {script}",
+            (str(script),),
+        )
+
+    if kind == "uvicorn":
+        try:
+            tokens = shlex.split(command_line)
+        except ValueError:
+            tokens = []
+        for index, token in enumerate(tokens[:-1]):
+            if token == "--app-dir":
+                app_dir = Path(tokens[index + 1])
+                if not app_dir.is_absolute():
+                    app_dir = cwd / app_dir
+                app_dir = app_dir.resolve()
+                if _is_inside(app_dir, root):
+                    return ProcessAssessment(
+                        pid,
+                        kind,
+                        "不明",
+                        f"uvicorn --app-dir 指向主 checkout: {app_dir}; app module 檔案無法列出",
+                    )
+                return ProcessAssessment(
+                    pid,
+                    kind,
+                    "只用到虛擬環境或資料夾路徑",
+                    f"uvicorn --app-dir 不在主 checkout: {app_dir}",
+                    (str(app_dir),),
+                )
+
+    if module is not None:
+        module_path = _module_file(module, roots)
+        if module_path is not None and _is_inside(module_path, root):
+            via_pth = pth_path is not None and _is_inside(module_path, pth_path)
+            origin = f" via lottolab.pth ({pth_path})" if via_pth else ""
+            return ProcessAssessment(
+                pid,
+                kind,
+                "在用主 checkout 的程式",
+                f"-m {module} 解析為主 checkout 檔案 {module_path}{origin}",
+                (str(module_path),),
+            )
+        if module_path is not None:
+            return ProcessAssessment(
+                pid,
+                kind,
+                "只用到虛擬環境或資料夾路徑",
+                f"-m {module} 解析為 {module_path};未載入主 checkout 檔案",
+                (str(module_path),),
+            )
+        if any(_is_inside(path, root) for path in roots) or (
+            pth_path is not None and _is_inside(pth_path, root)
+        ):
+            return ProcessAssessment(
+                pid, kind, "不明", f"-m {module} 搜尋路徑涵蓋主 checkout,但無法確認實際模組檔"
+            )
+        return ProcessAssessment(
+            pid, kind, "只用到虛擬環境或資料夾路徑", f"-m {module} 搜尋路徑沒有主 checkout"
+        )
+
+    if detail == "inline code imports standard-library modules only":
+        return ProcessAssessment(pid, kind, "只用到虛擬環境或資料夾路徑", detail)
+    if pth_path is not None and _is_inside(pth_path, root):
+        return ProcessAssessment(
+            pid,
+            kind,
+            "在用主 checkout 的程式",
+            f"未設 PYTHONPATH,lottolab.pth 後備路徑為 {pth_path}",
+            (str(pth_path),),
+        )
+    if "uvicorn" in kind and cwd.resolve() == root:
+        return ProcessAssessment(
+            pid, kind, "不明", "uvicorn 在主 checkout 工作目錄,無法確認 app module 實際來源"
+        )
+    return ProcessAssessment(pid, kind, "不明", f"無法列出實際載入檔案; {detail}")
+
+
+def inspect_processes(main_checkout: Path) -> list[ProcessAssessment]:
+    """Classify Python, pytest, and uvicorn processes using checkout code."""
     process_names = _run(["ps", "-axo", "pid=,comm="], cwd=main_checkout)
     if process_names.returncode != 0:
         raise OSError(process_names.stderr.strip() or "cannot inspect running processes")
@@ -103,7 +368,7 @@ def list_relevant_processes(main_checkout: Path) -> list[str]:
         raise OSError(command_lines.stderr.strip() or "cannot inspect running processes")
     names_by_pid = _parse_ps_column(process_names.stdout)
     commands_by_pid = _parse_ps_column(command_lines.stdout)
-    found: list[str] = []
+    found: list[ProcessAssessment] = []
     for pid, command_line in commands_by_pid.items():
         if pid == os.getpid():
             continue
@@ -112,11 +377,68 @@ def list_relevant_processes(main_checkout: Path) -> list[str]:
         if kind is None:
             continue
         cwd = _cwd_for_pid(pid)
-        if cwd is not None and _is_inside(cwd, main_checkout):
-            found.append(f"pid={pid} type={kind} cwd={cwd} command={command_line}")
-        elif str(main_checkout) in command_line:
-            found.append(f"pid={pid} type={kind} cwd={cwd or 'unknown'} command={command_line}")
+        pythonpath = _process_environment(pid, cwd=main_checkout)
+        assessment = classify_process(pid, kind, command_line, main_checkout, cwd, pythonpath)
+        legacy_blocked = (cwd is not None and _is_inside(cwd, main_checkout)) or (
+            str(main_checkout) in command_line
+        )
+        found.append(replace(assessment, legacy_blocked=legacy_blocked))
     return found
+
+
+def list_relevant_processes(main_checkout: Path) -> list[str]:
+    """Return only processes that use or may use files from the primary checkout."""
+    return [
+        f"pid={item.pid} type={item.kind} 類別={item.category} 理由={item.reason}"
+        for item in inspect_processes(main_checkout)
+        if item.category != "只用到虛擬環境或資料夾路徑"
+    ]
+
+
+def compare_process_files(
+    assessments: list[ProcessAssessment], main_checkout: Path, changed_files: Sequence[str]
+) -> list[ProcessAssessment]:
+    changed = set(changed_files)
+    root = main_checkout.resolve()
+    compared: list[ProcessAssessment] = []
+    for item in assessments:
+        if item.category != "在用主 checkout 的程式":
+            compared.append(item)
+            continue
+        if not item.files:
+            compared.append(
+                replace(item, category="不明", reason=item.reason + "; 無法列出實際載入檔案")
+            )
+            continue
+        relative_files: list[str] = []
+        for raw_path in item.files:
+            path = Path(raw_path)
+            if not path.is_file() or not _is_inside(path, root):
+                relative_files = []
+                break
+            relative_files.append(path.resolve().relative_to(root).as_posix())
+        if not relative_files:
+            compared.append(
+                replace(item, category="不明", reason=item.reason + "; 實際載入檔案無法完整列出")
+            )
+            continue
+        matches = sorted(set(relative_files) & changed)
+        if matches:
+            compared.append(
+                replace(item, reason=item.reason + "; 本次更新有改動: " + ", ".join(matches))
+            )
+        else:
+            compared.append(
+                replace(
+                    item,
+                    category="只用到虛擬環境或資料夾路徑",
+                    reason=item.reason
+                    + "; 比對更新檔案: "
+                    + ", ".join(sorted(set(relative_files)))
+                    + "; 本次更新未改動",
+                )
+            )
+    return compared
 
 
 def _git_output(args: Sequence[str], main_checkout: Path) -> str:
@@ -134,6 +456,8 @@ def _clean_checkout(main_checkout: Path) -> bool:
             "core.fsmonitor=false",
             "status",
             "--porcelain",
+            "--untracked-files=all",
+            "-z",
         ],
         main_checkout,
     )
@@ -143,14 +467,89 @@ def _clean_checkout(main_checkout: Path) -> bool:
             file=sys.stderr,
         )
         return False
-    if status.stdout:
+    entries = _parse_porcelain_status(status.stdout)
+    if entries:
         print(
             "refusing fast-forward: main checkout has modified or untracked files; "
             "no changes were made",
             file=sys.stderr,
         )
+        all_found = True
+        sources: list[tuple[str, str] | None] = []
+        for state, relative in entries:
+            source = _committed_content_source(main_checkout, relative)
+            sources.append(source)
+            if source is None:
+                all_found = False
+                content = "內容只在這裡 (沒有 ref 可還原)"
+            else:
+                commit, branch = source
+                content = f"內容已在提交 {commit[:12]} (分支 {branch})"
+            print(f"  {relative}: 狀態 {state}; {content}", file=sys.stderr)
+        if all_found:
+            print("Safe restore commands (content matches a reachable commit):", file=sys.stderr)
+            for (_state, relative), source in zip(entries, sources, strict=True):
+                assert source is not None
+                commit, _branch = source
+                print(
+                    f"  git restore --source={commit[:12]} -- {shlex.quote(relative)}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                "No restore or deletion commands printed because at least one file has "
+                "content only here.",
+                file=sys.stderr,
+            )
         return False
     return True
+
+
+def _parse_porcelain_status(output: str) -> list[tuple[str, str]]:
+    """Parse NUL-delimited porcelain status, including paths with whitespace."""
+    entries: list[tuple[str, str]] = []
+    fields = output.split("\0")
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        if len(field) < 4:
+            continue
+        state, path = field[:2], field[3:]
+        entries.append((state, path))
+        if "R" in state or "C" in state:
+            index += 1
+    return entries
+
+
+def _committed_content_source(main_checkout: Path, relative: str) -> tuple[str, str] | None:
+    path = main_checkout / relative
+    if path.is_file():
+        hashed = _git(["hash-object", "--no-filters", "--", relative], main_checkout)
+        blob = hashed.stdout.strip() if hashed.returncode == 0 else ""
+    else:
+        indexed = _git(["rev-parse", f"HEAD:{relative}"], main_checkout)
+        blob = indexed.stdout.strip() if indexed.returncode == 0 else ""
+    if not blob:
+        return None
+    commits = _git(["log", "--all", "--format=%H", "--", relative], main_checkout)
+    if commits.returncode != 0:
+        return None
+    for commit in commits.stdout.splitlines():
+        committed_blob = _git(["rev-parse", "--verify", f"{commit}:{relative}"], main_checkout)
+        if committed_blob.returncode != 0 or committed_blob.stdout.strip() != blob:
+            continue
+        branches = _git(
+            ["branch", "-a", "--contains", commit, "--format=%(refname:short)"], main_checkout
+        )
+        branch = next(
+            (line.strip() for line in branches.stdout.splitlines() if line.strip()),
+            "<reachable ref>",
+        )
+        return commit, branch
+    return None
 
 
 def _can_fast_forward(main_checkout: Path) -> bool:
@@ -312,7 +711,7 @@ def _clean_worktree_status(path: Path, main_checkout: Path) -> bool:
     return not result.stdout
 
 
-def _load_msa_delete_module():
+def _load_msa_delete_module() -> Any:
     if __package__:
         from . import msa_delete
     else:
@@ -447,13 +846,38 @@ def _hint_only(main_checkout: Path | None, stdout: TextIO) -> int:
     return 0
 
 
-def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) -> bool:
-    processes = list_relevant_processes(main_checkout)
-    if not processes:
-        return True
-    print("Processes using the main checkout:", file=stdout)
-    for process in processes:
-        print(f"  {process}", file=stdout)
+def _format_confirmation_timeout(timeout_seconds: int) -> str:
+    minutes, seconds = divmod(timeout_seconds, 60)
+    if minutes and seconds:
+        return f"{minutes} 分鐘 {seconds} 秒 ({timeout_seconds} 秒)"
+    if minutes:
+        return f"{minutes} 分鐘 ({timeout_seconds} 秒)"
+    return f"{seconds} 秒"
+
+
+def _read_confirmation_line(stdin: TextIO, timeout_seconds: int) -> str | None:
+    """Wait at most the requested time for one line from a real terminal."""
+    try:
+        descriptor = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        # In-memory streams are used by unit tests and callers that inject an
+        # already-buffered answer. The CLI uses sys.stdin, which has a file descriptor.
+        return stdin.readline()
+
+    readable, _, _ = select.select([descriptor], [], [], timeout_seconds)
+    if not readable:
+        return None
+    return stdin.readline()
+
+
+def _confirm_idle_processes(
+    main_checkout: Path,
+    stdin: TextIO,
+    stdout: TextIO,
+    *,
+    confirmation_timeout_seconds: int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
+) -> bool:
+    assessments = inspect_processes(main_checkout)
     try:
         pending_update = _pending_update(main_checkout)
     except ValueError as exc:
@@ -463,16 +887,79 @@ def _confirm_idle_processes(main_checkout: Path, stdin: TextIO, stdout: TextIO) 
             file=sys.stderr,
         )
         return False
-    if pending_update is not None:
-        _print_pending_update(pending_update, stdout)
+    if pending_update is None:
+        return True
+    changed_files = pending_update[1]
+    assessments = compare_process_files(assessments, main_checkout, changed_files)
+    blockers = [item for item in assessments if item.category != "只用到虛擬環境或資料夾路徑"]
+    counts = {
+        "在用主 checkout 的程式": sum(
+            item.category == "在用主 checkout 的程式" for item in assessments
+        ),
+        "只用到虛擬環境或資料夾路徑": sum(
+            item.category == "只用到虛擬環境或資料夾路徑" for item in assessments
+        ),
+        "不明": sum(item.category == "不明" for item in assessments),
+    }
+    print(
+        f"真的在用 {counts['在用主 checkout 的程式']} 個、"
+        f"無關 {counts['只用到虛擬環境或資料夾路徑']} 個、"
+        f"不明 {counts['不明']} 個",
+        file=stdout,
+    )
+    for item in assessments:
+        print(
+            f"  pid={item.pid} type={item.kind} 類別={item.category} 理由={item.reason}",
+            file=stdout,
+        )
+    if not blockers:
+        return True
+    print("Processes using the main checkout:", file=stdout)
+    _print_pending_update(pending_update, stdout)
     if not stdin.isatty() or not stdout.isatty():
         print(
             "refusing fast-forward: an interactive terminal is required to continue",
             file=sys.stderr,
         )
         return False
-    print("Continue with fast-forward? [y/N] ", end="", file=stdout, flush=True)
-    return stdin.readline().strip() == "y"
+    timeout_text = _format_confirmation_timeout(confirmation_timeout_seconds)
+    try:
+        send_macos_notification(
+            "主 checkout 有 origin/main 更新; 請回終端機確認,"
+            f"最多等待 {timeout_text}。"
+        )
+    except Exception as exc:
+        print(f"WARN: confirmation notification failed: {exc}", file=sys.stderr)
+    print(
+        "Continue with fast-forward? [y/N] "
+        f"(最多等待 {timeout_text}; 逾時拒絕) ",
+        end="",
+        file=stdout,
+        flush=True,
+    )
+    try:
+        response = _read_confirmation_line(stdin, confirmation_timeout_seconds)
+    except (KeyboardInterrupt, OSError, ValueError) as exc:
+        detail = "interrupted" if isinstance(exc, KeyboardInterrupt) else "input failed"
+        print(
+            f"refusing fast-forward: confirmation {detail}; no changes were made",
+            file=sys.stderr,
+        )
+        return False
+    if response is None:
+        print(
+            "refusing fast-forward: confirmation timed out after "
+            f"{timeout_text}; no changes were made",
+            file=sys.stderr,
+        )
+        return False
+    if not response:
+        print(
+            "refusing fast-forward: confirmation ended at EOF; no changes were made",
+            file=sys.stderr,
+        )
+        return False
+    return response.strip() == "y"
 
 
 def main(
@@ -481,13 +968,47 @@ def main(
     script_path: Path | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
+    confirmation_timeout_seconds: int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
 ) -> int:
     input_stream = stdin or sys.stdin
     output_stream = stdout or sys.stdout
     arguments = list(argv or ())
-    usage = "usage: msa_update_main.py [-h | --help] [--no-reclaim-hint | --reclaim-hint-only]"
+    usage = (
+        "usage: msa_update_main.py [-h] [--no-reclaim-hint | --reclaim-hint-only] "
+        "[--confirmation-timeout-seconds SECONDS] "
+        "(default: 600 seconds / 10 minutes)"
+    )
+    timeout_positions = [
+        index
+        for index, argument in enumerate(arguments)
+        if argument == "--confirmation-timeout-seconds"
+    ]
+    parse_error: str | None = None
+    if len(timeout_positions) > 1:
+        parse_error = "error: --confirmation-timeout-seconds may be supplied only once"
+    elif timeout_positions:
+        timeout_index = timeout_positions[0]
+        if timeout_index + 1 >= len(arguments):
+            parse_error = "error: --confirmation-timeout-seconds requires a positive integer"
+        else:
+            raw_timeout = arguments[timeout_index + 1]
+            try:
+                confirmation_timeout_seconds = int(raw_timeout)
+            except ValueError:
+                confirmation_timeout_seconds = 0
+            if (
+                confirmation_timeout_seconds <= 0
+                or str(confirmation_timeout_seconds) != raw_timeout
+            ):
+                parse_error = "error: --confirmation-timeout-seconds requires a positive integer"
+            else:
+                del arguments[timeout_index : timeout_index + 2]
     no_reclaim_hint = "--no-reclaim-hint" in arguments
     reclaim_hint_only = "--reclaim-hint-only" in arguments
+    if parse_error is not None:
+        print(parse_error, file=sys.stderr)
+        print(usage, file=sys.stderr)
+        return 2
     if arguments:
         if len(arguments) == 1 and arguments[0] in {"-h", "--help"}:
             print(usage, file=output_stream)
@@ -529,16 +1050,6 @@ def main(
         return 1
     if not _can_fast_forward(main_checkout):
         return 1
-    try:
-        remote_before_fetch = _git_output(
-            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
-        )
-    except ValueError as exc:
-        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
-        return 1
-    if not _confirm_idle_processes(main_checkout, input_stream, output_stream):
-        return 1
-
     before = _git_output(["rev-parse", "HEAD"], main_checkout)
     fetched = _git(["fetch", "origin"], main_checkout)
     if fetched.returncode != 0:
@@ -553,11 +1064,55 @@ def main(
         remote_after_fetch = _git_output(
             ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
         )
+        pending_update = _pending_update(main_checkout)
     except ValueError as exc:
         print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
         return 1
-    if remote_after_fetch != remote_before_fetch:
-        if not _confirm_idle_processes(main_checkout, input_stream, output_stream):
+    if pending_update is None:
+        print(f"已是最新: HEAD={before} origin/main={remote_after_fetch}", file=output_stream)
+        if not no_reclaim_hint:
+            _safe_print_reclaim_hint(main_checkout, output_stream)
+        return 0
+
+    if not _confirm_idle_processes(
+        main_checkout,
+        input_stream,
+        output_stream,
+        confirmation_timeout_seconds=confirmation_timeout_seconds,
+    ):
+        return 1
+    if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
+        return 1
+
+    fetched_again = _git(["fetch", "origin"], main_checkout)
+    if fetched_again.returncode != 0:
+        print(
+            f"refusing fast-forward: git fetch origin failed: {fetched_again.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
+        return 1
+    try:
+        latest_remote = _git_output(
+            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
+        )
+        latest_pending_update = _pending_update(main_checkout)
+    except ValueError as exc:
+        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
+        return 1
+    if latest_pending_update is None:
+        print(f"已是最新: HEAD={before} origin/main={latest_remote}", file=output_stream)
+        if not no_reclaim_hint:
+            _safe_print_reclaim_hint(main_checkout, output_stream)
+        return 0
+    if latest_remote != remote_after_fetch:
+        if not _confirm_idle_processes(
+            main_checkout,
+            input_stream,
+            output_stream,
+            confirmation_timeout_seconds=confirmation_timeout_seconds,
+        ):
             return 1
         if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
             return 1

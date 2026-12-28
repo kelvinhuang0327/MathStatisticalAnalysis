@@ -10,18 +10,22 @@ import pty
 import shutil
 import sqlite3
 import sys
+import threading
+import time
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TextIO
 
 import pytest
 import tools.msa_merge as merge_module
+import tools.msa_merge_runtime as msa_merge_runtime
 from tests.msa_tool_version_support import stub_official_tool_version
 from tools import msa_space_lease
 
 from lottolab.application.holdout.promotion import DrawReadMode
+from lottolab.application.strategy_source_parity import load_strategy_source_parity
 from lottolab.infrastructure.persistence import replay_backfill_store
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageDecision,
@@ -35,8 +39,17 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_VERSION,
 )
 from lottolab.infrastructure.persistence.replay_stage_manifest import build_stage_merge_manifest
+from lottolab.interfaces.cli.replay_backfill import write_stage_merge_manifest
 
 FLAG = "--and-activate-single-version-cohorts"
+
+
+def _ignore_idle_sleep(_pid: int) -> None:
+    return None
+
+
+def _ignore_notification(_message: str) -> None:
+    return None
 
 
 @pytest.fixture(autouse=True)
@@ -157,12 +170,13 @@ def _seed_target_run(
         )
 
 
-def _stage(path: Path) -> Path:
+def _stage(
+    path: Path, *, strategies: tuple[str, ...] = ("atomic-strategy",)
+) -> Path:
     path.parent.mkdir(parents=True)
     source_hash = "a" * 64
     run_id = "atomic-run"
     lottery_type = "DAILY_539"
-    strategy_id = "atomic-strategy"
     strategy_version = "v1"
     execution_version = "exec-1"
     dataset_identity = "dataset:atomic"
@@ -181,14 +195,15 @@ def _stage(path: Path) -> Path:
                 "source_identity": dataset_identity,
             }
         ],
-        "expected_cells": 1,
+        "expected_cells": len(strategies),
         "strategies": [
             {
                 "strategy_id": strategy_id,
                 "strategy_version": strategy_version,
-                "strategy_name": "Atomic Strategy",
+                "strategy_name": strategy_id,
                 "execution_version": execution_version,
             }
+            for strategy_id in strategies
         ],
     }
     with sqlite3.connect(path) as connection:
@@ -199,8 +214,8 @@ def _stage(path: Path) -> Path:
             (SCHEMA_VERSION, SCHEMA_CHECKSUM),
         )
         connection.execute(
-            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) VALUES(?,?,1)",
-            (run_id, json.dumps(run_manifest, separators=(",", ":"))),
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) VALUES(?,?,?)",
+            (run_id, json.dumps(run_manifest, separators=(",", ":")), len(strategies)),
         )
         connection.execute(
             "INSERT INTO replay_backfill_targets VALUES(?,?,?,?,?,?,?)",
@@ -218,43 +233,45 @@ def _stage(path: Path) -> Path:
             "INSERT INTO replay_backfill_sources VALUES(?,?,?,?,?,?)",
             (run_id, dataset_identity, "synthetic", "synthetic://atomic", source_hash, 0),
         )
-        connection.execute(
-            "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                run_id,
-                lottery_type,
-                strategy_id,
-                strategy_version,
-                "Atomic Strategy",
-                "ONLINE",
-                "REBUILDABLE",
-                "NATIVE_REPLAY",
-                1,
-                1,
-                "UNKNOWN",
-                "synthetic",
-            ),
-        )
-        connection.execute(
-            "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
-            (
-                f"cell:{run_id}",
-                lottery_type,
-                strategy_id,
-                strategy_version,
-                execution_version,
-                dataset_identity,
-                target_draw_id,
-                "2026-01-01",
-                "COMPLETE",
-                f"result:{run_id}",
-                json.dumps({"source_history_provenance_status": "VERIFIED"}),
-            ),
-        )
-        connection.execute(
-            "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
-            (run_id, f"cell:{run_id}"),
-        )
+        for strategy_id in strategies:
+            connection.execute(
+                "INSERT INTO replay_backfill_strategy_inventory VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    lottery_type,
+                    strategy_id,
+                    strategy_version,
+                    strategy_id,
+                    "ONLINE",
+                    "REBUILDABLE",
+                    "NATIVE_REPLAY",
+                    1,
+                    1,
+                    "UNKNOWN",
+                    "synthetic",
+                ),
+            )
+            cell_identity = f"cell:{run_id}:{strategy_id}"
+            connection.execute(
+                "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                (
+                    cell_identity,
+                    lottery_type,
+                    strategy_id,
+                    strategy_version,
+                    execution_version,
+                    dataset_identity,
+                    target_draw_id,
+                    "2026-01-01",
+                    "COMPLETE",
+                    f"result:{run_id}:{strategy_id}",
+                    json.dumps({"source_history_provenance_status": "VERIFIED"}),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
+                (run_id, cell_identity),
+            )
     with sqlite3.connect(path) as connection:
         manifest = build_stage_merge_manifest(
             connection,
@@ -359,6 +376,176 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
         write_ready,
     )
     return target, source
+
+
+@pytest.mark.parametrize("mode", ["general", "activate"])
+def test_execute_import_notifies_repeats_and_stops_after_owner_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_module, "_registered_backfill_database", lambda: target)
+    monkeypatch.setattr(merge_module, "_owner_cli_execution", True)
+    monkeypatch.setattr(merge_module, "prevent_idle_sleep", _ignore_idle_sleep)
+
+    @contextmanager
+    def no_signal_handlers() -> Generator[None]:
+        yield
+
+    monkeypatch.setattr(merge_module, "_interrupt_to_exception", no_signal_handlers)
+    monkeypatch.setattr(msa_merge_runtime, "CONFIRMATION_REMINDER_SECONDS", 0.03)
+    monkeypatch.setattr(msa_merge_runtime, "CONFIRMATION_REMINDER_LIMIT", 1)
+    notification_log = tmp_path / "notifications.log"
+    notification_code = 'printf "%s\\n" "$2" >> "$1"'
+
+    def fake_notification_command(message: str) -> list[str]:
+        return [
+            "/bin/sh",
+            "-c",
+            notification_code,
+            "fake-notifier",
+            str(notification_log),
+            message,
+        ]
+
+    monkeypatch.setattr(
+        msa_merge_runtime,
+        "_notification_command",
+        fake_notification_command,
+    )
+    mode_args = ["--and-activate-single-version-cohorts"] if mode == "activate" else []
+    terminal_master, terminal_slave = pty.openpty()
+    terminal_input = os.fdopen(terminal_slave, "r", encoding="utf-8")
+    input_ready = threading.Event()
+    real_input = input
+
+    def tracked_input(prompt: str = "") -> str:
+        input_ready.set()
+        return real_input(prompt)
+
+    monkeypatch.setattr("builtins.input", tracked_input)
+    monkeypatch.setattr("sys.stdin", terminal_input)
+    result: list[int] = []
+    worker = threading.Thread(
+        target=lambda: result.append(
+            merge_module.main(["--source", str(source), *mode_args, "--execute"])
+        ),
+        daemon=True,
+    )
+
+    def notification_count() -> int:
+        if not notification_log.exists():
+            return 0
+        return len(notification_log.read_text(encoding="utf-8").splitlines())
+
+    try:
+        worker.start()
+        deadline = time.monotonic() + 5
+        while notification_count() < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert notification_count() == 1
+        deadline = time.monotonic() + 5
+        while notification_count() < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert notification_count() == 2
+        assert input_ready.wait(timeout=5)
+        time.sleep(0.02)
+        os.write(terminal_master, b"y\n")
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        assert result == [0]
+        deadline = time.monotonic() + 2
+        while notification_count() < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert notification_count() == 3
+        time.sleep(0.08)
+        assert notification_count() == 3
+    finally:
+        if worker.is_alive():
+            with suppress(OSError):
+                os.write(terminal_master, b"n\n")
+            worker.join(timeout=2)
+        terminal_input.close()
+        os.close(terminal_master)
+
+
+def _merge_table_rows(database: Path) -> dict[str, tuple[tuple[object, ...], ...]]:
+    result: dict[str, tuple[tuple[object, ...], ...]] = {}
+    with sqlite3.connect(database) as connection:
+        for table in sorted(merge_module._MERGE_TABLES):
+            columns = tuple(
+                str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')
+            )
+            order_by = ",".join(f'"{column}"' for column in columns)
+            rows = connection.execute(f'SELECT * FROM "{table}" ORDER BY {order_by}').fetchall()
+            result[table] = tuple(tuple(row) for row in rows)
+    return result
+
+
+def _run_interactive_import(
+    monkeypatch: pytest.MonkeyPatch, target: Path, source: Path
+) -> int:
+    terminal_master, terminal_slave = pty.openpty()
+    os.write(terminal_master, b"y\n")
+    with os.fdopen(terminal_slave, "r", encoding="utf-8") as terminal:
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr("sys.stdin", terminal)
+                patch.setattr(merge_module, "_registered_backfill_database", lambda: target)
+                return merge_module.main(["--source", str(source), "--execute"])
+        finally:
+            os.close(terminal_master)
+
+
+@pytest.mark.parametrize("notification_failure", ["missing", "exit-one", "hang"])
+def test_notification_failures_leave_import_rows_unchanged_and_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notification_failure: str
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    baseline_target = tmp_path / "baseline-target.sqlite3"
+    shutil.copyfile(target, baseline_target)
+    baseline_source = tmp_path / "baseline-stage" / "stage.sqlite3"
+    baseline_source.parent.mkdir()
+    shutil.copyfile(source, baseline_source)
+    write_stage_merge_manifest(
+        baseline_source,
+        baseline_source.parent / "MERGE_PENDING.json",
+        task_id="atomic-test",
+        store_commit="a" * 40,
+    )
+    monkeypatch.setattr(merge_module, "_owner_cli_execution", True)
+    monkeypatch.setattr(merge_module, "prevent_idle_sleep", _ignore_idle_sleep)
+
+    @contextmanager
+    def no_signal_handlers() -> Generator[None]:
+        yield
+
+    monkeypatch.setattr(merge_module, "_interrupt_to_exception", no_signal_handlers)
+    real_notifier = msa_merge_runtime.send_macos_notification
+    monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", _ignore_notification)
+    monkeypatch.setattr(merge_module, "send_macos_notification", _ignore_notification)
+    baseline_started = time.monotonic()
+    assert _run_interactive_import(monkeypatch, baseline_target, baseline_source) == 0
+    baseline_elapsed = time.monotonic() - baseline_started
+    baseline_rows = _merge_table_rows(baseline_target)
+
+    monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", real_notifier)
+    monkeypatch.setattr(merge_module, "send_macos_notification", real_notifier)
+    if notification_failure == "missing":
+        command = [str(tmp_path / "missing-notification-command")]
+    elif notification_failure == "exit-one":
+        command = ["/bin/sh", "-c", "exit 1"]
+    else:
+        command = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+    def failing_notification_command(_message: str) -> list[str]:
+        return command
+
+    monkeypatch.setattr(msa_merge_runtime, "_notification_command", failing_notification_command)
+    started = time.monotonic()
+    assert _run_interactive_import(monkeypatch, target, source) == 0
+    elapsed = time.monotonic() - started
+    assert _merge_table_rows(target) == baseline_rows
+    assert elapsed < baseline_elapsed + 5
 
 
 def test_flag_requires_source_and_rejects_other_modes(tmp_path: Path) -> None:
@@ -511,6 +698,80 @@ def test_atomic_activation_execute_only_records_stage_run_and_reports_outside_ca
             "FROM replay_backfill_execution_lineage"
         ).fetchall()
     assert recorded == [("DAILY_539", "atomic-strategy", "v1", "exec-1")]
+
+
+def test_atomic_import_skips_different_strategy_but_activates_same_strategy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, _ = _world(tmp_path, monkeypatch)
+    source = _stage(
+        tmp_path / "stage-mixed" / "stage.sqlite3",
+        strategies=("safe-strategy", "different-strategy"),
+    )
+    registry_path = tmp_path / "strategy_source_parity.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "DAILY_539",
+                        "strategy_id": "safe-strategy",
+                        "strategy_version": "v1",
+                        "conclusion": "SAME",
+                        "compared_periods": 40,
+                        "different_periods": 0,
+                        "reason": "audit found identical source behavior",
+                        "evidence_path": ".task-data/_scratch/parity/report.csv",
+                    },
+                    {
+                        "lottery_type": "DAILY_539",
+                        "strategy_id": "different-strategy",
+                        "strategy_version": "v1",
+                        "conclusion": "DIFFERENT",
+                        "compared_periods": 40,
+                        "different_periods": 3,
+                        "reason": "audit found source behavior differences",
+                        "evidence_path": ".task-data/_scratch/parity/report.csv",
+                        "repaired_strategy_id": "different-strategy__source_v1",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        merge_module,
+        "load_strategy_source_parity",
+        lambda: load_strategy_source_parity(registry_path),
+    )
+    before = target.read_bytes()
+
+    assert merge_module.main(["--source", str(source), FLAG, "--clone-target", str(target)]) == 0
+    preview = capsys.readouterr().out
+    assert "ACTIVATE DAILY_539|safe-strategy|v1|exec-1" in preview
+    assert "ACTIVATE DAILY_539|different-strategy|v1|exec-1" not in preview
+    assert "SKIPPED_SOURCE_PARITY DAILY_539|different-strategy|v1|DIFFERENT" in preview
+    assert target.read_bytes() == before
+
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 0
+
+    with sqlite3.connect(target) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (2,)
+        assert connection.execute(
+            "SELECT strategy_id FROM replay_backfill_execution_lineage"
+        ).fetchall() == [("safe-strategy",)]
+    record = json.loads(
+        (target.parent / "clone-merge-changelog.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert record["source_parity_skipped"] == ["DAILY_539|different-strategy|v1"]
+    assert record["source_parity_allowed"] == []
 
 
 def test_activated_cohort_would_hold_gate_is_preserved(

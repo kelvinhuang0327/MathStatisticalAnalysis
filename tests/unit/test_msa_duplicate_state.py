@@ -48,8 +48,16 @@ def _register(scratch: Path, code: str, *, minutes_ago: float = 120, **extra: ob
     return folder
 
 
-def _continue(scratch: Path, parent: str, code: str) -> Path:
-    folder = _register(scratch, code, continued_from=parent)
+def _continue(
+    scratch: Path,
+    parent: str,
+    code: str,
+    *,
+    conversation_id: object = f"codex:{CHAT}",
+) -> Path:
+    folder = _register(
+        scratch, code, continued_from=parent, conversation_id=conversation_id
+    )
     name = guard._continuation_claim_components(  # pyright: ignore[reportPrivateUsage]
         parent, f"goal-{code}", None, None
     )[0]
@@ -78,11 +86,44 @@ def _codex_log(scratch: Path, minutes: float, *events: str) -> None:
     _age(path, minutes)
 
 
-def _judge(scratch: Path, value: str, own: str | None = None) -> duplicate.Verdict:
+def _antigravity_log(scratch: Path, identifier: str, minutes: float, command: str | None) -> Path:
+    path = scratch / identifier / ".system_generated" / "logs" / "transcript.jsonl"
+    path.parent.mkdir(parents=True)
+    records: list[dict[str, object]] = [
+        {
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": NOW.isoformat(),
+            "content": "msa_start a1",
+        }
+    ]
+    if command is not None:
+        records.append(
+            {
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": NOW.isoformat(),
+                "content": "private transcript sentinel",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": command}}],
+            }
+        )
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    _age(path, minutes)
+    return path
+
+
+def _judge(
+    scratch: Path,
+    value: str,
+    own: str | None = None,
+    antigravity: Path | None = None,
+) -> duplicate.Verdict:
     return duplicate.judge(
         value,
         current_root=scratch / f"run-guard-{NOW:%Y%m%d}",
-        chat_roots=duplicate.ChatRoots(scratch / "codex", scratch / "claude"),
+        chat_roots=duplicate.ChatRoots(scratch / "codex", scratch / "claude", antigravity),
         now=NOW,
         own_conversation=own,
     )
@@ -200,6 +241,53 @@ def test_claude_chat_is_read_from_its_own_folder(tmp_path: Path) -> None:
     assert _judge(tmp_path, "a1").state == "IN_PROGRESS"
 
 
+@pytest.mark.parametrize("minutes,expected_active", [(0, True), (31, False)])
+def test_antigravity_run_command_uses_the_30_minute_idle_limit(
+    tmp_path: Path, minutes: float, expected_active: bool
+) -> None:
+    root = tmp_path / "antigravity"
+    _antigravity_log(root, "ag-session-a", minutes, "msa_start a1 --goal test")
+
+    chats = duplicate._antigravity_chats("a1", root, NOW.timestamp())  # pyright: ignore[reportPrivateUsage]
+
+    assert chats is not None
+    assert any(item.status == "working" for _, item in chats) is expected_active
+
+
+def test_antigravity_ignores_task_mentions_and_never_renders_transcript_content(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "antigravity"
+    path = _antigravity_log(root, "ag-session-a", 0, None)
+    chats = duplicate._antigravity_chats("a1", root, NOW.timestamp())  # pyright: ignore[reportPrivateUsage]
+
+    assert chats == ()
+    output = duplicate.render(
+        duplicate.Verdict("UNKNOWN", "a1", path, ("antigravity=unknown",)), root
+    )
+    assert "private transcript sentinel" not in output
+
+
+def test_antigravity_returns_every_matching_session_and_active_wins(tmp_path: Path) -> None:
+    root = tmp_path / "antigravity"
+    _antigravity_log(root, "ag-session-a", 10, "msa_start a1")
+    _antigravity_log(root, "ag-session-b", 0, "msa_start a1 --goal another")
+
+    chats = duplicate._antigravity_chats("a1", root, NOW.timestamp())  # pyright: ignore[reportPrivateUsage]
+
+    assert chats is not None
+    assert [identifier for identifier, _ in chats] == ["ag-session-a", "ag-session-b"]
+    assert any(item.status == "working" for _, item in chats)
+
+
+def test_malformed_or_missing_antigravity_source_is_unknown(tmp_path: Path) -> None:
+    root = tmp_path / "antigravity"
+    assert duplicate._antigravity_chats("a1", root, NOW.timestamp()) is None  # pyright: ignore[reportPrivateUsage]
+    path = _antigravity_log(root, "ag-session-a", 0, "msa_start a1")
+    path.write_text("{broken\n", encoding="utf-8")
+    assert duplicate._antigravity_chats("a1", root, NOW.timestamp()) is None  # pyright: ignore[reportPrivateUsage]
+
+
 def test_own_registration_is_resumed_without_registering_again(tmp_path: Path) -> None:
     _register(tmp_path, "a1")
 
@@ -216,6 +304,19 @@ def test_active_continuation_protects_the_stopped_parent(tmp_path: Path) -> None
     verdict = _judge(tmp_path, "a1")
 
     assert (verdict.state, verdict.chain) == ("IN_PROGRESS", ("a1", "a1-c2"))
+
+
+def test_awake_parent_sees_active_antigravity_continuation(tmp_path: Path) -> None:
+    _done(_register(tmp_path, "a1"), outcome="PARTIAL")
+    _continue(tmp_path, "a1", "a1-c2", conversation_id=None)
+    root = tmp_path / "antigravity"
+    _antigravity_log(root, "ag-session-child", 0, "msa_start a1-c2 --continue-of a1")
+
+    verdict = _judge(tmp_path, "a1", antigravity=root)
+
+    assert verdict.state == "IN_PROGRESS"
+    assert verdict.chain == ("a1", "a1-c2")
+    assert "ag-session-child:working:0" in verdict.evidence[1]
 
 
 def test_stopped_continuation_is_continued_under_the_next_code(tmp_path: Path) -> None:

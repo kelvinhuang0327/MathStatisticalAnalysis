@@ -1201,6 +1201,26 @@ def _goal_records(
                         if not _entry_is_released(claim_path, roots, scan):
                             add_indexed_record(claim_path, component_path)
 
+            # Preserve legacy goal directories that have no canonical owner
+            # entry. Older registrations can be represented only by the goal
+            # directory itself, so owner-derived groups cannot discover them.
+            grouped_components = set(grouped)
+            for root in roots:
+                if not root.is_dir():
+                    continue
+                try:
+                    component_paths = sorted(root.iterdir(), key=lambda child: child.name)
+                except OSError:
+                    continue
+                for component_path in component_paths:
+                    if (
+                        not component_path.name.startswith("goal-")
+                        or component_path in grouped_components
+                    ):
+                        continue
+                    for claim_path in scan.component_claim_paths(component_path):
+                        add_indexed_record(claim_path, component_path)
+
             root_order = {root: index for index, root in enumerate(roots)}
             indexed_records.sort(
                 key=lambda item: (

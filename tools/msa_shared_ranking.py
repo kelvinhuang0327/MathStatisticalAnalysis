@@ -589,7 +589,7 @@ def bounded_inputs(
     if unsupported:
         raise ValueError(f"unverified LOTTOLAB environment variables: {unsupported}")
     bounds = {
-        lottery: selection_upper_bound(lottery, path=root / "config/holdout_boundaries.json")
+        lottery: selection_upper_bound(lottery)
         for lottery in lotteries
     }
     evidence = request_evidence(root, database, cache, lotteries, windows, bounds)
@@ -602,7 +602,6 @@ def bounded_inputs(
 def frozen_inputs_match_main(root: Path, program: dict[str, str]) -> bool:
     """Never trust modified inputs that establish the selection-only read boundary."""
     fixed = {
-        "config/holdout_boundaries.json",
         "src/lottolab/application/holdout/promotion.py",
         "src/lottolab/application/selection_ledger_replay.py",
         "src/lottolab/application/native_source_replay.py",
@@ -614,6 +613,7 @@ def frozen_inputs_match_main(root: Path, program: dict[str, str]) -> bool:
         "src/lottolab/strategies/data/l8a1_native_source_manifest_v1.json",
     }
     paths = source_paths(root)
+    fixed.update(name for name in paths if name.startswith("config/"))
     fixed.update(
         name
         for name in paths
@@ -675,6 +675,9 @@ def snapshot_launcher() -> str:
             "main = Path(sys.argv.pop(1)); budget = int(sys.argv.pop(1))",
             "p = sys.argv.pop(1); w = sys.argv.pop(1)",
             "root = Path(w).resolve().parents[1]; data = root / 'src/lottolab/strategies/data'",
+            "selection_arg = '--selection-bounds'",
+            "selection_bounds = (Path(sys.argv[sys.argv.index(selection_arg) + 1]).resolve()",
+            "                    if selection_arg in sys.argv else None)",
             "cache = Path(os.environ['LOTTOLAB_EXACT_EXPECTATION_CACHE_DB']).resolve()",
             "os.environ['LOTTOLAB_OFFICIAL_RANKING_SUMMARY_DISABLE'] = '1'",
             "git_binary = shutil.which('git')",
@@ -769,7 +772,7 @@ def snapshot_launcher() -> str:
             "    suffixes = {'.json', '.gz', '.csv', '.db', '.sqlite3'}",
             "    if path.is_relative_to(root) and path.suffix.lower() in suffixes:",
             "        config = root / 'config'",
-            "        allowed_config = {'holdout_boundaries.json',",
+            "        allowed_config = {selection_bounds.name if selection_bounds else None,",
             "                          'holdout_legacy_strategies.json',",
             "                          'ranking_coverage_exclusions.json',",
             "                          'strategy_source_parity.json'}",
@@ -879,6 +882,18 @@ def snapshot_launcher() -> str:
     )
 
 
+def snapshot_scope_arguments(
+    selection_bounds: Path, lotteries: tuple[str, ...], windows: tuple[str, ...]
+) -> list[str]:
+    """Pass the exact selection boundary and requested ranking scope to the driver."""
+    arguments = ["--selection-bounds", str(selection_bounds)]
+    for lottery in lotteries:
+        arguments += ["--lottery", lottery]
+    for window in windows:
+        arguments += ["--window", window]
+    return arguments
+
+
 class CalculationBusy(Exception):
     """Another guarded process is still calculating this exact request."""
 
@@ -969,6 +984,7 @@ def _calculate_snapshot_locked(
     import subprocess
     import sys
 
+    from lottolab.application.holdout.promotion import BOUNDARIES
     from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
 
     if not SELECTION_SAFE_ENABLED:
@@ -1065,10 +1081,7 @@ def _calculate_snapshot_locked(
             "--strict",
             "--require-expectation-cache",
         ]
-        for lottery in lotteries:
-            command += ["--lottery", lottery]
-        for window in windows:
-            command += ["--window", window]
+        command += snapshot_scope_arguments(BOUNDARIES, lotteries, windows)
         child_env = {**os.environ, "MSA_RANKING_CHILD_HANDSHAKE": "1"}
         child = subprocess.Popen(
             command, cwd=root, stdin=subprocess.PIPE, env=child_env, pass_fds=(lock_fd,)

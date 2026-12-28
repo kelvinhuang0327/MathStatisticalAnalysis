@@ -475,6 +475,20 @@ def test_shared_ranking_fails_closed_until_selection_isolation_is_proven(tmp_pat
     )
 
 
+def test_worker_passes_selection_bounds_to_ranking_driver(tmp_path: Path) -> None:
+    arguments = shared.snapshot_scope_arguments(
+        tmp_path / "gate-managed-boundaries.json", ("POWER_LOTTO",), ("RECENT_50",)
+    )
+    assert arguments == [
+        "--selection-bounds",
+        str(tmp_path / "gate-managed-boundaries.json"),
+        "--lottery",
+        "POWER_LOTTO",
+        "--window",
+        "RECENT_50",
+    ]
+
+
 def test_retention_evicts_only_authenticated_older_versions(tmp_path: Path) -> None:
     import json
 

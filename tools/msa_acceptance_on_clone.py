@@ -152,6 +152,29 @@ def _new_output(root: Path, output: Path) -> Path:
     return output
 
 
+@contextmanager
+def _protect_registered_source(
+    source: Path, root: Path, registry_hash: str, initial_source: tuple[int, ...]
+) -> Generator[None]:
+    with _shared_writer_lock(source, root) as (fd, lock, lock_identity):
+        _no_lease(source, root)
+        current_source, current_hash = _source(root)
+        source_before = _signature(_checked_path(source))
+        if source_before != initial_source:
+            raise ValueError("source identity changed before clone")
+        if (current_source, current_hash) != (source, registry_hash):
+            raise ValueError("registered source changed")
+        yield
+        if _signature(_checked_path(source)) != source_before:
+            raise ValueError("source identity changed during clone")
+        if (
+            _signature(os.fstat(fd)) != lock_identity
+            or _signature(_checked_path(lock)) != lock_identity
+        ):
+            raise ValueError("writer lock identity changed during clone")
+        _no_lease(source, root)
+
+
 def run(args: argparse.Namespace, *, root: Path) -> int:
     source, registry_hash = _source(root)
     initial_source = _signature(_checked_path(source))
@@ -164,37 +187,21 @@ def run(args: argparse.Namespace, *, root: Path) -> int:
             source, output, purpose="single acceptance report", allow_pre_import_backup=use_backup
         )
         try:
-            if use_backup:
+            with ExitStack() as protection:
+                if not use_backup:
+                    protection.enter_context(
+                        _protect_registered_source(source, root, registry_hash, initial_source)
+                    )
                 clone = stack.enter_context(context)
-                if context.backup is None:
+                if use_backup and context.backup is None:
                     raise ValueError("lease disappeared before backup selection")
                 if _source(root) != (source, registry_hash):
                     raise ValueError("registered source changed during clone")
                 if _signature(_checked_path(output, directory=True))[:2] != output_identity:
                     raise ValueError("output directory changed during clone")
-            else:
-                with _shared_writer_lock(source, root) as (fd, lock, lock_identity):
-                    _no_lease(source, root)
-                    current_source, current_hash = _source(root)
-                    source_before = _signature(_checked_path(source))
-                    if source_before != initial_source:
-                        raise ValueError("source identity changed before clone")
-                    if (current_source, current_hash) != (source, registry_hash):
-                        raise ValueError("registered source changed")
-                    clone = stack.enter_context(context)
-                    if _signature(_checked_path(source)) != source_before:
-                        raise ValueError("source identity changed during clone")
-                    if (
-                        _signature(os.fstat(fd)) != lock_identity
-                        or _signature(_checked_path(lock)) != lock_identity
-                    ):
-                        raise ValueError("writer lock identity changed during clone")
-                    if _source(root) != (source, registry_hash):
-                        raise ValueError("registered source changed during clone")
-                    if _signature(_checked_path(output, directory=True))[:2] != output_identity:
-                        raise ValueError("output directory changed during clone")
-                    _no_lease(source, root)
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError) as exc:
+            if not use_backup and not isinstance(exc, (WriterBusyError, ActiveMergeWriteError)):
+                raise
             stack.close()
             # Allow the suggested command to reuse this new output name.
             with suppress(OSError):
@@ -215,7 +222,7 @@ def run(args: argparse.Namespace, *, root: Path) -> int:
             print("Report only: no baseline comparison was requested.")
         if context.backup:
             print(context.backup.notice, flush=True)
-            return msa_acceptance_report.main(report_args, pre_import_notice=context.backup.notice)
+            return msa_acceptance_report.main(report_args, pre_import_clone=context)
         return msa_acceptance_report.main(report_args)
 
 

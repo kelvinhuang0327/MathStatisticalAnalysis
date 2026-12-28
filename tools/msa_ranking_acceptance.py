@@ -36,7 +36,10 @@ from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    from tools.msa_scratch_clone_guard import TemporaryApfsReadonlyScratchDbClone
 
 LOTTERIES = ("BIG_LOTTO", "POWER_LOTTO", "DAILY_539")
 WINDOWS = ("FULL", "RECENT_750", "RECENT_300", "RECENT_50")
@@ -192,7 +195,9 @@ def ranking_items(store: RankingStore, lottery: str, window: str) -> list[dict[s
         )
 
 
-def _refuse_official_database(database: Path) -> None:
+def _refuse_official_database(
+    database: Path, *, pre_import_clone: TemporaryApfsReadonlyScratchDbClone | None = None
+) -> None:
     from lottolab.infrastructure.persistence.project_database_paths import (
         canonical_project_root,
         project_database_environment,
@@ -237,6 +242,10 @@ def _refuse_official_database(database: Path) -> None:
         record = cast(dict[str, Any], record)
         if not isinstance(record.get("source_path"), str):
             raise ValueError("invalid clone holder record")
+        if pre_import_clone is not None:
+            if not pre_import_clone.matches_pre_import_copy(database, Path(registered), record):
+                raise ValueError("clone does not match the verified pre-import copy")
+            return
         if not Path(record["source_path"]).samefile(Path(registered)):
             raise ValueError("clone source does not match registered database")
         source_size_bytes = record.get("source_size_bytes")

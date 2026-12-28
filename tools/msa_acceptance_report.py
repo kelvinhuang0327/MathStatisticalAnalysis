@@ -36,7 +36,10 @@ import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from tools.msa_scratch_clone_guard import TemporaryApfsReadonlyScratchDbClone
 
 if not __package__:
     _ROOT = Path(__file__).resolve().parents[1]
@@ -241,7 +244,9 @@ def structural_payload(database: Path) -> dict[str, Any] | None:
 
 
 def main(
-    argv: Sequence[str] | None = None, *, pre_import_notice: str | None = None
+    argv: Sequence[str] | None = None,
+    *,
+    pre_import_clone: TemporaryApfsReadonlyScratchDbClone | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--db", type=Path, required=True)
@@ -264,7 +269,14 @@ def main(
         print(f"error: database not found: {database}", file=sys.stderr)
         return 2
     try:
-        acceptance._refuse_official_database(database)  # pyright: ignore[reportPrivateUsage]
+        pre_import_notice = None
+        if pre_import_clone is not None and pre_import_clone.backup is not None:
+            acceptance._refuse_official_database(  # pyright: ignore[reportPrivateUsage]
+                database, pre_import_clone=pre_import_clone
+            )
+            pre_import_notice = pre_import_clone.backup.notice
+        else:
+            acceptance._refuse_official_database(database)  # pyright: ignore[reportPrivateUsage]
     except SystemExit as exc:
         if not args.strict:
             raise

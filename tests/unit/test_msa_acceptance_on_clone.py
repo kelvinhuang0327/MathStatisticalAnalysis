@@ -744,6 +744,12 @@ def test_pre_import_acceptance_while_locked(
 
     monkeypatch.setattr(cli.msa_ranking_acceptance, "take_snapshot", snapshot)
     command = ["--out-dir", str(out), "--skip-structural"]
+    with guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch, allow_pre_import_backup=True
+    ) as copy:
+        with pytest.raises(SystemExit, match="clone source does not match"):
+            cli.msa_acceptance_report.main(["--db", str(copy), *command])
+        assert not out.exists()
     with lock.open("rb") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert cli.main(command) == 2
@@ -785,3 +791,24 @@ def test_pre_import_cached_digest_still_requires_last_after_sha256(
     with pytest.raises(ValueError, match="after_sha256"), context:
         pytest.fail("a previous verification cannot override the last changelog entry")
     assert not list(scratch.iterdir())
+
+
+def test_pre_import_change_at_publication_removes_only_own_files(
+    pre_import: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, scratch, _, backup = pre_import
+    destination = scratch / "copy.db"
+    original_link = os.link
+
+    def replace_after_link(src: Path, dst: Path) -> None:
+        original_link(src, dst)
+        if dst == destination:
+            shutil.copyfile(backup.rename(backup.with_suffix(".old")), backup)
+
+    monkeypatch.setattr(os, "link", replace_after_link)
+    assert guard.main([
+        "clone", "--source", str(source), "--dest", str(destination),
+        "--holder", "test", "--allow-pre-import-backup",
+    ]) == 2
+    assert not any(p.is_file() for p in scratch.parent.rglob("*"))
+    assert backup.is_file()

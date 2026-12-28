@@ -521,7 +521,7 @@ def _source_verification_digest(value: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None:
+def _write_source_verification(record_path: Path, value: dict[str, Any]) -> tuple[int, int]:
     try:
         metadata = record_path.lstat()
     except FileNotFoundError:
@@ -529,7 +529,7 @@ def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None
     else:
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
             raise ValueError("source verification record must be a regular, non-symlink file")
-    _atomic_write_json(record_path, value, replace=True)
+    return _atomic_write_json(record_path, value, replace=True)
 
 
 def _matches_verification(record: dict[str, Any], identity: dict[str, int | str]) -> bool:
@@ -782,10 +782,10 @@ class PreImportBackup:
         for item in self.snapshots:
             if item.resolve(strict=True) != item:
                 raise ValueError(f"symlink in pre-import path: {item}")
+        _require_closed_for_writes(self.path)
         for suffix in _SIDECAR_SUFFIXES:
             if _lexists(Path(f"{self.path}{suffix}")):
                 raise ValueError(f"pre-import backup has a SQLite sidecar: {suffix}")
-        _require_closed_for_writes(self.path)
         if any(_regular_snapshot(item) != before for item, before in self.snapshots.items()):
             raise ValueError("pre-import backup, lease or changelog changed")
 
@@ -992,6 +992,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         self.requested_source = Path(source_db)
         self.allow_pre_import_backup = allow_pre_import_backup
         self.backup: PreImportBackup | None = None
+        self._new_verification: tuple[Path, tuple[int, int]] | None = None
         self.source_db = Path(source_db)
         self.scratch_dir = Path(scratch_dir)
         self.min_reserve_bytes = min_reserve_bytes
@@ -1025,6 +1026,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         if self._active:
             raise RuntimeError("APFS scratch clone context is already active")
 
+        self._new_verification = None
         self.backup = (
             pre_import_backup(self.requested_source) if self.allow_pre_import_backup else None
         )
@@ -1089,12 +1091,30 @@ class TemporaryApfsReadonlyScratchDbClone:
             return self.path
         except BaseException as exc:
             try:
-                self._cleanup_owned_files()
+                self._cleanup_owned_files(rejected=True)
             except OSError as cleanup_error:
                 raise cleanup_error from exc
             finally:
                 self._active = False
             raise
+
+    def matches_pre_import_copy(
+        self, database: Path, registered: Path, holder: dict[str, Any]
+    ) -> bool:
+        """Bind a report to the live context even after backup retention runs."""
+        return (
+            self._active
+            and self.backup is not None
+            and self.requested_source.samefile(registered)
+            and database == self.path
+            and self._clone_identity is not None
+            and _identity(database) == self._clone_identity
+            and _identity(_holder_sidecar(database)) == self._holder_identity
+            and holder.get("source_path") == str(self.backup.path)
+            and holder.get("source_sha256") == self.backup.sha256
+            and holder.get("pre_import_backup") == self.backup.notice
+            and holder.get("source_size_bytes") == database.stat().st_size
+        )
 
     def _write_holder_record(self) -> None:
         self._holder_path = _holder_sidecar(self.path)
@@ -1174,7 +1194,9 @@ class TemporaryApfsReadonlyScratchDbClone:
             }
             verification["record_sha256"] = _source_verification_digest(verification)
             if locked:
-                _write_source_verification(record_path, verification)
+                published = _write_source_verification(record_path, verification)
+                if self.backup:
+                    self._new_verification = record_path, published
         finally:
             if locked:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -1215,7 +1237,9 @@ class TemporaryApfsReadonlyScratchDbClone:
             raise ValueError("APFS clone changed during verification")
         return source_digest
 
-    def _cleanup_owned_files(self) -> None:
+    def _cleanup_owned_files(self, *, rejected: bool = False) -> None:
+        if rejected and self._new_verification:
+            _remove_owned_sidecar(*self._new_verification)
         _remove_owned_sidecar(self._holder_path, self._holder_identity)
         if (
             self.clone_path is not None
@@ -1237,7 +1261,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         traceback: object,
     ) -> Literal[False]:
         try:
-            self._cleanup_owned_files()
+            self._cleanup_owned_files(rejected=exception is not None)
         except OSError as cleanup_error:
             if exception is not None:
                 raise cleanup_error from exception

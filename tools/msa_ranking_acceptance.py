@@ -33,7 +33,8 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -53,6 +54,69 @@ type Snapshot = dict[str, Any]
 type Items = list[dict[str, Any]]
 # Keys are local to one lottery/window. An absent field differs from an explicit null.
 type StrategyKey = tuple[tuple[str, str | int | None], ...]
+
+
+@dataclasses.dataclass
+class ExactExpectationCacheUsage:
+    hits: int = 0
+    misses: int = 0
+
+
+def _clear_exact_expectation_result_cache(module: Any) -> None:
+    module._geometry_probability.cache_clear()
+
+
+@contextmanager
+def track_exact_expectation_cache_usage() -> Generator[ExactExpectationCacheUsage]:
+    """Count the persistent cache lookups made during one ranking calculation."""
+    from lottolab.application import replay_official_ranking
+
+    module: Any = replay_official_ranking
+    original: Callable[..., Any] = module._persistent_exact_expectation
+    usage = ExactExpectationCacheUsage()
+
+    def counted(key: Any, ticket_count: int) -> Any:
+        result = original(key, ticket_count)
+        if result is None:
+            usage.misses += 1
+        else:
+            usage.hits += 1
+        return result
+
+    _clear_exact_expectation_result_cache(module)
+    module._persistent_exact_expectation = counted
+    try:
+        yield usage
+    finally:
+        module._persistent_exact_expectation = original
+        _clear_exact_expectation_result_cache(module)
+
+
+def exact_expectation_cache_result(
+    status: dict[str, Any], usage: ExactExpectationCacheUsage
+) -> dict[str, Any]:
+    result = dict(status)
+    result["hits"] = usage.hits
+    result["misses"] = usage.misses
+    if status.get("state") == "ACTIVE":
+        if usage.misses:
+            result["state"] = "PARTIAL" if usage.hits else "MISS"
+        elif usage.hits == 0:
+            result["state"] = "NOT_USED"
+    return result
+
+
+def print_exact_expectation_cache_usage(status: dict[str, Any]) -> None:
+    print(
+        "精確期望快取實際使用: "
+        f"state={status['state']} hits={status['hits']} misses={status['misses']}",
+        file=sys.stderr,
+    )
+    if status["misses"] > 0:
+        print(
+            "提醒: 可用 tools/msa_build_exact_expectation_cache.py 補齊未命中的快取群組。",
+            file=sys.stderr,
+        )
 
 
 class RankingStore(Protocol):
@@ -185,26 +249,38 @@ def _refuse_official_database(database: Path) -> None:
 
 
 def take_snapshot(
-    store: RankingStore, lotteries: Iterable[str], windows: Iterable[str]
+    store: RankingStore,
+    lotteries: Iterable[str],
+    windows: Iterable[str],
+    *,
+    cache_status: dict[str, Any] | None = None,
 ) -> Snapshot:
     rankings: dict[str, list[dict[str, Any]]] = {}
-    for lottery in lotteries:
-        for window in windows:
-            rankings[f"{lottery}/{window}"] = ranking_items(store, lottery, window)
-    return {"rankings": rankings}
+    selected_status = exact_expectation_cache_status() if cache_status is None else cache_status
+    with track_exact_expectation_cache_usage() as usage:
+        for lottery in lotteries:
+            for window in windows:
+                rankings[f"{lottery}/{window}"] = ranking_items(store, lottery, window)
+    final_status = exact_expectation_cache_result(selected_status, usage)
+    print_exact_expectation_cache_usage(final_status)
+    return {"rankings": rankings, "exact_expectation_cache": final_status}
 
 
 def exact_expectation_cache_status() -> dict[str, Any]:
-    """Report whether the read-only persistent exact-expectation cache is usable."""
+    """Resolve, validate, and configure the cache selected for this calculation."""
     from lottolab.application.replay_official_ranking import (
         EXACT_EXPECTATION_CACHE_DB_ENV,
         EXACT_EXPECTATION_CACHE_TABLE,
+        configure_exact_expectation_cache,
         open_exact_expectation_cache_read_only,
     )
     from lottolab.infrastructure.persistence.project_database_paths import (
         project_database_environment,
     )
 
+    # A request with no cache or a rejected override must not inherit a prior
+    # cache connection when a process handles more than one request.
+    configure_exact_expectation_cache(None)
     try:
         path = project_database_environment(os.environ).get(EXACT_EXPECTATION_CACHE_DB_ENV)
     except (OSError, TypeError, ValueError) as exc:
@@ -226,7 +302,21 @@ def exact_expectation_cache_status() -> dict[str, Any]:
             connection.close()
     except (OSError, sqlite3.Error, TypeError, ValueError, ZeroDivisionError) as exc:
         return {"state": "REJECTED", "path": str(path), "reason": str(exc)}
+    configure_exact_expectation_cache(resolved)
     return {"state": "ACTIVE", "path": str(resolved), "entries": entries}
+
+
+def _registered_exact_expectation_cache_path() -> Path | None:
+    """Return the configured cache path without an explicit environment override."""
+    from lottolab.application.replay_official_ranking import EXACT_EXPECTATION_CACHE_DB_ENV
+    from lottolab.infrastructure.persistence.project_database_paths import (
+        project_database_environment,
+    )
+
+    environment = dict(os.environ)
+    environment.pop(EXACT_EXPECTATION_CACHE_DB_ENV, None)
+    path = project_database_environment(environment).get(EXACT_EXPECTATION_CACHE_DB_ENV)
+    return None if not path else Path(path).expanduser().resolve()
 
 
 def _print_exact_expectation_cache_status(
@@ -289,6 +379,25 @@ def _max_observed_target_draw_id(
 
 
 def take_strict_snapshot(
+    store: RankingStore,
+    lotteries: Iterable[str],
+    windows: Iterable[str],
+    selection_bounds_path: Path | None = None,
+    *,
+    cache_status: dict[str, Any] | None = None,
+) -> Snapshot:
+    selected_status = exact_expectation_cache_status() if cache_status is None else cache_status
+    with track_exact_expectation_cache_usage() as usage:
+        snapshot = _take_strict_snapshot_data(
+            store, lotteries, windows, selection_bounds_path
+        )
+    final_status = exact_expectation_cache_result(selected_status, usage)
+    print_exact_expectation_cache_usage(final_status)
+    snapshot["exact_expectation_cache"] = final_status
+    return snapshot
+
+
+def _take_strict_snapshot_data(
     store: RankingStore,
     lotteries: Iterable[str],
     windows: Iterable[str],
@@ -1024,6 +1133,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.require_expectation_cache:
+            selected_path = Path(str(cache_status.get("path", ""))).expanduser().resolve()
+            try:
+                registered_path = _registered_exact_expectation_cache_path()
+            except (OSError, TypeError, ValueError) as exc:
+                print(
+                    "--require-expectation-cache: cannot verify registered cache path "
+                    f"({exc}); refusing before database read",
+                    file=sys.stderr,
+                )
+                return 2
+            if registered_path is None or selected_path != registered_path:
+                print(
+                    "--require-expectation-cache: selected cache is not the registered cache; "
+                    "refusing before database read",
+                    file=sys.stderr,
+                )
+                return 2
         from lottolab.infrastructure.persistence.replay_backfill_store import (
             SQLiteBackfillStore,
         )
@@ -1053,14 +1180,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                     lotteries,
                     args.window,
                     selection_bounds_path=args.selection_bounds,
+                    cache_status=cache_status,
                 )
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"NOT COMPARABLE: {exc}", file=sys.stderr)
                 return 2
         else:
             store = SQLiteBackfillStore(database, read_only=True)
-            result = take_snapshot(store, lotteries, args.window or ("FULL",))
-        result["exact_expectation_cache"] = cache_status
+            result = take_snapshot(
+                store,
+                lotteries,
+                args.window or ("FULL",),
+                cache_status=cache_status,
+            )
+        final_cache_status = cast(dict[str, Any], result["exact_expectation_cache"])
+        if args.require_expectation_cache and (
+            final_cache_status["state"] not in {"ACTIVE", "NOT_USED"}
+            or final_cache_status["misses"] > 0
+        ):
+            print(
+                "--require-expectation-cache: at least one exact expectation was not served "
+                "by the cache; refusing to write snapshot",
+                file=sys.stderr,
+            )
+            return 2
         args.out.write_text(json.dumps(result, indent=2, sort_keys=True, default=str) + "\n")
         print(f"wrote {args.out} ({len(result['rankings'])} rankings)")
         return 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import os
 import shlex
@@ -120,12 +121,14 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     ),
 }
 TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
+MERGE_RUNTIME_DATA_PATHS = (
+    "config/holdout_boundaries.json",
+    "config/strategy_source_parity.json",
+)
+
 # Repository files each tool reads at run time, besides its imported modules.
 TOOL_RUNTIME_DATA_PATHS: dict[str, tuple[str, ...]] = {
-    "msa_merge": (
-        "config/holdout_boundaries.json",
-        "config/strategy_source_parity.json",
-    ),
+    "msa_merge": MERGE_RUNTIME_DATA_PATHS,
     "msa_delete": ("tools/protected_paths.txt",),
     "msa_merge_marker_retire": ("config", "src/lottolab/strategies/data"),
 }
@@ -683,6 +686,26 @@ def check_main_freshness(
         )
         return 0
 
+    if writes and tool_name == "msa_merge":
+        tracked_diff = _git(["diff", "--quiet", "HEAD", "--"], current_worktree)
+        dependency_report = merge_dependency_change_report(current_worktree)
+        if (
+            fetched.returncode == 0
+            and tracked_diff.returncode == 0
+            and ahead == "0"
+            and behind.isdigit()
+            and int(behind) > 0
+            and dependency_report is not None
+            and not dependency_report[1]
+        ):
+            dependency_count, _ = dependency_report
+            print(
+                "msa_merge stale import allowed: "
+                f"main 落後 {behind} 個提交; 相依檔 {dependency_count} 個; 沒變。",
+                file=output,
+            )
+            return 0
+
     label = UNRELATED_ADVANCE_TOOL_LABELS.get(tool_name)
     changed_dependencies = ""
     if writes and label is not None:
@@ -735,3 +758,39 @@ def check_main_freshness(
         print("refusing write because the main checkout is outdated", file=errors)
         return 2
     return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    repo_path: Path | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Report msa_merge dependency changes since a commit without changing Git state."""
+    output = stdout or sys.stdout
+    errors = stderr or sys.stderr
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--since", required=True, help="commit to compare with origin/main")
+    args = parser.parse_args(argv)
+    checkout = (repo_path or Path(__file__).resolve().parent.parent).resolve()
+    report = merge_dependency_change_report(checkout, since=args.since)
+    if report is None:
+        print("msa_main_freshness: cannot determine msa_merge dependency changes.", file=errors)
+        return 2
+    dependency_count, changed_paths = report
+    print(f"origin/main 相依檢查起點: {args.since}", file=output)
+    print(f"相依檔案數: {dependency_count}", file=output)
+    if changed_paths:
+        print("狀態: 有變", file=output)
+        print("變更檔案:", file=output)
+        for path in changed_paths:
+            print(path, file=output)
+        return 3
+    print("狀態: 沒變", file=output)
+    print("變更檔案: 無", file=output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

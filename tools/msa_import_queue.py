@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,8 +38,10 @@ from tools.msa_merge_lineage_decisions import (
     _selection_manifest_filter,
 )
 from tools.msa_merge_runtime import (
+    StderrRecorder,
     _process_is_alive,
     confirm_owner_write,
+    failure_next_step,
     prevent_idle_sleep,
     send_macos_notification,
 )
@@ -753,6 +755,9 @@ def _status_snapshot() -> dict[str, Any]:
         "recent_runs": runs[:10],
         "latest_result": latest,
     }
+    reason = snapshot.get("reason")
+    if isinstance(reason, str) and reason:
+        snapshot["next_step"] = failure_next_step(reason)
     if latest_error is not None:
         snapshot["latest_result_error"] = latest_error
     return snapshot
@@ -1048,17 +1053,22 @@ def _run(
                     # Hand off space reservation to msa_merge so queue and merge
                     # leases never double-count the same import.
                     active_lease.release()
-                    code = merge._merge_and_activate_single_version_cohorts(
-                        item.source,
-                        execute=True,
-                        clone_target=clone_target,
-                        allow_identical_overlap=False,
-                        accept_activated_holds=False,
-                        confirmation=confirm,
-                        backup_path=item.backup_path,
-                    )
+                    error_output = StderrRecorder(sys.stderr)
+                    with redirect_stderr(error_output):
+                        code = merge._merge_and_activate_single_version_cohorts(
+                            item.source,
+                            execute=True,
+                            clone_target=clone_target,
+                            allow_identical_overlap=False,
+                            accept_activated_holds=False,
+                            confirmation=confirm,
+                            backup_path=item.backup_path,
+                        )
                     if code:
-                        raise ValueError(f"import failed for {item.source} (exit {code})")
+                        detail = error_output.text.strip()
+                        raise ValueError(
+                            detail or f"import failed for {item.source} (exit {code})"
+                        )
                     state["items"][index]["state"] = "完成"
                     _write_run_state(state)
                     _write_state(state)

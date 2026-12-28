@@ -26,6 +26,7 @@ from typing import Any, cast
 from urllib.parse import quote
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
+from lottolab.application.holdout.read_guard import guard_draw_read
 
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 WINDOWS = ("FULL", "RECENT_50")
@@ -405,6 +406,12 @@ def _read_evidence(
             if draw_id in official_rows:
                 raise RecountError("duplicate official draw evidence")
             official_rows[draw_id] = dict(record)
+    # The SQL above is bounded; this fails loudly if that bound ever misses.
+    guard_draw_read(
+        lottery,
+        sorted({*target_rows, *official_rows}),
+        entry_point="tools/msa_independent_prize_recount.py",
+    )
     return dict(cell_rows), {"targets": target_rows, "official": official_rows}
 
 

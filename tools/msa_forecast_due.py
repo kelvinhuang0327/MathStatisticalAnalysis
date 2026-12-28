@@ -695,6 +695,97 @@ def format_text(report: Mapping[str, object]) -> str:
     return "\n".join(lines)
 
 
+def progress_summary(report: Mapping[str, object], *, now: datetime) -> dict[str, object]:
+    """Return the compact forecast status shared by progress and planning tools."""
+    from tools.msa_fetch_official_draws import LOTTERY_RULES
+
+    observed = now.astimezone(TAIPEI)
+    source_lotteries = cast(Mapping[str, Mapping[str, object]], report["lotteries"])
+    big_lotto_schedule = cast(Mapping[str, object], report["big_lotto_schedule"])
+    labels = {
+        LotteryType.BIG_LOTTO.value: "大樂透",
+        LotteryType.DAILY_539.value: "今彩 539",
+        LotteryType.POWER_LOTTO.value: "威力彩",
+    }
+    rows: list[dict[str, object]] = []
+    for lottery in LOTTERIES:
+        entry = source_lotteries[lottery]
+        deadline_text = entry["next_deadline_taipei"]
+        remaining_seconds = entry["remaining_seconds"]
+        remaining_text = entry["remaining"]
+        registration_status = "每週登記" if entry["weekly_registration"] else "沒有登記，無法驗證"
+        if lottery == LotteryType.BIG_LOTTO.value:
+            next_date = big_lotto_schedule["next_draw_date"]
+            deadline_text = None
+            remaining_seconds = None
+            if big_lotto_schedule["status"] == "齊全" and isinstance(next_date, str):
+                big_deadline = datetime.combine(
+                    date.fromisoformat(next_date), time(20, 0), TAIPEI
+                )
+                deadline_text = big_deadline.isoformat(timespec="minutes")
+                remaining_seconds = int((big_deadline - observed).total_seconds())
+                remaining_text = _format_remaining(remaining_seconds)
+            registration_status = f"大樂透排程：{big_lotto_schedule['status']}"
+        last_date = date.fromisoformat(cast(str, entry["last_local_draw_date"]))
+        elapsed_days = max(0, (observed.date() - last_date).days)
+        if observed.hour < 21:
+            elapsed_days = max(0, elapsed_days - 1)
+        lag = sum(
+            1
+            for offset in range(1, elapsed_days + 1)
+            if (last_date + timedelta(days=offset)).weekday()
+            in LOTTERY_RULES[LotteryType(lottery)].draw_weekdays
+        )
+        unsettled = cast(int, entry["drawn_unsettled_count"])
+        registered = cast(bool, entry["weekly_registration"])
+        needs_action = unsettled > 0 or (
+            isinstance(remaining_seconds, int) and remaining_seconds < 72 * 3600
+        )
+        rows.append(
+            {
+                "lottery": lottery,
+                "label": labels[lottery],
+                "next_deadline_taipei": deadline_text,
+                "remaining_seconds": remaining_seconds,
+                "remaining": remaining_text,
+                "unsettled_count": unsettled,
+                "draws_behind": lag,
+                "registration_status": registration_status,
+                "status": (
+                    "沒有登記，無法驗證；需處理"
+                    if lottery == LotteryType.POWER_LOTTO.value and unsettled > 0
+                    else "沒有登記，無法驗證"
+                    if lottery == LotteryType.POWER_LOTTO.value
+                    else "需處理"
+                    if lottery == LotteryType.BIG_LOTTO.value
+                    and (needs_action or big_lotto_schedule["status"] != "齊全")
+                    else "需處理"
+                    if registered and needs_action
+                    else "正常"
+                ),
+            }
+        )
+    return cast(
+        dict[str, object],
+        _json_roundtrip({"lotteries": rows, "commands": report["commands"]}),
+    )
+
+
+def collect_progress_summary(main_root: Path, *, now: datetime | None = None) -> dict[str, object]:
+    """Read the same protected forecast sources used by the due-check CLI."""
+    observed = now or datetime.now(TAIPEI)
+    report = build_report(
+        records_path=main_root / DEFAULT_RECORDS,
+        database_path=main_root / DEFAULT_DATABASE,
+        readiness_root=msa_forecast_readiness.DEFAULT_OPERATION_ROOT,
+        settlement_root=main_root / DEFAULT_SETTLEMENT_ROOT,
+        main_root=main_root,
+        output_root=main_root / DEFAULT_OUTPUT_ROOT,
+        now=observed,
+    )
+    return progress_summary(report, now=observed)
+
+
 def main(argv: Sequence[str] | None = None, *, now: datetime | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text")

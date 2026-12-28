@@ -32,10 +32,25 @@ def test_cache_rejects_old_and_changed_main(monkeypatch: pytest.MonkeyPatch) -> 
     tool = load_tool()
     monkeypatch.setattr(tool, "datetime", FixedDateTime)
     now = FixedDateTime(2026, 1, 1, tzinfo=UTC)
-    snapshot = {"created_at": now.isoformat(), "main_commit": "one"}
+    snapshot: dict[str, Any] = {
+        "created_at": now.isoformat(),
+        "main_commit": "one",
+        "fields": {"forward_forecast": {"value": "UNKNOWN"}},
+    }
     assert tool.valid(snapshot, "one", 600)
     assert not tool.valid(snapshot, "two", 600)
     snapshot["created_at"] = (now - timedelta(seconds=601)).isoformat()
+    assert not tool.valid(snapshot, "one", 600)
+
+
+def test_old_cache_without_forecast_source_is_invalidated() -> None:
+    tool = load_tool()
+    snapshot: dict[str, Any] = {
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "main_commit": "one",
+        "fields": {"claims": {"value": []}},
+    }
+
     assert not tool.valid(snapshot, "one", 600)
 
 
@@ -88,7 +103,7 @@ def test_concurrent_refresh_single_calculation(
             "schema_version": 3,
             "created_at": tool.stamp(),
             "main_commit": commit,
-            "fields": {},
+            "fields": {"forward_forecast": {"value": "UNKNOWN"}},
         }
 
     monkeypatch.setattr(tool, "compute", calculate)
@@ -231,6 +246,7 @@ def _exercise_invalidation(tool: ModuleType, root: Path) -> None:
             "created_at": tool.stamp(),
             "main_commit": commit,
             "generation": len(generations),
+            "fields": {"forward_forecast": {"value": "UNKNOWN"}},
         }
 
     tool.__dict__["compute"] = calculate
@@ -429,7 +445,12 @@ def test_real_ref_change_invalidates_cache(tmp_path: Path, monkeypatch: pytest.M
 
     def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
         calls.append(commit)
-        return {"schema_version": 3, "created_at": tool.stamp(), "main_commit": commit}
+        return {
+            "schema_version": 3,
+            "created_at": tool.stamp(),
+            "main_commit": commit,
+            "fields": {"forward_forecast": {"value": "UNKNOWN"}},
+        }
 
     monkeypatch.setattr(tool, "compute", calculate)
     assert tool.snapshot(600, False)["main_commit"] == first

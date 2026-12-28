@@ -255,8 +255,12 @@ def test_program_identity_uses_index_metadata_without_reading_inputs(
 
     original_run = subprocess.run
 
-    def cross_volume_index(command: Any, *args: Any, **kwargs: Any) -> Any:
-        result = original_run(command, *args, **kwargs)
+    def cross_volume_index(
+        command: list[str], *args: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = cast(
+            subprocess.CompletedProcess[bytes], original_run(command, *args, **kwargs)
+        )
         if command[1:3] != ["ls-files", "--stage"]:
             return result
         output = re.sub(rb"(?m)(  dev: )\d+", rb"\g<1>0", result.stdout)

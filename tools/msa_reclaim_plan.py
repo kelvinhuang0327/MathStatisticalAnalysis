@@ -77,6 +77,7 @@ SALVAGE_PREVIEW_TIMEOUT_SECONDS = 120
 WORKTREE_DELETE_WORKERS = 16
 WORKTREE_DELETE_TIMEOUT_SECONDS = 120
 WORKTREE_STATE_TIMEOUT_SECONDS = 45
+WORKTREE_FINGERPRINT_WORKERS = 32
 
 # A list is usable only when every source named here returned a complete result.
 # Keep these dependencies centralized; count nulling and Owner instructions share them.
@@ -636,6 +637,65 @@ def _worktree_state_fingerprint(
         return digest.hexdigest()
     except OSError:
         return None
+
+
+def _worktree_state_fingerprints(
+    records: Sequence[tuple[Path, str | None]],
+    *,
+    main_checkout: Path,
+    record_details: Mapping[str, Mapping[str, str]],
+    extras_by_path: Mapping[str, Mapping[str, object]],
+    protected: msa_delete.ProtectionSnapshot,
+    reuse_context_available: bool,
+    worker_count: int = WORKTREE_FINGERPRINT_WORKERS,
+) -> dict[str, str | None]:
+    """Compute the same per-worktree fingerprints with bounded I/O parallelism."""
+    if worker_count < 1:
+        raise ValueError("worktree fingerprint worker count must be positive")
+    prepared_protected_paths = msa_delete.prepare_protected_paths(protected)
+
+    def fingerprint(record: tuple[Path, str | None]) -> tuple[str, str | None]:
+        path, lock_reason = record
+        key = os.path.normpath(str(path))
+        details = record_details.get(key, {})
+        extras = extras_by_path.get(key, {})
+        recent_error = extras.get("recent_error")
+        if not isinstance(recent_error, str):
+            recent_error = None
+        can_fingerprint = (
+            reuse_context_available
+            and not _same_path(path, main_checkout)
+            and lock_reason is None
+            and msa_delete.protected_overlap(path, protected, prepared_protected_paths) is None
+        )
+        if not can_fingerprint:
+            return key, None
+        return key, _worktree_state_fingerprint(
+            path,
+            details.get("HEAD"),
+            details.get("branch"),
+            lock_reason,
+            recent=extras.get("recent") is True,
+            recent_error=recent_error,
+            busy_branch=extras.get("busy_branch") is True,
+        )
+
+    if not records:
+        return {}
+    result: dict[str, str | None] = {}
+    max_workers = min(worker_count, len(records))
+    with ThreadPoolExecutor(
+        max_workers=max_workers, thread_name_prefix="msa-worktree-fingerprint"
+    ) as pool:
+        for number, (key, value) in enumerate(pool.map(fingerprint, records), start=1):
+            result[key] = value
+            if number % 50 == 0 or number == len(records):
+                print(
+                    f"msa_reclaim_plan: fingerprints {number}/{len(records)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    return result
 
 
 def _worktree_reuse_context(
@@ -2065,6 +2125,7 @@ def _build_plan(
         "scratch_inspections": adaptive_worker_count(SCRATCH_INSPECTION_WORKERS),
         "worktree_states": adaptive_worker_count(WORKTREE_DELETE_WORKERS),
         "worktree_delete_previews": adaptive_worker_count(WORKTREE_DELETE_WORKERS),
+        "worktree_fingerprints": adaptive_worker_count(WORKTREE_FINGERPRINT_WORKERS),
         "salvage_previews": adaptive_worker_count(SALVAGE_PREVIEW_WORKERS),
     }
 
@@ -2221,37 +2282,15 @@ def _build_plan(
 
         fingerprint_start = time.monotonic()
         print("msa_reclaim_plan: checking worktree fingerprints", file=sys.stderr, flush=True)
-        prepared_protected_paths = msa_delete.prepare_protected_paths(protected)
-        for number, (path, lock_reason) in enumerate(records, start=1):
-            if number % 50 == 0:
-                print(f"msa_reclaim_plan: fingerprints {number}/{len(records)}", file=sys.stderr)
-            key = os.path.normpath(str(path))
-            details = record_details.get(key, {})
-            extras = extras_by_path.get(key, {})
-            recent_error = extras.get("recent_error")
-            if not isinstance(recent_error, str):
-                recent_error = None
-            can_fingerprint = (
-                worktree_reuse_context is not None
-                and not _same_path(path, root)
-                and lock_reason is None
-                and msa_delete.protected_overlap(path, protected, prepared_protected_paths)
-                is None
-            )
-            fingerprint = (
-                _worktree_state_fingerprint(
-                    path,
-                    details.get("HEAD"),
-                    details.get("branch"),
-                    lock_reason,
-                    recent=extras.get("recent") is True,
-                    recent_error=recent_error,
-                    busy_branch=extras.get("busy_branch") is True,
-                )
-                if can_fingerprint
-                else None
-            )
-            state_fingerprints[key] = fingerprint
+        state_fingerprints = _worktree_state_fingerprints(
+            records,
+            main_checkout=root,
+            record_details=record_details,
+            extras_by_path=extras_by_path,
+            protected=protected,
+            reuse_context_available=worktree_reuse_context is not None,
+            worker_count=worker_budget["worktree_fingerprints"],
+        )
 
         timings["worktree_fingerprints"] = round(time.monotonic() - fingerprint_start, 3)
         prior_context, prior_items = _previous_worktree_items(previous_plan)

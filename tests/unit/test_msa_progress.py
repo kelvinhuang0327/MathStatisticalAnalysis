@@ -568,6 +568,10 @@ def test_progress_cli_ranking_is_opt_in(
         return {"ranking_snapshot": None}
 
     monkeypatch.setattr(progress, "collect_report", collect)
+    def checkout_root(_root: Path) -> Path:
+        return Path("/missing")
+
+    monkeypatch.setattr(progress, "resolve_main_checkout_root", checkout_root)
 
     assert progress.main(arguments) == 0
     assert seen == [expected]

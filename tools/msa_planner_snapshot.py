@@ -454,7 +454,9 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
 def valid(snapshot: Any, commit: str, max_age: float) -> bool:
     try:
         age = (datetime.now(UTC) - parsed_time(snapshot["created_at"])).total_seconds()
-        return snapshot["main_commit"] == commit and 0 <= age < max_age
+        fields = cast(dict[str, Any], snapshot["fields"])
+        has_forecast_source = isinstance(fields.get("forward_forecast"), dict)
+        return snapshot["main_commit"] == commit and has_forecast_source and 0 <= age < max_age
     except (KeyError, TypeError, ValueError):
         return False
 
@@ -519,14 +521,17 @@ def snapshot(max_age: float, refresh: bool) -> dict[str, Any]:
 
 
 def render(result: dict[str, Any]) -> str:
-    fields = result["fields"]
+    fields = cast(dict[str, Any], result["fields"])
     lines = [
         "近 3 小時已被認領的題目",
         json.dumps(fields["claims"], ensure_ascii=False),
         "需要 Owner 處理的急件",
     ]
-    forecast_field = fields["forward_forecast"]
-    forecast = forecast_field["value"]
+    forecast_field_value = fields.get("forward_forecast")
+    forecast_field = cast(dict[str, Any], forecast_field_value)
+    if not isinstance(forecast_field_value, dict):
+        forecast_field = {"value": "UNKNOWN", "reason": "快照缺少前瞻預測資料"}
+    forecast = cast(object, forecast_field.get("value", "UNKNOWN"))
     if isinstance(forecast, dict):
         lines.append("前瞻預測：")
         for row in cast(list[dict[str, Any]], forecast["lotteries"]):
@@ -540,7 +545,7 @@ def render(result: dict[str, Any]) -> str:
         lines.append("  預覽指令：" + commands["preview"])
         lines.append("  Owner 登記指令：" + commands["write_owner_only"])
     else:
-        reason = forecast_field.get("reason", "檢查失敗")
+        reason = cast(str, forecast_field.get("reason", "檢查失敗"))
         lines.append(f"前瞻預測：無法判斷（{reason}）")
     space = fields["space"]["value"]
     if isinstance(space, dict) and space["available_bytes"] < 5 * 1024**3:

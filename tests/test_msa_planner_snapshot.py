@@ -85,7 +85,7 @@ def test_concurrent_refresh_single_calculation(
             f.write("one\n")
         time.sleep(1)
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "created_at": tool.stamp(),
             "main_commit": commit,
             "fields": {},
@@ -133,7 +133,7 @@ def test_stopped_calculator_releases_lock(tmp_path: Path, monkeypatch: pytest.Mo
             entered.set()
             time.sleep(20)
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "created_at": tool.stamp(),
             "main_commit": commit,
             "fields": {},
@@ -227,7 +227,7 @@ def _exercise_invalidation(tool: ModuleType, root: Path) -> None:
     def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
         generations.append(commit)
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "created_at": tool.stamp(),
             "main_commit": commit,
             "generation": len(generations),
@@ -382,7 +382,10 @@ def test_read_only_slot_records_and_paused_owner(
         after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
         assert before == after
         assert result["capacity"] == 2
-        assert result["active"] == [{"slot": 1, "pid": child.pid, "label": "test", "ticket": 1}]
+        assert result["short_capacity"] == 1
+        assert result["active"] == [
+            {"slot": 1, "lane": "general", "pid": child.pid, "label": "test", "ticket": 1}
+        ]
         assert result["waiting"] == []
         fields: dict[str, Any] = {
             "claims": {"value": []},
@@ -408,8 +411,10 @@ def test_read_only_slot_records_and_paused_owner(
 def test_old_snapshot_schema_is_not_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tool = load_tool()
     monkeypatch.setattr(tool, "CACHE", tmp_path)
-    (tmp_path / "snapshot.json").write_text('{"schema_version": 1}', encoding="utf-8")
-    assert tool.read_cache() is None
+    cache_file = tmp_path / "snapshot.json"
+    for old_version in (1, 2):
+        cache_file.write_text(json.dumps({"schema_version": old_version}), encoding="utf-8")
+        assert tool.read_cache() is None
 
 
 def test_real_ref_change_invalidates_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -424,7 +429,7 @@ def test_real_ref_change_invalidates_cache(tmp_path: Path, monkeypatch: pytest.M
 
     def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
         calls.append(commit)
-        return {"schema_version": 2, "created_at": tool.stamp(), "main_commit": commit}
+        return {"schema_version": 3, "created_at": tool.stamp(), "main_commit": commit}
 
     monkeypatch.setattr(tool, "compute", calculate)
     assert tool.snapshot(600, False)["main_commit"] == first
@@ -455,3 +460,72 @@ def test_cleanup_group_permission_failure_preserves_results(
     monkeypatch.setattr(tool.os, "killpg", denied)
     result = tool.compute("commit")
     assert result["fields"]["good"]["value"] == 123
+
+
+def test_short_lane_slot_and_waiting_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+    import os
+
+    tool = load_tool()
+    monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path))
+    monkeypatch.setenv("MSA_HEAVY_SLOT_COUNT", "1")
+    slot = tmp_path / "short-slot-1.lock"
+    later = tmp_path / "wait-short-00000000000000000002-1-abcd.lock"
+    earlier = tmp_path / "wait-00000000000000000001-1-abcd.lock"
+    ctx = mp.get_context("fork")
+    entered, release = ctx.Event(), ctx.Event()
+
+    def hold() -> None:
+        files = [path.open("w+", encoding="utf-8") for path in (slot, later, earlier)]
+        try:
+            for stream, value in zip(
+                files,
+                (
+                    {"pid": os.getpid(), "label": "short", "ticket": 2, "lane": "short"},
+                    {"pid": os.getpid(), "label": "later", "ticket": 2, "lane": "short"},
+                    {"pid": os.getpid(), "label": "earlier", "ticket": 1},
+                ),
+                strict=True,
+            ):
+                fcntl.lockf(stream, fcntl.LOCK_EX)
+                json.dump(value, stream)
+                stream.flush()
+            entered.set()
+            release.wait(10)
+        finally:
+            for stream in files:
+                stream.close()
+
+    child = ctx.Process(target=hold)
+    child.start()
+    try:
+        assert entered.wait(5)
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+        result = tool.collect_slots()
+        assert result["short_capacity"] == 1
+        assert result["active"] == [
+            {"pid": child.pid, "label": "short", "ticket": 2, "lane": "short", "slot": 1}
+        ]
+        assert [row["ticket"] for row in result["waiting"]] == [1, 2]
+        assert [row["lane"] for row in result["waiting"]] == ["general", "short"]
+        assert before == {
+            p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()
+        }
+        fields: dict[str, Any] = {
+            "claims": {"value": []},
+            "space": {"value": {"available_bytes": 6 * 1024**3}},
+            "processes": {
+                "value": {
+                    "over_2_gib": [],
+                    "paused": [{"pid": 123, "ancestors": [child.pid], "state": "T"}],
+                }
+            },
+            "heavy_slots": {"value": result},
+        }
+        assert "暫停程序占用名額" in tool.render({"fields": fields})
+    finally:
+        release.set()
+        child.join(timeout=5)
+        if child.is_alive():
+            child.terminate()
+            child.join()

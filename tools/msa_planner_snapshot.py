@@ -282,20 +282,38 @@ def collect_slots() -> dict[str, Any]:
         except ValueError:
             pass
     active: list[dict[str, Any]] = []
-    for number in range(1, capacity + 1):
-        path = directory / f"slot-{number}.lock"
+    # HSP provides a separate short lane in addition to general capacity.
+    for lane, count in (("general", capacity), ("short", 1)):
+        for number in range(1, count + 1):
+            prefix = "short-slot" if lane == "short" else "slot"
+            path = directory / f"{prefix}-{number}.lock"
+            try:
+                record = read_locked_record(path)
+            except FileNotFoundError:
+                continue
+            if record is not None:
+                active.append({**record, "slot": number, "lane": lane})
+    waiting: list[dict[str, Any]] = []
+    for path in directory.glob("wait-*.lock"):
         try:
             record = read_locked_record(path)
         except FileNotFoundError:
+            # A completed waiter can disappear after the directory scan.
             continue
         if record is not None:
-            active.append({"slot": number, **record})
-    waiting: list[dict[str, Any]] = []
-    for path in sorted(directory.glob("wait-*.lock")):
-        record = read_locked_record(path)
-        if record is not None:
-            waiting.append(record)
-    return {"capacity": capacity, "active": active, "waiting": waiting}
+            ticket = record.get("ticket")
+            if not isinstance(ticket, int) or isinstance(ticket, bool):
+                raise ValueError(f"{path}: invalid ticket")
+            lane = record.get("lane")
+            if lane is None and path.name.startswith("wait-short-"):
+                lane = "short"
+            elif lane is None:
+                lane = "general"
+            if lane not in ("general", "short"):
+                raise ValueError(f"{path}: invalid lane")
+            waiting.append({**record, "lane": lane})
+    waiting.sort(key=lambda item: int(item["ticket"]))
+    return {"capacity": capacity, "short_capacity": 1, "active": active, "waiting": waiting}
 
 
 SOURCES = {
@@ -355,7 +373,7 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
     context = mp.get_context("fork")
     jobs: dict[str, tuple[Any, Any]] = {}
     result: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "created_at": stamp(),
         "main_commit": commit,
         "fields": {},
@@ -433,7 +451,7 @@ def valid(snapshot: Any, commit: str, max_age: float) -> bool:
 def read_cache() -> Any:
     try:
         value = load_object(CACHE / "snapshot.json")
-        return value if value.get("schema_version") == 2 else None
+        return value if value.get("schema_version") == 3 else None
     except (OSError, ValueError):
         return None
 

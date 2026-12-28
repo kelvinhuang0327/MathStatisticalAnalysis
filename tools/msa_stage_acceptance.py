@@ -694,6 +694,230 @@ def _warmup_exit_evidence(
     return "EXPECTED_LEADING_WARMUP_EXIT", evidence_hash, log_hash
 
 
+def _direct_replay_warmup_evidence(
+    script_path: Path | None,
+    *,
+    stage: Path,
+    main_root: Path,
+    manifest_path: Path,
+    manifest_task_id: str,
+    stage_sha256: str,
+    progress: StageProgress,
+    work_exit_code: int,
+) -> tuple[str, str, str]:
+    """Verify the historical SPF3 direct replay script, rc, log, and stage binding."""
+    if script_path is None:
+        raise ValueError("DIRECT_WORK_EXIT_EVIDENCE_REQUIRED")
+    if manifest_task_id != "spf3-nonengine-port-land":
+        raise ValueError("DIRECT_WORK_EXIT_TASK_ID_MISMATCH")
+    if work_exit_code != 2 or script_path != stage.parent / "run-k5-retry.zsh":
+        raise ValueError("DIRECT_WORK_EXIT_IDENTITY_MISMATCH")
+    if script_path.is_symlink() or not script_path.is_file():
+        raise ValueError("DIRECT_WORK_EXIT_SCRIPT_MISSING_OR_UNSAFE")
+    log_path = stage.parent / "k5-replay-retry.log"
+    rc_path = stage.parent / "k5-replay-retry.rc"
+    for path, reason in (
+        (log_path, "DIRECT_WORK_EXIT_LOG_MISSING_OR_UNSAFE"),
+        (rc_path, "DIRECT_WORK_EXIT_RC_MISSING_OR_UNSAFE"),
+    ):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(reason)
+
+    script_hash = _sha256(script_path)
+    log_hash = _sha256(log_path)
+    rc_hash = _sha256(rc_path)
+    try:
+        script_lines = script_path.read_text(encoding="utf-8").splitlines()
+        rc_text = rc_path.read_text(encoding="ascii")
+        manifest = _json_object(json.loads(manifest_path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("DIRECT_WORK_EXIT_EVIDENCE_UNREADABLE") from exc
+    if manifest is None:
+        raise ValueError("DIRECT_WORK_EXIT_MANIFEST_INVALID")
+    if manifest.get("db_path") != str(stage) or manifest.get("db_sha256") != stage_sha256:
+        raise ValueError("DIRECT_WORK_EXIT_STAGE_HASH_MISMATCH")
+    if rc_text != "2\n":
+        raise ValueError("DIRECT_WORK_EXIT_RC_MISMATCH")
+    if len(script_lines) != 8 or script_lines[0] != "#!/bin/zsh":
+        raise ValueError("DIRECT_WORK_EXIT_SCRIPT_FORMAT_MISMATCH")
+    if not script_lines[1].startswith("M=") or not script_lines[2].startswith("W="):
+        raise ValueError("DIRECT_WORK_EXIT_SCRIPT_PATH_MISMATCH")
+    if script_lines[1] != f"M={main_root}":
+        raise ValueError("DIRECT_WORK_EXIT_MAIN_PATH_MISMATCH")
+    worktree_raw = script_lines[2].removeprefix("W=")
+    worktree = Path(worktree_raw)
+    if (
+        not worktree.is_absolute()
+        or worktree.name != "spf1-nonengine-port-fix"
+        or ".task-worktrees" not in worktree.parts
+        or worktree.is_symlink()
+        or not worktree.is_dir()
+    ):
+        raise ValueError("DIRECT_WORK_EXIT_WORKTREE_MISMATCH")
+    expected_output_assignment = (
+        "O=$M/.task-data/_scratch/spf3-nonengine-port-land-20261224"
+    )
+    if script_lines[3] != expected_output_assignment:
+        raise ValueError("DIRECT_WORK_EXIT_OUTPUT_PATH_MISMATCH")
+    expected_output = main_root / expected_output_assignment.removeprefix("O=$M/")
+    if expected_output.resolve() != stage.parent.resolve():
+        raise ValueError("DIRECT_WORK_EXIT_STAGE_PATH_MISMATCH")
+    if script_lines[5:] != [
+        "rc=$?",
+        "printf '%s\\n' \"$rc\" >$O/k5-replay-retry.rc",
+        "exit $rc",
+    ]:
+        raise ValueError("DIRECT_WORK_EXIT_SCRIPT_TERMINATION_MISMATCH")
+
+    runs = _json_list(manifest.get("runs")) or []
+    strategies = _json_list(manifest.get("strategies")) or []
+    if len(runs) != 1 or len(strategies) != 2:
+        raise ValueError("DIRECT_WORK_EXIT_MANIFEST_SCOPE_MISMATCH")
+    run = _json_object(runs[0])
+    if run is None or run.get("lottery_type") != "BIG_LOTTO":
+        raise ValueError("DIRECT_WORK_EXIT_RUN_MISMATCH")
+    run_id = run.get("run_id")
+    expected_counts = _json_object(run.get("expected_counts")) or {}
+    date_range = _json_object(run.get("target_draw_range")) or {}
+    expected_target_count = expected_counts.get("targets")
+    expected_cell_count = expected_counts.get("cells")
+    if (
+        not isinstance(run_id, str)
+        or type(expected_target_count) is not int
+        or type(expected_cell_count) is not int
+        or expected_target_count != progress.target_count
+        or expected_cell_count != progress.expected_cells
+    ):
+        raise ValueError("DIRECT_WORK_EXIT_MANIFEST_COUNTS_MISMATCH")
+    strategy_ids: list[str] = []
+    for raw_strategy in strategies:
+        strategy = _json_object(raw_strategy)
+        if strategy is None:
+            raise ValueError("DIRECT_WORK_EXIT_STRATEGY_MANIFEST_INVALID")
+        strategy_id = strategy.get("strategy_id")
+        if not isinstance(strategy_id, str):
+            raise ValueError("DIRECT_WORK_EXIT_STRATEGY_MANIFEST_INVALID")
+        strategy_ids.append(strategy_id)
+    if (
+        len(set(strategy_ids)) != 2
+        or sorted(strategy_ids) != sorted(item.strategy_id for item in progress.strategies)
+    ):
+        raise ValueError("DIRECT_WORK_EXIT_STRATEGY_MISMATCH")
+
+    source_records = _json_list(run.get("source_records")) or []
+    official_sources = [
+        _json_object(item)
+        for item in source_records
+        if (_json_object(item) or {}).get("source_kind") == "OFFICIAL_HISTORICAL"
+    ]
+    if len(official_sources) != 1 or official_sources[0] is None:
+        raise ValueError("DIRECT_WORK_EXIT_SOURCE_MISMATCH")
+    locator = official_sources[0].get("source_locator")
+    source_hash = run.get("source_hash")
+    if (
+        not isinstance(locator, str)
+        or "#" not in locator
+        or not isinstance(source_hash, str)
+        or len(source_hash) != 64
+        or any(character not in "0123456789abcdef" for character in source_hash)
+        or official_sources[0].get("source_hash") != source_hash
+        or not locator.endswith("#" + source_hash)
+    ):
+        raise ValueError("DIRECT_WORK_EXIT_SOURCE_MISMATCH")
+    source_database = Path(locator.partition("#")[0])
+    if (
+        not source_database.is_absolute()
+        or source_database.is_symlink()
+        or source_database.parent != stage.parent / "replay-source"
+    ):
+        raise ValueError("DIRECT_WORK_EXIT_SOURCE_MISMATCH")
+    start_date = date_range.get("first_target_draw_date")
+    end_date = date_range.get("last_target_draw_date")
+    if not isinstance(start_date, str) or not isinstance(end_date, str):
+        raise ValueError("DIRECT_WORK_EXIT_DATE_RANGE_MISSING")
+
+    command_line = script_lines[4]
+    redirection = " >$O/k5-replay-retry.log 2>&1"
+    if not command_line.endswith(redirection):
+        raise ValueError("DIRECT_WORK_EXIT_LOG_REDIRECTION_MISMATCH")
+    expanded = command_line.removesuffix(redirection)
+    expanded = expanded.replace("$M", str(main_root)).replace("$W", str(worktree))
+    expanded = expanded.replace("$O", str(stage.parent))
+    try:
+        command = shlex.split(expanded)
+    except ValueError as exc:
+        raise ValueError("DIRECT_WORK_EXIT_COMMAND_INVALID") from exc
+    prefix = [
+        str(main_root / ".venv/bin/python"), "-B",
+        str(main_root / "tools/msa_heavy_slot.py"), "run", "--label", "SPF3-K5-retry",
+        "--", "env", f"PYTHONPATH={worktree}/src",
+        str(main_root / ".venv/bin/python"), "-B", "-m",
+        "lottolab.interfaces.cli.replay_backfill",
+    ]
+    source_order = [
+        "legacy_biglotto__covering_strategy_research__214ecc206fc9__source_order_v1",
+        "legacy_biglotto__backtest_sum_constraint__acb3b118300d__source_order_v1",
+    ]
+    expected_arguments: list[str] = [
+        "--lottery-type", "BIG_LOTTO",
+        "--source-database", str(source_database),
+        "--database", str(stage),
+    ]
+    for strategy_id in source_order:
+        expected_arguments.extend(("--strategy-id", strategy_id))
+    expected_arguments.extend((
+        "--start-date", start_date,
+        "--end-date", end_date,
+        "--read-mode", "experiment",
+        "--batch-size", "250",
+    ))
+    if command != [*prefix, *expected_arguments]:
+        raise ValueError("DIRECT_WORK_EXIT_COMMAND_MISMATCH")
+
+    try:
+        log_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        final_line = next(line.strip() for line in reversed(log_lines) if line.strip())
+        summary = _json_object(json.loads(final_line))
+    except (OSError, StopIteration, json.JSONDecodeError) as exc:
+        raise ValueError("DIRECT_WORK_EXIT_LOG_SUMMARY_INVALID") from exc
+    status_counts = _json_object(summary.get("status_counts")) if summary else None
+    newly_calculated = summary.get("newly_calculated_count") if summary else None
+    existing_skipped = summary.get("existing_skipped_count") if summary else None
+    if (
+        summary is None
+        or summary.get("run_id") != run_id
+        or summary.get("status") != "FINISHED_WITH_GAPS"
+        or type(summary.get("expected_cells")) is not int
+        or summary.get("expected_cells") != progress.expected_cells
+        or type(summary.get("processed_cells")) is not int
+        or summary.get("processed_cells") != progress.expected_cells
+        or type(summary.get("pending_cells")) is not int
+        or summary.get("pending_cells") != 0
+        or type(summary.get("failed_count")) is not int
+        or summary.get("failed_count") != 0
+        or type(newly_calculated) is not int
+        or type(existing_skipped) is not int
+        or newly_calculated + existing_skipped != progress.expected_cells
+        or status_counts is None
+        or status_counts.get("COMPLETE") != sum(item.complete for item in progress.strategies)
+        or status_counts.get("NOT_ELIGIBLE") != sum(item.warmup for item in progress.strategies)
+        or not any(item.warmup for item in progress.strategies)
+        or not progress.complete
+        or any(item.reasons for item in progress.strategies)
+    ):
+        raise ValueError("DIRECT_WORK_EXIT_NOT_EXPLAINED_BY_LEADING_WARMUP")
+    stats = (script_path.stat(), log_path.stat(), rc_path.stat(), manifest_path.stat())
+    if not (
+        stats[0].st_mtime_ns <= stats[1].st_mtime_ns
+        <= stats[2].st_mtime_ns <= stats[3].st_mtime_ns
+    ):
+        raise ValueError("DIRECT_WORK_EXIT_EVIDENCE_ORDER_MISMATCH")
+    evidence_digest = hashlib.sha256(
+        f"{script_hash}\0{rc_hash}".encode("ascii")
+    ).hexdigest()
+    return "EXPECTED_LEADING_WARMUP_EXIT", evidence_digest, log_hash
+
+
 def _formal_token(root: Path) -> tuple[int, int, int, int] | None:
     try:
         registry = project_database_environment({})
@@ -714,6 +938,7 @@ def evaluate_stage(
     main_root: Path | None = None,
     work_exit_code: int | None = None,
     worker_evidence: Path | None = None,
+    direct_worker_script: Path | None = None,
     runner: CommandRunner = _default_runner,
     head_reader: HeadReader = _git_heads,
     formal_token_reader: Callable[[Path], tuple[int, int, int, int] | None] = _formal_token,
@@ -759,15 +984,31 @@ def evaluate_stage(
             stage, stage_token
         )
         if work_exit_code == 2:
-            exit_classification, evidence_token, log_token = _warmup_exit_evidence(
-                worker_evidence,
-                stage=stage,
-                main_root=selected_main_root,
-                manifest_task_id=manifest_task_id,
-                stage_sha256=stage_token,
-                progress=progress,
-                work_exit_code=work_exit_code,
-            )
+            if worker_evidence is not None and direct_worker_script is not None:
+                raise ValueError("WORK_EXIT_EVIDENCE_AMBIGUOUS")
+            if direct_worker_script is not None:
+                exit_classification, evidence_token, log_token = (
+                    _direct_replay_warmup_evidence(
+                        direct_worker_script,
+                        stage=stage,
+                        main_root=selected_main_root,
+                        manifest_path=_manifest_path,
+                        manifest_task_id=manifest_task_id,
+                        stage_sha256=stage_token,
+                        progress=progress,
+                        work_exit_code=work_exit_code,
+                    )
+                )
+            else:
+                exit_classification, evidence_token, log_token = _warmup_exit_evidence(
+                    worker_evidence,
+                    stage=stage,
+                    main_root=selected_main_root,
+                    manifest_task_id=manifest_task_id,
+                    stage_sha256=stage_token,
+                    progress=progress,
+                    work_exit_code=work_exit_code,
+                )
         else:
             exit_classification = "EXIT_ZERO"
         heads_before = head_reader(selected_main_root)
@@ -921,15 +1162,29 @@ def evaluate_stage(
         evidence_after: str | None = None
         log_after: str | None = None
         if work_exit_code == 2:
-            _classification_after, evidence_after, log_after = _warmup_exit_evidence(
-                worker_evidence,
-                stage=stage,
-                main_root=selected_main_root,
-                manifest_task_id=task_id_after,
-                stage_sha256=stage_token,
-                progress=after_progress,
-                work_exit_code=work_exit_code,
-            )
+            if direct_worker_script is not None:
+                _classification_after, evidence_after, log_after = (
+                    _direct_replay_warmup_evidence(
+                        direct_worker_script,
+                        stage=stage,
+                        main_root=selected_main_root,
+                        manifest_path=_manifest_after_path,
+                        manifest_task_id=task_id_after,
+                        stage_sha256=stage_token,
+                        progress=after_progress,
+                        work_exit_code=work_exit_code,
+                    )
+                )
+            else:
+                _classification_after, evidence_after, log_after = _warmup_exit_evidence(
+                    worker_evidence,
+                    stage=stage,
+                    main_root=selected_main_root,
+                    manifest_task_id=task_id_after,
+                    stage_sha256=stage_token,
+                    progress=after_progress,
+                    work_exit_code=work_exit_code,
+                )
         if (
             after_progress.sha256 != stage_token
             or manifest_after != manifest_before
@@ -1008,7 +1263,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lottery", default="BIG_LOTTO", choices=("BIG_LOTTO",))
     parser.add_argument("--expect-full-ranked", required=True, type=int)
     parser.add_argument("--work-exit-code", type=int)
-    parser.add_argument("--worker-evidence", type=Path)
+    evidence_group = parser.add_mutually_exclusive_group()
+    evidence_group.add_argument("--worker-evidence", type=Path)
+    evidence_group.add_argument("--direct-worker-script", type=Path)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.expect_full_ranked < 0:
@@ -1019,6 +1276,7 @@ def main(argv: list[str] | None = None) -> int:
         lottery_type=args.lottery,
         work_exit_code=args.work_exit_code,
         worker_evidence=args.worker_evidence,
+        direct_worker_script=args.direct_worker_script,
     )
     report = _report(result)
     if args.json:

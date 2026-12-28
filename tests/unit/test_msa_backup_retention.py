@@ -6,6 +6,7 @@ import fcntl
 import io
 import json
 import os
+import sqlite3
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -172,6 +173,146 @@ def orphan_setup(env: Env) -> Path:
     return orphan
 
 
+def identical_sqlite_orphan_setup(env: Env) -> tuple[Path, Path]:
+    source = env.root / "source.sqlite3"
+    connection = sqlite3.connect(source)
+    connection.execute("CREATE TABLE sample (value TEXT NOT NULL)")
+    connection.execute("INSERT INTO sample VALUES ('same backup bytes')")
+    connection.commit()
+    connection.close()
+    data = bytearray(source.read_bytes())
+    data[24:28] = (166).to_bytes(4, "big")
+    kept = env.add_backup(T3, "2026-12-13T07:04:25+00:00", data=bytes(data))
+    orphan = env.backups / T1
+    orphan.write_bytes(data)
+    return orphan, kept
+
+
+def test_equal_counter_and_pages_are_deletable_only_when_full_sha256_matches(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orphan, kept = identical_sqlite_orphan_setup(env)
+    real_hash = msa_backup_retention._sha256_file  # pyright: ignore[reportPrivateUsage]
+    hashes: list[Path] = []
+
+    def record_hash(path: Path) -> str:
+        hashes.append(path)
+        return real_hash(path)
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", record_hash)
+    row = by_name(env.plan())[orphan.name]
+    digest = real_hash(orphan)
+
+    assert row.action == "DELETE"
+    assert row.change_counter == 166
+    assert row.page_count is not None
+    assert row.reason == f"內容和保留備份完全相同；SHA-256 {digest}"
+    assert row.content_sha256 == digest
+    assert row.retained_path == kept
+    assert row.retained_sha256 == digest
+    assert hashes == [orphan, kept]
+
+
+def test_equal_counter_and_pages_with_one_byte_difference_are_not_deletable(env: Env) -> None:
+    orphan, _kept = identical_sqlite_orphan_setup(env)
+    data = bytearray(orphan.read_bytes())
+    data[-1] ^= 1
+    orphan.write_bytes(data)
+
+    row = by_name(env.plan())[orphan.name]
+
+    assert row.action == "SKIP"
+    assert "完整 SHA-256 不同" in row.reason
+    assert not env.plan().deletions
+
+
+@pytest.mark.parametrize("case", ["greater_counter", "different_pages", "open"])
+def test_equal_header_hashing_is_skipped_when_counter_pages_or_open_check_disallow_it(
+    env: Env, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "open":
+        orphan, _kept = identical_sqlite_orphan_setup(env)
+    else:
+        orphan = orphan_setup(env)
+    if case == "greater_counter":
+        orphan.write_bytes(sqlite_header(167, 42))
+    elif case == "different_pages":
+        orphan.write_bytes(sqlite_header(166, 123))
+    elif case == "open":
+        env.open_paths.add(str(orphan))
+
+    def unexpected_hash(_path: Path) -> str:
+        pytest.fail("SHA-256 must not run for a blocked or unequal-header backup")
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", unexpected_hash)
+    row = by_name(env.plan())[orphan.name]
+
+    assert row.action == "SKIP"
+
+
+def test_preview_without_equal_header_orphan_never_hashes_backups(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    three_backups(env)
+
+    def unexpected_hash(_path: Path) -> str:
+        pytest.fail("ordinary changelog backups do not need full-file SHA-256")
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", unexpected_hash)
+    plan = env.plan()
+
+    assert len(plan.kept) == 1
+    assert len(plan.deletions) == 2
+
+
+def test_equal_duplicate_candidate_replaced_after_confirmation_cancels_batch(env: Env) -> None:
+    orphan, _kept = identical_sqlite_orphan_setup(env)
+
+    def replace_candidate() -> None:
+        changed = bytearray(orphan.read_bytes())
+        changed[-1] ^= 1
+        orphan.write_bytes(changed)
+
+    code, output = run_main(env, ["--execute"], HookedTtyInput("y\n", replace_candidate))
+
+    assert code == 1
+    assert "候選清單與預覽不同" in output
+    assert orphan.exists()
+
+
+def test_equal_duplicate_candidate_cancels_when_retained_backup_disappears_after_preview(
+    env: Env,
+) -> None:
+    orphan, kept = identical_sqlite_orphan_setup(env)
+
+    code, output = run_main(
+        env,
+        ["--execute"],
+        HookedTtyInput("y\n", lambda: kept.unlink()),
+    )
+
+    assert code == 1
+    assert "候選清單與預覽不同" in output
+    assert orphan.exists()
+    assert not kept.exists()
+
+
+def test_equal_duplicate_execute_leaves_retained_backup_readonly_openable(env: Env) -> None:
+    orphan, kept = identical_sqlite_orphan_setup(env)
+
+    code, output = run_main(env, ["--execute"], TtyInput("y\n"))
+
+    connection = sqlite3.connect(f"{kept.as_uri()}?mode=ro", uri=True)
+    try:
+        connection.execute("PRAGMA schema_version").fetchone()
+    finally:
+        connection.close()
+    assert code == 0
+    assert "完成：刪除 1 份" in output
+    assert not orphan.exists()
+    assert kept.exists()
+
+
 def test_interrupted_merge_backup_is_separate_deletion_candidate(env: Env) -> None:
     orphan = orphan_setup(env)
     code, text = run_main(env, [])
@@ -207,7 +348,7 @@ def test_interrupted_merge_backup_safety_checks(env: Env, case: str, reason: str
         orphan.rename(env.backups / T4)
         orphan = env.backups / T4
     elif case == "counter":
-        orphan.write_bytes(sqlite_header(166))
+        orphan.write_bytes(sqlite_header(167))
     elif case == "header":
         orphan.write_bytes(b"invalid")
     elif case in {"wal", "journal", "shm"}:
@@ -461,6 +602,8 @@ def test_preview_changes_nothing_and_writes_no_log(env: Env) -> None:
     assert code == 0
     assert "只預覽，沒有刪除任何東西" in text
     assert "預估可回收私有大小" in text
+    assert "備份私有大小合計接近 0" in text
+    assert "tools/msa_clone_group_reclaim.py" in text
     assert snapshot(env.backups) == before_backups
     assert env.changelog.read_bytes() == before_changelog
     assert not env.log.exists()
@@ -681,7 +824,7 @@ def patch_per_user_lsof(
         if command[-1:] == ["-v"]:
             response = version or FakeProcess(0, stderr=MACOS_LSOF_VERSION)
             assert kwargs["timeout"] == 15
-        elif "-F0pfn" in command:
+        elif "-F0pcfn" in command:
             response = FakeProcess(1)
             assert kwargs["timeout"] == 60
         else:
@@ -726,7 +869,7 @@ def test_macos_lsof_version_and_per_user_sentinel_prove_clear_status(
     reason = check(target, coverage_probe=probe)
     assert calls == [
         ["/fake/lsof", "-v"],
-        ["/fake/lsof", "-nP", "-F0pfn", "--", str(target.resolve())],
+        ["/fake/lsof", "-nP", "-F0pcfn", "--", str(target.resolve())],
         ["/fake/lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())],
     ]
     assert reason is None
@@ -814,7 +957,7 @@ def test_macos_version_does_not_clear_unsafe_backup(
     runtime = dataclass_replace(env.runtime(), open_check=open_check)
     plan = msa_backup_retention.build_plan(runtime, keep=1)
     rows = by_name(plan)
-    assert calls[-1] == ["/fake/lsof", "-nP", "-F0pfn", "--", str(target.resolve())]
+    assert calls[-1] == ["/fake/lsof", "-nP", "-F0pcfn", "--", str(target.resolve())]
     assert rows[T1].action == "SKIP" and reason in rows[T1].reason
     assert rows[T3].action == "KEEP"
     assert not plan.deletions and not unlinks
@@ -832,7 +975,7 @@ def test_lsof_check_treats_open_unknown_and_failed_as_not_deletable(
     assert "UNKNOWN" in (check(target) or "")
     assert calls == [
         ["/fake/lsof", "-v"],
-        ["/fake/lsof", "-nP", "-F0pfn", "--", str(target)],
+        ["/fake/lsof", "-nP", "-F0pcfn", "--", str(target)],
     ]
 
     alias = tmp_path / "backup-alias.sqlite3"
@@ -1057,6 +1200,133 @@ def test_both_backup_sources_skip_unknown_open_status(env: Env) -> None:
     assert "UNKNOWN" in rows[listed.name].reason
     assert rows[orphan.name].action == "SKIP"
     assert "UNKNOWN" in rows[orphan.name].reason
+
+
+def test_atomic_exchange_backup_is_kept_when_it_is_the_only_backup(env: Env) -> None:
+    backup = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange"
+    )
+
+    row = by_name(env.plan())[backup.name]
+
+    assert row.action == "KEEP"
+
+
+def test_atomic_exchange_backup_retention_keeps_newest_and_lists_older(env: Env) -> None:
+    older = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange", data=b"old"
+    )
+    newer = env.add_backup(
+        T2, "2026-12-13T07:04:25+00:00", kind="atomic_exchange", data=b"new"
+    )
+
+    rows = by_name(env.plan())
+
+    assert rows[newer.name].action == "KEEP"
+    assert rows[older.name].action == "DELETE"
+
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=env.runtime(), stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert not older.exists()
+    assert newer.is_file()
+
+
+def test_open_atomic_exchange_backup_is_never_deleted(env: Env) -> None:
+    backup = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange"
+    )
+    env.open_paths.add(str(backup))
+
+    row = by_name(env.plan())[backup.name]
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=env.runtime(), stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert row.action == "SKIP"
+    assert "仍被開啟" in row.reason
+    assert backup.is_file()
+
+
+def test_execute_reports_open_pid_and_does_not_unlink_backup(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    older = env.add_backup(T1, "2026-12-12T13:14:39+00:00")
+    env.add_backup(T3, "2026-12-13T07:04:25+00:00")
+    output_record = f"p123\0\ncworker\0\nf3r\0\nn{older}\0\n"
+    patch_lsof(monkeypatch, found=True, result=FakeProcess(0, stdout=output_record))
+    runtime = dataclass_replace(
+        env.runtime(), open_check=msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    )
+    unlinks: list[Path] = []
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", unlinks.append)
+    output = io.StringIO()
+
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=runtime, stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert older.exists()
+    assert unlinks == []
+    assert "PID 123（worker）" in output.getvalue()
+    assert "等它結束後重跑" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "truncated",
+        "missing_pid",
+        "missing_fd",
+        "filename_newline",
+        "extra_newline",
+        "stderr",
+        "unknown_field",
+    ],
+)
+def test_execute_never_unlinks_backup_when_lsof_is_incomplete(
+    env: Env, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    older = env.add_backup(T1, "2026-12-12T13:14:39+00:00")
+    env.add_backup(T3, "2026-12-13T07:04:25+00:00")
+    valid = f"p123\0\ncworker\0\nf3r\0\nn{older}\0\n"
+    outputs = {
+        "truncated": valid[:-2],
+        "missing_pid": f"cworker\0\nf3r\0\nn{older}\0\n",
+        "missing_fd": f"p123\0\ncworker\0\nn{older}\0\n",
+        "filename_newline": f"p123\0\ncworker\0\nf3r\0\nn{older}\ncontinued\0\n",
+        "extra_newline": f"p123\0\ncworker\0\nf3r\0\nn{older}\0\n\n",
+        "stderr": valid,
+        "unknown_field": f"p123\0\nxunknown\0\nf3r\0\nn{older}\0\n",
+    }
+    patch_lsof(
+        monkeypatch,
+        found=True,
+        result=FakeProcess(
+            0,
+            stdout=outputs[case],
+            stderr="lsof: warning" if case == "stderr" else "",
+        ),
+    )
+    runtime = dataclass_replace(
+        env.runtime(), open_check=msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    )
+    unlinks: list[Path] = []
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", unlinks.append)
+
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=runtime, stdin=TtyInput("y\n"), stdout=io.StringIO()
+    )
+
+    assert code == 0
+    assert older.exists()
+    assert unlinks == []
 
 
 def test_execute_rechecks_open_state_and_identity_before_unlink(

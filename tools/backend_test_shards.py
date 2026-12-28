@@ -329,9 +329,33 @@ def _node_ids_sha256(node_ids: list[str]) -> str:
     return hashlib.sha256("\0".join(sorted(node_ids)).encode("utf-8")).hexdigest()
 
 
+def _selected_test_files(node_ids: list[str]) -> set[str]:
+    selection_file = os.environ.get("MSA_CI_SELECTION_FILE")
+    if not selection_file:
+        return {_test_file_for_node_id(node_id) for node_id in node_ids}
+    payload = json.loads(Path(selection_file).read_text(encoding="utf-8"))
+    if payload.get("run_all") is True:
+        return {_test_file_for_node_id(node_id) for node_id in node_ids}
+    tests = payload.get("tests")
+    if not isinstance(tests, list):
+        raise ValueError("CI selector report does not contain a tests list")
+    selected: set[str] = set()
+    for row_value in cast(list[object], tests):
+        if not isinstance(row_value, dict):
+            raise ValueError("CI selector report has an invalid test row")
+        row = cast(dict[object, object], row_value)
+        if not isinstance(row.get("path"), str):
+            raise ValueError("CI selector report has an invalid test row")
+        selected_path = row["path"]
+        if isinstance(selected_path, str):
+            selected.add(selected_path)
+    return selected
+
+
 def check_integrity(
     node_ids: list[str] | None = None,
     timing_payload: dict[str, Any] | None = None,
+    selected_files: set[str] | None = None,
 ) -> int:
     if timing_payload is None:
         timing_payload = _load_timing_payload()
@@ -340,8 +364,19 @@ def check_integrity(
     if node_ids is None:
         node_ids = _collect_node_ids()
     collected_files = {_test_file_for_node_id(node_id) for node_id in node_ids}
-    plan = build_assignment_plan(timings, collected_files, defaulted_files)
-    expected_counts = Counter(node_ids)
+    selected = collected_files if selected_files is None else selected_files
+    unknown_selected = selected - collected_files
+    if unknown_selected:
+        print(f"::error::CI selection includes uncollected test files: {sorted(unknown_selected)}")
+        return 1
+    plan = build_assignment_plan(timings, selected, defaulted_files)
+    expected_node_ids = [
+        node_id
+        for node_id in node_ids
+        if _test_file_for_node_id(node_id) in selected
+        or _test_file_for_node_id(node_id) in CERTIFICATE_FILES
+    ]
+    expected_counts = Counter(expected_node_ids)
     missing_certificates = sorted(
         path
         for path in CERTIFICATE_FILES
@@ -378,6 +413,14 @@ def check_integrity(
     print(f"CERTIFICATE_TEST_NODE_IDS={len(certificate_ids)}")
     print(f"SHARDED_TEST_NODE_IDS={sum(map(len, shard_ids.values()))}")
     print(f"ASSIGNED_TEST_NODE_IDS={len(combined)}")
+    unrun_files = collected_files - selected - set(CERTIFICATE_FILES)
+    print(f"SELECTED_TEST_FILE_COUNT={len(selected - set(CERTIFICATE_FILES))}")
+    print(f"UNRUN_TEST_FILE_COUNT={len(unrun_files)}")
+    print(f"UNRUN_TEST_NODE_COUNT={len(node_ids) - len(combined)}")
+    if unrun_files:
+        print("UNRUN_TEST_REASON=not selected by PR affected-test analysis")
+        for path in sorted(unrun_files):
+            print(f"UNRUN_TEST_FILE={path}")
     print(f"DUPLICATE_TEST_NODE_IDS={duplicate_count}")
     print(f"MISSING_TEST_NODE_IDS={missing_count}")
     print(f"EXTRA_TEST_NODE_IDS={extra_count}")
@@ -412,13 +455,17 @@ def check_integrity(
             )
         manifest = {
             "schema_version": 1,
-            "collected_node_count": len(node_ids),
+            "collected_node_count": len(combined),
+            "selected_test_file_count": len(selected - set(CERTIFICATE_FILES)),
+            "unrun_test_file_count": len(unrun_files),
+            "unrun_test_node_count": len(node_ids) - len(combined),
             "certificate_node_count": len(certificate_ids),
             "certificate_files": certificate_files,
             "shards": [
                 {
                     "shard": shard_id,
                     "collected_node_count": len(shard_ids[shard_id]),
+                    "assigned_file_count": len(plan.assignments[shard_id]),
                     "collected_node_ids_sha256": _node_ids_sha256(shard_ids[shard_id]),
                 }
                 for shard_id in SHARD_IDS
@@ -439,8 +486,19 @@ def check_integrity(
 
 def run_pytest_files(paths: tuple[str, ...] | list[str], *, shard_id: str | None = None) -> int:
     if not paths:
-        print("No pytest files were assigned", file=sys.stderr)
-        return 2
+        if shard_id is None:
+            print("No pytest files were assigned", file=sys.stderr)
+            return 2
+        print(
+            "MSA_EMPTY_SHARD_JSON="
+            + json.dumps(
+                {"schema_version": 1, "shard": shard_id, "selected_file_count": 0},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            flush=True,
+        )
+        return 0
     missing = [path for path in paths if not (ROOT / path).is_file()]
     if missing:
         for path in missing:
@@ -882,7 +940,15 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.check:
-        return check_integrity()
+        try:
+            node_ids = _collect_node_ids()
+            return check_integrity(
+                node_ids=node_ids,
+                selected_files=_selected_test_files(node_ids),
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"::error::Could not load affected-test selection: {exc}", file=sys.stderr)
+            return 1
 
     if args.refresh_timings is not None:
         try:
@@ -954,7 +1020,12 @@ def main() -> int:
     timings = _load_timings(timing_payload)
     defaulted_files = _load_defaulted_files(timing_payload)
     node_ids = _collect_node_ids()
-    test_files = {_test_file_for_node_id(node_id) for node_id in node_ids}
+    all_test_files = {_test_file_for_node_id(node_id) for node_id in node_ids}
+    try:
+        test_files = _selected_test_files(node_ids) & all_test_files
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"::error::Could not load affected-test selection: {exc}", file=sys.stderr)
+        return 1
     plan = build_assignment_plan(timings, test_files, defaulted_files)
     _report_timing_differences(plan)
     paths = plan.assignments[args.run_shard]

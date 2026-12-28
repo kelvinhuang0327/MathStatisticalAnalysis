@@ -55,6 +55,70 @@ def test_exact_completed_scratch_path_is_preview_only(tmp_path: Path) -> None:
     }
 
 
+def test_malformed_completed_followup_keeps_exact_path_on_hold(tmp_path: Path) -> None:
+    invalid_values: list[object] = [{"next": "work"}, ["work"], True, 1, 1.5]
+
+    for index, next_step in enumerate(invalid_values):
+        path = tmp_path / f"out-{index}"
+        chain = _chain(output=str(path))
+        chain["members"][0]["done"]["next_step"] = next_step
+        row = build_resources(
+            [chain],
+            [_item(str(path))],
+            scratch_root=tmp_path,
+            trusted=True,
+        )[0]
+
+        assert row["status"] == "HOLD"
+        assert row["reason_code"] == "TASK_CHAIN_INCOMPLETE"
+        assert row["required_release_evidence"]
+
+
+def test_valid_empty_completed_followup_remains_preview_only(tmp_path: Path) -> None:
+    values: list[object] = [None, "", "   ", "none", "無", "無下一步", "completed"]
+
+    for index, next_step in enumerate(values):
+        path = tmp_path / f"out-{index}"
+        chain = _chain(output=str(path))
+        if next_step is None:
+            chain["members"][0]["done"].pop("next_step")
+        else:
+            chain["members"][0]["done"]["next_step"] = next_step
+        row = build_resources(
+            [chain],
+            [_item(str(path))],
+            scratch_root=tmp_path,
+            trusted=True,
+        )[0]
+
+        assert row["status"] == "PREVIEW_ONLY"
+        assert row["reason_code"] == "OWNER_CONFIRMATION_REQUIRED"
+
+
+def test_malformed_followup_on_any_member_holds_every_exact_member_path(tmp_path: Path) -> None:
+    first_path = tmp_path / "first"
+    second_path = tmp_path / "second"
+    chain = _chain(output=str(first_path))
+    chain["members"].append(
+        {
+            "code": "t1-second",
+            "owner": {"output_root_path": str(second_path)},
+            "done": {"outcome": "COMPLETED", "next_step": []},
+        }
+    )
+
+    rows = build_resources(
+        [chain],
+        [_item(str(first_path)), _item(str(second_path))],
+        scratch_root=tmp_path,
+        trusted=True,
+    )
+
+    assert len(rows) == 2
+    assert all(row["status"] == "HOLD" for row in rows)
+    assert all(row["reason_code"] == "TASK_CHAIN_INCOMPLETE" for row in rows)
+
+
 def test_missing_path_link_untrusted_plan_and_active_task_are_held(tmp_path: Path) -> None:
     items = [
         _item(str(tmp_path / "undeclared")),

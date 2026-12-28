@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools" / "msa_heavy_submit.py"
 SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"
 TASK = "test-task"
+TEST_NOW = datetime(2026, 12, 28, 12, 55, tzinfo=UTC)
 
 # Implements bootstrap, print, and bootout the way launchd treats a RunAtLoad job
 # without KeepAlive: a new process group, a clean environment, and only the main
@@ -46,6 +48,11 @@ if action == "bootstrap":
         raise SystemExit(5)
     job = plistlib.loads(Path(sys.argv[3]).read_bytes())
     record = HERE / (job["Label"] + ".loaded")
+    if (HERE / "bootstrap-only").exists():
+        if record.exists():
+            raise SystemExit(5)
+        record.write_text("pending")
+        raise SystemExit(0)
     if record.exists():
         raise SystemExit(5)
     environment = {"PATH": "/usr/bin:/bin", **job.get("EnvironmentVariables", {}), **EXTRA}
@@ -62,9 +69,19 @@ if action == "bootstrap":
     record.write_text(str(child.pid))
     raise SystemExit(0)
 record = HERE / (target.rsplit("/", 1)[1] + ".loaded")
+if action == "print" and (HERE / "unknown-print").exists():
+    print("temporary launchctl query failure", file=sys.stderr)
+    raise SystemExit(5)
 if not record.exists():
     raise SystemExit(113 if action == "print" else 3)
-pid = int(record.read_text())
+raw_pid = record.read_text()
+if raw_pid == "pending":
+    if action == "print":
+        print("x = {\n\tstate = waiting\n\truns = 0\n}")
+        raise SystemExit(0)
+    record.unlink()
+    raise SystemExit(0)
+pid = int(raw_pid)
 if action == "print":
     if alive(pid):
         print(f"x = {{\n\tstate = running\n\truns = 1\n\tpid = {pid}\n}}")
@@ -163,8 +180,12 @@ def launchd(tmp_path: Path) -> Iterator[Launchd]:
     fake = Launchd(tmp_path)
     yield fake
     for path in fake.directory.glob("*.loaded"):
+        try:
+            pid = int(path.read_text())
+        except (OSError, ValueError):
+            continue
         with contextlib.suppress(OSError):
-            os.killpg(int(path.read_text()), signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
 
 
 def _until(condition: Callable[[], bool], seconds: float = 20) -> None:
@@ -176,6 +197,65 @@ def _until(condition: Callable[[], bool], seconds: float = 20) -> None:
 
 def _python(code: str, *args: str) -> list[str]:
     return [sys.executable, "-B", "-c", code, *args]
+
+
+def _module() -> Any:
+    specification = importlib.util.spec_from_file_location("msa_heavy_submit", TOOL)
+    assert specification is not None and specification.loader is not None
+    module = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(module)
+    return module
+
+
+def _seed_job(
+    launchd: Launchd,
+    name: str,
+    cwd: Path,
+    submitted_at: datetime,
+    *,
+    state: str = "queued",
+    started: bool = False,
+    resumable: bool = False,
+) -> dict[str, Any]:
+    directory = launchd.jobs / TASK / name
+    directory.mkdir(parents=True)
+    record: dict[str, Any] = {
+        "task_id": TASK,
+        "name": name,
+        "label": f"com.msa.heavyjob.{TASK}.{name}",
+        "command": _python("pass"),
+        "cwd": str(cwd),
+        "environment_names": [
+            name for name in ("PATH", "PYTHONPATH") if name in os.environ
+        ],
+        "lock_directory": str(launchd.locks),
+        "state": state,
+        "submitted_at": submitted_at.isoformat(timespec="seconds"),
+        "started_at": (submitted_at + timedelta(seconds=1)).isoformat(timespec="seconds")
+        if started
+        else None,
+        "ended_at": None,
+        "exit_code": None,
+        "pid": 12345 if started else None,
+        "pid_start": "old pid" if started else None,
+        "resumable": resumable,
+        "retry_count": 0,
+    }
+    (directory / "job.json").write_text(json.dumps(record), encoding="utf-8")
+    if started:
+        (directory / "claimed").touch()
+    return record
+
+
+def _patched_status_script() -> str:
+    return (
+        "import importlib.util,sys; from datetime import datetime; "
+        "spec=importlib.util.spec_from_file_location('msa_heavy_submit',sys.argv[2]); "
+        "module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); "
+        "module._system_boot_time=lambda:datetime.fromisoformat(sys.argv[1]); "
+        "raise SystemExit(module.main(['--state-root',sys.argv[3],'status',"
+        "'--task-id',sys.argv[4],'--name',sys.argv[5]]))"
+    )
 
 
 # Appends one line per execution, then stays until the release file appears.
@@ -292,6 +372,354 @@ def test_job_without_end_record_shows_disappeared(
     assert (record["state"], record["exit_code"]) == ("disappeared", None)
     assert launchd.wait("lost").returncode == 1
     assert launchd.loaded() == []
+
+
+def test_reboot_recovers_never_started_and_resumable_jobs_in_submit_order(
+    launchd: Launchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launchd.directory.joinpath("bootstrap-only").touch()
+    boot_time = TEST_NOW
+    submitted_at = boot_time - timedelta(hours=1)
+    unchanged_names = ["done-0", "done-1", "done-2", "old-gone-0", "old-gone-1"]
+    for index in range(10):
+        _seed_job(
+            launchd,
+            f"waiting-{index:02d}",
+            tmp_path,
+            submitted_at + timedelta(seconds=index),
+        )
+    _seed_job(
+        launchd,
+        "started-not-resumable",
+        tmp_path,
+        submitted_at + timedelta(seconds=10),
+        state="running",
+        started=True,
+    )
+    resumable_before = _seed_job(
+        launchd,
+        "started-resumable",
+        tmp_path,
+        submitted_at + timedelta(seconds=11),
+        state="running",
+        started=True,
+        resumable=True,
+    )
+    terminal_states = ["succeeded", "failed", "stopped"]
+    for index, state in enumerate(terminal_states):
+        _seed_job(
+            launchd,
+            f"done-{index}",
+            tmp_path,
+            submitted_at + timedelta(seconds=12 + index),
+            state=state,
+        )
+    for index in range(2):
+        _seed_job(
+            launchd,
+            f"old-gone-{index}",
+            tmp_path,
+            submitted_at + timedelta(seconds=15 + index),
+            state="disappeared",
+        )
+    original_unchanged = {
+        name: json.loads(launchd.record(name).read_text(encoding="utf-8"))
+        for name in unchanged_names
+    }
+    module = _module()
+    monkeypatch.setenv("MSA_HEAVYJOB_LAUNCHCTL", str(launchd.program))
+    monkeypatch.setattr(module, "_system_boot_time", lambda: boot_time)
+
+    result = module.main(
+        [
+            "--state-root",
+            str(launchd.jobs),
+            "status",
+            "--task-id",
+            TASK,
+            "--name",
+            "waiting-00",
+        ]
+    )
+
+    assert result == 0
+    records = {
+        path.parent.name: json.loads(path.read_text(encoding="utf-8"))
+        for path in launchd.jobs.glob(f"{TASK}/*/job.json")
+    }
+    assert sum(record["state"] == "queued" for record in records.values()) == 11
+    assert records["started-not-resumable"]["state"] == "disappeared"
+    assert records["started-not-resumable"]["reboot_recovery_note"] == "重開機後未恢復"
+    assert records["started-not-resumable"]["reboot_recovery_reason"] == (
+        "工作已開始且未標明 --resumable"
+    )
+    expected_recovered = [f"waiting-{index:02d}" for index in range(10)] + [
+        "started-resumable"
+    ]
+    actual_bootstrapped = [
+        Path(line.split()[-1]).parent.name
+        for line in (launchd.directory / "calls.log").read_text(encoding="utf-8").splitlines()
+        if line.startswith("bootstrap ")
+    ]
+    assert actual_bootstrapped == expected_recovered
+    assert records["started-resumable"]["started_at"] == resumable_before["started_at"]
+    assert records["started-resumable"]["reboot_recovery_count"] == 1
+    assert records["started-resumable"]["reboot_recovery_note"] == "重開機後恢復"
+    assert records["started-resumable"]["reboot_resume_pending"] is True
+    for name, original in original_unchanged.items():
+        assert records[name] == original
+
+
+def test_five_simultaneous_triggers_bootstrap_each_recovered_job_once(
+    launchd: Launchd, tmp_path: Path
+) -> None:
+    launchd.directory.joinpath("bootstrap-only").touch()
+    boot_time = TEST_NOW
+    submitted_at = boot_time - timedelta(hours=1)
+    for index in range(10):
+        _seed_job(
+            launchd,
+            f"waiting-{index:02d}",
+            tmp_path,
+            submitted_at + timedelta(seconds=index),
+        )
+    _seed_job(
+        launchd,
+        "started-resumable",
+        tmp_path,
+        submitted_at + timedelta(seconds=10),
+        state="running",
+        started=True,
+        resumable=True,
+    )
+    script = _patched_status_script()
+    processes = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                script,
+                boot_time.isoformat(timespec="seconds"),
+                str(TOOL),
+                str(launchd.jobs),
+                TASK,
+                "waiting-00",
+            ],
+            env=launchd.environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(5)
+    ]
+    results = [process.communicate(timeout=30) for process in processes]
+    assert all(process.returncode == 0 for process in processes), results
+    bootstrapped = [
+        Path(line.split()[-1]).parent.name
+        for line in (launchd.directory / "calls.log").read_text(encoding="utf-8").splitlines()
+        if line.startswith("bootstrap ")
+    ]
+    assert len(bootstrapped) == 11
+    assert len(set(bootstrapped)) == 11
+    for name in bootstrapped:
+        record = json.loads(launchd.record(name).read_text(encoding="utf-8"))
+        assert record["reboot_recovery_count"] == 1
+
+
+def test_launchctl_query_failure_without_reboot_does_not_resubmit(
+    launchd: Launchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launchd.directory.joinpath("bootstrap-only").touch()
+    launchd.directory.joinpath("unknown-print").touch()
+    boot_time = TEST_NOW
+    _seed_job(
+        launchd,
+        "no-reboot",
+        tmp_path,
+        boot_time + timedelta(seconds=1),
+    )
+    record_path = launchd.record("no-reboot")
+    original = record_path.read_bytes()
+    module = _module()
+    monkeypatch.setenv("MSA_HEAVYJOB_LAUNCHCTL", str(launchd.program))
+    monkeypatch.setattr(module, "_system_boot_time", lambda: boot_time)
+
+    assert module.main(
+        [
+            "--state-root",
+            str(launchd.jobs),
+            "status",
+            "--task-id",
+            TASK,
+            "--name",
+            "no-reboot",
+        ]
+    ) == 0
+
+    assert record_path.read_bytes() == original
+    assert not any(
+        line.startswith("bootstrap ")
+        for line in (launchd.directory / "calls.log").read_text(encoding="utf-8").splitlines()
+    )
+
+
+def test_missing_launchd_label_without_reboot_does_not_resubmit(
+    launchd: Launchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launchd.directory.joinpath("bootstrap-only").touch()
+    boot_time = TEST_NOW
+    _seed_job(
+        launchd,
+        "same-boot",
+        tmp_path,
+        boot_time + timedelta(seconds=1),
+    )
+    record_path = launchd.record("same-boot")
+    module = _module()
+    monkeypatch.setenv("MSA_HEAVYJOB_LAUNCHCTL", str(launchd.program))
+    monkeypatch.setattr(module, "_system_boot_time", lambda: boot_time)
+
+    assert module.main(
+        [
+            "--state-root",
+            str(launchd.jobs),
+            "status",
+            "--task-id",
+            TASK,
+            "--name",
+            "same-boot",
+        ]
+    ) == 0
+
+    assert json.loads(record_path.read_text(encoding="utf-8"))["state"] == "disappeared"
+    assert not any(
+        line.startswith("bootstrap ")
+        for line in (launchd.directory / "calls.log").read_text(encoding="utf-8").splitlines()
+    )
+
+
+@pytest.mark.parametrize("missing", ["cwd", "command", "environment"])
+def test_reboot_does_not_resubmit_jobs_with_missing_inputs(
+    launchd: Launchd,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: str,
+) -> None:
+    launchd.directory.joinpath("bootstrap-only").touch()
+    boot_time = TEST_NOW
+    record = _seed_job(
+        launchd,
+        f"missing-{missing}",
+        tmp_path,
+        boot_time - timedelta(hours=1),
+    )
+    if missing == "cwd":
+        record["cwd"] = str(tmp_path / "removed-directory")
+    elif missing == "command":
+        record["command"] = [str(tmp_path / "removed-command")]
+    else:
+        record["environment_names"] = ["PATH", "RBQ1_NOT_IN_ENVIRONMENT"]
+    record_path = launchd.record(f"missing-{missing}")
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    module = _module()
+    monkeypatch.setenv("MSA_HEAVYJOB_LAUNCHCTL", str(launchd.program))
+    monkeypatch.setattr(module, "_system_boot_time", lambda: boot_time)
+
+    assert module.main(
+        [
+            "--state-root",
+            str(launchd.jobs),
+            "status",
+            "--task-id",
+            TASK,
+            "--name",
+            f"missing-{missing}",
+        ]
+    ) == 0
+
+    after = json.loads(record_path.read_text(encoding="utf-8"))
+    assert after["state"] == "disappeared"
+    if missing == "environment":
+        assert "環境變數無法還原" in after["reboot_recovery_reason"]
+    else:
+        assert "不存在" in after["reboot_recovery_reason"]
+    assert not any(
+        line.startswith("bootstrap ")
+        for line in (launchd.directory / "calls.log").read_text(encoding="utf-8").splitlines()
+    )
+
+
+def test_recovery_rebuilds_pythonpath_from_existing_project_cwd(
+    launchd: Launchd, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "src" / "lottolab").mkdir(parents=True)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("PATH", launchd.environment["PATH"])
+    module = _module()
+
+    environment, problem = module._recovery_environment(
+        {
+            "cwd": str(tmp_path),
+            "environment_names": ["PATH", "PYTHONPATH"],
+            "lock_directory": str(launchd.locks),
+        }
+    )
+
+    assert problem is None
+    assert environment is not None
+    assert environment["PYTHONPATH"] == str(tmp_path / "src")
+    assert environment["MSA_HEAVY_SLOT_DIR"] == str(launchd.locks)
+
+
+def test_reboot_resume_runs_a_claimed_resumable_job_once(
+    launchd: Launchd, tmp_path: Path
+) -> None:
+    submitted_at = TEST_NOW - timedelta(hours=2)
+    record = _seed_job(
+        launchd,
+        "claimed-resumable",
+        tmp_path,
+        submitted_at,
+        state="queued",
+        started=True,
+        resumable=True,
+    )
+    marker = tmp_path / "resume-runs"
+    record["command"] = _python(
+        "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('ran')",
+        str(marker),
+    )
+    record["reboot_resume_pending"] = True
+    record["reboot_recovery_boot_time"] = TEST_NOW.isoformat(timespec="seconds")
+    record["reboot_recovery_count"] = 1
+    record_path = launchd.record("claimed-resumable")
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    environment = {
+        **launchd.environment,
+        "MSA_HEAVY_SLOT_DIR": str(launchd.locks),
+        "MSA_HEAVY_SLOT_COUNT": "1",
+        "MSA_HEAVY_SLOT_TESTING": "1",
+        "MSA_HEAVY_SLOT_TEST_MEMORY_FILE": str(launchd.memory),
+        "MSA_HEAVY_SLOT_TEST_MEMORY_POLL_SECONDS": "0.02",
+        "PYTEST_CURRENT_TEST": "test_reboot_resume_runs_a_claimed_resumable_job_once",
+    }
+
+    command = [sys.executable, "-B", str(TOOL), "_run", str(record_path.parent)]
+    result = subprocess.run(
+        command, capture_output=True, text=True, check=False, timeout=30, env=environment
+    )
+    again = subprocess.run(
+        command, capture_output=True, text=True, check=False, timeout=30, env=environment
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert again.returncode == 0, again.stderr
+    assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
+    after = json.loads(record_path.read_text(encoding="utf-8"))
+    assert after["state"] == "succeeded"
+    assert after["started_at"] == record["started_at"]
+    assert after["reboot_resume_pending"] is False
 
 
 def test_stop_is_limited_to_its_own_job_and_live_pid(launchd: Launchd, tmp_path: Path) -> None:
@@ -416,3 +844,72 @@ def test_low_memory_keeps_the_job_queued_until_it_recovers(
     assert launchd.wait("memory").returncode == 0
     assert marker.exists()
     assert launchd.status("memory")["state"] == "succeeded"
+
+
+def test_resumable_exit_75_retries_once_without_duplicate_start(
+    launchd: Launchd, tmp_path: Path
+) -> None:
+    checkpoint = tmp_path / "checkpoint.json"
+    audit = tmp_path / "cell-audit"
+    code = (
+        "import json, sys; from pathlib import Path\n"
+        "checkpoint, audit = map(Path, sys.argv[1:3])\n"
+        "cells = json.loads(checkpoint.read_text()) if checkpoint.exists() else []\n"
+        "start = len(cells); end = min(1000, start + 334)\n"
+        "cells.extend(range(start, end))\n"
+        "checkpoint.write_text(json.dumps(cells))\n"
+        "with audit.open('a') as stream:\n"
+        "    stream.writelines(f'{cell}\\n' for cell in range(start, end))\n"
+        "raise SystemExit(75 if end < 1000 else 0)\n"
+    )
+    launchd.submit(
+        "resumable",
+        *_python(code, str(checkpoint), str(audit)),
+        extra=(
+            "--resumable",
+            "--min-free-memory-percent",
+            "20",
+            "--max-retries",
+            "2",
+        ),
+    )
+    _until(lambda: launchd.status("resumable").get("state") == "waiting_resources")
+    paused = launchd.status("resumable")
+    assert isinstance(paused.get("paused_minutes"), (float, int))
+    assert paused.get("paused_since") is not None
+    assert launchd.wait("resumable").returncode == 0
+    record = launchd.status("resumable")
+    assert record["state"] == "succeeded"
+    assert record["retry_count"] == 2
+    assert record["max_total_hours"] == 24
+    assert record["paused_seconds"] >= 0
+    assert record["paused_minutes"] >= 0
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == list(range(1000))
+    assert audit.read_text(encoding="utf-8").splitlines() == [str(value) for value in range(1000)]
+
+
+def test_resumable_job_stops_at_zero_retry_limit(launchd: Launchd, tmp_path: Path) -> None:
+    attempts = tmp_path / "attempts"
+    command = _python(
+        "from pathlib import Path; import sys; Path(sys.argv[1]).open('a').write('run\\n'); "
+        "raise SystemExit(75)",
+        str(attempts),
+    )
+    launchd.submit(
+        "bounded-resume",
+        *command,
+        extra=(
+            "--resumable",
+            "--min-free-memory-percent",
+            "20",
+            "--max-retries",
+            "0",
+            "--max-total-hours",
+            "1",
+        ),
+    )
+    assert launchd.wait("bounded-resume").returncode == 75
+    record = launchd.status("bounded-resume")
+    assert record["state"] == "stopped_resources"
+    assert record["retry_count"] == 1
+    assert attempts.read_text(encoding="utf-8").splitlines() == ["run"]

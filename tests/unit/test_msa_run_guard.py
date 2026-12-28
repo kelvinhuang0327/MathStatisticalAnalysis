@@ -156,10 +156,14 @@ def test_unavailable_wake_time_preserves_continue_output_and_exit_code(
     monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(tmp_path / "guard"))
     monkeypatch.setenv("MSA_RUN_GUARD_NOW", now.isoformat())
 
-    def active_identifier_paths(_code: str, _roots: list[Path]) -> list[Path]:
+    def active_identifier_paths(
+        _code: str, _roots: list[Path], _scan: object | None = None
+    ) -> list[Path]:
         return [parent_path]
 
-    def entry_is_done(_path: Path, _roots: list[Path]) -> bool:
+    def entry_is_done(
+        _path: Path, _roots: list[Path], _scan: object | None = None
+    ) -> bool:
         return False
 
     def parent_activity(_path: Path, _root: Path, _now_epoch: float) -> tuple[float, bool]:
@@ -351,6 +355,21 @@ def test_same_identifier_is_rejected(isolate_guard_root: Path) -> None:
     assert (isolate_guard_root / "same-task" / "owner.json").is_file()
 
 
+def test_same_identifier_with_different_branch_is_still_rejected(
+    isolate_guard_root: Path,
+) -> None:
+    first = _run_guard(
+        "same-branch-code", "--branch", "codex/first-branch", "--goal", "first target"
+    )
+    second = _run_guard(
+        "same-branch-code", "--branch", "codex/other-branch", "--goal", "second target"
+    )
+
+    assert first.returncode == 0
+    assert second.returncode == 3
+    assert f"DUPLICATE_RUN={isolate_guard_root / 'same-branch-code'}" in second.stdout
+
+
 def test_same_pr_is_rejected_and_new_identifier_is_rolled_back(
     isolate_guard_root: Path,
 ) -> None:
@@ -539,6 +558,201 @@ def test_parent_itself_does_not_block_first_same_goal_continuation() -> None:
     )
 
     assert source.returncode == continuation.returncode == 0
+
+
+@pytest.mark.parametrize("dimension", ["pr", "branch"])
+@pytest.mark.parametrize("first_kind", ["general", "continuation"])
+def test_general_and_continuation_share_live_pr_and_branch_claims(
+    isolate_guard_root: Path,
+    dimension: str,
+    first_kind: str,
+) -> None:
+    parent = _run_guard("shared-key-parent", "--goal", "parent target")
+    key_args = ["--pr", "1170"] if dimension == "pr" else ["--branch", "codex/shared-key"]
+    if first_kind == "general":
+        first = _run_guard("first-general", *key_args, "--goal", "existing target")
+        second = _run_guard(
+            "second-continuation",
+            "--continue-of",
+            "shared-key-parent",
+            *key_args,
+            "--goal",
+            "different continuation target",
+        )
+    else:
+        first = _run_guard(
+            "first-continuation",
+            "--continue-of",
+            "shared-key-parent",
+            *key_args,
+            "--goal",
+            "first continuation target",
+        )
+        second = _run_guard("second-general", *key_args, "--goal", "later target")
+
+    assert parent.returncode == first.returncode == 0
+    assert second.returncode == 3
+    assert "LIVE_KEY_CONFLICT=" in second.stdout
+    assert "CONFLICT_CODE=" in second.stdout
+    assert "CONFLICT_CONVERSATION=" in second.stdout
+    assert "CONFLICT_CREATED_AT=" in second.stdout
+    assert "NEXT=" in second.stdout
+
+
+def test_continuation_can_reuse_pr_and_branch_from_its_ancestor(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _run_guard(
+        "ancestor-root",
+        "--pr",
+        "812",
+        "--branch",
+        "codex/ancestor-shared",
+        "--goal",
+        "ancestor target",
+    )
+    parent = _run_guard(
+        "ancestor-child",
+        "--continue-of",
+        "ancestor-root",
+        "--pr",
+        "812",
+        "--branch",
+        "codex/ancestor-shared",
+        "--goal",
+        "child target",
+    )
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    monkeypatch.setenv("MSA_RUN_GUARD_NOW", (now + timedelta(minutes=31)).isoformat())
+    grandchild = _run_guard(
+        "ancestor-grandchild",
+        "--continue-of",
+        "ancestor-child",
+        "--pr",
+        "812",
+        "--branch",
+        "codex/ancestor-shared",
+        "--goal",
+        "grandchild target",
+    )
+
+    assert source.returncode == parent.returncode == grandchild.returncode == 0
+
+
+@pytest.mark.parametrize("terminal", ["released", "done"])
+def test_terminal_pr_claim_does_not_block_a_new_registration(
+    isolate_guard_root: Path,
+    terminal: str,
+) -> None:
+    parent = _run_guard("terminal-pr-parent", "--goal", "parent target")
+    original = _run_guard("terminal-pr-owner", "--pr", "917")
+    if terminal == "released":
+        closed = _run_guard(
+            "--release", "terminal-pr-owner", "--reason", "synthetic release fixture"
+        )
+        assert closed.returncode == 0
+    else:
+        (isolate_guard_root / "terminal-pr-owner" / "DONE").write_text("{}\n")
+    replacement = _run_guard(
+        "replacement-pr-owner",
+        "--continue-of",
+        "terminal-pr-parent",
+        "--pr",
+        "917",
+        "--goal",
+        "replacement target",
+    )
+
+    assert parent.returncode == original.returncode == 0
+    assert replacement.returncode == 0
+
+
+def test_malformed_owner_fails_closed_for_live_key_scan(
+    isolate_guard_root: Path,
+) -> None:
+    malformed = isolate_guard_root / "uncertain-owner"
+    malformed.mkdir(parents=True)
+    (malformed / "owner.json").write_text("{not-json", encoding="utf-8")
+
+    blocked = _run_guard("candidate-owner", "--pr", "918")
+
+    assert blocked.returncode == 3
+    assert f"EXISTS={malformed / 'owner.json'}" in blocked.stdout
+    assert "CONFLICT_CODE=uncertain-owner" in blocked.stdout
+
+
+def test_local_pr_branch_mapping_blocks_cross_dimension_collision(
+    isolate_guard_root: Path,
+) -> None:
+    pr_owner = _run_guard("pr-only-owner", "--pr", "923")
+    mapping = isolate_guard_root / "historical-pr-branch-link"
+    mapping.mkdir()
+    (mapping / "owner.json").write_text(
+        json.dumps(
+            {
+                "code": "historical-pr-branch-link",
+                "pr": 923,
+                "branch": "codex/linked-branch",
+                "continued_from": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mapping / "DONE").write_text("{}\n", encoding="utf-8")
+
+    blocked = _run_guard(
+        "branch-only-owner",
+        "--branch",
+        "codex/linked-branch",
+        "--goal",
+        "linked branch target",
+    )
+
+    assert pr_owner.returncode == 0
+    assert blocked.returncode == 3
+    assert "LIVE_KEY_CONFLICT=BRANCH_PR=codex/linked-branch" in blocked.stdout
+    assert "CONFLICT_CODE=pr-only-owner" in blocked.stdout
+
+
+def test_concurrent_general_and_continuation_same_pr_exactly_one_for_20_rounds(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for round_index in range(20):
+        guard_root = tmp_path / f"concurrent-round-{round_index}"
+        monkeypatch.setenv("MSA_RUN_GUARD_ROOT", str(guard_root))
+        parent = _run_guard(
+            f"concurrent-parent-{round_index}",
+            "--goal",
+            f"parent target {round_index}",
+        )
+        assert parent.returncode == 0
+        commands: tuple[tuple[str, ...], ...] = tuple(
+            [
+                (f"general-{round_index}-{index}", "--pr", "991")
+                for index in range(10)
+            ]
+            + [
+                (
+                    f"continuation-{round_index}-{index}",
+                    "--continue-of",
+                    f"concurrent-parent-{round_index}",
+                    "--pr",
+                    "991",
+                    "--goal",
+                    f"child target {round_index}-{index}",
+                )
+                for index in range(10)
+            ]
+        )
+
+        results = _run_guards_concurrently(commands)
+
+        assert sum(result.returncode == 0 for result in results) == 1
+        assert sum(result.returncode == 3 for result in results) == 19
+        assert all(result.returncode in {0, 3} for result in results)
 
 
 def test_check_only_for_continuation_is_read_only(tmp_path: Path) -> None:
@@ -787,6 +1001,57 @@ def test_g2_reproduces_missing_goal_case_from_pr_679_against_pr_682(
 
     assert result.returncode == 3
     assert f"SIMILAR={legacy_id}" in result.stdout
+
+
+def test_legacy_goalless_scan_skips_generated_owner_indexes(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_guard_module()
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    canonical_codes = (
+        "legacy-no-goal",
+        "continued-legacy-code",
+        "output-root-legacy-code",
+    )
+    isolate_guard_root.mkdir(parents=True)
+    for code in canonical_codes:
+        owner_path = isolate_guard_root / code
+        owner_path.mkdir()
+        owner = {
+            "created_at": now.isoformat(),
+            "code": code,
+            "pr": None,
+            "branch": f"v2/{code}",
+            "goal": None,
+        }
+        (owner_path / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+
+    generated_indexes = (
+        f"continued-{'a' * 64}-branch-{'b' * 64}",
+        f"output-root-{'c' * 64}",
+    )
+    source_owner = isolate_guard_root / canonical_codes[0] / "owner.json"
+    for name in generated_indexes:
+        alias_path = isolate_guard_root / name
+        alias_path.mkdir()
+        (alias_path / "owner.json").write_bytes(source_owner.read_bytes())
+
+    owner_opens = 0
+    original_path_open = Path.open
+
+    def counted_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal owner_opens
+        if path.name == "owner.json":
+            owner_opens += 1
+        return cast(Any, original_path_open(path, *args, **kwargs))
+
+    monkeypatch.setattr(Path, "open", counted_open)
+    scan = module._GuardScan([isolate_guard_root])
+    records = module._legacy_goalless_records([isolate_guard_root], scan)
+
+    assert {path.name for path, _target, _aliases in records} == set(canonical_codes)
+    assert owner_opens == len(canonical_codes)
 
 
 def test_legacy_date_folder_collision_is_rejected(
@@ -1906,6 +2171,45 @@ def test_merge_commit_infers_done_and_zero_commit_branch_does_not(
     )
 
 
+def test_merged_branch_key_does_not_block_continuation(tmp_path: Path) -> None:
+    code = "merged-reusable-branch"
+    repo, claimed, not_finished = _merged_registered_task(
+        tmp_path, code=code, finish_task=False
+    )
+    assert claimed.returncode == 0
+    assert not_finished is None
+
+    parent = _run_guard_from_stdin(
+        repo, "continuation-source", "--goal", "continuation source target"
+    )
+    parent_path = next(
+        Path(line.removeprefix("CREATED="))
+        for line in parent.stdout.splitlines()
+        if line.startswith("CREATED=") and line.endswith("/continuation-source")
+    )
+    owner_file = parent_path / "owner.json"
+    owner = json.loads(owner_file.read_text(encoding="utf-8"))
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    old_epoch = now.timestamp() - timedelta(minutes=32).total_seconds()
+    owner["created_at"] = datetime.fromtimestamp(old_epoch, tz=now.tzinfo).isoformat()
+    owner_file.write_text(json.dumps(owner), encoding="utf-8")
+    _set_mtime(owner_file, old_epoch)
+    _set_mtime(parent_path, old_epoch)
+    continuation = _run_guard_from_stdin(
+        repo,
+        "continued-after-merge",
+        "--continue-of",
+        "continuation-source",
+        "--branch",
+        f"codex/{code}",
+        "--goal",
+        "continued target after merged branch",
+    )
+
+    assert parent.returncode == continuation.returncode == 0, continuation.stderr
+    assert "WARN=PARENT_DONE" not in continuation.stdout
+
+
 @pytest.mark.parametrize("mode", ["check-only", "claim"])
 def test_recent_output_activity_blocks_continue_of(
     isolate_guard_root: Path,
@@ -2222,7 +2526,8 @@ def test_same_registered_identifier_wins_before_created_output_path_validation(
     assert claimed.returncode == 0, claimed.stderr
     assert duplicate.returncode == 3
     assert "DUPLICATE_RUN=" in duplicate.stdout
-    assert "不要執行 --finish" in duplicate.stdout
+    assert "WARN=不要執行 --finish。由原登記對話處理。" in duplicate.stdout
+    assert "NEXT=" not in duplicate.stdout
     assert "must name a new, non-existent directory" not in duplicate.stderr
     assert not (isolate_guard_root / "output-root-duplicate" / "DONE").exists()
 

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from lottolab.application.holdout.promotion import DrawReadMode
+from lottolab.application.replay_official_ranking import aggregate_ranking
 from lottolab.infrastructure.persistence import replay_official_ranking_summary as summary
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
     ExecutionLineageResolution,
@@ -262,6 +263,235 @@ def test_unchanged_database_reuses_verified_summary_without_calling_reader(
     assert scope.reports[0].cache_hit
     assert scope.reports[0].reused_versions == 1
     assert summary_root.joinpath(".task-data", "_scratch", "official-ranking-summary").exists()
+
+
+def test_materialization_count_respects_selection_end(
+    tmp_path: Path, summary_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "ranking.sqlite3"
+    _make_ranking_source_database(database, ("strategy-a", "strategy-b"))
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_cells SET target_draw_id='101' WHERE strategy_id='strategy-b'"
+        )
+
+    def fake_selection_end(_lottery: str) -> int:
+        return 100
+
+    def fake_draw_upper_bound(_lottery: str, _mode: DrawReadMode) -> int:
+        return 100
+
+    monkeypatch.setattr(summary, "selection_upper_bound", fake_selection_end)
+    monkeypatch.setattr(summary, "draw_upper_bound", fake_draw_upper_bound)
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 1)
+    actual, metrics = _materialize(
+        _SummaryStore(database, DrawReadMode.EXPERIMENT), _base_snapshot()
+    )
+    assert actual == _base_snapshot()
+    assert metrics.cache_bytes > 0
+
+
+def test_summary_materialization_limit_counts_standard_rows_past_selection_end(
+    tmp_path: Path,
+    summary_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "ranking.sqlite3"
+    _make_ranking_source_database(database, ("strategy-a", "strategy-b"))
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_cells SET target_draw_id='101' "
+            "WHERE strategy_id='strategy-b'"
+        )
+
+    def fake_selection_end(_lottery: str) -> int:
+        return 100
+
+    monkeypatch.setattr(summary, "selection_upper_bound", fake_selection_end)
+    store = _SummaryStore(database)
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 1)
+
+    original = _base_snapshot()
+    with summary.collect_summary_metrics() as scope, summary.cached_official_ranking_snapshot(
+        store,
+        "BIG_LOTTO",
+        "FULL",
+        include_execution_lineage=True,
+        selection_projection=None,
+        loader=lambda: _loader(original),
+    ) as (targets, cells, lineage):
+        actual: Snapshot = (targets, list(cells), lineage)
+
+    assert actual == original
+    assert not scope.reports[0].cache_hit
+    assert scope.reports[0].cache_bytes == 0
+    assert scope.reports[0].maximum_target_draw_id == "100"
+    assert not summary_root.joinpath(
+        ".task-data", "_scratch", "official-ranking-summary"
+    ).exists()
+
+
+def test_summary_materialization_count_failure_uses_streaming_loader(
+    tmp_path: Path,
+    summary_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "ranking.sqlite3"
+    _make_ranking_source_database(database, ("strategy-a", "strategy-b"))
+    original = _base_snapshot()
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 1)
+
+    def forbidden_count(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("synthetic count failure")
+
+    monkeypatch.setattr(summary.sqlite3, "connect", forbidden_count)
+    actual, metrics = _materialize(_SummaryStore(database), original)
+
+    assert actual == original
+    assert metrics.cache_bytes == 0
+    assert not metrics.cache_hit
+    assert not summary_root.joinpath(
+        ".task-data", "_scratch", "official-ranking-summary"
+    ).exists()
+
+
+def test_summary_materialization_limit_keeps_cache_hits_at_the_boundary(
+    tmp_path: Path,
+    summary_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "ranking.sqlite3"
+    _make_ranking_source_database(database, ("strategy-a", "strategy-b"))
+    store = _SummaryStore(database)
+    original = _base_snapshot()
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 2)
+
+    first, first_metrics = _materialize(store, original)
+    assert first == original
+    assert not first_metrics.cache_hit
+    assert first_metrics.cache_bytes > 0
+
+    @contextmanager
+    def forbidden_loader() -> Generator[
+        tuple[list[JsonObject], Iterator[JsonObject], tuple[Any, ...] | None]
+    ]:
+        raise AssertionError("a valid small summary should remain reusable at the limit")
+        yield original[0], iter(original[1]), original[2]
+
+    with summary.collect_summary_metrics() as scope, summary.cached_official_ranking_snapshot(
+        store,
+        "BIG_LOTTO",
+        "FULL",
+        include_execution_lineage=True,
+        selection_projection=None,
+        loader=forbidden_loader,
+    ) as (targets, cells, lineage):
+        second: Snapshot = (targets, list(cells), lineage)
+    assert second == first
+    assert scope.reports[0].cache_hit
+    assert scope.reports[0].reused_versions == 3
+
+
+def test_summary_materialization_limit_streams_above_the_boundary(
+    tmp_path: Path,
+    summary_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "ranking.sqlite3"
+    _make_ranking_source_database(database, ("strategy-a", "strategy-b"))
+    store = _SummaryStore(database)
+    original = _base_snapshot()
+    consumed = 0
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 1)
+
+    @contextmanager
+    def lazy_loader() -> Generator[
+        tuple[list[JsonObject], Iterator[JsonObject], tuple[Any, ...] | None]
+    ]:
+        def cells() -> Iterator[JsonObject]:
+            nonlocal consumed
+            for cell in original[1]:
+                consumed += 1
+                yield cell
+
+        yield original[0], cells(), original[2]
+
+    with summary.collect_summary_metrics() as scope, summary.cached_official_ranking_snapshot(
+        store,
+        "BIG_LOTTO",
+        "FULL",
+        include_execution_lineage=True,
+        selection_projection=None,
+        loader=lazy_loader,
+    ) as (targets, cells, lineage):
+        assert consumed == 0
+        actual: Snapshot = (targets, list(cells), lineage)
+    assert actual == original
+    assert consumed == len(original[1])
+    assert not scope.reports[0].cache_hit
+    assert scope.reports[0].cache_bytes == 0
+    assert scope.reports[0].maximum_target_draw_id == "100"
+    assert not summary_root.joinpath(
+        ".task-data", "_scratch", "official-ranking-summary"
+    ).exists()
+
+
+def test_large_summary_bypass_preserves_rank_output_and_existing_cache(
+    tmp_path: Path,
+    summary_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "ranking.sqlite3"
+    _make_ranking_source_database(database, ("strategy-a", "strategy-b"))
+    store = SQLiteBackfillStore(database, read_only=True)
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 2)
+
+    with summary.collect_summary_metrics() as first_scope, store.official_ranking_data(
+        "BIG_LOTTO", "FULL"
+    ) as (targets, cells):
+        cached_rows = aggregate_ranking("BIG_LOTTO", "FULL", targets, cells, {})
+    assert not first_scope.reports[0].cache_hit
+    cache_path = next(
+        summary_root.joinpath(".task-data", "_scratch", "official-ranking-summary").glob(
+            "*.json"
+        )
+    )
+    cache_before = cache_path.read_bytes()
+
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 1)
+    with summary.collect_summary_metrics() as second_scope, store.official_ranking_data(
+        "BIG_LOTTO", "FULL"
+    ) as (targets, cells):
+        streamed_rows = aggregate_ranking("BIG_LOTTO", "FULL", targets, cells, {})
+    assert not second_scope.reports[0].cache_hit
+    assert second_scope.reports[0].cache_bytes == 0
+    assert cache_path.read_bytes() == cache_before
+    assert json.loads(json.dumps(streamed_rows)) == json.loads(json.dumps(cached_rows))
+
+
+def test_explicit_summary_disable_skips_large_source_count(
+    tmp_path: Path,
+    summary_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = tmp_path / "ranking.sqlite3"
+    _make_ranking_source_database(database, ("strategy-a", "strategy-b"))
+    store = _SummaryStore(database)
+    original = _base_snapshot()
+    monkeypatch.setenv(summary.SUMMARY_DISABLED_ENV, "1")
+    monkeypatch.setattr(summary, "_MAX_MATERIALIZED_SUMMARY_CELLS", 0)
+
+    def forbidden_count(_store: Any, _lottery_type: str, _upper_bound: int | None) -> bool:
+        raise AssertionError("explicit summary disable should bypass the size query")
+
+    monkeypatch.setattr(summary, "_source_exceeds_materialized_summary_limit", forbidden_count)
+    actual, metrics = _materialize(store, original)
+    assert actual == original
+    assert not metrics.cache_hit
+    assert metrics.cache_bytes == 0
+    assert not summary_root.joinpath(
+        ".task-data", "_scratch", "official-ranking-summary"
+    ).exists()
 
 
 @pytest.mark.parametrize(

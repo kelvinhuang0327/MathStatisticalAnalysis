@@ -6,7 +6,7 @@ import os
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from tools import msa_ledger_page as ledger
@@ -773,10 +773,10 @@ def test_task_activity_missing_folder_and_read_failure_are_unknown(tmp_path: Pat
     )
 
 
-def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> None:
+def test_interrupted_list_excludes_successors_merged_and_open_prs(tmp_path: Path) -> None:
     now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
     scratch = tmp_path / "_scratch"
-    codes = ("stopped", "followed", "merged")
+    codes = ("stopped", "followed", "merged", "open", "physical-done", "released")
     chains: list[dict[str, object]] = []
     for index, code in enumerate(codes):
         owner: dict[str, object] = {
@@ -784,13 +784,24 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
             "created_at": (now - timedelta(hours=2)).isoformat(),
             "goal": f"goal {code}",
         }
-        if code == "merged":
-            owner["pr"] = 123
+        if code in {"merged", "open"}:
+            owner["pr"] = 123 if code == "merged" else 124
+        done: dict[str, object] | None = None
+        released = code == "released"
+        if code == "physical-done":
+            done = {
+                "code": code,
+                "finished_at": now.isoformat(),
+                "outcome": "COMPLETED",
+                "next_by": "owner",
+                "next_step": "review final evidence",
+            }
         task: dict[str, object] = {
             "code": code,
             "task_path": str(scratch / f"run-guard-{index}" / code),
             "owner": owner,
-            "done": None,
+            "done": done,
+            "released": released,
             "root_day": now.isoformat(),
         }
         chains.append({"code": code, "members": [task], "status": "進行中"})
@@ -833,6 +844,7 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
         scratch_root=scratch,
         prs=[
             {"number": 123, "state": "MERGED", "mergedAt": now.isoformat()},
+            {"number": 124, "state": "OPEN", "mergedAt": None},
             {"number": 983, "state": "MERGED", "mergedAt": now.isoformat()},
         ],
         pr_stale=False,
@@ -849,6 +861,15 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
     assert handoffs == [{"from": "followed", "to": ["followed-child"]}]
     assert by_code["merged"]["live_status"] == "PR 已合併但沒結案"
     assert by_code["merged"]["interrupted_unclaimed"] is False
+    assert by_code["open"]["live_status"] == "進行中"
+    assert by_code["open"]["interrupted_unclaimed"] is False
+    assert by_code["open"]["status"] == "進行中"
+    open_member = cast(list[dict[str, object]], by_code["open"]["members"])[0]
+    assert cast(dict[str, object], open_member["owner"])["pr"] == 124
+    assert by_code["physical-done"]["live_status"] == "COMPLETED"
+    assert by_code["physical-done"]["interrupted_unclaimed"] is False
+    assert by_code["released"]["live_status"] == "已釋放"
+    assert by_code["released"]["interrupted_unclaimed"] is False
     assert by_code["clr2"]["live_status"] == "PR 已合併但沒結案"
     assert by_code["clr2"]["merged_pr_number"] == 983
     assert by_code["clr2"]["interrupted_unclaimed"] is False
@@ -861,6 +882,7 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
         scan_issues=[],
         prs=[
             {"number": 123, "state": "MERGED", "mergedAt": now.isoformat()},
+            {"number": 124, "state": "OPEN", "mergedAt": None},
             {"number": 983, "state": "MERGED", "mergedAt": now.isoformat()},
         ],
         pr_snapshot_at=now,
@@ -872,6 +894,63 @@ def test_interrupted_list_excludes_successors_and_merged_prs(tmp_path: Path) -> 
     assert "## PR 已合併但沒結案" in page
     assert "`merged`" in page and "PR #123 已合併" in page
     assert "`clr2`" in page and "PR #983 已合併" in page
+    assert "| open |" in page and "#124 OPEN" in page
+    assert "`--continue-of open`" not in page
+
+
+def test_blocked_diagnostics_show_responsible_party_and_missing_next_step(
+    tmp_path: Path,
+) -> None:
+    records: list[dict[str, object]] = [
+        {
+            "code": "blocked-owner",
+            "status": "BLOCKED",
+            "next_by": "owner",
+            "next_step": "核對正式授權來源",
+        },
+        {
+            "code": "blocked-agent",
+            "status": "BLOCKED",
+            "next_by": "agent",
+            "next_step": "重核精確 PR head",
+        },
+        {
+            "code": "blocked-unassigned",
+            "status": "BLOCKED",
+            "next_by": "unassigned",
+            "next_step": "未填下一步",
+        },
+        {
+            "code": "blocked-unknown",
+            "status": "BLOCKED",
+            "next_by": None,
+            "next_step": "查不到",
+        },
+    ]
+
+    page = ledger.render_page(
+        now=datetime(2026, 12, 24, 12, 0, tzinfo=UTC),
+        free_bytes=20 * ledger.GIB,
+        records=records,
+        task_count=len(records),
+        legacy_no_done_count=0,
+        scan_issues=[],
+        prs=[],
+        pr_snapshot_at=None,
+        pr_stale=False,
+        cleanup=None,
+        repo_root=tmp_path,
+        ledger_dir=tmp_path / "ledger",
+    )
+
+    assert "**BLOCKED 負責人與下一步**" in page
+    assert "`blocked-owner`：負責 `Owner`；下一步：核對正式授權來源。" in page  # noqa: RUF001
+    assert "`blocked-agent`：負責 `Agent`；下一步：重核精確 PR head。" in page  # noqa: RUF001
+    assert (
+        "`blocked-unassigned`：負責 `未指派`；下一步：缺少可執行下一步（原值：未填下一步）。"  # noqa: RUF001
+        in page
+    )
+    assert "`blocked-unknown`：負責 `UNKNOWN（未指定）`；下一步：UNKNOWN（來源查不清）。" in page  # noqa: RUF001
 
 
 def test_recent_sections_fit_without_truncating_interrupted_tasks(tmp_path: Path) -> None:
@@ -1105,6 +1184,63 @@ def test_pr_readiness_handles_merged_closed_and_incomplete_checks() -> None:
     assert not ledger.is_mergeable_pr({**base, "statusCheckRollup": [{"status": "IN_PROGRESS"}]})
 
 
+def test_pr_readiness_rejects_check_success_for_a_different_head() -> None:
+    raw: dict[str, object] = {
+        "number": 10,
+        "title": "Open",
+        "url": "https://github.com/example/repo/pull/10",
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "isDraft": False,
+        "reviewDecision": "APPROVED",
+        "headRefOid": "pr-head-1",
+        "statusCheckRollup": [
+            {"status": "COMPLETED", "conclusion": "SUCCESS", "headSha": "other-head"}
+        ],
+    }
+    mismatched = ledger._normalize_pr(raw)  # pyright: ignore[reportPrivateUsage]
+    assert mismatched is not None
+    assert mismatched["prDetailsStatus"] == "DETAILED"
+    assert not ledger.is_mergeable_pr(mismatched)
+
+    raw["statusCheckRollup"] = [
+        {"status": "COMPLETED", "conclusion": "SUCCESS", "headSha": "pr-head-1"}
+    ]
+    matching = ledger._normalize_pr(raw)  # pyright: ignore[reportPrivateUsage]
+    assert matching is not None
+    assert matching["prDetailsStatus"] == "DETAILED"
+    assert ledger.is_mergeable_pr(matching)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"prDetailsStatus": "SUMMARY"},
+        {"prDetailsStatus": "DETAILED"},
+        {"prDetailsIssue": "HEAD_IDENTITY_MISMATCH"},
+        {"headRefOid": "pr-head-1", "checksHeadOid": "other-head"},
+        {"headRefOid": "pr-head-1", "headSha": "other-head"},
+        {"headSha": "pr-head-1"},
+        {"statusCheckRollup": []},
+        {"statusCheckRollup": [None]},
+        {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]},
+        {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "CANCELLED"}]},
+        {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SKIPPED"}]},
+        {"statusCheckRollup": [{"status": "IN_PROGRESS", "conclusion": None}]},
+        {"statusCheckRollup": [{"status": "PENDING", "conclusion": None}]},
+    ],
+)
+def test_pr_readiness_rejects_unverified_or_non_success_evidence(change: dict[str, object]) -> None:
+    base: dict[str, object] = {
+        "state": "OPEN",
+        "mergeable": "MERGEABLE",
+        "isDraft": False,
+        "reviewDecision": "APPROVED",
+        "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+    }
+    assert not ledger.is_mergeable_pr({**base, **change})
+
+
 def test_fetch_prs_joins_light_history_with_open_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1113,7 +1249,7 @@ def test_fetch_prs_joins_light_history_with_open_checks(
             {
                 "number": 7,
                 "title": "Open",
-                "url": "https://example.test/7",
+                "url": "https://github.com/example/repo/pull/7",
                 "state": "OPEN",
                 "headRefOid": "open-head",
             },
@@ -1143,7 +1279,7 @@ def test_fetch_prs_joins_light_history_with_open_checks(
             {
                 "number": 7,
                 "title": "Open",
-                "url": "https://example.test/7",
+                "url": "https://github.com/example/repo/pull/7",
                 "state": "OPEN",
                 "isDraft": False,
                 "mergeable": "MERGEABLE",
@@ -1291,8 +1427,12 @@ def test_linked_pr_detail_lookup_is_capped(tmp_path: Path, monkeypatch: pytest.M
 
     assert error is None and prs is not None
     views = [command for command in commands if command[1:3] == ["pr", "view"]]
-    assert {int(command[3]) for command in views} == {*range(1, 21), 2001, 2002, 2003, 2004}
-    assert len(views) <= ledger.MAX_LINKED_PR_DETAIL_READS
+    viewed_numbers = {int(command[3]) for command in views}
+    assert set(range(1, 21)).issubset(viewed_numbers)
+    replacement_views = viewed_numbers.difference(range(1, 21))
+    assert len(replacement_views) == 4
+    assert replacement_views.issubset(set(range(2001, 2021)))
+    assert len(views) == ledger.MAX_LINKED_PR_DETAIL_READS
 
 
 @pytest.mark.parametrize("link_kind", ["progress", "branch"])
@@ -1357,13 +1497,23 @@ def test_progress_and_branch_links_fetch_replacement_details(
             [task], scratch_root=scratch_root
         ),
         linked_pr_branches=ledger._linked_pr_branches([task]),  # pyright: ignore[reportPrivateUsage]
+        linked_pr_progress_numbers=(
+            ledger._linked_progress_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+                [task], scratch_root=scratch_root
+            )
+            if link_kind == "progress"
+            else []
+        ),
     )
 
     assert error is None and prs is not None
     viewed = {int(command[3]) for command in commands if command[1:3] == ["pr", "view"]}
     assert viewed == {1047, 1053}
     linked_pr, ambiguous_link, is_linked = ledger._linked_pr(  # pyright: ignore[reportPrivateUsage]
-        task, prs=prs, scratch_root=scratch_root
+        task,
+        prs=prs,
+        scratch_root=scratch_root,
+        fallback_pr=1047 if link_kind == "progress" else None,
     )
     assert is_linked and not ambiguous_link and linked_pr is not None
     assert linked_pr["number"] == 1047
@@ -1511,6 +1661,475 @@ def test_preferred_owner_pr_suppresses_lower_priority_branch_and_progress_reads(
     )["tasks"][0]
     assert row["replacement_status"] == "VERIFIED"
     assert row["effective_pr"] == 1053
+
+
+def test_branch_link_does_not_read_progress_in_the_unbounded_live_status_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task: ledger.JsonObject = {
+        "code": "branch-linked",
+        "owner": {"branch": "feature/current"},
+    }
+    summary: ledger.JsonObject = {
+        "number": 1047,
+        "title": "Current branch PR",
+        "url": "https://github.com/example/repo/pull/1047",
+        "state": "OPEN",
+        "headRefName": "feature/current",
+        "headRefOid": "head-1047",
+    }
+
+    def unexpected_progress_read(
+        _task: ledger.JsonObject, *, scratch_root: Path
+    ) -> tuple[int | None, bool]:
+        raise AssertionError(f"unbounded progress read at {scratch_root}")
+
+    monkeypatch.setattr(ledger, "_progress_pr_reference", unexpected_progress_read)
+    linked, ambiguous, has_link = ledger._linked_pr(  # pyright: ignore[reportPrivateUsage]
+        task, prs=[summary], scratch_root=tmp_path
+    )
+    assert linked == summary
+    assert not ambiguous and has_link
+
+
+def test_selected_progress_branch_conflict_stays_unknown() -> None:
+    task: ledger.JsonObject = {
+        "code": "branch-progress-conflict",
+        "pr": None,
+        "branch": "feature/current",
+        "merged_pr_number": None,
+    }
+    prs: list[ledger.JsonObject] = [
+        {
+            "number": 1047,
+            "title": "Branch PR",
+            "url": "https://github.com/example/repo/pull/1047",
+            "state": "OPEN",
+            "headRefName": "feature/current",
+            "headRefOid": "head-1047",
+        },
+        {
+            "number": 999,
+            "title": "Progress PR",
+            "url": "https://github.com/example/repo/pull/999",
+            "state": "OPEN",
+            "headRefName": "feature/other",
+            "headRefOid": "head-999",
+        },
+    ]
+    diagnostics: list[ledger.JsonObject] = []
+    ledger._apply_progress_pr_evidence(  # pyright: ignore[reportPrivateUsage]
+        [task], {"branch-progress-conflict": 999}, prs, diagnostics=diagnostics
+    )
+    linked, ambiguous, has_link = ledger._linked_pr(  # pyright: ignore[reportPrivateUsage]
+        {"code": "branch-progress-conflict", "owner": {"branch": "feature/current"}},
+        prs=prs,
+        scratch_root=Path("/unused"),
+        fallback_pr=task.get("pr"),
+        fallback_branch=task.get("branch"),
+        fallback_ambiguous=task.get("pr_link_ambiguous") is True,
+    )
+    assert diagnostics[0]["status"] == "AMBIGUOUS"
+    assert linked is None
+    assert ambiguous and has_link
+
+
+def test_chain_links_and_progress_references_reach_details_beyond_recent_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    scratch = tmp_path / ".task-data" / "_scratch"
+    run_root = scratch / "run-guard-20261201"
+    run_root.mkdir(parents=True)
+
+    def write_task(
+        code: str,
+        *,
+        pr: int | None,
+        outcome: str = "COMPLETED",
+        next_step: str = "none",
+        progress: str | None = None,
+    ) -> None:
+        directory = run_root / code
+        directory.mkdir()
+        owner: dict[str, object] = {
+            "code": code,
+            "goal": f"goal {code}",
+            "created_at": "2026-12-01T10:00:00+00:00",
+            "pr": pr,
+        }
+        (directory / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+        (directory / "DONE").write_text(
+            json.dumps(
+                {
+                    "code": code,
+                    "finished_at": "2026-12-01T11:00:00+00:00",
+                    "outcome": outcome,
+                    "result": "local evidence",
+                    "next_step": next_step,
+                }
+            ),
+            encoding="utf-8",
+        )
+        if progress is not None:
+            (directory / "progress.md").write_text(progress, encoding="utf-8")
+
+    for offset in range(35):
+        write_task(f"old-{offset:02d}", pr=3000 + offset)
+    for number in (1144, 1155, 1156, 1172, 1173):
+        write_task(
+            f"task-{number}",
+            pr=number,
+            outcome="BLOCKED",
+            next_step="等待 CI 通過後核對",
+        )
+    write_task(
+        "CLR2",
+        pr=None,
+        outcome="BLOCKED",
+        next_step="等待 CI 通過後核對",
+        progress="branch codex/clr2-pr-983\n\nPR #983 current evidence.\n",
+    )
+    required_numbers = (1144, 1155, 1156, 1172, 1173, 983)
+    numbers = [*required_numbers, *range(3000, 3035)]
+    summaries: list[dict[str, object]] = []
+    open_summaries: list[dict[str, object]] = []
+    details: dict[int, dict[str, object]] = {}
+    for number in numbers:
+        state = "OPEN" if number in {1172, 1173} else "MERGED"
+        row: dict[str, object] = {
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://github.com/example/repo/pull/{number}",
+            "state": state,
+            "headRefOid": f"head-{number}",
+            "headRefName": f"branch-{number}",
+            "updatedAt": "2026-12-27T11:00:00Z",
+            "mergedAt": "2026-12-27T11:00:00Z" if state == "MERGED" else None,
+        }
+        summaries.append(row)
+        if state == "OPEN":
+            open_summaries.append(
+                {
+                    **row,
+                    "isDraft": False,
+                    "mergeable": "MERGEABLE",
+                    "reviewDecision": "APPROVED",
+                    "statusCheckRollup": [
+                        {
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "headRefOid": f"head-{number}",
+                        }
+                    ],
+                }
+            )
+        details[number] = {
+            **row,
+            "isDraft": False,
+            "mergeable": "MERGEABLE" if state == "OPEN" else "UNKNOWN",
+            "reviewDecision": "APPROVED" if state == "OPEN" else "REVIEW_REQUIRED",
+            "statusCheckRollup": [
+                {
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "headRefOid": f"head-{number}",
+                }
+            ],
+            "body": "",
+        }
+
+    detail_calls: list[int] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["gh", "pr", "list"]:
+            payload: object = summaries if command[4] == "all" else open_summaries
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        if command[:3] == ["gh", "pr", "view"]:
+            number = int(command[3])
+            detail_calls.append(number)
+            return subprocess.CompletedProcess(command, 0, json.dumps(details[number]), "")
+        raise AssertionError(f"unexpected command: {command}")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+
+    def no_worktrees(_root: Path) -> dict[str, Path]:
+        return {}
+
+    monkeypatch.setattr(ledger, "scan_worktree_paths", no_worktrees)
+    output_root = scratch / "l4pe1-integrated-output"
+    ledger.update_page(
+        repo_root=tmp_path,
+        scratch_root=scratch,
+        ledger_dir=scratch / "ledger",
+        output_root=output_root,
+        now=now,
+        free_bytes_reader=lambda _root: 20 * ledger.GIB,
+        boot_time_reader=lambda: now - timedelta(hours=1),
+    )
+
+    state = json.loads((output_root / "state.json").read_text(encoding="utf-8"))
+    rows = {str(row["code"]): row for row in state["digest"]["tasks"]}
+    assert state["task_count"] == 41
+    for number in (1144, 1155, 1156, 1172, 1173):
+        row = rows[f"task-{number}"]
+        assert row["original_pr"] == number
+        assert row["pr_ci"] == "PASS"
+        assert row["pr_ci_head_oid"] == f"head-{number}"
+    clr2 = rows["CLR2"]
+    assert clr2["original_pr"] == 983
+    assert clr2["pr_ci"] == "PASS"
+    assert clr2["pr_ci_head_oid"] == "head-983"
+    diagnostics = state["pr_lookup_diagnostics"]
+    fetch_diagnostics = cast(dict[str, object], diagnostics["fetch"])
+    assert cast(int, fetch_diagnostics["direct_selected"]) <= 20
+    assert cast(int, fetch_diagnostics["detail_attempts"]) <= 24
+    assert fetch_diagnostics["max_parallel"] == 4
+    assert len(detail_calls) <= 24
+    clr2_owner = json.loads((run_root / "CLR2" / "owner.json").read_text(encoding="utf-8"))
+    assert clr2_owner["pr"] is None
+
+
+def test_pr_detail_cache_requires_exact_head_updated_at_and_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    summary: ledger.JsonObject = {
+        "number": 10,
+        "title": "Merged",
+        "url": "https://github.com/example/repo/pull/10",
+        "state": "MERGED",
+        "headRefOid": "head-10",
+        "updatedAt": "2026-12-27T11:00:00Z",
+    }
+    cached: ledger.JsonObject = {
+        **summary,
+        "statusCheckRollup": [
+            {"status": "COMPLETED", "conclusion": "SUCCESS", "headRefOid": "head-10"}
+        ],
+        "replacementReferences": [],
+        "replacementReferencesStatus": "AVAILABLE",
+        "prDetailsStatus": "DETAILED",
+        "prDetailObservedAt": (now - timedelta(minutes=30)).isoformat(),
+    }
+    detail_calls: list[int] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["gh", "pr", "list"]:
+            payload: object = [summary] if command[4] == "all" else []
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        if command[:3] == ["gh", "pr", "view"]:
+            detail_calls.append(int(command[3]))
+            return subprocess.CompletedProcess(command, 1, "", "API rate limit exceeded")
+        raise AssertionError(f"unexpected command: {command}")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+    diagnostics: list[ledger.JsonObject] = []
+    prs, error = ledger.fetch_pull_requests(
+        tmp_path,
+        linked_pr_numbers=[10],
+        cached_prs=[cached],
+        now=now,
+        diagnostics=diagnostics,
+    )
+    assert error is None and prs is not None
+    assert detail_calls == []
+    assert diagnostics[0]["cache_hits"] == 1
+    indexed = {cast(int, pr["number"]): pr for pr in prs}
+    assert indexed[10]["statusCheckRollup"] == cached["statusCheckRollup"]
+    assert indexed[10]["checksHeadOid"] is None
+
+    other_summary: ledger.JsonObject = {
+        **summary,
+        "number": 11,
+        "title": "Not selected",
+        "url": "https://github.com/example/repo/pull/11",
+        "headRefOid": "head-11",
+    }
+
+    def cached_test_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["gh", "pr", "list"]:
+            payload: object = [summary, other_summary] if command[4] == "all" else []
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+        if command[:3] == ["gh", "pr", "view"]:
+            detail_calls.append(int(command[3]))
+            return subprocess.CompletedProcess(command, 1, "", "API rate limit exceeded")
+        raise AssertionError(f"unexpected command: {command}")
+
+    monkeypatch.setattr(
+        ledger.subprocess,
+        "run",
+        cached_test_run,
+    )
+    diagnostics = []
+    prs, error = ledger.fetch_pull_requests(
+        tmp_path,
+        linked_pr_numbers=[11],
+        cached_prs=[cached],
+        now=now,
+        diagnostics=diagnostics,
+    )
+    assert error is None and prs is not None
+    assert diagnostics[0]["cache_hits"] == 1
+    retained = {cast(int, pr["number"]): pr for pr in prs}[10]
+    assert retained["prDetailsStatus"] == "DETAILED"
+    assert retained["statusCheckRollup"] == cached["statusCheckRollup"]
+
+    expired: ledger.JsonObject = {
+        **cached,
+        "prDetailObservedAt": (now - timedelta(hours=2)).isoformat(),
+    }
+    diagnostics = []
+    prs, error = ledger.fetch_pull_requests(
+        tmp_path,
+        linked_pr_numbers=[10],
+        cached_prs=[expired],
+        now=now,
+        diagnostics=diagnostics,
+    )
+    assert error is None and prs is not None
+    assert detail_calls == [11, 10]
+    assert diagnostics[0]["cache_miss_reasons"] == {"CACHE_EXPIRED": 1}
+    assert diagnostics[0]["detail_failure_reasons"] == {"RATE_LIMITED": 1}
+    stale = {cast(int, pr["number"]): pr for pr in prs}[10]
+    row = ledger.build_digest(
+        [{"code": "stale-detail", "status": "BLOCKED", "pr": 10}],
+        prs,
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert stale["prDetailsStatus"] == "SUMMARY"
+    assert row["pr_ci"] == "UNKNOWN"
+
+
+def test_direct_link_rotation_advances_across_old_history() -> None:
+    records: list[ledger.JsonObject] = [
+        {"code": f"old-{number}", "status": "COMPLETED", "pr": number} for number in range(1, 501)
+    ]
+    first = ledger._linked_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+        records,
+        scratch_root=Path("/unused"),
+        now=datetime(2026, 12, 27, 12, 0, tzinfo=UTC),
+    )
+    next_hour = ledger._linked_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+        records,
+        scratch_root=Path("/unused"),
+        now=datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+    )
+    assert len(first) == len(next_hour) == 500
+    assert set(first[:20]) != set(next_hour[:20])
+    assert len(set(first[:20]) | set(next_hour[:20])) == 40
+
+
+def test_bounded_progress_rotation_covers_old_candidates_across_slots() -> None:
+    records: list[ledger.JsonObject] = [{"code": f"old-{number:03d}"} for number in range(250)]
+    samples = [
+        ledger._bounded_rotated_sample(  # pyright: ignore[reportPrivateUsage]
+            records,
+            limit=100,
+            now=datetime(2026, 12, 27, hour, 0, tzinfo=UTC),
+        )
+        for hour in (12, 13, 14)
+    ]
+    assert all(len(sample) == 100 for sample in samples)
+    sampled_codes: set[str] = set()
+    for sample in samples:
+        for record in sample:
+            code = record.get("code")
+            assert isinstance(code, str)
+            sampled_codes.add(code)
+    assert len(sampled_codes) == 250
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_issue"),
+    [
+        ({"headSha": "different-head"}, "HEAD_IDENTITY_MISMATCH"),
+        (
+            {"statusCheckRollup": [{"status": "COMPLETED", "conclusion": {"state": "SUCCESS"}}]},
+            "MALFORMED_CHECKS",
+        ),
+        ({"headRefOid": 123}, "HEAD_MISSING_OR_MALFORMED"),
+    ],
+)
+def test_malformed_head_or_check_evidence_never_becomes_ci_pass(
+    change: dict[str, object], expected_issue: str
+) -> None:
+    raw: dict[str, object] = {
+        "number": 10,
+        "title": "Merged",
+        "url": "https://github.com/example/repo/pull/10",
+        "state": "MERGED",
+        "headRefOid": "head-10",
+        "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+    }
+    raw.update(change)
+    pr = ledger._normalize_pr(raw)  # pyright: ignore[reportPrivateUsage]
+    assert pr is not None
+    assert pr["prDetailsStatus"] == "SUMMARY"
+    assert pr["prDetailsIssue"] == expected_issue
+    row = ledger.build_digest(
+        [{"code": "malformed", "status": "BLOCKED", "pr": 10}],
+        [pr],
+        [],
+        now=datetime(2026, 12, 27, 12, tzinfo=UTC),
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert row["pr_ci"] == "UNKNOWN"
+
+
+def test_detail_budget_reserves_slots_for_progress_and_branch_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    summaries = [
+        {
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://github.com/example/repo/pull/{number}",
+            "state": "MERGED",
+            "headRefOid": f"head-{number}",
+            "headRefName": "feature/branch-source" if number == 9003 else f"branch-{number}",
+            "updatedAt": "2026-12-27T11:00:00Z",
+        }
+        for number in [*range(1, 31), 9001, 9002, 9003]
+    ]
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        if command[:3] == ["gh", "pr", "list"]:
+            payload: object = summaries if command[4] == "all" else []
+        else:
+            number = int(command[3])
+            selected = next(pr for pr in summaries if pr["number"] == number)
+            payload = {
+                **selected,
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+                "body": "",
+            }
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+    diagnostics: list[ledger.JsonObject] = []
+    prs, error = ledger.fetch_pull_requests(
+        tmp_path,
+        linked_pr_numbers=list(range(1, 31)),
+        linked_pr_progress_numbers=[9001, 9002],
+        linked_pr_branches=["feature/branch-source"],
+        now=datetime(2026, 12, 27, 12, tzinfo=UTC),
+        diagnostics=diagnostics,
+    )
+    assert error is None and prs is not None
+    viewed = {int(command[3]) for command in commands if command[:3] == ["gh", "pr", "view"]}
+    assert {9001, 9002, 9003}.issubset(viewed)
+    assert len(viewed) == cast(int, diagnostics[0]["detail_attempts"])
+    assert diagnostics[0]["direct_selected"] == 20
+    assert cast(int, diagnostics[0]["detail_attempts"]) <= 24
+    assert diagnostics[0]["progress_candidates"] == 2
+    assert diagnostics[0]["branch_candidates"] == 1
 
 
 def test_cleanup_age_uses_twenty_and_thirty_six_hour_boundaries() -> None:

@@ -5,7 +5,8 @@ The job belongs to launchd (parent pid 1), so it keeps running, and keeps its qu
 ticket, after the app or shell that submitted it is killed. Each task id and job name
 runs at most once. Records live under
 ``<main checkout>/.task-data/_scratch/heavy-jobs/<task id>/<job name>/``; nothing is
-written to ``~/Library/LaunchAgents``, so a job never returns after a reboot.
+written to ``~/Library/LaunchAgents``. A submit, status, or wait command can restore
+eligible jobs after a reboot without changing their original queue order.
 """
 
 from __future__ import annotations
@@ -16,13 +17,14 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
-from datetime import UTC, datetime
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -35,7 +37,12 @@ SAVED_PYTHONPATH_VARIABLE = "MSA_HEAVYJOB_PYTHONPATH"
 LAUNCHCTL_NOT_FOUND = 113
 DEFAULT_ENVIRONMENT_NAMES = ("PATH", "PYTHONPATH")
 SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
-TERMINAL = {"succeeded", "failed", "stopped", "disappeared"}
+TERMINAL = {
+    "succeeded", "failed", "stopped", "disappeared", "time_limit", "stopped_resources"
+}
+RECOVERY_STATES = {"queued", "running", "waiting_resources"}
+RECOVERY_LOCK_NAME = ".reboot-recovery.lock"
+RECOVERY_STATE_NAME = ".reboot-recovery.json"
 
 
 def _now() -> str:
@@ -135,9 +142,293 @@ def _bootout(label: str) -> None:
     _launchctl("bootout", f"{_domain()}/{label}")
 
 
+def _system_boot_time() -> datetime | None:
+    """Return this macOS boot's UTC start time, or None when it cannot be read."""
+
+    try:
+        result = subprocess.run(
+            ["sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    match = re.search(r"\bsec\s*=\s*(\d+)", result.stdout)
+    if match is None:
+        return None
+    usec_match = re.search(r"\busec\s*=\s*(\d+)", result.stdout)
+    try:
+        boot_time = datetime.fromtimestamp(int(match.group(1)), UTC)
+        microseconds = int(usec_match.group(1)) if usec_match is not None else 0
+        return boot_time + timedelta(microseconds=microseconds)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _submitted_before_boot(record: dict[str, Any], boot_time: datetime) -> bool:
+    value = record.get("submitted_at")
+    if not isinstance(value, str):
+        return False
+    try:
+        submitted_at = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return submitted_at.tzinfo is not None and boot_time > submitted_at
+
+
+def _recovery_environment(record: dict[str, Any]) -> tuple[dict[str, str] | None, str | None]:
+    raw_names: object = record.get("environment_names", list(DEFAULT_ENVIRONMENT_NAMES))
+    if not isinstance(raw_names, list):
+        return None, "環境變數名稱紀錄無效"
+    name_values = cast(list[object], raw_names)
+    if any(not isinstance(name, str) for name in name_values):
+        return None, "環境變數名稱紀錄無效"
+    names = [name for name in name_values if isinstance(name, str)]
+    lock_directory: object = record.get("lock_directory")
+    if lock_directory is not None and not isinstance(lock_directory, str):
+        return None, "heavy-slot 鎖目錄紀錄無效"
+    if isinstance(lock_directory, str):
+        names = [name for name in names if name != "MSA_HEAVY_SLOT_DIR"]
+    pythonpath_fallback: str | None = None
+    cwd_value: object = record.get("cwd")
+    if (
+        "PYTHONPATH" in names
+        and "PYTHONPATH" not in os.environ
+        and isinstance(cwd_value, str)
+    ):
+        source_path = Path(cwd_value) / "src"
+        if (source_path / "lottolab").is_dir():
+            names = [name for name in names if name != "PYTHONPATH"]
+            pythonpath_fallback = str(source_path)
+    try:
+        environment = _job_environment(names)
+    except ValueError as exc:
+        return None, f"環境變數無法還原: {exc}"
+    if isinstance(lock_directory, str):
+        environment["MSA_HEAVY_SLOT_DIR"] = lock_directory
+    if pythonpath_fallback is not None:
+        environment["PYTHONPATH"] = pythonpath_fallback
+    return environment, None
+
+
+def _recovery_path_problem(
+    record: dict[str, Any], environment: dict[str, str]
+) -> str | None:
+    cwd_value = record.get("cwd")
+    if not isinstance(cwd_value, str) or not cwd_value or not Path(cwd_value).is_dir():
+        return "工作目錄不存在"
+    command_value: object = record.get("command")
+    if not isinstance(command_value, list) or not command_value:
+        return "指令不存在或紀錄無效"
+    command_parts = cast(list[object], command_value)
+    if any(not isinstance(part, str) for part in command_parts):
+        return "指令不存在或紀錄無效"
+    command = [part for part in command_parts if isinstance(part, str)]
+    try:
+        _reject_command(command)
+    except ValueError as exc:
+        return str(exc)
+    executable = command[0]
+    path = Path(executable)
+    if path.is_absolute():
+        available = path.is_file() and os.access(path, os.X_OK)
+    elif os.sep in executable:
+        path = Path(cwd_value) / path
+        available = path.is_file() and os.access(path, os.X_OK)
+    else:
+        available = shutil.which(executable, path=environment.get("PATH")) is not None
+    return None if available else "指令不存在或不可執行"
+
+
+def _mark_reboot_disappeared(
+    directory: Path, record: dict[str, Any], boot_key: str, reason: str
+) -> None:
+    record.update(
+        state="disappeared",
+        ended_at=_now(),
+        exit_code=None,
+        unloaded=True,
+        reboot_recovery_boot_time=boot_key,
+        reboot_recovery_note="重開機後未恢復",
+        reboot_recovery_reason=reason,
+    )
+    _write(directory, record)
+
+
+def _mark_reboot_recovered(
+    directory: Path, record: dict[str, Any], boot_key: str
+) -> None:
+    previous_count = record.get("reboot_recovery_count", 0)
+    count = previous_count if isinstance(previous_count, int) and previous_count >= 0 else 0
+    record.update(
+        reboot_recovery_boot_time=boot_key,
+        reboot_recovery_count=count + 1,
+        reboot_recovery_note="重開機後恢復",
+    )
+    record.pop("reboot_recovery_last_error", None)
+    _write(directory, record)
+
+
+def _recover_job_after_reboot(
+    directory: Path, boot_time: datetime, boot_key: str
+) -> bool:
+    """Recover one eligible record. False means launchd needs another query."""
+
+    with _locked(directory):
+        record = _read(directory)
+        if record is None or record.get("state") not in RECOVERY_STATES:
+            return True
+        if not _submitted_before_boot(record, boot_time):
+            return True
+        if record.get("reboot_recovery_boot_time") == boot_key:
+            return True
+        try:
+            label = _label(str(record["task_id"]), str(record["name"]))
+        except (KeyError, ValueError):
+            return True
+        launch_state, _ = _query(label)
+        if launch_state == "unknown":
+            return False
+        if launch_state == "exited":
+            _bootout(label)
+            if _query(label)[0] == "gone":
+                _mark_reboot_disappeared(
+                    directory, record, boot_key, "重開機後工作已結束, 未重新送出"
+                )
+            return True
+        if launch_state != "gone":
+            if record.get("reboot_resume_pending") is True:
+                _mark_reboot_recovered(directory, record, boot_key)
+            return True
+
+        started_value = record.get("started_at")
+        started = isinstance(started_value, str) and bool(started_value)
+        if started and not bool(record.get("resumable")):
+            _mark_reboot_disappeared(
+                directory, record, boot_key, "工作已開始且未標明 --resumable"
+            )
+            return True
+
+        environment, environment_problem = _recovery_environment(record)
+        if environment is None:
+            _mark_reboot_disappeared(
+                directory, record, boot_key, environment_problem or "無法還原工作環境"
+            )
+            return True
+        path_problem = _recovery_path_problem(record, environment)
+        if path_problem is not None:
+            _mark_reboot_disappeared(directory, record, boot_key, path_problem)
+            return True
+
+        previous = dict(record)
+        record.update(
+            state="queued",
+            ended_at=None,
+            exit_code=None,
+            pid=None,
+            pid_start=None,
+            unloaded=False,
+            reboot_resume_pending=True,
+        )
+        _write(directory, record)
+        log = str(directory / "output.log")
+        job: dict[str, Any] = {
+            "Label": label,
+            "ProgramArguments": [sys.executable, "-B", str(TOOL), "_run", str(directory)],
+            "RunAtLoad": True,
+            "WorkingDirectory": str(record["cwd"]),
+            "StandardOutPath": log,
+            "StandardErrorPath": log,
+            "ProcessType": "Interactive",
+            "SoftResourceLimits": {"NumberOfFiles": 8192},
+        }
+        plist = directory / "job.plist"
+        try:
+            _write_plist(plist, {**job, "EnvironmentVariables": environment})
+            result = _launchctl("bootstrap", _domain(), str(plist))
+        except OSError:
+            previous["reboot_recovery_last_error"] = "could not prepare launchd job"
+            _write(directory, previous)
+            return False
+        finally:
+            _write_plist(plist, job)
+        if result.returncode == 0:
+            _mark_reboot_recovered(directory, record, boot_key)
+            return True
+        if _query(label)[0] in {"pending", "running", "exited"}:
+            _mark_reboot_recovered(directory, record, boot_key)
+            return True
+        previous["reboot_recovery_last_error"] = "launchctl bootstrap failed"
+        _write(directory, previous)
+        return False
+
+
+def _recover_after_reboot(state_root: Path) -> None:
+    if not state_root.is_dir():
+        return
+    boot_time = _system_boot_time()
+    if boot_time is None:
+        return
+    boot_key = boot_time.isoformat(timespec="seconds")
+    state_root = state_root.resolve()
+    try:
+        with (state_root / RECOVERY_LOCK_NAME).open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            state_path = state_root / RECOVERY_STATE_NAME
+            try:
+                state: object = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                state = None
+            if (
+                isinstance(state, dict)
+                and cast(dict[str, object], state).get("boot_time") == boot_key
+            ):
+                return
+            candidates: list[tuple[datetime, Path]] = []
+            for job_file in state_root.glob("*/*/job.json"):
+                record = _read(job_file.parent)
+                if (
+                    record is None
+                    or record.get("state") not in RECOVERY_STATES
+                    or not _submitted_before_boot(record, boot_time)
+                ):
+                    continue
+                submitted_at = datetime.fromisoformat(str(record["submitted_at"]))
+                candidates.append((submitted_at, job_file.parent))
+            candidates.sort(key=lambda item: (item[0], str(item[1])))
+            complete = True
+            for _, directory in candidates:
+                if not _recover_job_after_reboot(directory, boot_time, boot_key):
+                    complete = False
+            if complete:
+                temporary = state_path.with_suffix(".tmp")
+                temporary.write_text(
+                    json.dumps({"boot_time": boot_key}, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(temporary, state_path)
+    except OSError as exc:
+        print(f"warning: reboot recovery could not complete: {exc}", file=sys.stderr)
+
+
 def _refresh_locked(directory: Path, record: dict[str, Any]) -> dict[str, Any]:
     """Reconcile a record with launchd. The caller holds the job lock."""
 
+    if record.get("state") == "waiting_resources":
+        paused_seconds = float(record.get("paused_seconds", 0))
+        paused_since = record.get("paused_since")
+        if isinstance(paused_since, str):
+            with suppress(ValueError):
+                paused_seconds += max(
+                    0.0,
+                    (datetime.now(UTC) - datetime.fromisoformat(paused_since)).total_seconds(),
+                )
+        record["paused_seconds"] = int(paused_seconds)
+        record["paused_minutes"] = round(paused_seconds / 60, 2)
     terminal = record.get("state") in TERMINAL
     if terminal and record.get("unloaded"):
         return record
@@ -214,6 +505,13 @@ def _submit(
     command: list[str],
     environment_names: Sequence[str],
     lock_directory: str | None,
+    *,
+    max_minutes: int | None = None,
+    resumable: bool = False,
+    min_free_gib: float | None = None,
+    min_free_memory_percent: int | None = None,
+    max_retries: int = 100,
+    max_total_hours: float = 24,
 ) -> int:
     _reject_command(command)
     environment = _job_environment(environment_names)
@@ -240,6 +538,7 @@ def _submit(
             "command": command,
             "cwd": os.getcwd(),
             "environment_names": sorted(environment),
+            "lock_directory": str(Path(lock_directory).resolve()) if lock_directory else None,
             "state": "queued",
             "submitted_at": _now(),
             "started_at": None,
@@ -247,6 +546,13 @@ def _submit(
             "exit_code": None,
             "pid": None,
             "pid_start": None,
+            "max_minutes": max_minutes,
+            "resumable": resumable,
+            "min_free_gib": min_free_gib,
+            "min_free_memory_percent": min_free_memory_percent,
+            "max_retries": max_retries,
+            "max_total_hours": max_total_hours,
+            "retry_count": 0,
         }
         _write(directory, record)
         log = str(directory / "output.log")
@@ -281,11 +587,11 @@ def _submit(
 def _run(directory: Path) -> int:
     """The launchd job: queue for a slot, run the command once, record the result."""
 
+    claimed_here = True
     try:
         os.close(os.open(directory / "claimed", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except FileExistsError:
-        print("msa_heavy_submit.py: this job already ran once", file=sys.stderr)
-        return 0
+        claimed_here = False
 
     def forward(signal_number: int, _frame: object) -> None:
         signal.signal(signal_number, signal.SIG_IGN)
@@ -298,6 +604,10 @@ def _run(directory: Path) -> int:
         record = _read(directory)
         if record is None or record.get("state") != "queued":
             return 0
+        if not claimed_here and record.get("reboot_resume_pending") is not True:
+            print("msa_heavy_submit.py: this job already ran once", file=sys.stderr)
+            return 0
+        record["reboot_resume_pending"] = False
         record.update(pid=os.getpid(), pid_start=_pid_start(os.getpid()))
         _write(directory, record)
     print(f"[{record['submitted_at']}] SUBMITTED", flush=True)
@@ -305,30 +615,76 @@ def _run(directory: Path) -> int:
     if "PYTHONPATH" in environment:
         environment[SAVED_PYTHONPATH_VARIABLE] = environment["PYTHONPATH"]
     environment["PYTHONPATH"] = str(ROOT / "src")  # the slot tool imports lottolab
-    code = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(SLOT_TOOL),
-            "run",
-            "--label",
-            str(record["task_id"]),
-            "--wait-forever",
-            "--",
-            sys.executable,
-            "-B",
-            str(TOOL),
-            "_execute",
-            str(directory),
-        ],
-        stdin=subprocess.DEVNULL,
-        env=environment,
-        check=False,
-    ).returncode
+    extra_slot_options: list[str] = []
+    if record.get("max_minutes") is not None:
+        extra_slot_options.extend(["--max-minutes", str(record["max_minutes"])])
+    if record.get("resumable"):
+        extra_slot_options.append("--resumable")
+    if record.get("min_free_gib") is not None:
+        extra_slot_options.extend(["--min-free-gib", str(record["min_free_gib"])])
+    if record.get("min_free_memory_percent") is not None:
+        extra_slot_options.extend(
+            ["--min-free-memory-percent", str(record["min_free_memory_percent"])]
+        )
+    while True:
+        code = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SLOT_TOOL),
+                "run",
+                "--label",
+                str(record["task_id"]),
+                "--wait-forever",
+                *extra_slot_options,
+                "--",
+                sys.executable,
+                "-B",
+                str(TOOL),
+                "_execute",
+                str(directory),
+            ],
+            stdin=subprocess.DEVNULL,
+            env=environment,
+            check=False,
+        ).returncode
+        if code != 75 or not record.get("resumable"):
+            break
+        with _locked(directory):
+            record = _read(directory) or record
+            retries = int(record.get("retry_count", 0)) + 1
+            elapsed = (
+                datetime.now(UTC) - datetime.fromisoformat(record["submitted_at"])
+            ).total_seconds()
+            paused_since = record.get("paused_since") or _now()
+            record.update(
+                state="waiting_resources",
+                retry_count=retries,
+                last_retry_at=_now(),
+                paused_since=paused_since,
+            )
+            exhausted = retries > int(record.get("max_retries", 100)) or elapsed >= float(
+                record.get("max_total_hours", 24)
+            ) * 3600
+            if exhausted:
+                record.update(
+                    state="stopped_resources",
+                    ended_at=_now(),
+                    exit_code=75,
+                    resource_stop_reason="retry limit or 24-hour total limit exhausted",
+                    final_disk_free_gib=_disk_free_gib(record),
+                )
+            _write(directory, record)
+        if exhausted:
+            break
+        time.sleep(float(os.environ.get("MSA_HEAVY_RESOURCE_RETRY_SECONDS", "5")))
     with _locked(directory):
         record = _read(directory) or record
-        if record.get("state") != "stopped":
-            record["state"] = "succeeded" if code == 0 else "failed"
+        if record.get("state") not in TERMINAL:
+            if code == 124 and record.get("max_minutes") is not None:
+                record["state"] = "time_limit"
+            else:
+                record["state"] = "succeeded" if code == 0 else "failed"
         record.update(ended_at=_now(), exit_code=code)
         _write(directory, record)
     print(f"[{record['ended_at']}] END exit_code={code}", flush=True)
@@ -336,14 +692,36 @@ def _run(directory: Path) -> int:
     return 0
 
 
+def _disk_free_gib(record: dict[str, Any]) -> float | None:
+    try:
+        return round(shutil.disk_usage(str(record["cwd"])).free / 1024**3, 3)
+    except (OSError, KeyError, TypeError):
+        return None
+
+
 def _execute(directory: Path) -> int:
     """Runs once a slot is held: record the start, then become the command."""
 
     with _locked(directory):
         record = _read(directory)
-        if record is None or record.get("state") != "queued":
+        if record is None or record.get("state") not in {"queued", "waiting_resources"}:
             return 1
-        record.update(state="running", started_at=_now())
+        now = datetime.now(UTC)
+        paused_since = record.get("paused_since")
+        if isinstance(paused_since, str):
+            with suppress(ValueError):
+                paused_seconds = float(record.get("paused_seconds", 0))
+                paused_seconds += max(
+                    0.0, (now - datetime.fromisoformat(paused_since)).total_seconds()
+                )
+                record["paused_seconds"] = int(paused_seconds)
+                record["paused_minutes"] = round(paused_seconds / 60, 2)
+        record.update(
+            state="running",
+            started_at=record.get("started_at") or now.isoformat(timespec="seconds"),
+            resumed_at=now.isoformat(timespec="seconds"),
+            paused_since=None,
+        )
         _write(directory, record)
     print(f"[{record['started_at']}] STARTED", flush=True)
     environment = os.environ.copy()
@@ -422,6 +800,12 @@ def _parser() -> argparse.ArgumentParser:
                 help="pass this variable too (PATH and PYTHONPATH are always passed)",
             )
             item.add_argument("--lock-directory", help="alternate slot directory, for trials")
+            item.add_argument("--max-minutes", type=int, choices=range(1, 6))
+            item.add_argument("--resumable", action="store_true")
+            item.add_argument("--min-free-gib", type=float)
+            item.add_argument("--min-free-memory-percent", type=int, choices=range(1, 101))
+            item.add_argument("--max-retries", type=int, default=100)
+            item.add_argument("--max-total-hours", type=float, default=24)
             item.add_argument("command", nargs=argparse.REMAINDER)
         if action == "wait":
             item.add_argument("--poll-seconds", type=float, default=2)
@@ -436,12 +820,37 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(arguments)
     try:
         task_id, name = _task_name(args.task_id), _job_name(args.name)
-        directory = (args.state_root or _default_state_root()) / task_id / name
+        state_root = args.state_root or _default_state_root()
+        if args.action in {"submit", "status", "wait"}:
+            _recover_after_reboot(state_root)
+        directory = state_root / task_id / name
         if args.action == "submit":
             command = args.command[1:] if args.command[:1] == ["--"] else args.command
             if not command:
                 raise ValueError("submit requires a command after --")
-            return _submit(directory, task_id, name, command, args.env, args.lock_directory)
+            if (
+                args.max_retries < 0
+                or args.max_total_hours <= 0
+                or (args.min_free_gib is not None and args.min_free_gib < 0)
+                or (
+                    args.resumable
+                    and args.min_free_gib is None
+                    and args.min_free_memory_percent is None
+                )
+            ):
+                raise ValueError("resource retry limits and thresholds must be positive")
+            return _submit(
+                directory,
+                task_id,
+                name,
+                command,
+                args.env,
+                args.lock_directory,
+                max_minutes=args.max_minutes, resumable=args.resumable,
+                min_free_gib=args.min_free_gib,
+                min_free_memory_percent=args.min_free_memory_percent,
+                max_retries=args.max_retries, max_total_hours=args.max_total_hours,
+            )
         if args.action == "stop":
             return _stop(directory, task_id, name)
         record = _load(directory, task_id, name)

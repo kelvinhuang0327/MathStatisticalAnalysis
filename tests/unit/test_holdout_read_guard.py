@@ -22,9 +22,11 @@ from typing import Any, cast
 import pytest
 import tools.forward_weekly_report_sources as forward_weekly_report_sources
 import tools.msa_biglotto_selection_evidence as selection_evidence
+import tools.msa_forecast_due as forecast_due
 import tools.msa_forward_final_test as forward_final_test
 import tools.msa_forward_scoreboard as forward_scoreboard
 import tools.msa_replay_source as replay_source
+import tools.msa_ticket_family_audit as ticket_family_audit
 import tools.msa_weekly_forward_sources as weekly_forward_sources
 import tools.run_t539_p638_multiwindow_null_benchmark as multiwindow_benchmark
 
@@ -434,6 +436,24 @@ def test_forward_scoreboard_holdout_read_fails(
         read_keys(database)
 
 
+def test_forecast_due_holdout_read_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paths = _official_paths(tmp_path)
+
+    def no_reserved_ids(_lottery: str) -> tuple[frozenset[int], frozenset[int]]:
+        return frozenset(), frozenset()
+
+    monkeypatch.setattr(
+        forecast_due,
+        "reserved_draw_ids",
+        no_reserved_ids,
+    )
+
+    with pytest.raises(forecast_due.DueCheckError, match="holdout draw"):
+        forecast_due.load_draw_inventory(paths.database)
+
+
 def test_replay_source_holdout_read_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -568,3 +588,97 @@ def test_selection_evidence_holdout_read_fails(
         selection_evidence._load_selection(  # pyright: ignore[reportPrivateUsage]
             selection, tmp_path, _UnlimitedBound()
         )
+
+
+def test_ticket_family_audit_holdout_read_fails(tmp_path: Path) -> None:
+    _selection_end, holdout, _deferred = _windows("BIG_LOTTO")
+    backfill_db = tmp_path / "ticket-family-backfill.sqlite3"
+    draw_db = tmp_path / "ticket-family-draws.sqlite3"
+    with sqlite3.connect(backfill_db) as connection:
+        for table in (
+            "replay_backfill_runs",
+            "replay_backfill_targets",
+            "replay_backfill_cells",
+            "replay_backfill_run_cells",
+            "replay_backfill_tickets",
+        ):
+            connection.execute(f"CREATE TABLE {table} (id INTEGER)")
+    with sqlite3.connect(draw_db) as connection:
+        connection.execute("CREATE TABLE draws (draw_number TEXT)")
+    summary = ticket_family_audit.SummaryRow(
+        identity=ticket_family_audit.Identity(
+            "holdout-run", "strategy", "v1", "exec-v1", "dataset-v1"
+        ),
+        source_row_number=1,
+        lottery="BIG_LOTTO",
+        window="FULL",
+        ranked=True,
+        ticket_count=1,
+        target_ids=(int(holdout),),
+        all_target_ids=(int(holdout),),
+        warmup_excluded_count=0,
+        successes=0,
+        evaluated=1,
+        structural_gain=None,
+        raw_p=None,
+        product_rank=None,
+        product_group_size=None,
+        product_holm=None,
+        product_group_id=None,
+    )
+
+    with pytest.raises(HoldoutReadError, match="holdout draw"):
+        ticket_family_audit.load_database_evidence(
+            [summary], database=backfill_db, draw_database=draw_db
+        )
+
+
+def test_independent_prize_recount_holdout_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import msa_independent_prize_recount as recount
+
+    from lottolab.application.holdout.promotion import reserved_draw_ids
+
+    holdout, _deferred = reserved_draw_ids("BIG_LOTTO")
+    draw_number = min(holdout)
+
+    def loose_bound(_lottery: str, _mode: recount.DrawReadMode) -> int:
+        return draw_number
+
+    monkeypatch.setattr(recount, "draw_upper_bound", loose_bound)
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.executescript(
+            """
+            CREATE TABLE replay_backfill_cells (
+                cell_identity, target_draw_id, target_draw_date, execution_status,
+                payload_json, lottery_type, strategy_id, strategy_version,
+                execution_version, dataset_identity);
+            CREATE TABLE replay_backfill_run_cells (run_id, cell_identity);
+            CREATE TABLE replay_backfill_targets (
+                run_id, lottery_type, target_draw_id, target_draw_date,
+                actual_main_numbers_json, actual_special_numbers_json, source_identity);
+            CREATE TABLE draws (
+                lottery_type, draw_number, draw_date, main_numbers_json,
+                special_numbers_json);
+            """
+        )
+        connection.execute(
+            "INSERT INTO draws VALUES ('BIG_LOTTO', ?, '', '[]', '[]')", (str(draw_number),)
+        )
+        row = dict.fromkeys(
+            (
+                "run_id",
+                "strategy_id",
+                "strategy_version",
+                "execution_version",
+                "dataset_identity",
+            ),
+            "x",
+        )
+        with pytest.raises(HoldoutReadError):
+            recount._read_evidence(  # pyright: ignore[reportPrivateUsage]
+                connection,
+                connection,
+                {**row, "lottery": "BIG_LOTTO", "evaluation_ids": [str(draw_number)]},
+                draw_number,
+            )

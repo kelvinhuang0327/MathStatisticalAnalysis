@@ -269,6 +269,181 @@ def run_interactive(
         os.close(master)
 
 
+def test_import_flow_audits_every_repository_file_against_merge_dependencies(
+    tmp_path: Path,
+) -> None:
+    case_root = tmp_path / "audited-merge-case"
+    stage_dir = case_root / "stage"
+    stage_dir.mkdir(parents=True)
+    source = stage_dir / "stage.sqlite3"
+    target = case_root / "target.sqlite3"
+    helpers._create_empty_backfill_database(target)
+    with sqlite3.connect(target) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("BEGIN")
+        install_cell_lineage_schema(connection)
+        install_execution_lineage_schema(connection)
+    engine, _, _ = helpers.worker(
+        case_root,
+        store=SQLiteBackfillStore(source),
+        source_history_provenance_status="VERIFIED",
+    )
+    engine.execute(BackfillSelection(latest=2))
+    manifest = stage_dir / "MERGE_PENDING.json"
+    write_stage_merge_manifest(source, manifest, task_id="MFG1_AUDIT", store_commit="a" * 40)
+
+    runner = tmp_path / "audited_merge_flow.py"
+    runner.write_text(
+        '''from __future__ import annotations
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+repo = Path(sys.argv[1]).resolve()
+project = Path(sys.argv[2]).resolve()
+source = Path(sys.argv[3]).resolve()
+target = Path(sys.argv[4]).resolve()
+tracked = set(subprocess.check_output(["git", "ls-files"], cwd=repo, text=True).splitlines())
+dependencies = json.loads(os.environ["MSA_MERGE_AUDIT_DEPENDENCIES"])
+read_files: set[str] = set()
+
+def record(event: str, args: tuple[object, ...]) -> None:
+    if event != "open" or not args:
+        return
+    raw_path = args[0]
+    if not isinstance(raw_path, (str, bytes, os.PathLike)):
+        return
+    mode = args[1] if len(args) > 1 else None
+    if isinstance(mode, str):
+        is_read = "r" in mode or "+" in mode
+    elif isinstance(mode, int):
+        is_read = (mode & os.O_ACCMODE) == os.O_RDONLY
+    else:
+        is_read = True
+    if not is_read:
+        return
+    try:
+        path = Path(os.fsdecode(raw_path)).resolve()
+        relative = path.relative_to(repo).as_posix()
+    except (OSError, ValueError):
+        return
+    if relative in tracked:
+        read_files.add(relative)
+
+sys.addaudithook(record)
+from tools import msa_merge
+from tools import msa_merge_space
+
+msa_merge.check_official_tool_version = lambda *_args, **_kwargs: 0
+msa_merge.check_main_freshness = lambda *_args, **_kwargs: 0
+msa_merge_space.msa_space_lease.check_official_tool_version = lambda *_args, **_kwargs: 0
+msa_merge_space.msa_space_lease._ALLOWED_PATH_ROOTS = (project,)
+# Keep import lease checks in the flow while avoiding the macOS-only df path on CI.
+msa_merge_space.msa_space_lease._read_available_bytes = lambda: 100 * 1024**3
+msa_merge.canonical_project_root = lambda: project
+msa_merge._registered_backfill_database = lambda: target
+msa_merge.is_project_scratch_database_boundary = lambda _path, _root: True
+msa_merge._resolve_stage_source = lambda path: Path(path).resolve()
+msa_merge._resolve_stage_manifest_path = lambda path, _source: Path(path).resolve()
+msa_merge.verify_registry = lambda _root: SimpleNamespace(status="OK", registry_sha256="test")
+msa_merge._verify_store_commit = lambda _commit: None
+
+check_status = msa_merge.main(["--source", str(source), "--check"])
+master, slave = os.openpty()
+os.write(master, b"y\\n")
+terminal = os.fdopen(slave, "r", encoding="utf-8")
+old_stdin = sys.stdin
+try:
+    sys.stdin = terminal
+    import_status = msa_merge.main(["--source", str(source)])
+finally:
+    sys.stdin = old_stdin
+    terminal.close()
+    os.close(master)
+
+with sqlite3.connect(target) as connection:
+    run_id = connection.execute("SELECT run_id FROM replay_backfill_runs LIMIT 1").fetchone()[0]
+    lottery_type = connection.execute(
+        "SELECT lottery_type FROM replay_backfill_cells LIMIT 1"
+    ).fetchone()[0]
+master, slave = os.openpty()
+os.write(master, b"y\\n")
+terminal = os.fdopen(slave, "r", encoding="utf-8")
+try:
+    sys.stdin = terminal
+    activation_status = msa_merge.main([
+        "--activate-run", run_id, "--lottery-type", lottery_type,
+        "--execute",
+    ])
+finally:
+    sys.stdin = old_stdin
+    terminal.close()
+    os.close(master)
+print("MSA_AUDIT_JSON=" + json.dumps({
+    "statuses": [check_status, import_status, activation_status],
+    "read_files": sorted(read_files),
+    "dependencies": sorted(dependencies),
+}, ensure_ascii=False))
+''',
+        encoding="utf-8",
+    )
+    environment = os.environ.copy()
+    repo_root = Path(__file__).resolve().parents[2]
+    environment["PYTHONPATH"] = str(repo_root / "src") + os.pathsep + str(repo_root)
+    from tools import msa_main_freshness
+
+    dependencies = msa_main_freshness.merge_dependency_paths(str(repo_root))
+    assert dependencies is not None
+    environment["MSA_MERGE_AUDIT_DEPENDENCIES"] = json.dumps(sorted(dependencies))
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(runner),
+            str(repo_root),
+            str(case_root),
+            str(source),
+            str(target),
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    line = next(line for line in result.stdout.splitlines() if line.startswith("MSA_AUDIT_JSON="))
+    report = json.loads(line.removeprefix("MSA_AUDIT_JSON="))
+    read_files = set(report["read_files"])
+    dependencies = set(report["dependencies"])
+    assert report["statuses"] == [0, 0, 0], result.stdout + result.stderr
+    assert {
+        "config/holdout_boundaries.json",
+        "config/strategy_source_parity.json",
+    } <= read_files
+    assert read_files <= dependencies, sorted(read_files - dependencies)
+    report_path = os.environ.get("MSA_MERGE_AUDIT_REPORT")
+    if report_path:
+        report_payload = json.loads(
+            json.dumps(
+                {
+                    "read_file_count": len(read_files),
+                    "dependency_file_count": len(dependencies),
+                    "read_files": sorted(read_files),
+                    "dependency_files": sorted(dependencies),
+                },
+                ensure_ascii=False,
+            )
+        )
+        Path(report_path).write_text(
+            json.dumps(report_payload, ensure_ascii=False, indent=2) + "\\n",
+            encoding="utf-8",
+        )
+
+
 def execute_database(path: Path, statements: Sequence[tuple[str, tuple[object, ...]]]) -> None:
     connection = sqlite3.connect(path)
     try:
@@ -1876,13 +2051,21 @@ def test_import_refuses_reserved_space_at_every_gate(
 
     monkeypatch.setattr("builtins.input", answer)
     monkeypatch.setattr(merge, "_acquire_writer_lock", lock_then_reserve)
+    run_lease_command = msa_merge_space._run_lease_command  # pyright: ignore[reportPrivateUsage]
+
+    def timeout_wait(root: Path, arguments: list[str]) -> tuple[int, str]:
+        if arguments[0] == "wait":
+            return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+        return run_lease_command(root, arguments)
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
     if moment == "before-prompt":
         reserve()
 
     assert run_interactive(monkeypatch, case, "y") == 1
 
     captured = capsys.readouterr()
-    assert "other-task" in captured.err
+    assert "other-task" in captured.out + captured.err
     assert bool(prompts) is (moment != "before-prompt")
     _assert_nothing_written(case, before)
 
@@ -1898,6 +2081,14 @@ def test_import_refuses_when_measured_requirement_does_not_fit_or_is_unknown(
     before = case.target.read_bytes()
     if fault == "measured-requirement":
         monkeypatch.setattr(msa_merge_space, "MARGIN_BYTES", 100 * _SPACE_GIB)
+        run_lease_command = msa_merge_space._run_lease_command  # pyright: ignore[reportPrivateUsage]
+
+        def timeout_wait(root: Path, arguments: list[str]) -> tuple[int, str]:
+            if arguments[0] == "wait":
+                return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+            return run_lease_command(root, arguments)
+
+        monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
     else:
 
         def unreadable(_source: Path) -> tuple[int, int]:

@@ -70,6 +70,12 @@ const layoutLoadError = ref(false)
 const layoutTableCache = new Map<LotteryType, Map<number, number | null>>()
 let generation = 0
 let layoutGeneration = 0
+function displayRowsOf(result: OfficialRankingResponse): OfficialRankingRow[] {
+  const futureUnranked = (result.excluded_items ?? []).filter(
+    (row) => row.ranking_exclusion_reason === 'CONFIRMED_FUTURE_PARAMETERS',
+  )
+  return [...result.items, ...futureUnranked]
+}
 async function loadRanking(force = false, resetTicket = false): Promise<void> {
   if (resetTicket && selectionInitialized) {
     ticketFilter.value = 'ALL'
@@ -86,7 +92,7 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
   if (!force && cached) {
     if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
     elapsedTimer = undefined
-    rows.value = cached.result.items
+    rows.value = displayRowsOf(cached.result)
     runDiagnostics.value = cached.result.run_diagnostics ?? []
     familyVerdict.value = cached.result.family_verdict ?? null
     eligibilitySummary.value = cached.result.eligibility_summary
@@ -116,10 +122,11 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
     if (current === generation) {
       const loaded = new Date().toLocaleTimeString()
       rankingCache.set(cacheKey, { result, loadedAt: loaded })
+      const combinedRows = displayRowsOf(result)
       if (ticketFilter.value !== 'ALL'
         && !CANONICAL_TICKET_COUNTS.includes(Number(ticketFilter.value) as (typeof CANONICAL_TICKET_COUNTS)[number])
-        && !result.items.some((row) => String(row.ticket_count) === ticketFilter.value)) ticketFilter.value = 'ALL'
-      rows.value = result.items
+        && !combinedRows.some((row) => String(row.ticket_count) === ticketFilter.value)) ticketFilter.value = 'ALL'
+      rows.value = combinedRows
       runDiagnostics.value = result.run_diagnostics ?? []
       familyVerdict.value = result.family_verdict ?? null
       eligibilitySummary.value = result.eligibility_summary
@@ -257,6 +264,9 @@ function isShortHistory(row: OfficialRankingRow): boolean {
 }
 const rankingScopeCellStyle = { whiteSpace: 'nowrap', overflowWrap: 'normal' } as const
 function rankingCellText(row: OfficialRankingRow): string {
+  if (row.ranking_exclusion_reason === 'CONFIRMED_FUTURE_PARAMETERS') {
+    return '不列名次：參數確認用到未來資料'
+  }
   const size = row.comparison_group_size ?? null
   const rank = row.comparison_rank ?? null
   if (rank !== null && size !== null) return `第 ${rank} 名／共 ${size} 個`
@@ -400,6 +410,7 @@ const groupLuckLines = computed(() => {
   const fingerprints = new Map<string, Set<string>>()
   for (const row of rows.value) {
     if (row.comparison_group_id === null || row.comparison_group_id === undefined) continue
+    if (row.ranking_exclusion_reason === 'CONFIRMED_FUTURE_PARAMETERS') continue
     const group = grouped.get(row.comparison_group_id) ?? []
     const seen = fingerprints.get(row.comparison_group_id) ?? new Set<string>()
     if (!row.ticket_sequence_fingerprint || !seen.has(row.ticket_sequence_fingerprint)) {
@@ -460,7 +471,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <p data-testid="ranking-rank-scope-note" role="note">名次只在同一比較組內有效：同彩種、同窗口、同注數、同一批評估期（扣除熱身）且每期開獎依據一致的列排在一起，不分 Run。組內先比成功率，再比結構增益，最後比策略代號；組內只有一列時顯示「無法比較」。組內 Holm 只在該組內校正歷史回測的 p 值，不代表策略有效；整頁判定看下方全頁 Holm 結果。</p>
     <p v-if="lottery === 'BIG_LOTTO'">依現行獎規計算；一期中任一注中任何一個獎（含普獎）就算成功：中 3 個主號以上（不論特別號），或中 2 個主號且特別號在同一張票；歷史獎規變更未追溯。</p>
     <p v-if="lottery === 'POWER_LOTTO'">威力彩：一期中任一注中任何一個獎（含普獎）就算成功，也就是第 1 區中 3 個以上，或第 1 區中 1–2 個且第 2 區中。</p>
-    <p v-if="eligibilitySummary" data-testid="ranking-eligibility-summary" role="status">截止期與來源可驗證：納入 {{ eligibilitySummary.included }} 個策略版本；排除 {{ eligibilitySummary.excluded }} 個（無 manifest {{ eligibilitySummary.excluded_by_reason.NO_MANIFEST }}、截止期不明 {{ eligibilitySummary.excluded_by_reason.CUTOFF_UNKNOWN }}、來源 UNKNOWN {{ eligibilitySummary.excluded_by_reason.SOURCE_UNKNOWN }}）。</p>
+    <p v-if="eligibilitySummary" data-testid="ranking-eligibility-summary" role="status">截止期與來源可驗證：納入 {{ eligibilitySummary.included }} 個策略版本；排除 {{ eligibilitySummary.excluded }} 個（無 manifest {{ eligibilitySummary.excluded_by_reason.NO_MANIFEST }}、截止期不明 {{ eligibilitySummary.excluded_by_reason.CUTOFF_UNKNOWN }}、來源 UNKNOWN {{ eligibilitySummary.excluded_by_reason.SOURCE_UNKNOWN }}、參數確認用到未來資料 {{ eligibilitySummary.excluded_by_reason.CONFIRMED_FUTURE_PARAMETERS ?? 0 }}）。</p>
     <p v-if="parameterSourceSummary" data-testid="parameter-source-summary" role="status">參數來源分類：規則或數學 {{ parameterSourceSummary.counts_by_category.RULES_OR_MATH }}、回測挑選 {{ parameterSourceSummary.counts_by_category.BACKTEST_SELECTED }}、只確認移植 {{ parameterSourceSummary.counts_by_category.PORTED_ONLY }}、來源不明 {{ parameterSourceSummary.counts_by_category.SOURCE_UNKNOWN }}、尚未稽核 {{ parameterSourceSummary.counts_by_category.PENDING_AUDIT }}。</p>
     <p v-if="familyVerdict" data-testid="family-verdict" role="status"><strong>{{ verdictText }}</strong><br v-if="familyVerdict.best">{{ bestText(familyVerdict) }}</p>
     <aside v-if="runDiagnostics.length" data-testid="ranking-run-diagnostics" aria-label="無法排名的 Run 診斷">

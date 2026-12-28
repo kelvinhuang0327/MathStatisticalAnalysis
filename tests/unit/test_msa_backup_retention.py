@@ -6,6 +6,7 @@ import fcntl
 import io
 import json
 import os
+import sqlite3
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -172,6 +173,146 @@ def orphan_setup(env: Env) -> Path:
     return orphan
 
 
+def identical_sqlite_orphan_setup(env: Env) -> tuple[Path, Path]:
+    source = env.root / "source.sqlite3"
+    connection = sqlite3.connect(source)
+    connection.execute("CREATE TABLE sample (value TEXT NOT NULL)")
+    connection.execute("INSERT INTO sample VALUES ('same backup bytes')")
+    connection.commit()
+    connection.close()
+    data = bytearray(source.read_bytes())
+    data[24:28] = (166).to_bytes(4, "big")
+    kept = env.add_backup(T3, "2026-12-13T07:04:25+00:00", data=bytes(data))
+    orphan = env.backups / T1
+    orphan.write_bytes(data)
+    return orphan, kept
+
+
+def test_equal_counter_and_pages_are_deletable_only_when_full_sha256_matches(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orphan, kept = identical_sqlite_orphan_setup(env)
+    real_hash = msa_backup_retention._sha256_file  # pyright: ignore[reportPrivateUsage]
+    hashes: list[Path] = []
+
+    def record_hash(path: Path) -> str:
+        hashes.append(path)
+        return real_hash(path)
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", record_hash)
+    row = by_name(env.plan())[orphan.name]
+    digest = real_hash(orphan)
+
+    assert row.action == "DELETE"
+    assert row.change_counter == 166
+    assert row.page_count is not None
+    assert row.reason == f"內容和保留備份完全相同；SHA-256 {digest}"
+    assert row.content_sha256 == digest
+    assert row.retained_path == kept
+    assert row.retained_sha256 == digest
+    assert hashes == [orphan, kept]
+
+
+def test_equal_counter_and_pages_with_one_byte_difference_are_not_deletable(env: Env) -> None:
+    orphan, _kept = identical_sqlite_orphan_setup(env)
+    data = bytearray(orphan.read_bytes())
+    data[-1] ^= 1
+    orphan.write_bytes(data)
+
+    row = by_name(env.plan())[orphan.name]
+
+    assert row.action == "SKIP"
+    assert "完整 SHA-256 不同" in row.reason
+    assert not env.plan().deletions
+
+
+@pytest.mark.parametrize("case", ["greater_counter", "different_pages", "open"])
+def test_equal_header_hashing_is_skipped_when_counter_pages_or_open_check_disallow_it(
+    env: Env, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "open":
+        orphan, _kept = identical_sqlite_orphan_setup(env)
+    else:
+        orphan = orphan_setup(env)
+    if case == "greater_counter":
+        orphan.write_bytes(sqlite_header(167, 42))
+    elif case == "different_pages":
+        orphan.write_bytes(sqlite_header(166, 123))
+    elif case == "open":
+        env.open_paths.add(str(orphan))
+
+    def unexpected_hash(_path: Path) -> str:
+        pytest.fail("SHA-256 must not run for a blocked or unequal-header backup")
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", unexpected_hash)
+    row = by_name(env.plan())[orphan.name]
+
+    assert row.action == "SKIP"
+
+
+def test_preview_without_equal_header_orphan_never_hashes_backups(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    three_backups(env)
+
+    def unexpected_hash(_path: Path) -> str:
+        pytest.fail("ordinary changelog backups do not need full-file SHA-256")
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", unexpected_hash)
+    plan = env.plan()
+
+    assert len(plan.kept) == 1
+    assert len(plan.deletions) == 2
+
+
+def test_equal_duplicate_candidate_replaced_after_confirmation_cancels_batch(env: Env) -> None:
+    orphan, _kept = identical_sqlite_orphan_setup(env)
+
+    def replace_candidate() -> None:
+        changed = bytearray(orphan.read_bytes())
+        changed[-1] ^= 1
+        orphan.write_bytes(changed)
+
+    code, output = run_main(env, ["--execute"], HookedTtyInput("y\n", replace_candidate))
+
+    assert code == 1
+    assert "候選清單與預覽不同" in output
+    assert orphan.exists()
+
+
+def test_equal_duplicate_candidate_cancels_when_retained_backup_disappears_after_preview(
+    env: Env,
+) -> None:
+    orphan, kept = identical_sqlite_orphan_setup(env)
+
+    code, output = run_main(
+        env,
+        ["--execute"],
+        HookedTtyInput("y\n", lambda: kept.unlink()),
+    )
+
+    assert code == 1
+    assert "候選清單與預覽不同" in output
+    assert orphan.exists()
+    assert not kept.exists()
+
+
+def test_equal_duplicate_execute_leaves_retained_backup_readonly_openable(env: Env) -> None:
+    orphan, kept = identical_sqlite_orphan_setup(env)
+
+    code, output = run_main(env, ["--execute"], TtyInput("y\n"))
+
+    connection = sqlite3.connect(f"{kept.as_uri()}?mode=ro", uri=True)
+    try:
+        connection.execute("PRAGMA schema_version").fetchone()
+    finally:
+        connection.close()
+    assert code == 0
+    assert "完成：刪除 1 份" in output
+    assert not orphan.exists()
+    assert kept.exists()
+
+
 def test_interrupted_merge_backup_is_separate_deletion_candidate(env: Env) -> None:
     orphan = orphan_setup(env)
     code, text = run_main(env, [])
@@ -207,7 +348,7 @@ def test_interrupted_merge_backup_safety_checks(env: Env, case: str, reason: str
         orphan.rename(env.backups / T4)
         orphan = env.backups / T4
     elif case == "counter":
-        orphan.write_bytes(sqlite_header(166))
+        orphan.write_bytes(sqlite_header(167))
     elif case == "header":
         orphan.write_bytes(b"invalid")
     elif case in {"wal", "journal", "shm"}:

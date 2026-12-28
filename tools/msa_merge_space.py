@@ -17,11 +17,13 @@ import io
 import math
 import os
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from tools import msa_space_lease
 from tools.msa_merge_safety import GIB
@@ -40,6 +42,21 @@ _LEASE_ROOT_ENV = "MSA_SPACE_LEASE_ROOT"
 
 class SpaceEstimateError(ValueError):
     """The requirement cannot be computed, so the import is refused."""
+
+
+class _LiveOutput:
+    """Write lease wait progress directly to the caller's output stream."""
+
+    def __init__(self, destination: TextIO) -> None:
+        self._destination = destination
+
+    def write(self, value: str) -> int:
+        written = self._destination.write(value)
+        self._destination.flush()
+        return written
+
+    def flush(self) -> None:
+        self._destination.flush()
 
 
 @dataclass(frozen=True)
@@ -156,6 +173,21 @@ def reserved_by_others(
     return decision.reserved_bytes, holders
 
 
+def _own_used_bytes(root: Path, own_code: str | None) -> int:
+    if own_code is None:
+        return 0
+    try:
+        own = next(
+            (lease for lease in _read_lease_snapshot(root) if lease["code"] == own_code),
+            None,
+        )
+        return msa_space_lease._lease_used_bytes(own) if own is not None else 0  # pyright: ignore[reportPrivateUsage]
+    except (OSError, ValueError, RuntimeError, OverflowError) as exc:
+        raise SpaceEstimateError(
+            f"cannot read this import's used-space paths, refusing to import: {exc}"
+        ) from exc
+
+
 def _read_lease_snapshot(root: Path) -> list[msa_space_lease.Lease]:
     """Read without taking the lease lock; another task may write between reads."""
     for _ in range(4):
@@ -180,7 +212,9 @@ def require_space(
 ) -> str:
     """Return the report line, or raise when the measured peak does not fit."""
     reserved, holders = reserved_by_others(root, available_bytes, own_code=own_code)
-    short = max(0, estimate.required_bytes - (available_bytes - reserved))
+    own_used = _own_used_bytes(root, own_code)
+    remaining_required = max(0, estimate.required_bytes - own_used)
+    short = max(0, remaining_required - (available_bytes - reserved))
     report = (
         f"Space estimate: cells {estimate.cells}, tickets {estimate.tickets}; "
         f"growth {_gib(estimate.growth_bytes)}; rewrite {_gib(estimate.rewrite_bytes)}; "
@@ -188,6 +222,13 @@ def require_space(
         f"preview peak {_gib(estimate.preview_peak_bytes)}; "
         f"write peak {_gib(estimate.write_peak_bytes)}; "
         f"required {estimate.required_bytes} bytes ({_gib(estimate.required_bytes)}); "
+        + (
+            f"already used by this import {own_used} bytes; remaining requirement "
+            f"{remaining_required} bytes; "
+            if own_code is not None
+            else ""
+        )
+        +
         f"available {available_bytes} bytes; reserved by others {reserved} bytes; "
         f"short {short} bytes ({_gib(short)})"
     )
@@ -201,7 +242,8 @@ def _run_lease_command(root: Path, argv: list[str]) -> tuple[int, str]:
     os.environ[_LEASE_ROOT_ENV] = str(root)
     output = io.StringIO()
     try:
-        with redirect_stdout(output):
+        destination = _LiveOutput(sys.stdout) if argv and argv[0] == "wait" else output
+        with redirect_stdout(destination):  # type: ignore[arg-type]
             code = msa_space_lease.main(argv)
     finally:
         if previous is None:
@@ -275,7 +317,8 @@ def ensure_import_space(
         print(output, flush=True)
     if status != 0:
         prefix = "預覽已通過，只差空間；" if preview_passed else "預覽尚未完成；"  # noqa: RUF001
-        raise SpaceEstimateError(f"{prefix}等待空間逾時或中止：{output}")  # noqa: RUF001
+        detail = output or f"wait exited with status {status}"
+        raise SpaceEstimateError(f"{prefix}等待空間逾時或中止：{detail}")  # noqa: RUF001
     return require_space(
         estimate,
         available_bytes(),
@@ -325,7 +368,7 @@ def import_space_lease(
             if wait_status != 0:
                 raise SpaceEstimateError(
                     f"cannot reserve {need_gib} GiB for the import; preview has not started: "
-                    f"{wait_output}"
+                    f"{wait_output or f'wait exited with status {wait_status}'}"
                 )
             acquired = True
         elif status != 0:

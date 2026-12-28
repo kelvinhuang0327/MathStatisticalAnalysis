@@ -1204,106 +1204,140 @@ def _merge_repair_delta(source: Path) -> int:
     manifest, stage_hash, manifest_hash, counts = _repair_delta_info(source, target=target)
     estimate = _repair_estimate(source, target, counts)
     fallback_required = full_copy_space_requirement(target.stat().st_size)
-    available_space = shutil.disk_usage(target.parent).free
     space_root = lease_root(root)
     backup_directory = root / "data" / "databases" / "backups"
     backup = backup_directory / (
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
-    print(
-        f"Target: {target}\nRepair delta: {source}\nRows: {json.dumps(dict(counts))}\n"
-        f"Target SHA-256: {manifest['target_sha256']}\nDelta SHA-256: {stage_hash}\n"
-        f"Manifest SHA-256: {manifest_hash}\nBackup: {backup}\n"
-        f"Full-copy fallback: {fallback_required} bytes"
-    )
-    print(require_space(estimate, available_space, space_root, label="the repair delta"))
-    if confirm_owner_write(
-        "Continue? [y/N] ",
-        notification_message=notification_text(0, counts.get("replay_backfill_cells", 0)),
-    ) != "y":
-        print("Cancelled")
-        return 1
-    lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
-    with (
-        import_space_lease(estimate, space_root) as space_code,
-        _lease(lease, str(manifest["task_id"])),
-        _acquire_writer_lock(target),
-    ):
-        verified = verify_registry(root)
-        if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
-            raise ValueError("registry changed after confirmation")
-        require_project_database_write_ready(target)
-        current_manifest, current_delta_hash, current_manifest_hash, current_counts = (
-            _repair_delta_info(source, target=target)
+    lease_paths = (backup, Path(f"{target}-journal"))
+    with import_space_lease(
+            estimate, space_root, paths=lease_paths, wait_on_capacity=True
+        ) as space_code:
+        print(
+            f"Target: {target}\nRepair delta: {source}\nRows: {json.dumps(dict(counts))}\n"
+            f"Target SHA-256: {manifest['target_sha256']}\nDelta SHA-256: {stage_hash}\n"
+            f"Manifest SHA-256: {manifest_hash}\nBackup: {backup}\n"
+            f"Full-copy fallback: {fallback_required} bytes"
+        )
+        print(
+            _require_import_space(
+                estimate,
+                target,
+                space_root,
+                label="the repair delta",
+                own_code=space_code,
+                preview_passed=False,
+                paths=lease_paths,
+            )
         )
         if (
-            current_delta_hash != stage_hash
-            or current_manifest_hash != manifest_hash
-            or current_manifest != manifest
-            or current_counts != counts
+            source_database_hash(source) != stage_hash
+            or _sha256(source.parent / "MERGE_PENDING.json") != manifest_hash
+            or _sha256(target) != manifest["target_sha256"]
         ):
-            raise ValueError("repair delta or manifest changed after confirmation")
-        require_space(
-            estimate,
-            shutil.disk_usage(target.parent).free,
-            space_root,
-            label="the repair delta after acquiring the database writer lock",
-            own_code=space_code,
-        )
-        backup_artifact = _backup(
-            target,
-            backup,
-            workload_bytes=source.stat().st_size,
-            preserve_failed=True,
-        )
-        original_hash = backup_artifact.original_sha256
-        if original_hash != manifest["target_sha256"]:
-            raise ValueError("APFS backup does not match the pinned repair base")
-        try:
-            with (
-                closing(sqlite3.connect(target, timeout=120.0)) as target_db,
-                closing(_readonly(source)) as delta,
+            raise ValueError("repair source, manifest or target changed while waiting for space")
+        if confirm_owner_write(
+            "Continue? [y/N] ",
+            notification_message=notification_text(0, counts.get("replay_backfill_cells", 0)),
+        ) != "y":
+            print("Cancelled")
+            return 1
+        lease = root / "data" / "databases" / "locks" / f"{target.name}.lease.json"
+        with (
+            _lease(lease, str(manifest["task_id"])),
+            _acquire_writer_lock(target),
+        ):
+            verified = verify_registry(root)
+            if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
+                raise ValueError("registry changed after confirmation")
+            require_project_database_write_ready(target)
+            current_manifest, current_delta_hash, current_manifest_hash, current_counts = (
+                _repair_delta_info(source, target=target)
+            )
+            if (
+                current_delta_hash != stage_hash
+                or current_manifest_hash != manifest_hash
+                or current_manifest != manifest
+                or current_counts != counts
             ):
-                target_db.execute("PRAGMA foreign_keys=ON")
-                target_db.execute("PRAGMA busy_timeout=120000")
-                target_db.execute("BEGIN IMMEDIATE")
-                if _sha256(target) != original_hash:
-                    raise ValueError("target changed before repair transaction")
-                changed_rows, changed_counts = apply_repair_delta(target_db, delta)
-                if target_db.execute("PRAGMA foreign_key_check").fetchone() is not None:
-                    raise ValueError("repair left foreign-key violations")
-                integrity = target_db.execute("PRAGMA quick_check").fetchone()
-                if integrity is None or integrity[0] != "ok":
-                    raise ValueError("repair target quick_check failed")
-                target_db.commit()
-            after_hash = _sha256(target)
-            current_manifest_hash = _sha256(source.parent / "MERGE_PENDING.json")
-            if _sha256(source) != stage_hash or current_manifest_hash != manifest_hash:
-                raise ValueError("repair source or manifest changed before changelog")
-            record = {
-                "time_utc": datetime.now(UTC).isoformat(),
-                "operation": REPAIR_OPERATION,
-                "task_id": manifest["task_id"],
-                "target": str(target),
-                "before_sha256": original_hash,
-                "after_sha256": after_hash,
-                "backup": str(backup),
-                "backup_kind": backup_artifact.kind,
-                "source": str(source),
-                "source_sha256": stage_hash,
-                "manifest": str(source.parent / "MERGE_PENDING.json"),
-                "manifest_sha256": manifest_hash,
-                "changed_rows": changed_rows,
-                "table_rows": dict(changed_counts),
-                "authorization": "interactive terminal confirmation",
-            }
-            _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
-        except BaseException:
-            _restore(backup, target, original_hash)
-            raise
-    print(f"Repair delta applied; backup: {backup}; updated: {json.dumps(dict(counts))}")
-    _post_merge_reclaim_hint(root)
-    return 0
+                raise ValueError("repair delta or manifest changed after confirmation")
+            _require_import_space(
+                estimate,
+                target,
+                space_root,
+                label="the repair delta after acquiring the database writer lock",
+                own_code=space_code,
+                preview_passed=True,
+                paths=lease_paths,
+                wait_if_insufficient=False,
+            )
+            after_manifest, after_delta_hash, after_manifest_hash, after_counts = (
+                _repair_delta_info(source, target=target)
+            )
+            if (
+                after_delta_hash != current_delta_hash
+                or after_manifest_hash != current_manifest_hash
+                or after_manifest != current_manifest
+                or after_counts != current_counts
+                or _sha256(target) != manifest["target_sha256"]
+            ):
+                raise ValueError(
+                    "repair source, manifest or target changed while waiting for space"
+                )
+            backup_artifact = _backup(
+                target,
+                backup,
+                workload_bytes=source.stat().st_size,
+                preserve_failed=True,
+            )
+            original_hash = backup_artifact.original_sha256
+            if original_hash != manifest["target_sha256"]:
+                raise ValueError("APFS backup does not match the pinned repair base")
+            try:
+                with (
+                    closing(sqlite3.connect(target, timeout=120.0)) as target_db,
+                    closing(_readonly(source)) as delta,
+                ):
+                    target_db.execute("PRAGMA foreign_keys=ON")
+                    target_db.execute("PRAGMA busy_timeout=120000")
+                    target_db.execute("BEGIN IMMEDIATE")
+                    if _sha256(target) != original_hash:
+                        raise ValueError("target changed before repair transaction")
+                    changed_rows, changed_counts = apply_repair_delta(target_db, delta)
+                    if target_db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                        raise ValueError("repair left foreign-key violations")
+                    integrity = target_db.execute("PRAGMA quick_check").fetchone()
+                    if integrity is None or integrity[0] != "ok":
+                        raise ValueError("repair target quick_check failed")
+                    target_db.commit()
+                after_hash = _sha256(target)
+                current_manifest_hash = _sha256(source.parent / "MERGE_PENDING.json")
+                if _sha256(source) != stage_hash or current_manifest_hash != manifest_hash:
+                    raise ValueError("repair source or manifest changed before changelog")
+                record = {
+                    "time_utc": datetime.now(UTC).isoformat(),
+                    "operation": REPAIR_OPERATION,
+                    "task_id": manifest["task_id"],
+                    "target": str(target),
+                    "before_sha256": original_hash,
+                    "after_sha256": after_hash,
+                    "backup": str(backup),
+                    "backup_kind": backup_artifact.kind,
+                    "source": str(source),
+                    "source_sha256": stage_hash,
+                    "manifest": str(source.parent / "MERGE_PENDING.json"),
+                    "manifest_sha256": manifest_hash,
+                    "changed_rows": changed_rows,
+                    "table_rows": dict(changed_counts),
+                    "authorization": "interactive terminal confirmation",
+                }
+                _append_log(root / "data" / "databases" / "MERGE_CHANGELOG.jsonl", record)
+            except BaseException:
+                _restore(backup, target, original_hash)
+                raise
+        print(f"Repair delta applied; backup: {backup}; updated: {json.dumps(dict(counts))}")
+        _post_merge_reclaim_hint(root)
+        return 0
 
 
 def _backup(
@@ -4162,11 +4196,11 @@ def _merge_and_activate_single_version_cohorts(
     allow_source_mismatch: tuple[str, ...] = (),
     backup_path: Path | None = None,
 ) -> int:
-    """Run an unchanged single import or lease the full batch preflight and write."""
+    """Lease ordinary writes before preflight; preserve preview promotion semantics."""
     batch_mode = preview_observer is not None or confirmation is not None or backup_path is not None
     if promote_preview and batch_mode:
         raise ValueError("preview promotion does not support the import queue")
-    if not execute or not batch_mode:
+    if not execute or promote_preview:
         with ExitStack() as cleanup:
             return _merge_and_activate_single_version_cohorts_impl(
                 source_arg,
@@ -4393,14 +4427,24 @@ def _merge_and_activate_single_version_cohorts_impl(
     else:
         print("WOULD_HOLD total: 0 cohorts, 0 execution versions")
     print(
-        (initial_space_report if promote_preview else require_space(
+        (initial_space_report if promote_preview else _require_import_space(
             estimate,
-            shutil.disk_usage(target.parent).free,
+            target,
             space_root,
             label="APFS clone-backed import",
+            own_code=space_code,
+            preview_passed=True,
+            paths=tuple(path for path in (preview_path, backup_path) if path is not None),
         ))
         + "; APFS clonefile is required"
     )
+    if execute and (
+        prepared_target_snapshot is None
+        or _sha256(target) != prepared_target_snapshot.sha256
+        or source_database_hash(source) != stage_hash
+        or _sha256(manifest_path) != manifest_hash
+    ):
+        raise ValueError("target, stage or manifest changed while waiting for space")
     backup_directory = (
         root / "data" / "databases" / "backups" if clone_target is None else target.parent
     )
@@ -5307,257 +5351,315 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         required_space = clone_space_requirement(stage_size)
         estimate = estimate_stage(source, target, floor_bytes=required_space)
         space_root = lease_root(root)
-        fallback_required = full_copy_space_requirement(target.stat().st_size)
-        available_space = shutil.disk_usage(target.parent).free
-        backup_directory = (
-            root / "data" / "databases" / "backups" if args.clone_target is None else target.parent
-        )
-        backup = backup_directory / (
-            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
-        )
-        print(
-            f"Target: {target}\nStage: {source}\nRows: {json.dumps(manifest['table_rows'])}\n"
-            f"Backup: {backup}\n"
-            f"Space requirement: available >= ({stage_size} bytes * 2) + 2 GiB "
-            f"= {required_space} bytes; available {available_space} bytes\n"
-            f"Full-copy fallback if clonefile is unavailable: "
-            f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes\n"
-            f"Provenance: {json.dumps(manifest['strategies'], ensure_ascii=False)}"
-        )
-        print(require_space(estimate, available_space, space_root, label="the import"))
-        activated_holds = _activated_holds(target, source)
+        target_snapshot = _prepare_import_target(target)
         takeover: TakeoverBatchPlan | None = None
-        takeover_parity_registry: StrategySourceParityRegistry | None = None
-        takeover_parity_sha256: str | None = None
-        takeover_parity_guard = _SourceParityGuardResult()
         if args.take_over_lineage:
-            takeover_parity_registry, takeover_parity_sha256 = _source_parity_registry_snapshot()
+            # Validate before reserving space. The source and target hashes are
+            # rechecked after admission and the plan is repeated under the lock.
             takeover = _plan_takeover(
                 target,
                 source,
                 _takeover_evidence_directory(root, target, args.clone_target),
             )
-            takeover_parity_guard = _guard_takeover_source_parity_plan(
-                takeover,
-                takeover_parity_registry,
-                allow_names=tuple(args.allow_source_mismatch),
-            )
-            _print_source_parity_guard(takeover_parity_guard)
-            for line in (*format_activated_holds(activated_holds), *_format_takeover(takeover)):
-                print(line)
-        elif activated_holds:
-            for line in format_activated_holds(activated_holds):
-                print(line)
-            held_cohorts = held_cohort_count(activated_holds)
-            if not args.accept_activated_holds:
-                raise ValueError(
-                    f"refusing to merge: {held_cohorts} cohorts that already have lineage "
-                    "decisions would get execution versions outside their explicit chain, "
-                    "and the official ranking would hold them; extend their lineage chain "
-                    f"first, or rerun with {ACCEPT_ACTIVATED_HOLDS_FLAG} to accept the holds"
-                )
-            print(
-                f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
-                "from the official ranking until their lineage chain covers the new versions"
-            )
-        print(
-            "預覽完成，等你輸入 y；按 y 後會建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
-            file=sys.stderr,
-            flush=True,
+        backup_directory = (
+            root / "data" / "databases" / "backups"
+            if args.clone_target is None
+            else target.parent
         )
-        _announce_pre_confirmation_check()
-        target_snapshot = _prepare_import_target(target)
-        if confirm_owner_write(
-            "Continue? [y/N] ",
-            notification_message=notification_text(
-                len(manifest.get("strategies", [])),
-                manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
-            ),
-        ) != "y":
-            print("Cancelled")
-            return 1
-        lease_directory = (
-            root / "data" / "databases" / "locks" if args.clone_target is None else target.parent
+        backup = backup_directory / (
+            f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
         )
-        lease = lease_directory / f"{target.name}.lease.json"
-        lease_context = (
-            _lease(lease, str(manifest["task_id"])) if args.clone_target is None else nullcontext()
-        )
-        with (
-            _interrupt_to_exception(),
-            import_space_lease(estimate, space_root) as space_code,
-            lease_context,
-            _acquire_writer_lock(target),
-        ):
-            _check_recovery_needed(target)
-            verified = verify_registry(root)
-            if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
-                raise ValueError("registry changed after confirmation")
-            require_project_database_write_ready(target)
+        lease_paths = (backup, Path(f"{target}-journal"))
+        with import_space_lease(
+            estimate, space_root, paths=lease_paths, wait_on_capacity=True
+        ) as space_code:
+            if _sha256(target) != target_snapshot.sha256:
+                raise ValueError("target changed after integrity check; repeat the merge preview")
             if (
                 source_database_hash(source) != stage_hash
                 or _sha256(manifest_path) != manifest_hash
             ):
-                raise ValueError("stage or manifest changed after confirmation")
-            overlap_summary = _check_target(
-                target, source, allow_identical_overlap=args.allow_identical_overlap
+                raise ValueError("target, stage or manifest changed while waiting for import space")
+            fallback_required = full_copy_space_requirement(target.stat().st_size)
+            available_space = shutil.disk_usage(target.parent).free
+            print(
+                f"Target: {target}\nStage: {source}\nRows: {json.dumps(manifest['table_rows'])}\n"
+                f"Backup: {backup}\n"
+                f"Space requirement: available >= ({stage_size} bytes * 2) + 2 GiB "
+                f"= {required_space} bytes; available {available_space} bytes\n"
+                f"Full-copy fallback if clonefile is unavailable: "
+                f"{target.stat().st_size} bytes * 2 = {fallback_required} bytes\n"
+                f"Provenance: {json.dumps(manifest['strategies'], ensure_ascii=False)}"
             )
-            if _activated_holds(target, source) != activated_holds:
-                raise ValueError("activated cohort holds changed after confirmation")
-            if takeover is not None:
-                if takeover_parity_registry is None or takeover_parity_sha256 is None:
-                    raise ValueError("source parity registry snapshot is missing")
-                _verify_source_parity_snapshot(
-                    takeover_parity_registry, takeover_parity_sha256
+            space_report = _require_import_space(
+                estimate,
+                target,
+                space_root,
+                label="the import",
+                own_code=space_code,
+                preview_passed=False,
+                paths=lease_paths,
+            )
+            print(space_report)
+            activated_holds = _activated_holds(target, source)
+            takeover_parity_registry: StrategySourceParityRegistry | None = None
+            takeover_parity_sha256: str | None = None
+            takeover_parity_guard = _SourceParityGuardResult()
+            if args.take_over_lineage:
+                takeover_parity_registry, takeover_parity_sha256 = (
+                    _source_parity_registry_snapshot()
                 )
-                locked_takeover = _plan_takeover(
-                    target,
-                    source,
-                    takeover.runs[0].source_path.parent,
-                )
-                if locked_takeover != takeover:
-                    raise ValueError("lineage takeover changed after confirmation")
-                locked_guard = _guard_takeover_source_parity_plan(
-                    locked_takeover,
+                assert takeover is not None
+                takeover_parity_guard = _guard_takeover_source_parity_plan(
+                    takeover,
                     takeover_parity_registry,
                     allow_names=tuple(args.allow_source_mismatch),
                 )
-                if locked_guard != takeover_parity_guard:
-                    raise ValueError("lineage takeover changed after confirmation")
-            require_space(
-                estimate,
-                shutil.disk_usage(target.parent).free,
-                space_root,
-                label="the import after acquiring the writer lock",
-                own_code=space_code,
-            )
-            backup_artifact = _backup(
-                target,
-                backup,
-                workload_bytes=source.stat().st_size,
-                preserve_failed=args.clone_target is not None,
-                integrity_evidence=target_snapshot.integrity,
-            )
-            original_hash = backup_artifact.original_sha256
-            if original_hash != target_snapshot.sha256:
-                raise ValueError("target changed after integrity check; repeat the merge preview")
-            store = SQLiteBackfillStore(target)
-            try:
-                if takeover is None:
-                    total_rows = sum(
-                        cast(int, value) for value in manifest["table_rows"].values()
+                _print_source_parity_guard(takeover_parity_guard)
+                for line in (*format_activated_holds(activated_holds), *_format_takeover(takeover)):
+                    print(line)
+            elif activated_holds:
+                for line in format_activated_holds(activated_holds):
+                    print(line)
+                held_cohorts = held_cohort_count(activated_holds)
+                if not args.accept_activated_holds:
+                    raise ValueError(
+                        f"refusing to merge: {held_cohorts} cohorts that already have lineage "
+                        "decisions would get execution versions outside their explicit chain, "
+                        "and the official ranking would hold them; extend their lineage chain "
+                        f"first, or rerun with {ACCEPT_ACTIVATED_HOLDS_FLAG} to accept the holds"
                     )
-
-                    @contextmanager
-                    def cached_transaction() -> Generator[sqlite3.Connection]:
-                        with store._open_connection(target, write=True) as connection:
-                            configure_cache(connection)
-                            reporter = ProgressReporter("final import", total_rows)
-                            reporter.attach(connection)
-                            try:
-                                yield connection
-                            finally:
-                                reporter.close()
-
-                    result = _import_stage_from_snapshot(
-                        source,
-                        target,
-                        manifest,
-                        stage_hash,
-                        target_snapshot.rows,
-                        transaction=cached_transaction,
-                        allow_identical_overlap=args.allow_identical_overlap,
-                    )
-                else:
-                    result = _import_and_take_over(
-                        store,
-                        source,
-                        target,
-                        manifest,
-                        stage_hash,
-                        target_snapshot.rows,
-                        takeover,
-                    )
-                _readback(
-                    source,
-                    target,
-                    manifest,
-                    result,
-                    args.clone_target is not None,
-                    args.allow_identical_overlap,
+                print(
+                    f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
+                    "from the official ranking until their lineage chain covers the new versions"
                 )
+            print(
+                "預覽完成，等你輸入 y；按 y 後會建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+                file=sys.stderr,
+                flush=True,
+            )
+            _announce_pre_confirmation_check()
+            _require_import_space(
+                estimate,
+                target,
+                space_root,
+                label="the import before confirmation",
+                own_code=space_code,
+                preview_passed=True,
+                paths=lease_paths,
+            )
+            if (
+                source_database_hash(source) != stage_hash
+                or _sha256(manifest_path) != manifest_hash
+                or _sha256(target) != target_snapshot.sha256
+            ):
+                raise ValueError("target, stage or manifest changed while waiting for space")
+            if confirm_owner_write(
+                "Continue? [y/N] ",
+                notification_message=notification_text(
+                    len(manifest.get("strategies", [])),
+                    manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+                ),
+            ) != "y":
+                print("Cancelled")
+                return 1
+            lease_directory = (
+                root / "data" / "databases" / "locks"
+                if args.clone_target is None
+                else target.parent
+            )
+            lease = lease_directory / f"{target.name}.lease.json"
+            lease_context = (
+                _lease(lease, str(manifest["task_id"]))
+                if args.clone_target is None
+                else nullcontext()
+            )
+            with (
+                _interrupt_to_exception(),
+                lease_context,
+                _acquire_writer_lock(target),
+            ):
+                _check_recovery_needed(target)
+                verified = verify_registry(root)
+                if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
+                    raise ValueError("registry changed after confirmation")
+                require_project_database_write_ready(target)
                 if (
                     source_database_hash(source) != stage_hash
                     or _sha256(manifest_path) != manifest_hash
                 ):
-                    raise ValueError("stage or manifest changed before cleanup")
-                record = {
-                    "time_utc": datetime.now(UTC).isoformat(),
-                    "task_id": manifest["task_id"],
-                    "target": str(target),
-                    "before_sha256": original_hash,
-                    "after_sha256": _sha256(target),
-                    "backup": str(backup),
-                    "backup_kind": backup_artifact.kind,
-                    "stage": str(source),
-                    "stage_sha256": stage_hash,
-                    "stage_size": source.stat().st_size,
-                    "manifest": str(manifest_path),
-                    "manifest_sha256": manifest_hash,
-                    "manifest_size": manifest_path.stat().st_size,
-                    "run_ids": manifest["run_ids"],
-                    "counts": result,
-                    "identical_overlap_allowed": args.allow_identical_overlap,
-                    "overlap_summary": overlap_summary,
-                    "authorization": "interactive terminal confirmation",
-                }
+                    raise ValueError("stage or manifest changed after confirmation")
+                overlap_summary = _check_target(
+                    target, source, allow_identical_overlap=args.allow_identical_overlap
+                )
+                if _activated_holds(target, source) != activated_holds:
+                    raise ValueError("activated cohort holds changed after confirmation")
                 if takeover is not None:
-                    record["lineage_takeover"] = {
-                        "runs": [
-                            {
-                                "run_id": run.run_id,
-                                "execution_version": run.execution_version,
-                                "superseded": [
-                                    "|".join((*item.cohort_key, item.chain_tip))
-                                    for item in run.cohorts
-                                ],
-                                "evidence": str(run.source_path),
-                                "evidence_sha256": run.source_sha256,
-                            }
-                            for run in takeover.runs
-                        ]
+                    if takeover_parity_registry is None or takeover_parity_sha256 is None:
+                        raise ValueError("source parity registry snapshot is missing")
+                    _verify_source_parity_snapshot(
+                        takeover_parity_registry, takeover_parity_sha256
+                    )
+                    locked_takeover = _plan_takeover(
+                        target,
+                        source,
+                        takeover.runs[0].source_path.parent,
+                    )
+                    if locked_takeover != takeover:
+                        raise ValueError("lineage takeover changed after confirmation")
+                    locked_guard = _guard_takeover_source_parity_plan(
+                        locked_takeover,
+                        takeover_parity_registry,
+                        allow_names=tuple(args.allow_source_mismatch),
+                    )
+                    if locked_guard != takeover_parity_guard:
+                        raise ValueError("lineage takeover changed after confirmation")
+                _require_import_space(
+                    estimate,
+                    target,
+                    space_root,
+                    label="the import after acquiring the writer lock",
+                    own_code=space_code,
+                    preview_passed=True,
+                    paths=lease_paths,
+                    wait_if_insufficient=False,
+                )
+                if (
+                    _sha256(target) != target_snapshot.sha256
+                    or source_database_hash(source) != stage_hash
+                    or _sha256(manifest_path) != manifest_hash
+                ):
+                    raise ValueError("target, stage or manifest changed while waiting for space")
+                backup_artifact = _backup(
+                    target,
+                    backup,
+                    workload_bytes=source.stat().st_size,
+                    preserve_failed=args.clone_target is not None,
+                    integrity_evidence=target_snapshot.integrity,
+                )
+                original_hash = backup_artifact.original_sha256
+                if original_hash != target_snapshot.sha256:
+                    raise ValueError(
+                        "target changed after integrity check; repeat the merge preview"
+                    )
+                store = SQLiteBackfillStore(target)
+                try:
+                    if takeover is None:
+                        total_rows = sum(
+                            cast(int, value) for value in manifest["table_rows"].values()
+                        )
+
+                        @contextmanager
+                        def cached_transaction() -> Generator[sqlite3.Connection]:
+                            with store._open_connection(target, write=True) as connection:
+                                configure_cache(connection)
+                                reporter = ProgressReporter("final import", total_rows)
+                                reporter.attach(connection)
+                                try:
+                                    yield connection
+                                finally:
+                                    reporter.close()
+
+                        result = _import_stage_from_snapshot(
+                            source,
+                            target,
+                            manifest,
+                            stage_hash,
+                            target_snapshot.rows,
+                            transaction=cached_transaction,
+                            allow_identical_overlap=args.allow_identical_overlap,
+                        )
+                    else:
+                        result = _import_and_take_over(
+                            store,
+                            source,
+                            target,
+                            manifest,
+                            stage_hash,
+                            target_snapshot.rows,
+                            takeover,
+                        )
+                    _readback(
+                        source,
+                        target,
+                        manifest,
+                        result,
+                        args.clone_target is not None,
+                        args.allow_identical_overlap,
+                    )
+                    if (
+                        source_database_hash(source) != stage_hash
+                        or _sha256(manifest_path) != manifest_hash
+                    ):
+                        raise ValueError("stage or manifest changed before cleanup")
+                    record = {
+                        "time_utc": datetime.now(UTC).isoformat(),
+                        "task_id": manifest["task_id"],
+                        "target": str(target),
+                        "before_sha256": original_hash,
+                        "after_sha256": _sha256(target),
+                        "backup": str(backup),
+                        "backup_kind": backup_artifact.kind,
+                        "stage": str(source),
+                        "stage_sha256": stage_hash,
+                        "stage_size": source.stat().st_size,
+                        "manifest": str(manifest_path),
+                        "manifest_sha256": manifest_hash,
+                        "manifest_size": manifest_path.stat().st_size,
+                        "run_ids": manifest["run_ids"],
+                        "counts": result,
+                        "identical_overlap_allowed": args.allow_identical_overlap,
+                        "overlap_summary": overlap_summary,
+                        "authorization": "interactive terminal confirmation",
                     }
-                    record["source_parity_skipped"] = takeover_parity_guard.skipped_keys
-                    record["source_parity_allowed"] = takeover_parity_guard.allowed_keys
-                elif activated_holds:
-                    record["accepted_activated_holds"] = [
-                        "|".join(hold) for hold in activated_holds
-                    ]
-                log_path = (
-                    root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
-                    if args.clone_target is None
-                    else target.parent / "clone-merge-changelog.jsonl"
-                )
-                _append_log(log_path, record)
-            except BaseException:
-                _restore(backup, target, original_hash)
-                raise
-            if args.clone_target is None:
-                source.unlink()
-                manifest_path.unlink()
-            print(
-                f"Merged successfully; backup: {backup}; added: {json.dumps(result['added_rows'])}"
-                f"; skipped identical: {json.dumps(result['skipped_rows'])}"
-                f"; overlap: {overlap_summary}"
-            )
-            if takeover is not None:
+                    if takeover is not None:
+                        record["lineage_takeover"] = {
+                            "runs": [
+                                {
+                                    "run_id": run.run_id,
+                                    "execution_version": run.execution_version,
+                                    "superseded": [
+                                        "|".join((*item.cohort_key, item.chain_tip))
+                                        for item in run.cohorts
+                                    ],
+                                    "evidence": str(run.source_path),
+                                    "evidence_sha256": run.source_sha256,
+                                }
+                                for run in takeover.runs
+                            ]
+                        }
+                        record["source_parity_skipped"] = takeover_parity_guard.skipped_keys
+                        record["source_parity_allowed"] = takeover_parity_guard.allowed_keys
+                    elif activated_holds:
+                        record["accepted_activated_holds"] = [
+                            "|".join(hold) for hold in activated_holds
+                        ]
+                    log_path = (
+                        root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+                        if args.clone_target is None
+                        else target.parent / "clone-merge-changelog.jsonl"
+                    )
+                    _append_log(log_path, record)
+                except BaseException:
+                    _restore(backup, target, original_hash)
+                    raise
+                if args.clone_target is None:
+                    source.unlink()
+                    manifest_path.unlink()
                 print(
-                    f"Lineage takeover recorded: {takeover.cohort_count} cohorts across "
-                    f"{len(takeover.runs)} run{'s' if len(takeover.runs) != 1 else ''}"
+                    "Merged successfully; backup: "
+                    f"{backup}; added: {json.dumps(result['added_rows'])}"
+                    f"; skipped identical: {json.dumps(result['skipped_rows'])}"
+                    f"; overlap: {overlap_summary}"
                 )
-        print(completion_note(estimate, backup))
-        _post_merge_reclaim_hint(root)
-        return 0
+                if takeover is not None:
+                    print(
+                        f"Lineage takeover recorded: {takeover.cohort_count} cohorts across "
+                        f"{len(takeover.runs)} run{'s' if len(takeover.runs) != 1 else ''}"
+                    )
+            print(completion_note(estimate, backup))
+            _post_merge_reclaim_hint(root)
+            return 0
     except Exception as exc:
         print(f"msa_merge: {exc}", file=sys.stderr)
         return 1

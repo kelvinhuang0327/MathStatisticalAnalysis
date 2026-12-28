@@ -156,13 +156,144 @@ def test_lease_refusal_lists_the_holder(tmp_path: Path, monkeypatch: pytest.Monk
     root = tmp_path / "leases"
     _other_lease(root, 8)
     monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: 10 * GIB)
+    run_lease_command = msa_merge_space._run_lease_command
+
+    def timeout_wait(root_path: Path, arguments: list[str]) -> tuple[int, str]:
+        if arguments[0] == "wait":
+            assert "--max-minutes" in arguments
+            assert arguments[arguments.index("--max-minutes") + 1] == "60"
+            assert "--poll-seconds" in arguments
+            assert arguments[arguments.index("--poll-seconds") + 1] == "60"
+            assert "--report-seconds" in arguments
+            assert arguments[arguments.index("--report-seconds") + 1] == "60"
+            return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+        return run_lease_command(root_path, arguments)
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
 
     with (
-        pytest.raises(msa_merge_space.SpaceEstimateError, match="ACTIVE other-task"),
-        msa_merge_space.import_space_lease(_estimate(), root),
+        pytest.raises(msa_merge_space.SpaceEstimateError, match="preview has not started"),
+        msa_merge_space.import_space_lease(_estimate(), root, wait_on_capacity=True),
     ):
         pytest.fail("the lease must be refused")
     assert [path.name for path in root.glob("*.json")] == ["other-task.json"]
+
+
+def test_preview_usage_reduces_the_other_tasks_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "leases"
+    preview = tmp_path / "preview.sqlite3"
+    used_bytes = GIB // 2
+
+    def private_size(_path: str | os.PathLike[str]) -> int:
+        return used_bytes
+
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
+    monkeypatch.setattr(msa_space_lease, "private_size_for_path", private_size)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: 10 * GIB)
+
+    with msa_merge_space.import_space_lease(_estimate(), root, paths=(preview,)):
+        preview.write_bytes(b"preview copy")
+        reserved, _holders = msa_merge_space.reserved_by_others(root, 10 * GIB)
+
+    expected = _estimate().required_bytes - used_bytes
+    assert abs(reserved - expected) <= expected * 0.01
+
+
+def test_import_recheck_subtracts_its_own_tracked_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "leases"
+    preview = tmp_path / "preview.sqlite3"
+    estimate = _estimate()
+    used_bytes = GIB // 2
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
+
+    def private_size(_path: str | os.PathLike[str]) -> int:
+        return used_bytes
+
+    monkeypatch.setattr(msa_space_lease, "private_size_for_path", private_size)
+    monkeypatch.setattr(
+        msa_space_lease, "_read_available_bytes", lambda: estimate.required_bytes
+    )
+    with msa_merge_space.import_space_lease(estimate, root, paths=(preview,)) as own_code:
+        preview.write_bytes(b"preview copy")
+        report = msa_merge_space.require_space(
+            estimate,
+            estimate.required_bytes - used_bytes,
+            root,
+            label="test import",
+            own_code=own_code,
+        )
+
+    assert "remaining requirement" in report
+    assert "short 0 bytes" in report
+
+
+def test_import_wait_rechecks_without_repeating_preview_and_reports_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "leases"
+    estimate = _estimate()
+    available = iter((3 * GIB, 10 * GIB))
+    calls: list[list[str]] = []
+
+    def ready_wait(root_path: Path, arguments: list[str]) -> tuple[int, str]:
+        assert root_path == root
+        calls.append(arguments)
+        return 0, "READY import waited_minutes=0.02"
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", ready_wait)
+    report = msa_merge_space.ensure_import_space(
+        estimate,
+        root,
+        label="test import",
+        own_code="import",
+        available_bytes=lambda: next(available),
+        preview_passed=True,
+    )
+
+    assert "short 0 bytes" in report
+    assert len(calls) == 1
+    assert calls[0][0] == "wait"
+    assert calls[0][calls[0].index("--max-minutes") + 1] == "60"
+    assert calls[0][calls[0].index("--poll-seconds") + 1] == "60"
+    assert calls[0][calls[0].index("--report-seconds") + 1] == "60"
+
+    def timeout_wait(_root: Path, _arguments: list[str]) -> tuple[int, str]:
+        return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
+    with pytest.raises(
+        msa_merge_space.SpaceEstimateError, match="預覽已通過，只差空間"  # noqa: RUF001
+    ):
+        msa_merge_space.ensure_import_space(
+            estimate,
+            root,
+            label="test import",
+            own_code="import",
+            available_bytes=lambda: 3 * GIB,
+            preview_passed=True,
+        )
+
+
+def test_wait_lease_progress_is_written_while_the_wait_is_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def report_wait(_arguments: list[str]) -> int:
+        print("WAITING import shortfall_bytes=123 holders=other-task:2.000GiB")
+        return 4
+
+    monkeypatch.setattr(msa_space_lease, "main", report_wait)
+
+    status, output = msa_merge_space._run_lease_command(tmp_path, ["wait"])
+
+    assert status == 4
+    assert output == ""
+    assert "shortfall_bytes=123" in capsys.readouterr().out
 
 
 def test_reservation_of_a_killed_import_stops_counting(tmp_path: Path) -> None:

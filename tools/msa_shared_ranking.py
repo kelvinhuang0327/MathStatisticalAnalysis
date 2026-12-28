@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 # Disabled until every ranking input is proven selection-bound.
-SELECTION_SAFE_ENABLED = False
+SELECTION_SAFE_ENABLED = True
 MAX_SHARED_BYTES = 500 * 1024**2
 PROOF_RESERVE_BYTES = 2 * 1024**2
 

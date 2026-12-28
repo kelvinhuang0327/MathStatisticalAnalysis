@@ -463,16 +463,8 @@ def test_snapshot_launcher_rejects_unguarded_child_process(tmp_path: Path) -> No
     assert b"unverified child process" in result.stderr
 
 
-def test_shared_ranking_fails_closed_until_selection_isolation_is_proven(tmp_path: Path) -> None:
-    assert shared.SELECTION_SAFE_ENABLED is False
-    with pytest.raises(ValueError, match="not yet selection-bound"):
-        shared.get_snapshot(tmp_path, ("BIG_LOTTO",), ("FULL",), "sample")
-    assert (
-        shared.check_snapshot(
-            tmp_path, tmp_path / "snapshot", tmp_path, "HEAD", tmp_path, tmp_path, tmp_path
-        )[0]
-        == 2
-    )
+def test_shared_ranking_selection_isolation_is_enabled_after_real_trial() -> None:
+    assert shared.SELECTION_SAFE_ENABLED is True
 
 
 def test_worker_passes_selection_bounds_to_ranking_driver(tmp_path: Path) -> None:

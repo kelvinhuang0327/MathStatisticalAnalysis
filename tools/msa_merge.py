@@ -232,6 +232,7 @@ def _require_import_space(
     own_code: str | None,
     preview_passed: bool,
     paths: Sequence[Path] = (),
+    wait_if_insufficient: bool = True,
 ) -> str:
     if own_code is None:
         return require_space(
@@ -248,6 +249,7 @@ def _require_import_space(
         available_bytes=lambda: shutil.disk_usage(target.parent).free,
         preview_passed=preview_passed,
         paths=paths,
+        wait_if_insufficient=wait_if_insufficient,
     )
 
 
@@ -4042,6 +4044,7 @@ def _merge_and_activate_single_version_cohorts_impl(
             own_code=active_space_code,
             preview_passed=True,
             paths=tuple(path for path in (preview_path, backup) if path is not None),
+            wait_if_insufficient=False,
         )
         verified = verify_registry(root)
         if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
@@ -4088,6 +4091,7 @@ def _merge_and_activate_single_version_cohorts_impl(
             own_code=active_space_code,
             preview_passed=True,
             paths=tuple(path for path in (preview_path, backup) if path is not None),
+            wait_if_insufficient=False,
         )
 
         backup_artifact = _backup(

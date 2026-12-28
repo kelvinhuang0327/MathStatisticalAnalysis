@@ -1150,7 +1150,11 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
     )
 
     assert status == 1
-    assert "other-task" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "other-task" in captured.err
+    if moment in {"after-lock", "after-locked-preview"}:
+        assert "不等待或重試" in captured.err
+        assert "SPACE_WAIT" not in captured.out
     assert len(previews) == {
         "before-preview": 0,
         "before-prompt": 1,

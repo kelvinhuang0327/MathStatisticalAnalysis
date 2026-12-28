@@ -243,8 +243,9 @@ def ensure_import_space(
     available_bytes: Callable[[], int],
     preview_passed: bool,
     paths: Sequence[Path] = (),
+    wait_if_insufficient: bool = True,
 ) -> str:
-    """Wait in place if reserved capacity changes, then recheck once."""
+    """Wait for capacity when allowed; otherwise fail closed on a shortfall."""
     try:
         return require_space(
             estimate,
@@ -256,6 +257,11 @@ def ensure_import_space(
     except SpaceEstimateError as exc:
         if not str(exc).startswith("insufficient space for "):
             raise
+        if not wait_if_insufficient:
+            prefix = "預覽已通過，只差空間；" if preview_passed else "預覽尚未完成；"  # noqa: RUF001
+            raise SpaceEstimateError(
+                f"{prefix}容量重新檢查不足，停止匯入，不等待或重試：{exc}"  # noqa: RUF001
+            ) from exc
         print(f"SPACE_WAIT {exc}", flush=True)
     status, output = _wait_command(estimate, root, own_code, paths)
     if output:

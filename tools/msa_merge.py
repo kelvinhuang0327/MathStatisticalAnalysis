@@ -4663,6 +4663,15 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         estimate = estimate_stage(source, target, floor_bytes=required_space)
         space_root = lease_root(root)
         target_snapshot = _prepare_import_target(target)
+        takeover: TakeoverBatchPlan | None = None
+        if args.take_over_lineage:
+            # Validate before reserving space. The source and target hashes are
+            # rechecked after admission and the plan is repeated under the lock.
+            takeover = _plan_takeover(
+                target,
+                source,
+                _takeover_evidence_directory(root, target, args.clone_target),
+            )
         backup_directory = (
             root / "data" / "databases" / "backups"
             if args.clone_target is None
@@ -4701,7 +4710,6 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             )
             print(space_report)
             activated_holds = _activated_holds(target, source)
-            takeover: TakeoverBatchPlan | None = None
             takeover_parity_registry: StrategySourceParityRegistry | None = None
             takeover_parity_sha256: str | None = None
             takeover_parity_guard = _SourceParityGuardResult()
@@ -4709,11 +4717,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 takeover_parity_registry, takeover_parity_sha256 = (
                     _source_parity_registry_snapshot()
                 )
-                takeover = _plan_takeover(
-                    target,
-                    source,
-                    _takeover_evidence_directory(root, target, args.clone_target),
-                )
+                assert takeover is not None
                 takeover_parity_guard = _guard_takeover_source_parity_plan(
                     takeover,
                     takeover_parity_registry,

@@ -391,6 +391,49 @@ def test_wait_does_not_release_on_one_eligible_check(
     assert (tmp_path / "stable.json").exists()
 
 
+def test_wait_report_includes_missing_bytes_and_active_holder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    elapsed = 0.0
+    write_lease(tmp_path, "holder", 2, pid=os.getpid())
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 3 * lease.GIB)
+    monkeypatch.setattr(lease.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(lease.time, "monotonic_ns", lambda: int(elapsed * 1_000_000_000))
+    monkeypatch.setattr(lease.time, "sleep", sleep)
+
+    assert (
+        lease.main(
+            [
+                "wait",
+                "--code",
+                "waiter",
+                "--need-gib",
+                "2",
+                "--floor-gib",
+                "1",
+                "--max-minutes",
+                "0.05",
+                "--poll-seconds",
+                "0.01",
+                "--report-seconds",
+                "0.01",
+            ]
+        )
+        == 4
+    )
+
+    output = capsys.readouterr().out
+    assert "shortfall_bytes=1073741824" in output
+    assert "holders=holder:2.000GiB" in output
+
+
 def test_wait_rechecks_reservations_added_during_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -490,6 +533,52 @@ def test_wait_requires_request_size_without_existing_lease(
     assert lease.main(["wait", "--code", "missing", "--path", str(path)]) == 1
     assert "--need-gib is required" in capsys.readouterr().err
     assert not (tmp_path / "missing.json").exists()
+
+
+def test_wait_admission_uses_remaining_usage_and_restores_full_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tracked = allowed_scratch(tmp_path) / "import-preview.sqlite3"
+    tracked.parent.mkdir(parents=True, exist_ok=True)
+    tracked.write_bytes(b"preview")
+    path = write_lease(tmp_path, "importing", 4)
+    attach_paths(path, [tracked])
+    monkeypatch.setattr(lease, "_ALLOWED_PATH_ROOTS", (tracked.parent,))
+    monkeypatch.setattr(lease, "_allocated_bytes", fixed_allocated_bytes(2 * lease.GIB))
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: int(2.5 * lease.GIB))
+    monkeypatch.setattr(lease, "WAIT_POLL_SECONDS", 0)
+
+    def skip_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(lease.time, "sleep", skip_sleep)
+
+    assert (
+        lease.main(
+            [
+                "wait",
+                "--code",
+                "importing",
+                "--floor-gib",
+                "1",
+                "--max-minutes",
+                "1",
+            ]
+        )
+        == 0
+    )
+
+    restored = lease._read_leases(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    assert len(restored) == 1
+    assert restored[0]["need_gib"] == 4
+    assert restored[0].get("paths") == [str(tracked)]
+    decision = lease._reservation_decision(  # pyright: ignore[reportPrivateUsage]
+        restored,
+        int(2.5 * lease.GIB),
+        0,
+        2,
+    )
+    assert decision.reserved_bytes == 2 * lease.GIB
 
 
 def test_light_wait_requires_space_but_does_not_create_a_lease(
@@ -1204,6 +1293,30 @@ def test_preview_path_argument_is_repeatable_and_rejects_invalid_scope(
     assert result.value.code == 2
     assert "must be beneath" in capsys.readouterr().err
     assert not (tmp_path / "outside-path.json").exists()
+
+
+def test_database_usage_paths_are_limited_to_formal_merge_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lease, "_PROJECT_ROOT", tmp_path)
+    database_root = tmp_path / "data" / "databases"
+    journal = database_root / "lottolab.db-journal"
+    backup = (
+        database_root
+        / "backups"
+        / "lottolab.db.20261227T193000Z.abcdef0123456789abcdef0123456789.sqlite3"
+    )
+
+    assert lease._validated_path(str(journal)) == journal  # pyright: ignore[reportPrivateUsage]
+    assert lease._validated_path(str(backup)) == backup  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match="merge journal/backup"):
+        lease._validated_path(  # pyright: ignore[reportPrivateUsage]
+            str(database_root / "other.db-journal")
+        )
+    with pytest.raises(ValueError, match="merge journal/backup"):
+        lease._validated_path(  # pyright: ignore[reportPrivateUsage]
+            str(database_root / "backups" / "unrelated.sqlite3")
+        )
 
 
 def test_acquire_with_output_folder_without_clone_still_reserves(

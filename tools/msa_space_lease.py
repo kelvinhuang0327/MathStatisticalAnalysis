@@ -47,7 +47,9 @@ else:
 DEFAULT_ROOT = Path(
     "/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.task-data/_scratch/space-leases"
 )
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _ALLOWED_PATH_ROOTS = (
+    _PROJECT_ROOT / ".task-data" / "_scratch",
     DEFAULT_ROOT.parent,
     DEFAULT_ROOT.parents[3] / ".task-worktrees",
 )
@@ -257,9 +259,29 @@ def _validated_path(value: str) -> Path:
         allowed_roots = tuple(root.resolve(strict=False) for root in _ALLOWED_PATH_ROOTS)
     except (OSError, RuntimeError) as exc:
         raise ValueError(f"cannot resolve path: {value}") from exc
+    if any(root in resolved.parents for root in allowed_roots):
+        return resolved
+
+    # msa_merge leases may account for only its own lottolab rollback journal
+    # and backup. The database itself is intentionally not accepted as a usage
+    # path because its pre-existing allocation would be counted twice.
+    database_roots = (
+        (_PROJECT_ROOT / "data" / "databases").resolve(strict=False),
+        (DEFAULT_ROOT.parents[2] / "data" / "databases").resolve(strict=False),
+    )
+    for database_root in database_roots:
+        backup_root = (database_root / "backups").resolve(strict=False)
+        formal_database = database_root / "lottolab.db"
+        if resolved == Path(f"{formal_database}-journal") or (
+            resolved.parent == backup_root
+            and resolved.name.startswith(f"{formal_database.name}.")
+            and resolved.suffix == ".sqlite3"
+        ):
+            return resolved
+
     if not any(root in resolved.parents for root in allowed_roots):
         raise ValueError(
-            "path must be beneath the project .task-data/_scratch or workspace .task-worktrees"
+            "path must be beneath project scratch/worktrees, or be a merge journal/backup"
         )
     return resolved
 
@@ -911,24 +933,35 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
         current_used_gib = (
             _lease_used_gib(current) if current is not None and current.get("paths") else 0
         )
+        paths = current.get("paths", []) if current is not None else args.path
+        if current is None and paths:
+            current_used_gib = _allocated_bytes(paths) / GIB
         if current is not None and current_used_gib > current["need_gib"]:
             print(
                 f"OVERRUN code={args.code} used_gib={current_used_gib:.3f} "
                 f"need_gib={current['need_gib']:.3f}"
             )
             return 5
-        wait_need = current["need_gib"] if current else args.need_gib
-        if wait_need is None:
-            wait_need = 0.0
+        lease_need = current["need_gib"] if current else args.need_gib
+        if lease_need is None:
+            lease_need = 0.0
         if current is None and args.path and args.need_gib is None:
             print("ERROR --need-gib is required when --path is supplied", file=sys.stderr)
             return 1
+        if current is None and current_used_gib > lease_need:
+            print(
+                f"OVERRUN code={args.code} used_gib={current_used_gib:.3f} "
+                f"need_gib={lease_need:.3f}"
+            )
+            return 5
+        wait_need = max(0.0, lease_need - current_used_gib)
         waiter: dict[str, object] = {
             "code": args.code,
             "state": "WAITING",
             "created_at": _now_taipei().isoformat(),
-            "need_gib": wait_need,
-            "paths": current.get("paths", []) if current else args.path,
+            "need_gib": lease_need,
+            "request_need_gib": wait_need,
+            "paths": paths,
             "pid": os.getpid(),
             "had_lease": current is not None,
             "expires_at": current.get("expires_at")
@@ -940,7 +973,7 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
             (root / f"{args.code}.json").unlink()
 
     consecutive = 0
-    next_report = started + WAIT_REPORT_SECONDS
+    next_report = started + args.report_seconds
     try:
         while True:
             try:
@@ -960,7 +993,7 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
             if position is None:
                 print(f"ERROR waiter record disappeared: {args.code}", file=sys.stderr)
                 return 1
-            raw_need_gib = waiter.get("need_gib")
+            raw_need_gib = waiter.get("request_need_gib", waiter.get("need_gib"))
             if not isinstance(raw_need_gib, (int, float)) or isinstance(raw_need_gib, bool):
                 print(f"ERROR invalid waiter size: {args.code}", file=sys.stderr)
                 return 1
@@ -1010,9 +1043,15 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                         consecutive = 0
                         continue
                     raw_pid = waiter.get("pid")
+                    raw_lease_need = waiter.get("need_gib")
+                    if not isinstance(raw_lease_need, (int, float)) or isinstance(
+                        raw_lease_need, bool
+                    ):
+                        print(f"ERROR invalid lease size: {args.code}", file=sys.stderr)
+                        return 1
                     new_lease: Lease = {
                         "code": args.code,
-                        "need_gib": need_gib,
+                        "need_gib": float(raw_lease_need),
                         "pid": raw_pid if type(raw_pid) is int else None,
                         "created_at": now.isoformat(),
                         "expires_at": str(waiter["expires_at"]),
@@ -1029,7 +1068,7 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                         _atomic_write_json(waiter_path, waiter)
                         print(f"ERROR original lease expired while waiting: {args.code}")
                         return 4
-                    if need_gib > 0:
+                    if float(raw_lease_need) > 0:
                         _atomic_write_json(
                             root / f"{args.code}.json", cast(dict[str, object], new_lease)
                         )
@@ -1047,16 +1086,36 @@ def _wait_command(root: Path, args: argparse.Namespace) -> int:
                 print(f"WAIT_TIMEOUT {args.code} waited_minutes={(elapsed - started) / 60:.2f}")
                 return 4
             if elapsed >= next_report:
-                reason = "CAPACITY" if not decision.allowed else "FIFO"
-                shortfall = max(0.0, need_gib - decision.remaining_gib)
+                reason = (
+                    "FLOOR"
+                    if not floor_ok
+                    else "CAPACITY"
+                    if not decision.allowed
+                    else "FIFO"
+                )
+                shortfall = max(
+                    0.0,
+                    need_gib - decision.remaining_gib,
+                    args.floor_gib - available / GIB,
+                )
+                shortfall_bytes = max(
+                    decision.insufficient_bytes or 0,
+                    math.ceil(args.floor_gib * GIB) - available if not floor_ok else 0,
+                )
+                holders = ",".join(
+                    f"{lease['code']}:{lease['need_gib']:.3f}GiB"
+                    for lease in active
+                ) or "none"
                 print(
                     f"WAITING {args.code} reason={reason} "
                     f"available_gib={available / GIB:.3f} shortfall_gib={shortfall:.3f} "
-                    f"ahead={position} waited_minutes={(elapsed - started) / 60:.1f}",
+                    f"shortfall_bytes={shortfall_bytes} "
+                    f"holders={holders} ahead={position} "
+                    f"waited_minutes={(elapsed - started) / 60:.1f}",
                     flush=True,
                 )
-                next_report += WAIT_REPORT_SECONDS
-            time.sleep(min(WAIT_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+                next_report += args.report_seconds
+            time.sleep(min(args.poll_seconds, max(0.0, deadline - time.monotonic())))
     except KeyboardInterrupt:
         with _locked(root):
             waiter["state"] = "ABANDONED"
@@ -1288,6 +1347,8 @@ def _parser() -> argparse.ArgumentParser:
     wait.add_argument("--path", action="append", type=_path_argument, default=[])
     wait.add_argument("--floor-gib", type=_positive_float, default=4.0)
     wait.add_argument("--max-minutes", type=_positive_float, default=90.0)
+    wait.add_argument("--poll-seconds", type=_positive_float, default=WAIT_POLL_SECONDS)
+    wait.add_argument("--report-seconds", type=_positive_float, default=WAIT_REPORT_SECONDS)
     commands.add_parser("status")
     audit = commands.add_parser("audit")
     audit.add_argument("--expired-only", action="store_true")

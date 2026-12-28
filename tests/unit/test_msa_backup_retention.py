@@ -602,6 +602,8 @@ def test_preview_changes_nothing_and_writes_no_log(env: Env) -> None:
     assert code == 0
     assert "只預覽，沒有刪除任何東西" in text
     assert "預估可回收私有大小" in text
+    assert "備份私有大小合計接近 0" in text
+    assert "tools/msa_clone_group_reclaim.py" in text
     assert snapshot(env.backups) == before_backups
     assert env.changelog.read_bytes() == before_changelog
     assert not env.log.exists()
@@ -1198,6 +1200,57 @@ def test_both_backup_sources_skip_unknown_open_status(env: Env) -> None:
     assert "UNKNOWN" in rows[listed.name].reason
     assert rows[orphan.name].action == "SKIP"
     assert "UNKNOWN" in rows[orphan.name].reason
+
+
+def test_atomic_exchange_backup_is_kept_when_it_is_the_only_backup(env: Env) -> None:
+    backup = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange"
+    )
+
+    row = by_name(env.plan())[backup.name]
+
+    assert row.action == "KEEP"
+
+
+def test_atomic_exchange_backup_retention_keeps_newest_and_lists_older(env: Env) -> None:
+    older = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange", data=b"old"
+    )
+    newer = env.add_backup(
+        T2, "2026-12-13T07:04:25+00:00", kind="atomic_exchange", data=b"new"
+    )
+
+    rows = by_name(env.plan())
+
+    assert rows[newer.name].action == "KEEP"
+    assert rows[older.name].action == "DELETE"
+
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=env.runtime(), stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert not older.exists()
+    assert newer.is_file()
+
+
+def test_open_atomic_exchange_backup_is_never_deleted(env: Env) -> None:
+    backup = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange"
+    )
+    env.open_paths.add(str(backup))
+
+    row = by_name(env.plan())[backup.name]
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=env.runtime(), stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert row.action == "SKIP"
+    assert "仍被開啟" in row.reason
+    assert backup.is_file()
 
 
 def test_execute_rechecks_open_state_and_identity_before_unlink(

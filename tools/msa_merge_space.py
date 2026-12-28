@@ -18,7 +18,7 @@ import math
 import os
 import sqlite3
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,10 +50,11 @@ class SpaceEstimate:
     floor_bytes: int
     growth_bytes: int
     rewrite_bytes: int
+    promote_preview: bool = False
 
     @property
     def journal_bytes(self) -> int:
-        return self.rewrite_bytes
+        return 0 if self.promote_preview else self.rewrite_bytes
 
     @property
     def preview_peak_bytes(self) -> int:
@@ -76,6 +77,7 @@ def estimate_space(
     *,
     floor_bytes: int,
     target_bytes: int | None = None,
+    promote_preview: bool = False,
 ) -> SpaceEstimate:
     """``floor_bytes`` is the previous formula; the result is never below it."""
     if min(stage_bytes, cells, tickets, floor_bytes) < 0:
@@ -90,7 +92,9 @@ def estimate_space(
     )
     if target_bytes is not None:
         rewrite = min(rewrite, target_bytes)  # no more old pages than the target has
-    return SpaceEstimate(stage_bytes, cells, tickets, floor_bytes, stage_bytes, rewrite)
+    return SpaceEstimate(
+        stage_bytes, cells, tickets, floor_bytes, stage_bytes, rewrite, promote_preview
+    )
 
 
 def read_stage_counts(source: Path) -> tuple[int, int]:
@@ -106,7 +110,9 @@ def read_stage_counts(source: Path) -> tuple[int, int]:
         ) from exc
 
 
-def estimate_stage(source: Path, target: Path, *, floor_bytes: int) -> SpaceEstimate:
+def estimate_stage(
+    source: Path, target: Path, *, floor_bytes: int, promote_preview: bool = False
+) -> SpaceEstimate:
     cells, tickets = read_stage_counts(source)
     return estimate_space(
         source.stat().st_size,
@@ -114,6 +120,7 @@ def estimate_stage(source: Path, target: Path, *, floor_bytes: int) -> SpaceEsti
         tickets,
         floor_bytes=floor_bytes,
         target_bytes=target.stat().st_size,
+        promote_preview=promote_preview,
     )
 
 
@@ -204,36 +211,131 @@ def _run_lease_command(root: Path, argv: list[str]) -> tuple[int, str]:
     return code, output.getvalue().strip()
 
 
+def _lease_need_gib(estimate: SpaceEstimate) -> float:
+    return math.ceil(estimate.required_bytes / GIB * 1000) / 1000
+
+
+def _wait_command(
+    estimate: SpaceEstimate,
+    root: Path,
+    code: str,
+    paths: Sequence[Path],
+) -> tuple[int, str]:
+    arguments = [
+        "wait",
+        "--code",
+        code,
+        "--need-gib",
+        str(_lease_need_gib(estimate)),
+        "--floor-gib",
+        "4",
+        "--max-minutes",
+        "60",
+        "--poll-seconds",
+        "60",
+        "--report-seconds",
+        "60",
+    ]
+    for path in paths:
+        arguments.extend(("--path", str(path)))
+    return _run_lease_command(root, arguments)
+
+
+def ensure_import_space(
+    estimate: SpaceEstimate,
+    root: Path,
+    *,
+    label: str,
+    own_code: str,
+    available_bytes: Callable[[], int],
+    preview_passed: bool,
+    paths: Sequence[Path] = (),
+    wait_if_insufficient: bool = True,
+) -> str:
+    """Wait for capacity when allowed; otherwise fail closed on a shortfall."""
+    try:
+        return require_space(
+            estimate,
+            available_bytes(),
+            root,
+            label=label,
+            own_code=own_code,
+        )
+    except SpaceEstimateError as exc:
+        if not str(exc).startswith("insufficient space for "):
+            raise
+        if not wait_if_insufficient:
+            prefix = "預覽已通過，只差空間；" if preview_passed else "預覽尚未完成；"  # noqa: RUF001
+            raise SpaceEstimateError(
+                f"{prefix}容量重新檢查不足，停止匯入，不等待或重試：{exc}"  # noqa: RUF001
+            ) from exc
+        print(f"SPACE_WAIT {exc}", flush=True)
+    status, output = _wait_command(estimate, root, own_code, paths)
+    if output:
+        print(output, flush=True)
+    if status != 0:
+        prefix = "預覽已通過，只差空間；" if preview_passed else "預覽尚未完成；"  # noqa: RUF001
+        raise SpaceEstimateError(f"{prefix}等待空間逾時或中止：{output}")  # noqa: RUF001
+    return require_space(
+        estimate,
+        available_bytes(),
+        root,
+        label=label,
+        own_code=own_code,
+    )
+
+
 @contextmanager
-def import_space_lease(estimate: SpaceEstimate, root: Path) -> Generator[str]:
+def import_space_lease(
+    estimate: SpaceEstimate,
+    root: Path,
+    *,
+    paths: Sequence[Path] = (),
+    wait_on_capacity: bool = False,
+) -> Generator[str]:
     """Reserve the requirement for the write; yield the lease code.
 
     The lease carries this process id, so it stops counting if the process is
     killed. It is released on success, failure and interrupt.
     """
     code = f"msa-merge-import-{os.getpid()}"
-    need_gib = math.ceil(estimate.required_bytes / GIB * 1000) / 1000
-    status, output = _run_lease_command(
-        root,
-        [
-            "acquire",
-            "--code",
-            code,
-            "--need-gib",
-            str(need_gib),
-            "--pid",
-            str(os.getpid()),
-            "--max-heavy",
-            str(_NO_SLOT_LIMIT),
-        ],
-    )
-    if status != 0:
-        raise SpaceEstimateError(f"cannot reserve {need_gib} GiB for the import:\n{output}")
-    print(output)
+    need_gib = _lease_need_gib(estimate)
+    arguments = [
+        "acquire",
+        "--code",
+        code,
+        "--need-gib",
+        str(need_gib),
+        "--pid",
+        str(os.getpid()),
+        "--max-heavy",
+        str(_NO_SLOT_LIMIT),
+    ]
+    for path in paths:
+        arguments.extend(("--path", str(path)))
+    status, output = _run_lease_command(root, arguments)
+    acquired = status == 0
     try:
+        if status == 4 and wait_on_capacity:
+            if output:
+                print(output, flush=True)
+            wait_status, wait_output = _wait_command(estimate, root, code, paths)
+            if wait_output:
+                print(wait_output, flush=True)
+            if wait_status != 0:
+                raise SpaceEstimateError(
+                    f"cannot reserve {need_gib} GiB for the import; preview has not started: "
+                    f"{wait_output}"
+                )
+            acquired = True
+        elif status != 0:
+            raise SpaceEstimateError(f"cannot reserve {need_gib} GiB for the import:\n{output}")
+        elif output:
+            print(output, flush=True)
         yield code
     finally:
-        print(_run_lease_command(root, ["release", "--code", code])[1])
+        if acquired:
+            print(_run_lease_command(root, ["release", "--code", code])[1])
 
 
 def completion_note(estimate: SpaceEstimate, backup: Path) -> str:

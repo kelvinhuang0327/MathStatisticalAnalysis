@@ -38,6 +38,12 @@ CREATE TABLE replay_backfill_cells (
     execution_version TEXT, dataset_identity TEXT, execution_status TEXT,
     payload_json TEXT
 );
+CREATE TABLE replay_backfill_tickets (
+    cell_identity TEXT NOT NULL REFERENCES replay_backfill_cells(cell_identity),
+    ticket_position INTEGER NOT NULL, main_numbers_json TEXT NOT NULL,
+    special_numbers_json TEXT NOT NULL, main_hit_count INTEGER, special_hit INTEGER,
+    prize_tier TEXT, PRIMARY KEY(cell_identity,ticket_position)
+);
 """
 
 

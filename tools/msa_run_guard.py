@@ -575,7 +575,11 @@ def _owner_incomplete_exit(reason: str | None, next_step: str | None, next_by: s
 def _print_duplicate(path: Path) -> None:
     print(f"DUPLICATE_RUN={path}")
     _print_existing(path)
-    print("WARN=不要執行 --finish。由原登記對話處理。")
+    print("WARN=不要執行 --finish。重複不等於有人在做。先判斷原任務狀態。")
+    print(
+        "NEXT=在主 checkout 執行 .venv/bin/python -B tools/msa_duplicate_state.py "
+        f"{shlex.quote(str(path))} 再依 DO 停止或接續。"
+    )
 
 
 def _parse_error_duplicate(args: _GuardArguments, argv: list[str]) -> Path | None:
@@ -642,6 +646,219 @@ def _validate_roots(roots: list[Path]) -> None:
             raise ValueError(f"invalid guard directory: {root}")
 
 
+class _GuardScan:
+    """Cache filesystem observations for one guard invocation.
+
+    A task's owner metadata is copied into its identifier directory and each
+    target index. The identifier directory is the canonical copy, so this scan
+    reads one owner file per registration and resolves indexed claims back to
+    that copy. Marker lookups are cached as well; callers that need a fresh
+    decision before writing create a new scan.
+    """
+
+    _INDEX_PREFIXES = ("branch-", "goal-", "output-root-", "continued-", "pr-")
+
+    def __init__(self, roots: list[Path]) -> None:
+        self.roots = roots
+        self._owners: dict[Path, dict[str, object] | None] = {}
+        self._owner_errors: dict[Path, str | None] = {}
+        self._owner_signatures: dict[Path, tuple[int, int, int, int, int]] = {}
+        self._markers: dict[Path, bool] = {}
+        self._released: dict[Path, bool] = {}
+        self._done: dict[Path, bool] = {}
+        self._claim_paths: dict[Path, list[Path]] = {}
+        self._owner_paths: list[Path] | None = None
+        self._path_by_code: dict[str, Path] | None = None
+        self._owner_alias_codes: dict[Path, str] = {}
+
+    def _read_owner(self, path: Path) -> dict[str, object] | None:
+        owner_path = path / "owner.json"
+        if owner_path not in self._owners:
+            try:
+                loaded: object = json.loads(owner_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._owners[owner_path] = None
+                self._owner_errors[owner_path] = str(exc)
+            else:
+                if isinstance(loaded, dict):
+                    self._owners[owner_path] = cast(dict[str, object], loaded)
+                    self._owner_errors[owner_path] = None
+                else:
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = "owner metadata is not an object"
+            if self._owner_errors[owner_path] is None:
+                try:
+                    metadata = owner_path.stat(follow_symlinks=False)
+                except OSError as exc:
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = str(exc)
+                else:
+                    if not stat.S_ISREG(metadata.st_mode):
+                        self._owners[owner_path] = None
+                        self._owner_errors[owner_path] = "owner metadata is not a regular file"
+                    else:
+                        self._owner_signatures[owner_path] = self._file_signature(metadata)
+        return self._owners[owner_path]
+
+    @staticmethod
+    def _file_signature(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (
+            metadata.st_dev,
+            metadata.st_ino,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            metadata.st_ctime_ns,
+        )
+
+    def owner(self, path: Path) -> dict[str, object]:
+        alias_code = self._owner_alias_codes.get(path)
+        if alias_code is not None:
+            found = self.owner_by_code(alias_code)
+            return found[1] if found is not None else {}
+        owner = self._read_owner(path)
+        return owner if owner is not None else {}
+
+    def owner_error(self, path: Path) -> str | None:
+        alias_code = self._owner_alias_codes.get(path)
+        if alias_code is not None:
+            found = self.owner_by_code(alias_code)
+            if found is None:
+                return "canonical owner metadata is unavailable"
+            path = found[0]
+        self._read_owner(path)
+        return self._owner_errors[path / "owner.json"]
+
+    def register_owner_alias(self, path: Path, code: str) -> None:
+        self._owner_alias_codes[path] = code
+
+    def marker_exists(self, path: Path) -> bool:
+        if path not in self._markers:
+            self._markers[path] = os.path.lexists(path)
+        return self._markers[path]
+
+    def _code(self, path: Path) -> str | None:
+        code = self.owner(path).get("code")
+        if not isinstance(code, str):
+            return None
+        try:
+            return _single_component(code, "owner code")
+        except ValueError:
+            return None
+
+    def owner_code(self, path: Path) -> str | None:
+        return self._code(path)
+
+    def released(self, path: Path) -> bool:
+        if path not in self._released:
+            released = self.marker_exists(path / "RELEASED")
+            if not released:
+                code = self._code(path)
+                released = code is not None and any(
+                    self.marker_exists(root / code / "RELEASED") for root in self.roots
+                )
+            self._released[path] = released
+        return self._released[path]
+
+    def done(self, path: Path) -> bool:
+        if path not in self._done:
+            explicit = self.marker_exists(path / "DONE")
+            if not explicit:
+                code = self._code(path)
+                explicit = code is not None and any(
+                    self.marker_exists(root / code / "DONE") for root in self.roots
+                )
+            self._done[path] = explicit or _inferred_done(path, self.owner(path))
+        return self._done[path]
+
+    def component_claim_paths(self, target: Path) -> list[Path]:
+        if target not in self._claim_paths:
+            self._claim_paths[target] = _component_claim_paths(target, self.roots, self)
+        return self._claim_paths[target]
+
+    def refresh_claim_paths(self) -> None:
+        """Discard claim lookups made before entering the registration lock."""
+        self._claim_paths.clear()
+
+    def owner_paths(self) -> tuple[list[Path], Path | None]:
+        """List one canonical owner per task, failing closed on uncertain entries."""
+        if self._owner_paths is not None:
+            return self._owner_paths, None
+        paths: list[Path] = []
+        seen: set[str] = set()
+        for root in self.roots:
+            if not root.is_dir():
+                continue
+            try:
+                entries = sorted(root.iterdir(), key=lambda child: child.name)
+            except OSError:
+                return [], root
+            for entry in entries:
+                if entry.is_symlink():
+                    return [], entry
+                if not entry.is_dir() or entry.name.startswith(self._INDEX_PREFIXES):
+                    continue
+                owner_file = entry / "owner.json"
+                if not os.path.lexists(owner_file):
+                    continue
+                if owner_file.is_symlink() or not owner_file.is_file():
+                    return [], owner_file
+                owner = self._read_owner(entry)
+                if owner is None:
+                    return [], owner_file
+                code = owner.get("code")
+                if not isinstance(code, str):
+                    return [], owner_file
+                try:
+                    safe_code = _single_component(code, "owner code")
+                except ValueError:
+                    return [], owner_file
+                if safe_code != entry.name:
+                    return [], owner_file
+                if safe_code in seen:
+                    continue
+                seen.add(safe_code)
+                paths.append(entry)
+        self._owner_paths = paths
+        self._path_by_code = {
+            code: path
+            for path in paths
+            if isinstance((code := self.owner(path).get("code")), str)
+        }
+        return paths, None
+
+    def refresh_owner_paths(self) -> tuple[list[Path], Path | None]:
+        """Notice new registrations and reject changed owner files without rereading."""
+        previous = set(self._owner_paths or [])
+        self._owner_paths = None
+        self._path_by_code = None
+        self.refresh_claim_paths()
+        paths, error = self.owner_paths()
+        if error is not None:
+            return [], error
+        current = set(paths)
+        for path in previous - current:
+            return [], path / "owner.json"
+        for path in previous:
+            owner_file = path / "owner.json"
+            try:
+                metadata = owner_file.stat(follow_symlinks=False)
+            except OSError:
+                return [], owner_file
+            signature = self._owner_signatures.get(owner_file)
+            if signature is None or self._file_signature(metadata) != signature:
+                return [], owner_file
+        return paths, None
+
+    def owner_by_code(self, code: str) -> tuple[Path, dict[str, object]] | None:
+        _paths, error = self.owner_paths()
+        if error is not None:
+            return None
+        if self._path_by_code is None:
+            return None
+        path = self._path_by_code.get(code)
+        return (path, self.owner(path)) if path is not None else None
+
+
 def _rollback_empty_directories(paths: list[Path]) -> None:
     for path in reversed(paths):
         with contextlib.suppress(OSError):
@@ -653,7 +870,9 @@ def _print_existing(path: Path) -> None:
     print(f"EXISTS={path}")
 
 
-def _read_owner(path: Path) -> dict[str, object]:
+def _read_owner(path: Path, scan: _GuardScan | None = None) -> dict[str, object]:
+    if scan is not None:
+        return scan.owner(path)
     owner_path = path / "owner.json"
     try:
         loaded = json.loads(owner_path.read_text(encoding="utf-8"))
@@ -664,8 +883,8 @@ def _read_owner(path: Path) -> dict[str, object]:
     return cast(dict[str, object], loaded)
 
 
-def _owner_code(path: Path) -> str | None:
-    code = _read_owner(path).get("code")
+def _owner_code(path: Path, scan: _GuardScan | None = None) -> str | None:
+    code = _read_owner(path, scan).get("code")
     if not isinstance(code, str):
         return None
     try:
@@ -674,7 +893,11 @@ def _owner_code(path: Path) -> str | None:
         return None
 
 
-def _entry_is_released(path: Path, roots: list[Path]) -> bool:
+def _entry_is_released(
+    path: Path, roots: list[Path], scan: _GuardScan | None = None
+) -> bool:
+    if scan is not None:
+        return scan.released(path)
     if os.path.lexists(path / "RELEASED"):
         return True
     code = _owner_code(path)
@@ -683,7 +906,16 @@ def _entry_is_released(path: Path, roots: list[Path]) -> bool:
     return any(os.path.lexists(root / code / "RELEASED") for root in roots)
 
 
-def _entry_is_explicitly_done(path: Path, roots: list[Path]) -> bool:
+def _entry_is_explicitly_done(
+    path: Path, roots: list[Path], scan: _GuardScan | None = None
+) -> bool:
+    if scan is not None:
+        if scan.marker_exists(path / "DONE"):
+            return True
+        code = scan.owner_code(path)
+        return code is not None and any(
+            scan.marker_exists(root / code / "DONE") for root in roots
+        )
     if os.path.lexists(path / "DONE"):
         return True
     code = _owner_code(path)
@@ -779,13 +1011,19 @@ def inferred_done_for_status(path: Path, owner: dict[str, object]) -> bool:
     return _inferred_done(path, owner)
 
 
-def _entry_is_done(path: Path, roots: list[Path]) -> bool:
+def _entry_is_done(
+    path: Path, roots: list[Path], scan: _GuardScan | None = None
+) -> bool:
+    if scan is not None:
+        return scan.done(path)
     if _entry_is_explicitly_done(path, roots):
         return True
     return _inferred_done(path, _read_owner(path))
 
 
-def _component_claim_paths(target: Path, roots: list[Path]) -> list[Path]:
+def _component_claim_paths(
+    target: Path, roots: list[Path], scan: _GuardScan | None = None
+) -> list[Path]:
     """Return active claims at a component path, including released-key reuse."""
     if not os.path.lexists(target):
         return []
@@ -799,7 +1037,7 @@ def _component_claim_paths(target: Path, roots: list[Path]) -> list[Path]:
     active: list[Path] = []
     has_claims = claims_root.is_dir()
     has_direct_owner = (target / "owner.json").is_file()
-    if not _entry_is_released(target, roots) and (has_direct_owner or not has_claims):
+    if not _entry_is_released(target, roots, scan) and (has_direct_owner or not has_claims):
         active.append(target)
     if has_claims:
         try:
@@ -807,7 +1045,11 @@ def _component_claim_paths(target: Path, roots: list[Path]) -> list[Path]:
         except OSError:
             return [claims_root]
         for child in children:
-            if child.is_symlink() or not child.is_dir() or not _entry_is_released(child, roots):
+            if (
+                child.is_symlink()
+                or not child.is_dir()
+                or not _entry_is_released(child, roots, scan)
+            ):
                 active.append(child)
     return active
 
@@ -816,11 +1058,13 @@ def _identifier_paths(identifier: str, roots: list[Path]) -> list[Path]:
     return [root / identifier for root in roots if os.path.lexists(root / identifier)]
 
 
-def _active_identifier_paths(identifier: str, roots: list[Path]) -> list[Path]:
+def _active_identifier_paths(
+    identifier: str, roots: list[Path], scan: _GuardScan | None = None
+) -> list[Path]:
     return [
         path
         for path in _identifier_paths(identifier, roots)
-        if not _entry_is_released(path, roots) and not path.is_symlink() and path.is_dir()
+        if not _entry_is_released(path, roots, scan) and not path.is_symlink() and path.is_dir()
     ]
 
 
@@ -840,14 +1084,16 @@ def _owner_goal_raw(owner: dict[str, object]) -> str | None:
     return goal if isinstance(goal, str) else None
 
 
-def _goal_aliases(claim_path: Path, component_path: Path) -> set[str]:
+def _goal_aliases(
+    claim_path: Path, component_path: Path, scan: _GuardScan | None = None
+) -> set[str]:
     aliases: set[str] = set()
     if component_path.name.startswith("goal-"):
         directory_goal = component_path.name.removeprefix("goal-")
         normalized_directory_goal = _normalize_goal(directory_goal)
         if normalized_directory_goal:
             aliases.add(normalized_directory_goal)
-    owner = _read_owner(claim_path)
+    owner = _read_owner(claim_path, scan)
     normalized = _owner_goal_normalized(owner)
     if normalized:
         aliases.add(normalized)
@@ -859,14 +1105,137 @@ def _goal_aliases(claim_path: Path, component_path: Path) -> set[str]:
     return aliases
 
 
-def _goal_raw_for_similarity(claim_path: Path, component_path: Path) -> str:
-    raw = _owner_goal_raw(_read_owner(claim_path))
+def _goal_raw_for_similarity(
+    claim_path: Path, component_path: Path, scan: _GuardScan | None = None
+) -> str:
+    raw = _owner_goal_raw(_read_owner(claim_path, scan))
     if raw is not None:
         return raw
     return component_path.name.removeprefix("goal-")
 
 
-def _goal_records(roots: list[Path]) -> list[tuple[Path, Path]]:
+def _goal_records(
+    roots: list[Path], scan: _GuardScan | None = None
+) -> list[tuple[Path, Path]]:
+    if scan is not None:
+        owner_paths, owner_error = scan.owner_paths()
+        if owner_error is None:
+            grouped: dict[Path, list[tuple[Path, str]]] = {}
+            canonical_codes: set[str] = set()
+            for owner_path in owner_paths:
+                owner = scan.owner(owner_path)
+                code = owner.get("code")
+                normalized_goal = _owner_goal_normalized(owner)
+                if not isinstance(code, str):
+                    continue
+                canonical_codes.add(code)
+                if normalized_goal is None:
+                    continue
+                component_path = owner_path.parent / f"goal-{normalized_goal}"
+                if component_path.is_dir() and not component_path.is_symlink():
+                    grouped.setdefault(component_path, []).append((owner_path, code))
+
+            indexed_records: list[tuple[Path, Path]] = []
+            indexed_seen: set[tuple[Path, Path]] = set()
+
+            def add_indexed_record(claim_path: Path, component_path: Path) -> None:
+                pair = (claim_path, component_path)
+                if pair not in indexed_seen and not _entry_is_done(claim_path, roots, scan):
+                    indexed_seen.add(pair)
+                    indexed_records.append(pair)
+
+            for component_path, owner_rows in grouped.items():
+                codes_in_component = {code for _path, code in owner_rows}
+                unclaimed: list[tuple[Path, str]] = []
+                claims_root = component_path / "claims"
+                for owner_path, code in owner_rows:
+                    claim_path = claims_root / code
+                    if not os.path.lexists(claim_path):
+                        unclaimed.append((owner_path, code))
+                        continue
+                    if (
+                        claim_path.is_symlink()
+                        or not claim_path.is_dir()
+                        or (claim_path / "owner.json").is_symlink()
+                        or not (claim_path / "owner.json").is_file()
+                    ):
+                        for fallback_path in scan.component_claim_paths(component_path):
+                            add_indexed_record(fallback_path, component_path)
+                        unclaimed = []
+                        break
+                    scan.register_owner_alias(claim_path, code)
+                    if not scan.released(owner_path):
+                        add_indexed_record(claim_path, component_path)
+
+                direct_owner_file = component_path / "owner.json"
+                if unclaimed and direct_owner_file.is_file() and not direct_owner_file.is_symlink():
+                    if len(unclaimed) == 1:
+                        owner_path, code = unclaimed[0]
+                        scan.register_owner_alias(component_path, code)
+                        if not scan.released(owner_path):
+                            add_indexed_record(component_path, component_path)
+                    else:
+                        for fallback_path in scan.component_claim_paths(component_path):
+                            add_indexed_record(fallback_path, component_path)
+                elif direct_owner_file.is_file() and not direct_owner_file.is_symlink():
+                    direct_owner = scan.owner(component_path)
+                    direct_code = direct_owner.get("code")
+                    if isinstance(direct_code, str) and (
+                        direct_code not in canonical_codes
+                        or direct_code not in codes_in_component
+                    ):
+                        if direct_code in canonical_codes:
+                            scan.register_owner_alias(component_path, direct_code)
+                        add_indexed_record(component_path, component_path)
+
+                if claims_root.is_dir() and not claims_root.is_symlink():
+                    try:
+                        claim_entries = sorted(
+                            claims_root.iterdir(), key=lambda child: child.name
+                        )
+                    except OSError:
+                        claim_entries = []
+                    for claim_path in claim_entries:
+                        if claim_path.name in codes_in_component:
+                            continue
+                        if not claim_path.is_dir() or claim_path.is_symlink():
+                            for fallback_path in scan.component_claim_paths(component_path):
+                                add_indexed_record(fallback_path, component_path)
+                            break
+                        if not _entry_is_released(claim_path, roots, scan):
+                            add_indexed_record(claim_path, component_path)
+
+            # Preserve legacy goal directories that have no canonical owner
+            # entry. Older registrations can be represented only by the goal
+            # directory itself, so owner-derived groups cannot discover them.
+            grouped_components = set(grouped)
+            for root in roots:
+                if not root.is_dir():
+                    continue
+                try:
+                    component_paths = sorted(root.iterdir(), key=lambda child: child.name)
+                except OSError:
+                    continue
+                for component_path in component_paths:
+                    if (
+                        not component_path.name.startswith("goal-")
+                        or component_path in grouped_components
+                    ):
+                        continue
+                    for claim_path in scan.component_claim_paths(component_path):
+                        add_indexed_record(claim_path, component_path)
+
+            root_order = {root: index for index, root in enumerate(roots)}
+            indexed_records.sort(
+                key=lambda item: (
+                    root_order.get(item[1].parent, len(roots)),
+                    item[1].name,
+                    0 if item[0] == item[1] else 1,
+                    item[0].name,
+                )
+            )
+            return indexed_records
+
     records: list[tuple[Path, Path]] = []
     for root in roots:
         if not root.is_dir():
@@ -878,13 +1247,20 @@ def _goal_records(roots: list[Path]) -> list[tuple[Path, Path]]:
         for component_path in children:
             if not component_path.name.startswith("goal-"):
                 continue
-            for claim_path in _component_claim_paths(component_path, roots):
-                if not _entry_is_done(claim_path, roots):
+            claim_paths = (
+                scan.component_claim_paths(component_path)
+                if scan is not None
+                else _component_claim_paths(component_path, roots)
+            )
+            for claim_path in claim_paths:
+                if not _entry_is_done(claim_path, roots, scan):
                     records.append((claim_path, component_path))
     return records
 
 
-def _legacy_goalless_records(roots: list[Path]) -> list[tuple[Path, str, set[str]]]:
+def _legacy_goalless_records(
+    roots: list[Path], scan: _GuardScan | None = None
+) -> list[tuple[Path, str, set[str]]]:
     """Use an old task code or branch as a similarity proxy when it had no goal."""
     records: list[tuple[Path, str, set[str]]] = []
     for root in roots:
@@ -900,11 +1276,11 @@ def _legacy_goalless_records(roots: list[Path]) -> list[tuple[Path, str, set[str
             if (
                 path.is_symlink()
                 or not path.is_dir()
-                or _entry_is_released(path, roots)
-                or _entry_is_done(path, roots)
+                or _entry_is_released(path, roots, scan)
+                or _entry_is_done(path, roots, scan)
             ):
                 continue
-            owner = _read_owner(path)
+            owner = _read_owner(path, scan)
             code = owner.get("code")
             if not isinstance(code, str) or code != path.name or owner.get("goal") is not None:
                 continue
@@ -939,6 +1315,18 @@ def _continuation_lock(parent_code: str, current_root: Path):
     return descriptor
 
 
+def _registration_key_lock(current_root: Path) -> int:
+    """Serialize final registration checks and claim creation."""
+    current_root.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = current_root.parent / ".run-guard-registration-key.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(lock_path, flags, 0o600)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f"invalid registration key lock file: {lock_path}")
+    return descriptor
+
+
 def _continuation_claim_components(
     parent_code: str,
     goal: str | None,
@@ -960,7 +1348,9 @@ def _continuation_claim_components(
     return components
 
 
-def _continuation_owner_paths(roots: list[Path]) -> tuple[list[Path], Path | None]:
+def _continuation_owner_paths(
+    roots: list[Path], scan: _GuardScan | None = None
+) -> tuple[list[Path], Path | None]:
     """Find task owners and claim owners; return an uncertain active path if malformed."""
     owners: list[Path] = []
     seen: set[Path] = set()
@@ -980,6 +1370,8 @@ def _continuation_owner_paths(roots: list[Path]) -> tuple[list[Path], Path | Non
             if os.path.lexists(owner_file):
                 if owner_file.is_symlink() or not owner_file.is_file():
                     return [], owner_file
+                if scan is not None and not scan.owner(entry):
+                    return [], owner_file
                 if entry not in seen:
                     owners.append(entry)
                     seen.add(entry)
@@ -998,6 +1390,8 @@ def _continuation_owner_paths(roots: list[Path]) -> tuple[list[Path], Path | Non
                     return [], claim
                 if claim_owner.is_symlink() or not claim_owner.is_file():
                     return [], claim_owner
+                if scan is not None and not scan.owner(claim):
+                    return [], claim_owner
                 if claim not in seen:
                     owners.append(claim)
                     seen.add(claim)
@@ -1010,21 +1404,27 @@ def _continuation_conflict(
     branch: str | None,
     pull_request: int | None,
     roots: list[Path],
+    scan: _GuardScan | None = None,
 ) -> Path | None:
-    owner_paths, unknown_path = _continuation_owner_paths(roots)
+    owner_paths, unknown_path = _continuation_owner_paths(roots, scan)
     if unknown_path is not None:
         return unknown_path
 
     seen_codes: set[str] = set()
     for path in owner_paths:
-        try:
-            loaded_owner = json.loads((path / "owner.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return path / "owner.json"
-        if not isinstance(loaded_owner, dict):
-            return path / "owner.json"
-        owner = cast(dict[str, object], loaded_owner)
-        if _entry_is_released(path, roots):
+        if scan is None:
+            try:
+                loaded_owner = json.loads((path / "owner.json").read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return path / "owner.json"
+            if not isinstance(loaded_owner, dict):
+                return path / "owner.json"
+            owner = cast(dict[str, object], loaded_owner)
+        else:
+            owner = scan.owner(path)
+            if not owner:
+                return path / "owner.json"
+        if _entry_is_released(path, roots, scan) or _entry_is_done(path, roots, scan):
             continue
         code = owner.get("code")
         if not isinstance(code, str) or not code:
@@ -1072,6 +1472,223 @@ def _continuation_conflict(
             if existing_pr == pull_request:
                 return path
     return None
+
+
+def _owner_pr(owner: dict[str, object]) -> tuple[int | None, bool]:
+    value = owner.get("pr")
+    if value is None:
+        return None, False
+    if isinstance(value, bool):
+        return None, True
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    if not isinstance(value, int) or value < 1:
+        return None, True
+    return value, False
+
+
+def _owner_branch_component(owner: dict[str, object]) -> tuple[str | None, bool]:
+    value = owner.get("branch")
+    if value is None:
+        return None, False
+    if not isinstance(value, str) or not value:
+        return None, True
+    try:
+        return _single_component(value.replace("/", "__"), "owner branch"), False
+    except ValueError:
+        return None, True
+
+
+def _continuation_lineage(parent_code: str, scan: _GuardScan) -> set[str]:
+    """Return the parent and its recorded ancestors, stopping on old missing links."""
+    allowed = {parent_code}
+    current = parent_code
+    while True:
+        found = scan.owner_by_code(current)
+        if found is None:
+            break
+        owner = found[1]
+        continued_from = owner.get("continued_from")
+        if continued_from is None:
+            break
+        if not isinstance(continued_from, str):
+            raise ValueError(f"invalid continued_from in {found[0] / 'owner.json'}")
+        try:
+            ancestor = _single_component(continued_from, "owner continued_from")
+        except ValueError as exc:
+            raise ValueError(f"invalid continued_from in {found[0] / 'owner.json'}") from exc
+        if ancestor in allowed:
+            break
+        allowed.add(ancestor)
+        current = ancestor
+    return allowed
+
+
+def _shared_key_conflict(
+    scan: _GuardScan,
+    pull_request: int | None,
+    branch_component: str | None,
+    *,
+    allowed_codes: set[str] | None = None,
+) -> tuple[Path, dict[str, object], str] | tuple[Path, None, str] | None:
+    """Find a live PR or branch claim, including old continuation records."""
+    if pull_request is None and branch_component is None:
+        return None
+    owner_paths, unknown_path = scan.owner_paths()
+    if unknown_path is not None:
+        return unknown_path, None, "UNKNOWN"
+
+    owners_by_code: dict[str, tuple[Path, dict[str, object]]] = {}
+
+    def add_owner(path: Path, owner: dict[str, object]) -> Path | None:
+        code = owner.get("code")
+        if not isinstance(code, str):
+            return path / "owner.json"
+        try:
+            if _single_component(code, "owner code") != code:
+                return path / "owner.json"
+        except ValueError:
+            return path / "owner.json"
+        owner_pr, bad_pr = _owner_pr(owner)
+        owner_branch, bad_branch = _owner_branch_component(owner)
+        if bad_pr or bad_branch:
+            return path / "owner.json"
+        existing = owners_by_code.get(code)
+        if existing is not None:
+            existing_pr, existing_bad_pr = _owner_pr(existing[1])
+            existing_branch, existing_bad_branch = _owner_branch_component(existing[1])
+            if (
+                existing_bad_pr
+                or existing_bad_branch
+                or existing_pr != owner_pr
+                or existing_branch != owner_branch
+            ):
+                return path / "owner.json"
+            return None
+        owners_by_code[code] = (path, owner)
+        return None
+
+    for path in owner_paths:
+        owner = scan.owner(path)
+        if not owner:
+            return path / "owner.json", None, "UNKNOWN"
+        malformed_path = add_owner(path, owner)
+        if malformed_path is not None:
+            return malformed_path, None, "UNKNOWN"
+
+    def add_component_owners(component: str) -> Path | None:
+        for root in scan.roots:
+            for path in scan.component_claim_paths(root / component):
+                owner = scan.owner(path)
+                if not owner:
+                    return path / "owner.json"
+                malformed_path = add_owner(path, owner)
+                if malformed_path is not None:
+                    return malformed_path
+        return None
+
+    initial_components: list[str] = []
+    if pull_request is not None:
+        initial_components.append(f"pr-{pull_request}")
+    if branch_component is not None:
+        initial_components.append(f"branch-{branch_component}")
+    for component in initial_components:
+        malformed = add_component_owners(component)
+        if malformed is not None:
+            return malformed, None, "UNKNOWN"
+
+    branches_by_pr: dict[int, set[str]] = {}
+    prs_by_branch: dict[str, set[int]] = {}
+    for path, owner in owners_by_code.values():
+        pr, bad_pr = _owner_pr(owner)
+        branch, bad_branch = _owner_branch_component(owner)
+        if bad_pr or bad_branch:
+            return path / "owner.json", None, "UNKNOWN"
+        if pr is not None and branch is not None:
+            branches_by_pr.setdefault(pr, set()).add(branch)
+            prs_by_branch.setdefault(branch, set()).add(pr)
+
+    related_components: set[str] = set()
+    if pull_request is not None:
+        related_components.update(
+            f"branch-{branch}" for branch in branches_by_pr.get(pull_request, set())
+        )
+    if branch_component is not None:
+        related_components.update(
+            f"pr-{pr}" for pr in prs_by_branch.get(branch_component, set())
+        )
+    for component in sorted(related_components):
+        if component not in initial_components:
+            malformed = add_component_owners(component)
+            if malformed is not None:
+                return malformed, None, "UNKNOWN"
+
+    records: list[tuple[Path, dict[str, object], str, int | None, str | None]] = []
+    branches_by_pr.clear()
+    prs_by_branch.clear()
+    for path, owner in owners_by_code.values():
+        code = owner.get("code")
+        if not isinstance(code, str):
+            return path / "owner.json", None, "UNKNOWN"
+        pr, bad_pr = _owner_pr(owner)
+        branch, bad_branch = _owner_branch_component(owner)
+        if bad_pr or bad_branch:
+            return path / "owner.json", None, "UNKNOWN"
+        if pr is not None and branch is not None:
+            branches_by_pr.setdefault(pr, set()).add(branch)
+            prs_by_branch.setdefault(branch, set()).add(pr)
+        if scan.released(path) or scan.done(path):
+            continue
+        records.append((path, owner, code, pr, branch))
+
+    allowed = allowed_codes or set()
+    for path, owner, code, pr, branch in records:
+        if code in allowed:
+            continue
+        if pull_request is not None:
+            if pr == pull_request:
+                return path, owner, "PR"
+            if branch is not None and branch in branches_by_pr.get(pull_request, set()):
+                return path, owner, "PR_BRANCH"
+        if branch_component is not None:
+            if branch == branch_component:
+                return path, owner, "BRANCH"
+            if pr is not None and pr in prs_by_branch.get(branch_component, set()):
+                return path, owner, "BRANCH_PR"
+    return None
+
+
+def _print_live_key_conflict(
+    path: Path,
+    owner: dict[str, object] | None,
+    key: str,
+) -> None:
+    """Explain a newly discovered PR or branch collision without hiding its owner."""
+    owner = owner or {}
+    code = owner.get("code")
+    conversation = owner.get("conversation_id")
+    created = owner.get("created_at")
+    fallback_code = path.parent.name if path.name == "owner.json" else path.name
+    print(f"LIVE_KEY_CONFLICT={key}")
+    print(f"EXISTS={path}")
+    print(f"CONFLICT_CODE={code if isinstance(code, str) else fallback_code}")
+    print(f"CONFLICT_CONVERSATION={conversation if isinstance(conversation, str) else 'unknown'}")
+    print(f"CONFLICT_CREATED_AT={created if isinstance(created, str) else 'unknown'}")
+    if owner:
+        print("NEXT=與該登記對話協調;等它釋放、結案或合併後再重試;或使用不同的 PR/分支。")
+    else:
+        print("NEXT=先核對這筆無法讀取的 owner.json;完成前不會放行。")
+
+
+def _incoming_key_label(
+    conflict_kind: str,
+    pull_request: int | None,
+    branch: str | None,
+) -> str:
+    value: int | str | None = (
+        pull_request if conflict_kind.startswith("PR") else branch
+    )
+    return f"{conflict_kind}={value}"
 
 
 def _output_path_for_owner(owner: dict[str, object], current_root: Path) -> Path | None:
@@ -1363,6 +1980,10 @@ def _create_claims(
     components: list[str],
     identifier: str,
     owner: dict[str, object],
+    *,
+    allowed_claim_codes: set[str] | None = None,
+    ignore_done_claims: bool = False,
+    scan: _GuardScan | None = None,
 ) -> int:
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -1376,7 +1997,23 @@ def _create_claims(
         target = root / component
         try:
             if component != identifier and os.path.lexists(target):
-                active_claims = _component_claim_paths(target, [root])
+                active_claims = (
+                    scan.component_claim_paths(target)
+                    if scan is not None
+                    else _component_claim_paths(target, [root])
+                )
+                if ignore_done_claims and scan is not None:
+                    active_claims = [
+                        claim_path
+                        for claim_path in active_claims
+                        if not scan.done(claim_path)
+                    ]
+                if allowed_claim_codes and component.startswith(("pr-", "branch-")):
+                    active_claims = [
+                        claim_path
+                        for claim_path in active_claims
+                        if _owner_code(claim_path, scan) not in allowed_claim_codes
+                    ]
                 if active_claims:
                     _rollback_empty_directories(created)
                     _print_duplicate(active_claims[0])
@@ -2092,6 +2729,8 @@ def _run_inner(args: _GuardArguments) -> int:
         print(f"ERROR={exc}", file=sys.stderr)
         return 1
 
+    scan = _GuardScan(roots)
+
     if args.finish is not None:
         try:
             return _finish(args, roots, now)
@@ -2112,14 +2751,16 @@ def _run_inner(args: _GuardArguments) -> int:
             return 2
         identifier = _single_component(args.identifier, "identifier")
         existing_ids = _identifier_paths(identifier, roots)
-        active_ids = [path for path in existing_ids if not _entry_is_released(path, roots)]
+        active_ids = [
+            path for path in existing_ids if not _entry_is_released(path, roots, scan)
+        ]
         if active_ids:
-            registered_owner = _read_owner(active_ids[0])
+            registered_owner = _read_owner(active_ids[0], scan)
             incoming_goal = _normalize_goal(args.goal) if args.goal is not None else None
             if _owner_goal_normalized(registered_owner) != incoming_goal:
                 print(f"ORIGINAL_GOAL={_owner_goal_raw(registered_owner)}")
             _print_duplicate(active_ids[0])
-            if _entry_is_done(active_ids[0], roots):
+            if _entry_is_done(active_ids[0], roots, scan):
                 print(f"DONE={active_ids[0]}")
             return 3
         if existing_ids:
@@ -2129,12 +2770,12 @@ def _run_inner(args: _GuardArguments) -> int:
 
         if args.continue_of is not None:
             continue_code = _single_component(args.continue_of, "continue-of code")
-            parent_paths = _active_identifier_paths(continue_code, roots)
+            parent_paths = _active_identifier_paths(continue_code, roots, scan)
             if not parent_paths:
                 print(f"CONTINUE_NOT_FOUND={continue_code}")
                 return 2
             parent_path = parent_paths[0]
-            if _entry_is_done(parent_path, roots):
+            if _entry_is_done(parent_path, roots, scan):
                 print(f"WARN=PARENT_DONE path={parent_path}")
             elif (blocked := _parent_idle_block(parent_path, root, now)) is not None:
                 # Only consulted when the idle rule would block, so idle parents
@@ -2177,11 +2818,18 @@ def _run_inner(args: _GuardArguments) -> int:
                 early_components.append(f"goal-{goal_normalized}")
             for component in early_components:
                 for guard_root in roots:
-                    claim_paths = _component_claim_paths(guard_root / component, roots)
+                    claim_paths = scan.component_claim_paths(guard_root / component)
                     if claim_paths:
-                        _print_duplicate(claim_paths[0])
+                        owner = _read_owner(claim_paths[0], scan)
+                        if (
+                            component.startswith(("pr-", "branch-"))
+                            and owner.get("continued_from") is not None
+                        ):
+                            _print_live_key_conflict(claim_paths[0], owner, component)
+                        else:
+                            _print_duplicate(claim_paths[0])
                         if component.startswith("goal-") and _entry_is_done(
-                            claim_paths[0], roots
+                            claim_paths[0], roots, scan
                         ):
                             print(f"DONE={claim_paths[0]}")
                         return 3
@@ -2202,9 +2850,7 @@ def _run_inner(args: _GuardArguments) -> int:
                         *output_root_ancestor_components,
                         output_root_component,
                     ):
-                        claim_paths = _component_claim_paths(
-                            guard_root / output_component, roots
-                        )
+                        claim_paths = scan.component_claim_paths(guard_root / output_component)
                         if claim_paths:
                             _print_duplicate(claim_paths[0])
                             return 3
@@ -2229,7 +2875,7 @@ def _run_inner(args: _GuardArguments) -> int:
 
         continuation_components: list[str] = []
         if continue_code is not None:
-            print(f"CONTINUING={_active_identifier_paths(continue_code, roots)[0]}")
+            print(f"CONTINUING={_active_identifier_paths(continue_code, roots, scan)[0]}")
             components = [identifier]
             continuation_components = _continuation_claim_components(
                 continue_code,
@@ -2238,6 +2884,10 @@ def _run_inner(args: _GuardArguments) -> int:
                 args.pr,
             )
             components.extend(continuation_components)
+            if args.pr is not None:
+                components.append(f"pr-{args.pr}")
+            if branch_component is not None:
+                components.append(branch_component)
             if args.check_only:
                 conflict = _continuation_conflict(
                     continue_code,
@@ -2245,16 +2895,39 @@ def _run_inner(args: _GuardArguments) -> int:
                     args.branch,
                     args.pr,
                     roots,
+                    scan,
                 )
                 if conflict is not None:
                     _print_duplicate(conflict)
                     return 3
             for component in continuation_components:
                 for guard_root in roots:
-                    claim_paths = _component_claim_paths(guard_root / component, roots)
+                    claim_paths = [
+                        path
+                        for path in scan.component_claim_paths(guard_root / component)
+                        if not scan.done(path)
+                    ]
                     if claim_paths:
                         _print_duplicate(claim_paths[0])
                         return 3
+            if args.check_only and (args.pr is not None or branch_component is not None):
+                allowed_codes = _continuation_lineage(continue_code, scan)
+                key_conflict = _shared_key_conflict(
+                    scan,
+                    args.pr,
+                    branch_component.removeprefix("branch-")
+                    if branch_component is not None
+                    else None,
+                    allowed_codes=allowed_codes,
+                )
+                if key_conflict is not None:
+                    conflict_path, conflict_owner, conflict_kind = key_conflict
+                    _print_live_key_conflict(
+                        conflict_path,
+                        conflict_owner,
+                        _incoming_key_label(conflict_kind, args.pr, args.branch),
+                    )
+                    return 3
         else:
             components = [identifier]
             if args.pr is not None:
@@ -2269,24 +2942,48 @@ def _run_inner(args: _GuardArguments) -> int:
             for component in components:
                 for guard_root in roots:
                     target = guard_root / component
-                    claim_paths = _component_claim_paths(target, roots)
+                    claim_paths = scan.component_claim_paths(target)
                     if claim_paths:
                         if component == identifier:
                             for existing_id in claim_paths:
-                                owner = _read_owner(existing_id)
+                                owner = _read_owner(existing_id, scan)
                                 registered_goal = _owner_goal_normalized(owner)
                                 if registered_goal != goal_normalized:
                                     print(f"ORIGINAL_GOAL={_owner_goal_raw(owner)}")
                                 _print_duplicate(existing_id)
-                                if _entry_is_done(existing_id, roots):
+                                if _entry_is_done(existing_id, roots, scan):
                                     print(f"DONE={existing_id}")
                         else:
-                            _print_duplicate(claim_paths[0])
+                            owner = _read_owner(claim_paths[0], scan)
+                            if (
+                                component.startswith(("pr-", "branch-"))
+                                and owner.get("continued_from") is not None
+                            ):
+                                _print_live_key_conflict(claim_paths[0], owner, component)
+                            else:
+                                _print_duplicate(claim_paths[0])
                             if component.startswith("goal-") and _entry_is_done(
-                                claim_paths[0], roots
+                                claim_paths[0], roots, scan
                             ):
                                 print(f"DONE={claim_paths[0]}")
                         return 3
+
+            if args.check_only and (args.pr is not None or branch_component is not None):
+                key_conflict = _shared_key_conflict(
+                    scan,
+                    args.pr,
+                    branch_component.removeprefix("branch-")
+                    if branch_component is not None
+                    else None,
+                )
+                if key_conflict is not None:
+                    conflict_path, conflict_owner, conflict_kind = key_conflict
+                    _print_live_key_conflict(
+                        conflict_path,
+                        conflict_owner,
+                        _incoming_key_label(conflict_kind, args.pr, args.branch),
+                    )
+                    return 3
 
             if args.goal is None and args.pr is None:
                 print(
@@ -2297,12 +2994,12 @@ def _run_inner(args: _GuardArguments) -> int:
 
             if goal_normalized is not None:
                 incoming_tokens = _similarity_tokens(goal_normalized)
-                for claim_path, component_path in _goal_records(roots):
-                    aliases = _goal_aliases(claim_path, component_path)
+                for claim_path, component_path in _goal_records(roots, scan):
+                    aliases = _goal_aliases(claim_path, component_path, scan)
                     if goal_normalized in aliases:
                         _print_duplicate(claim_path)
                         return 3
-                    existing_raw = _goal_raw_for_similarity(claim_path, component_path)
+                    existing_raw = _goal_raw_for_similarity(claim_path, component_path, scan)
                     existing_tokens = _similarity_tokens(existing_raw)
                     if not _jaccard_at_least_threshold(incoming_tokens, existing_tokens):
                         continue
@@ -2310,7 +3007,7 @@ def _run_inner(args: _GuardArguments) -> int:
                         continue
                     print(f"SIMILAR={claim_path}")
                     return 3
-                for claim_path, existing_raw, aliases in _legacy_goalless_records(roots):
+                for claim_path, existing_raw, aliases in _legacy_goalless_records(roots, scan):
                     if aliases & distinct_targets:
                         continue
                     existing_tokens = _similarity_tokens(existing_raw)
@@ -2324,10 +3021,7 @@ def _run_inner(args: _GuardArguments) -> int:
                     *output_root_ancestor_components,
                     output_root_component,
                 ):
-                    claim_paths = _component_claim_paths(
-                        guard_root / output_component,
-                        roots,
-                    )
+                    claim_paths = scan.component_claim_paths(guard_root / output_component)
                     if claim_paths:
                         _print_duplicate(claim_paths[0])
                         return 3
@@ -2364,33 +3058,108 @@ def _run_inner(args: _GuardArguments) -> int:
             descriptor = _continuation_lock(continue_code, root)
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
-                conflict = _continuation_conflict(
-                    continue_code,
-                    goal_normalized,
-                    args.branch,
-                    args.pr,
-                    roots,
-                )
-                if conflict is not None:
-                    _print_duplicate(conflict)
-                    return 3
-                for component in continuation_components:
-                    for guard_root in roots:
-                        claim_paths = _component_claim_paths(
-                            guard_root / component,
-                            roots,
-                        )
-                        if claim_paths:
-                            _print_duplicate(claim_paths[0])
+                key_descriptor = _registration_key_lock(root)
+                try:
+                    fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+                    if args.pr is not None or branch_component is not None:
+                        _, scan_error = scan.refresh_owner_paths()
+                        if scan_error is not None:
+                            _print_live_key_conflict(scan_error, None, "UNKNOWN")
                             return 3
-                claim_result = _create_claims(root, components, identifier, owner)
+                    else:
+                        scan.refresh_claim_paths()
+
+                    conflict = _continuation_conflict(
+                        continue_code,
+                        goal_normalized,
+                        args.branch,
+                        args.pr,
+                        roots,
+                        scan,
+                    )
+                    if conflict is not None:
+                        _print_duplicate(conflict)
+                        return 3
+                    for component in continuation_components:
+                        for guard_root in roots:
+                            claim_paths = [
+                                path
+                                for path in scan.component_claim_paths(guard_root / component)
+                                if not scan.done(path)
+                            ]
+                            if claim_paths:
+                                _print_duplicate(claim_paths[0])
+                                return 3
+
+                    allowed_codes: set[str] | None = None
+                    if args.pr is not None or branch_component is not None:
+                        allowed_codes = _continuation_lineage(continue_code, scan)
+                        key_conflict = _shared_key_conflict(
+                            scan,
+                            args.pr,
+                            branch_component.removeprefix("branch-")
+                            if branch_component is not None
+                            else None,
+                            allowed_codes=allowed_codes,
+                        )
+                        if key_conflict is not None:
+                            conflict_path, conflict_owner, conflict_kind = key_conflict
+                            _print_live_key_conflict(
+                                conflict_path,
+                                conflict_owner,
+                                _incoming_key_label(conflict_kind, args.pr, args.branch),
+                            )
+                            return 3
+                    claim_result = _create_claims(
+                        root,
+                        components,
+                        identifier,
+                        owner,
+                        allowed_claim_codes=allowed_codes,
+                        ignore_done_claims=True,
+                        scan=scan,
+                    )
+                finally:
+                    fcntl.flock(key_descriptor, fcntl.LOCK_UN)
+                    os.close(key_descriptor)
                 if claim_result == 0:
                     _print_free_space(free_bytes_at_start)
                 return claim_result
             finally:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
-        claim_result = _create_claims(root, components, identifier, owner)
+        key_descriptor = _registration_key_lock(root)
+        try:
+            fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+            if args.pr is not None or branch_component is not None:
+                _, scan_error = scan.refresh_owner_paths()
+                if scan_error is not None:
+                    _print_live_key_conflict(scan_error, None, "UNKNOWN")
+                    return 3
+            else:
+                scan.refresh_claim_paths()
+            if args.pr is not None or branch_component is not None:
+                key_conflict = _shared_key_conflict(
+                    scan,
+                    args.pr,
+                    branch_component.removeprefix("branch-")
+                    if branch_component is not None
+                    else None,
+                )
+                if key_conflict is not None:
+                    conflict_path, conflict_owner, conflict_kind = key_conflict
+                    _print_live_key_conflict(
+                        conflict_path,
+                        conflict_owner,
+                        _incoming_key_label(conflict_kind, args.pr, args.branch),
+                    )
+                    return 3
+            claim_result = _create_claims(
+                root, components, identifier, owner, scan=scan
+            )
+        finally:
+            fcntl.flock(key_descriptor, fcntl.LOCK_UN)
+            os.close(key_descriptor)
         if claim_result == 0:
             _print_free_space(free_bytes_at_start)
         return claim_result
@@ -2496,6 +3265,15 @@ def _reason_for_result(
         return "IO_ERROR", None
     if exit_code == 2:
         return "ARG_ERROR", None
+
+    live_key = _find_display_path(output, "LIVE_KEY_CONFLICT=")
+    if live_key is not None:
+        dimension = live_key.split("=", 1)[0].casefold()
+        matched = _find_display_path(output, "EXISTS=")
+        if dimension.startswith("pr"):
+            return "PR", matched
+        if dimension.startswith("branch"):
+            return "BRANCH", matched
 
     matched = _find_display_path(output, "EXISTS=")
     if "ALREADY_RELEASED=" in output:

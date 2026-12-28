@@ -717,7 +717,23 @@ def test_repository_policy_matches_the_real_inventory_exactly() -> None:
     excluded_ids = {item.strategy_id for item in exclusions if item.lottery_type == "BIG_LOTTO"}
     parents = {strategy_id for strategy_id in excluded_ids if not strategy_id.endswith("_layout")}
 
-    assert len(exclusions) == 54
+    assert len(exclusions) == 60
+    power_resolutions = {
+        item.strategy_id: item
+        for item in exclusions
+        if item.lottery_type == "POWER_LOTTO"
+        and item.strategy_id
+        in {
+            "power_biglotto_core_satellite_12bet",
+            "power_biglotto_high_prize_trend_7bet",
+            "power_biglotto_attention_replay_1bet",
+            "power_biglotto_must_hit_top6_1bet",
+            "power_biglotto_two_bet_final_2bet",
+            "power_biglotto_two_bet_final_2bet_layout",
+        }
+    }
+    assert len(power_resolutions) == 6
+    assert all(item.reason and "若" in item.reason for item in power_resolutions.values())
     assert len(excluded_ids) == 24
     # Their ticket count depends on how much future data the source was given.
     assert parents >= {

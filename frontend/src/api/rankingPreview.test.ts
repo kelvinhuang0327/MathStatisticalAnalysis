@@ -15,6 +15,13 @@ function row(overrides: Record<string, unknown> = {}) {
     strategy_name: 'Included synthetic strategy',
     registered: true,
     strategy_version: 'v1',
+    source_parity: {
+      conclusion: 'NOT_CHECKED',
+      compared_periods: null,
+      different_periods: null,
+      repaired_strategy_id: null,
+      repaired_strategy_enabled: null,
+    },
     parameter_source_category: 'SOURCE_UNKNOWN',
     parameter_lookahead_status: 'UNDETERMINED',
     parameter_source_text: '參數：來源不明',
@@ -202,6 +209,20 @@ describe('explicit read-only ranking preview', () => {
       await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
         .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
       expect(request).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('rejects a missing or malformed source parity result', async () => {
+    const missing = row() as Record<string, unknown>
+    delete missing.source_parity
+    const malformed = [
+      payload({ items: [missing] }),
+      payload({ items: [row({ source_parity: { conclusion: 'SAME', compared_periods: 1, different_periods: 2 } })] }),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
     }
   })
 

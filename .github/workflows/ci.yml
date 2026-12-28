@@ -367,8 +367,8 @@ jobs:
       - backend-shard-4
       - backend-shard-5
       - backend-shard-6
-    # Keep the required summary job scheduled so it can fail with the cancelled dependency name.
-    if: ${{ always() }}
+    # Run after failed dependencies, but allow workflow cancellation to stop queued work.
+    if: ${{ !cancelled() }}
     env:
       UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
       MSA_PYTHON_EXECUTABLE: ${{ github.workspace }}/.venv/bin/python

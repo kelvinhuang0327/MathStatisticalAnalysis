@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import os
 import shlex
@@ -120,6 +121,22 @@ OFFICIAL_TOOL_PATHS: dict[str, tuple[str, ...]] = {
     ),
 }
 TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
+MERGE_RUNTIME_DATA_PATHS = (
+    "config/holdout_boundaries.json",
+    "config/strategy_source_parity.json",
+)
+
+# Repository files each tool reads at run time, besides its imported modules.
+TOOL_RUNTIME_DATA_PATHS: dict[str, tuple[str, ...]] = {
+    "msa_merge": MERGE_RUNTIME_DATA_PATHS,
+    "msa_delete": ("tools/protected_paths.txt",),
+    "msa_merge_marker_retire": ("config", "src/lottolab/strategies/data"),
+}
+# Tools whose outdated primary checkout is judged by their own dependencies.
+UNRELATED_ADVANCE_TOOL_LABELS = {
+    "msa_delete": "刪除工具",
+    "msa_merge_marker_retire": "標記改名工具",
+}
 
 
 def _git(args: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -326,7 +343,7 @@ def _is_write_action(tool_name: str, args: Sequence[str]) -> bool:
             _source_check_command(args) is not None
             or set(args) == {"--install-lineage-schema", "--check"}
         )
-    if tool_name in {"msa_delete", "msa_backup_retention"}:
+    if tool_name in {"msa_delete", "msa_backup_retention", "msa_merge_marker_retire"}:
         return "--execute" in args
     # Every valid promotion run can append a holdout check to the ledger.
     return tool_name == "msa_promote"
@@ -388,13 +405,34 @@ def _source_check_command(args: Sequence[str]) -> str | None:
     return f"{shlex.join(['cd', MAIN_CHECKOUT])} && {shlex.join(command)}"
 
 
+def _is_dynamic_import(node: ast.AST) -> bool:
+    """Module loading that static analysis cannot follow.
+
+    importlib.resources and importlib.metadata read data, not modules.
+    """
+    if isinstance(node, ast.Import):
+        return any(alias.name in {"importlib", "importlib.util", "runpy"} for alias in node.names)
+    if isinstance(node, ast.ImportFrom):
+        return node.module in {"importlib", "importlib.util", "runpy"}
+    return isinstance(node, ast.Name) and node.id == "__import__"
+
+
 @lru_cache(maxsize=8)
-def _merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
-    """Resolve msa_merge's local Python import closure for change checks."""
+def tool_dependency_paths(repo_root: str, tool_name: str) -> frozenset[str] | None:
+    """Resolve a tool's Python import closure and audited runtime data files.
+
+    The closure is derived from the code. None means it cannot be proven
+    complete, so callers must keep refusing an outdated checkout.
+    """
     root = Path(repo_root)
     roots = (root, root / "src")
-    pending = [root / "tools" / "msa_merge.py", root / "tools" / "msa_main_freshness.py"]
+    data_paths = TOOL_RUNTIME_DATA_PATHS.get(tool_name)
+    if data_paths is None:
+        return None
+    pending = [root / "tools" / f"{tool_name}.py", root / "tools" / "msa_main_freshness.py"]
     found: set[Path] = set()
+    # Package initializers that do not exist yet still matter when main adds them.
+    initializers: set[Path] = set()
     while pending:
         unresolved = pending.pop()
         try:
@@ -405,19 +443,60 @@ def _merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
             return None
         if path in found:
             continue
+        for base in roots:
+            try:
+                relative_parts = path.relative_to(base).parts
+            except ValueError:
+                continue
+            for parent_length in range(1, len(relative_parts)):
+                initializer = base.joinpath(*relative_parts[:parent_length], "__init__.py")
+                initializers.add(initializer)
+                try:
+                    if initializer.is_file() and initializer not in found:
+                        pending.append(initializer)
+                except OSError:
+                    return None
         found.add(path)
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (OSError, SyntaxError):
             return None
         for node in ast.walk(tree):
+            # msa_merge keeps PR 1233's rule; its closure loads strategies dynamically.
+            if tool_name != "msa_merge" and _is_dynamic_import(node):
+                return None
             modules: list[str] = []
             if isinstance(node, ast.Import):
                 modules.extend(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                modules.append(node.module)
+            elif isinstance(node, ast.ImportFrom):
+                if any(alias.name == "*" for alias in node.names):
+                    return None
+                if node.level:
+                    current_package: tuple[str, ...] | None = None
+                    for base in reversed(roots):
+                        try:
+                            current_package = path.relative_to(base).parts[:-1]
+                            break
+                        except ValueError:
+                            continue
+                    if current_package is None or node.level > len(current_package):
+                        return None
+                    prefix = current_package[: len(current_package) - node.level + 1]
+                    if node.module:
+                        modules.append(".".join((*prefix, *node.module.split("."))))
+                    else:
+                        modules.extend(
+                            ".".join((*prefix, alias.name)) for alias in node.names
+                        )
+                elif node.module:
+                    modules.append(node.module)
             for module in modules:
-                if not (module.startswith("tools.") or module.startswith("lottolab.")):
+                # Scripts in tools/ may also import a sibling by its bare name.
+                if module.startswith("msa_") and (root / "tools" / f"{module}.py").is_file():
+                    module = f"tools.{module}"
+                if module not in {"tools", "lottolab"} and not (
+                    module.startswith("tools.") or module.startswith("lottolab.")
+                ):
                     continue
                 relative = Path(*module.split("."))
                 resolved = False
@@ -431,6 +510,22 @@ def _merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
                             break
                         if package.is_file():
                             pending.append(package)
+                            if isinstance(node, ast.ImportFrom):
+                                submodules = [
+                                    base / relative / f"{alias.name}.py"
+                                    for alias in node.names
+                                    if alias.name != "*"
+                                ]
+                                subpackages = [
+                                    base / relative / alias.name / "__init__.py"
+                                    for alias in node.names
+                                    if alias.name != "*"
+                                ]
+                                pending.extend(
+                                    module_path
+                                    for module_path in (*submodules, *subpackages)
+                                    if module_path.is_file()
+                                )
                             resolved = True
                             break
                         if (base / relative).is_dir() and isinstance(node, ast.ImportFrom):
@@ -450,20 +545,69 @@ def _merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
                         return None
                 if not resolved:
                     return None
-    return frozenset(path.relative_to(root).as_posix() for path in found)
+    runtime_data = {root / relative for relative in data_paths}
+    try:
+        if any(not path.exists() for path in runtime_data):
+            return None
+    except OSError:
+        return None
+    listed = found if tool_name == "msa_merge" else found | initializers
+    return frozenset(path.relative_to(root).as_posix() for path in listed) | frozenset(
+        data_paths
+    )
 
 
-def merge_dependency_change_status(repo_path: Path) -> str:
-    dependency_paths = _merge_dependency_paths(str(repo_path.resolve()))
-    if not dependency_paths:
-        return "無法判斷"
-    dependencies = sorted(dependency_paths)
+def merge_dependency_paths(repo_root: str) -> frozenset[str] | None:
+    """Resolve msa_merge's Python import closure and audited runtime data files."""
+    return tool_dependency_paths(repo_root, "msa_merge")
+
+
+def tool_dependency_change_report(
+    repo_path: Path, tool_name: str, *, since: str = "HEAD"
+) -> tuple[int, tuple[str, ...]] | None:
+    """Return dependency count and changed paths between a commit and origin/main."""
+    dependency_paths = tool_dependency_paths(str(repo_path.resolve()), tool_name)
+    if dependency_paths is None:
+        return None
+    base = _git(
+        ["rev-parse", "--verify", "--end-of-options", f"{since}^{{commit}}"], repo_path
+    )
+    remote = _git(
+        ["rev-parse", "--verify", "--end-of-options", f"{ORIGIN_MAIN}^{{commit}}"],
+        repo_path,
+    )
+    if base.returncode != 0 or remote.returncode != 0:
+        return None
     result = _git(
-        ["diff", "--name-only", "HEAD", ORIGIN_MAIN, "--", *dependencies], repo_path
+        [
+            "diff",
+            "--name-only",
+            base.stdout.strip(),
+            remote.stdout.strip(),
+            "--",
+            *sorted(dependency_paths),
+        ],
+        repo_path,
     )
     if result.returncode != 0:
+        return None
+    changed = tuple(line for line in result.stdout.splitlines() if line)
+    return len(dependency_paths), changed
+
+
+def merge_dependency_change_report(
+    repo_path: Path, *, since: str = "HEAD"
+) -> tuple[int, tuple[str, ...]] | None:
+    """Return msa_merge's dependency count and changed paths."""
+    return tool_dependency_change_report(repo_path, "msa_merge", since=since)
+
+
+def merge_dependency_change_status(repo_path: Path, *, since: str = "HEAD") -> str:
+    report = merge_dependency_change_report(repo_path, since=since)
+    if report is None:
         return "無法判斷"
-    return "有變" if result.stdout.strip() else "沒變"
+    _, changed_paths = report
+    return "有變" if changed_paths else "沒變"
 
 
 def _ref_timestamp(repo_path: Path) -> str:
@@ -543,6 +687,43 @@ def check_main_freshness(
         )
         return 0
 
+    if writes and tool_name == "msa_merge":
+        tracked_diff = _git(["diff", "--quiet", "HEAD", "--"], current_worktree)
+        dependency_report = merge_dependency_change_report(current_worktree)
+        if (
+            fetched.returncode == 0
+            and tracked_diff.returncode == 0
+            and ahead == "0"
+            and behind.isdigit()
+            and int(behind) > 0
+            and dependency_report is not None
+            and not dependency_report[1]
+        ):
+            dependency_count, _ = dependency_report
+            print(
+                "msa_merge stale import allowed: "
+                f"main 落後 {behind} 個提交; 相依檔 {dependency_count} 個; 沒變。",
+                file=output,
+            )
+            return 0
+
+    label = UNRELATED_ADVANCE_TOOL_LABELS.get(tool_name)
+    changed_dependencies = ""
+    if writes and label is not None:
+        tracked_diff = _git(["diff", "--quiet", "HEAD", "--"], current_worktree)
+        report = tool_dependency_change_report(current_worktree, tool_name)
+        if report is None:
+            changed_dependencies = f"無法判斷{label}的相依檔。"
+        elif report[1]:
+            changed_dependencies = f"{label}的相依檔有變：{'、'.join(report[1])}"  # noqa: RUF001
+        elif fetched.returncode != 0:
+            changed_dependencies = "git fetch origin 失敗，無法確認最新的 origin/main。"  # noqa: RUF001
+        elif tracked_diff.returncode != 0:
+            changed_dependencies = "主 checkout 有已追蹤檔案的修改。"
+        elif ahead == "0" and behind.isdigit() and int(behind) > 0:
+            print(f"main 前進 {behind} 個提交，與{label}無關", file=output)  # noqa: RUF001
+            return 0
+
     message = (
         "msa freshness warning: the main checkout does not contain origin/main "
         f"(origin/main ahead by {behind} commit(s); local ahead by {ahead}). "
@@ -572,7 +753,45 @@ def check_main_freshness(
                 f"{source_check}"
             )
     print(message, file=errors if writes else output)
+    if changed_dependencies:
+        print(changed_dependencies, file=errors)
     if writes:
         print("refusing write because the main checkout is outdated", file=errors)
         return 2
     return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    repo_path: Path | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Report msa_merge dependency changes since a commit without changing Git state."""
+    output = stdout or sys.stdout
+    errors = stderr or sys.stderr
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--since", required=True, help="commit to compare with origin/main")
+    args = parser.parse_args(argv)
+    checkout = (repo_path or Path(__file__).resolve().parent.parent).resolve()
+    report = merge_dependency_change_report(checkout, since=args.since)
+    if report is None:
+        print("msa_main_freshness: cannot determine msa_merge dependency changes.", file=errors)
+        return 2
+    dependency_count, changed_paths = report
+    print(f"origin/main 相依檢查起點: {args.since}", file=output)
+    print(f"相依檔案數: {dependency_count}", file=output)
+    if changed_paths:
+        print("狀態: 有變", file=output)
+        print("變更檔案:", file=output)
+        for path in changed_paths:
+            print(path, file=output)
+        return 3
+    print("狀態: 沒變", file=output)
+    print("變更檔案: 無", file=output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

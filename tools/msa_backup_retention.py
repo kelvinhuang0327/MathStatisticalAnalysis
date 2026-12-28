@@ -38,7 +38,9 @@ from typing import Literal, Protocol, TextIO, cast
 
 if __package__:
     from .msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -53,7 +55,9 @@ if __package__:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -215,18 +219,21 @@ class Runtime:
     free_bytes: Callable[[Path], int]
     now: Callable[[], datetime]
     lock_check: Callable[[Path], str | None] | None = None
+    backups_override: Path | None = None
+    changelog_override: Path | None = None
+    log_override: Path | None = None
 
     @property
     def backups_dir(self) -> Path:
-        return self.root / BACKUPS_RELATIVE_PATH
+        return self.backups_override or self.root / BACKUPS_RELATIVE_PATH
 
     @property
     def changelog_path(self) -> Path:
-        return self.root / CHANGELOG_RELATIVE_PATH
+        return self.changelog_override or self.root / CHANGELOG_RELATIVE_PATH
 
     @property
     def log_path(self) -> Path:
-        return self.root / LOG_RELATIVE_PATH
+        return self.log_override or self.root / LOG_RELATIVE_PATH
 
 
 @dataclass(frozen=True)
@@ -399,9 +406,9 @@ def _read_changelog(path: Path) -> tuple[list[_ChangelogBackup], int]:
         kind = kind_value if isinstance(kind_value, str) else None
         time_value = record.get("time_utc")
         parsed = _parse_time(time_value)
-        if kind == "apfs_clone" and parsed is None:
+        if kind in {"apfs_clone", "atomic_exchange"} and parsed is None:
             raise RetentionError(
-                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 apfs_clone，但 time_utc 缺少或"
+                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 {kind}，但 time_utc 缺少或"
                 "無法解析；無法判斷哪一份最新，整批停止。"
             )
         entry = _ChangelogBackup(
@@ -511,11 +518,11 @@ def _classify_changelog_entry(entry: _ChangelogBackup, runtime: Runtime) -> tupl
     name_reason = _name_skip_reason(path.name)
     if name_reason is not None:
         return _row(path, "SKIP", name_reason, runtime, info=info, entry=entry), False
-    if entry.kind != "apfs_clone":
+    if entry.kind not in {"apfs_clone", "atomic_exchange"}:
         reason = (
             "changelog 標示 full_copy 備份，不處理"
             if entry.kind == "full_copy"
-            else f"changelog 的 backup_kind={entry.kind!r}，不是 apfs_clone，不處理"
+            else f"changelog 的 backup_kind={entry.kind!r}，不是受支援的備份類型，不處理"
         )
         return _row(path, "SKIP", reason, runtime, info=info, entry=entry), False
     if not _name_is_backup_shaped(path.name):
@@ -764,7 +771,7 @@ def print_plan(plan: Plan, output: TextIO) -> None:
     output.write(f"備份資料夾：{plan.backups_dir}\n")
     output.write(
         f"MERGE_CHANGELOG.jsonl 共 {plan.changelog_rows} 筆；"
-        f"只留最新 {plan.keep} 份 apfs_clone 備份\n"
+        f"只留最新 {plan.keep} 份 apfs_clone／atomic_exchange 備份\n"
     )
     for row in plan.rows:
         if row.change_counter is not None:
@@ -789,6 +796,12 @@ def print_plan(plan: Plan, output: TextIO) -> None:
         "（私有大小只是估計：幾份 clone 彼此共用的區塊，要全部刪掉才會釋放。）\n"
         "（clone 的建立時間沿用原檔，不是備份時間；排序只看 changelog 時間。）\n"
     )
+    if known <= NEAR_ZERO_RECLAIM_BYTES and unknown == 0 and plan.deletions:
+        output.write(
+            "備份私有大小合計接近 0；複本共用區塊可能要和其他舊複本整組刪除才會釋出，請執行：\n"
+            f"cd {CANONICAL_REPO} && {CANONICAL_REPO}/.venv/bin/python -B "
+            "tools/msa_clone_group_reclaim.py\n"
+        )
 
 
 def _append_log(path: Path, record: dict[str, object]) -> None:
@@ -1177,27 +1190,37 @@ def _execute(
     keep: int,
     input_stream: TextIO,
     output: TextIO,
+    *,
+    approval: Callable[[Plan], bool] | None = None,
 ) -> int:
-    if not _is_interactive(input_stream):
+    if approval is None and not _is_interactive(input_stream):
         output.write("--execute 拒絕：stdin 不是互動終端，無法確認。\n")
         return 1
     plan = build_plan(runtime, keep)
     print_plan(plan, output)
+    if approval is not None and not approval(plan):
+        output.write("佇列核准的備份清單已改變；沒有刪除任何檔案。\n")
+        _log_result(runtime, "APPROVED_PLAN_REJECTED", plan, "no file deleted")
+        return 1
     if not plan.deletions:
         output.write("沒有可刪的備份；沒有變更任何檔案。\n")
         return 0
 
-    output.write("刪除後無法復原。\n請輸入小寫 y 確認執行：")
-    output.flush()
-    confirmation = _read_confirmation(input_stream)
-    if confirmation is None:
-        output.write(f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；沒有刪除任何檔案。\n")
-        _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
-        return 1
-    if confirmation.strip() != "y":
-        output.write("未輸入小寫 y；沒有刪除任何檔案。\n")
-        _log_result(runtime, "CONFIRMATION_DECLINED", plan, "no file deleted")
-        return 1
+    if approval is None:
+        output.write("刪除後無法復原。\n請輸入小寫 y 確認執行：")
+        output.flush()
+        confirmation = _read_confirmation(input_stream)
+        if confirmation is None:
+            output.write(
+                f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；"
+                "沒有刪除任何檔案。\n"
+            )
+            _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
+            return 1
+        if confirmation.strip() != "y":
+            output.write("未輸入小寫 y；沒有刪除任何檔案。\n")
+            _log_result(runtime, "CONFIRMATION_DECLINED", plan, "no file deleted")
+            return 1
 
     # The preview may have sat on screen for a while: re-check freshness and rebuild the list.
     freshness_status = runtime.freshness(args)
@@ -1294,6 +1317,7 @@ def main(
     runtime: Runtime | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
+    approval: Callable[[Plan], bool] | None = None,
 ) -> int:
     action_args = list(sys.argv[1:] if argv is None else argv)
     output = stdout or sys.stdout
@@ -1327,7 +1351,14 @@ def main(
         if freshness_status != 0:
             return freshness_status
         if parsed.execute:
-            return _execute(action_args, active, parsed.keep, input_stream, output)
+            return _execute(
+                action_args,
+                active,
+                parsed.keep,
+                input_stream,
+                output,
+                approval=approval,
+            )
         plan = build_plan(active, parsed.keep)
     except (RetentionError, OSError, ValueError) as exc:
         errors = sys.stderr if parsed.json else output
@@ -1340,6 +1371,16 @@ def main(
     print_plan(plan, output)
     output.write("要刪除請加 --execute，由 Owner 在終端機輸入 y 確認。\n")
     return 0
+
+
+def execute_approved_cleanup(
+    approval: Callable[[Plan], bool],
+    *,
+    runtime: Runtime | None = None,
+    stdout: TextIO | None = None,
+) -> int:
+    """Execute the official retention workflow after a caller's bound approval."""
+    return main(["--execute"], runtime=runtime, stdout=stdout, approval=approval)
 
 
 if __name__ == "__main__":

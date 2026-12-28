@@ -1,0 +1,1228 @@
+{
+ "code_revision": "ef011fac",
+ "draw_db_sha256": "dd78a5f627926daefb53ac349a7ed8ea7c190a098282d36eae0c1a86785a24b3",
+ "forward_power": {
+  "draws_per_year": 312,
+  "effective_independent_strategies": 29.98,
+  "family_excess_pp": 0.42,
+  "per_strategy_draws_needed_alpha_0.005_power_0.8_p0.5": 165600,
+  "pooled_draws_needed": 5520,
+  "years_needed": 17.7
+ },
+ "h1_raw_draws": {
+  "by_era": {
+   "2007-2010": {
+    "draws": 1045,
+    "marginal_chi2_df38": 24.683636363636367,
+    "p_W20": 0.4750499001996008,
+    "z_W20": -0.001531902786847382
+   },
+   "2011-2014": {
+    "draws": 1252,
+    "marginal_chi2_df38": 52.10638977635782,
+    "p_W20": 0.013972055888223553,
+    "z_W20": 2.1450840811635814
+   },
+   "2015-2018": {
+    "draws": 1252,
+    "marginal_chi2_df38": 23.074440894568692,
+    "p_W20": 0.7105788423153693,
+    "z_W20": -0.5905990366443451
+   },
+   "2019-2022": {
+    "draws": 1253,
+    "marginal_chi2_df38": 47.16711891460494,
+    "p_W20": 0.41317365269461076,
+    "z_W20": 0.1766112271475045
+   },
+   "2023-2026": {
+    "draws": 1044,
+    "marginal_chi2_df38": 27.890804597701152,
+    "p_W20": 0.3992015968063872,
+    "z_W20": 0.26247973706044864
+   }
+  },
+  "draws": 5846,
+  "duplicate_draw_numbers": 0,
+  "expected_repeated_combinations": 29.678940942098837,
+  "first": [
+   96000001,
+   "2007-01-01"
+  ],
+  "hot_number_test": {
+   "10": {
+    "null_mean": 0.0003678186675105787,
+    "null_sd": 0.02868902620495521,
+    "p": 0.03548225887056472,
+    "stat": 0.05427409008629057,
+    "z": 1.878985749940485
+   },
+   "100": {
+    "null_mean": -0.002923221951502694,
+    "null_sd": 0.09097052507275802,
+    "p": 0.38580709645177413,
+    "stat": 0.021870286576168744,
+    "z": 0.27254441488428965
+   },
+   "20": {
+    "null_mean": -0.0008979904407297492,
+    "null_sd": 0.04180279169475934,
+    "p": 0.11944027986006997,
+    "stat": 0.04817924951807563,
+    "z": 1.1740182406276471
+   },
+   "5": {
+    "null_mean": -0.0003066848405827325,
+    "null_sd": 0.020814288014220517,
+    "p": 0.14642678660669664,
+    "stat": 0.021374106119869247,
+    "z": 1.0416301987192385
+   },
+   "50": {
+    "null_mean": 0.0015362716993150057,
+    "null_sd": 0.06490305998879319,
+    "p": 0.28785607196401797,
+    "stat": 0.03532940489462213,
+    "z": 0.5206708774769969
+   }
+  },
+  "identical_consecutive_draws": 0,
+  "last": [
+   115000102,
+   "2026-04-25"
+  ],
+  "repeated_combinations": 33,
+  "rows_not_5_numbers": 0,
+  "top5_hot_hit_rate": {
+   "10": {
+    "diff_pp": 0.24322946872638584,
+    "rate": 0.13063742289239205,
+    "uniform": 0.1282051282051282
+   },
+   "20": {
+    "diff_pp": 0.4064010140220231,
+    "rate": 0.13226913834534842,
+    "uniform": 0.1282051282051282
+   },
+   "50": {
+    "diff_pp": 0.17810691723735284,
+    "rate": 0.12998619737750172,
+    "uniform": 0.1282051282051282
+   }
+  }
+ },
+ "h1_raw_draws_repeats_overdispersion": {
+  "2007-2010 overdispersion_block100": {
+   "null_mean": 394.15724,
+   "observed": 391.22,
+   "p": 0.5369261477045908,
+   "z": -0.09584598128670725
+  },
+  "2007-2010 repeats_prev3": {
+   "null_mean": 1.6851458733205373,
+   "observed": 1.7072936660268714,
+   "p": 0.21157684630738524,
+   "z": 0.8228384849610804
+  },
+  "2011-2014 overdispersion_block100": {
+   "null_mean": 399.2486944444445,
+   "observed": 441.0972222222223,
+   "p": 0.0658682634730539,
+   "z": 1.5219667632111937
+  },
+  "2011-2014 repeats_prev3": {
+   "null_mean": 1.690373098478783,
+   "observed": 1.7397918334667735,
+   "p": 0.017964071856287425,
+   "z": 2.0875877076808784
+  },
+  "2015-2018 overdispersion_block100": {
+   "null_mean": 400.06138888888887,
+   "observed": 399.5138888888889,
+   "p": 0.5029940119760479,
+   "z": -0.019176833367216407
+  },
+  "2015-2018 repeats_prev3": {
+   "null_mean": 1.6840784627702161,
+   "observed": 1.6909527622097678,
+   "p": 0.4111776447105788,
+   "z": 0.25920035681643505
+  },
+  "2019-2022 overdispersion_block100": {
+   "null_mean": 399.63541666666674,
+   "observed": 414.6666666666667,
+   "p": 0.2834331337325349,
+   "z": 0.5564576618943539
+  },
+  "2019-2022 repeats_prev3": {
+   "null_mean": 1.6905728,
+   "observed": 1.6592,
+   "p": 0.9101796407185628,
+   "z": -1.243574938179883
+  },
+  "2023-2026 overdispersion_block100": {
+   "null_mean": 391.34212,
+   "observed": 351.81999999999994,
+   "p": 0.9221556886227545,
+   "z": -1.324415267642334
+  },
+  "2023-2026 repeats_prev3": {
+   "null_mean": 1.684956772334294,
+   "observed": 1.7031700288184437,
+   "p": 0.25149700598802394,
+   "z": 0.6787035922608233
+  },
+  "overdispersion_block100": {
+   "null_mean": 428.587186979786,
+   "observed": 435.6730083234245,
+   "p": 0.28385807096451776,
+   "z": 0.5595425753982487
+  },
+  "overdispersion_block250": {
+   "null_mean": 1041.1353308128544,
+   "observed": 978.1890359168241,
+   "p": 0.8840579710144928,
+   "z": -1.2321172667306937
+  },
+  "overdispersion_block50": {
+   "null_mean": 215.93089528834722,
+   "observed": 222.21997621878714,
+   "p": 0.07946026986506746,
+   "z": 1.4104297383071163
+  },
+  "repeats_prev1": {
+   "null_mean": 0.6405503849443969,
+   "observed": 0.6461933276304533,
+   "p": 0.27636181909045476,
+   "z": 0.6159678960801834
+  },
+  "repeats_prev10": {
+   "null_mean": 3.7317794722412607,
+   "observed": 3.741261137765593,
+   "p": 0.10844577711144428,
+   "z": 1.266818498972424
+  },
+  "repeats_prev3": {
+   "null_mean": 1.687296166352901,
+   "observed": 1.699811740544241,
+   "p": 0.13843078460769614,
+   "z": 1.0868806335049437
+  }
+ },
+ "h2_h3_family_variants_permuted_null": {
+  "counts": {
+   "confirmed_no_future_only": 12,
+   "exact_expectation_max_abs_err_15_cells": 0.0,
+   "future_strategies": [
+    [
+     "t539_biglotto_elite_7bet",
+     "v0.1-t539-cross-lottery-r2"
+    ],
+    [
+     "t539_biglotto_elite_7bet_layout",
+     "v0.1-t539-cross-lottery-r2+layout_v1"
+    ]
+   ],
+   "no_confirmed_future": 95,
+   "no_future_unique_one_per_base": 58,
+   "one_per_base": 62,
+   "strategies": 97,
+   "top1pct_draws": [
+    96000087,
+    96000211,
+    97000002,
+    97000017,
+    97000022,
+    97000035,
+    97000040,
+    99000026,
+    100000162,
+    101000082,
+    103000074,
+    103000203,
+    103000205,
+    104000006,
+    105000167,
+    105000176,
+    105000305,
+    106000087,
+    106000106,
+    107000288,
+    107000309,
+    107000311,
+    108000099,
+    108000205,
+    109000058,
+    110000059,
+    110000176,
+    111000308,
+    112000012,
+    112000018,
+    112000022,
+    112000123,
+    112000127,
+    112000129,
+    112000190,
+    112000301,
+    113000103,
+    113000188,
+    113000191,
+    113000201,
+    113000231,
+    114000056,
+    114000065,
+    114000109,
+    114000124,
+    114000163,
+    114000170,
+    114000174,
+    114000224,
+    114000230,
+    114000242,
+    114000259,
+    114000265,
+    114000294,
+    115000011,
+    115000015,
+    115000042,
+    115000065
+   ],
+   "unique_tickets": 86
+  },
+  "variants": {
+   "all": {
+    "excess_over_null_mean_pp": 0.4211424642167018,
+    "null_mean_pp": 0.11288001773863426,
+    "null_p95_pp": 0.3413562245053959,
+    "observed_pp": 0.5340224819553361,
+    "p": 0.001998001998001998
+   },
+   "confirmed_no_future_only": {
+    "excess_over_null_mean_pp": 0.2127764888442577,
+    "null_mean_pp": 0.042273364075898594,
+    "null_p95_pp": 0.483707082973507,
+    "observed_pp": 0.2550498529201563,
+    "p": 0.21678321678321677
+   },
+   "drop_top_1pct_draws": {
+    "excess_over_null_mean_pp": 0.07949105550082118,
+    "null_mean_pp": 0.11303760186820193,
+    "null_p95_pp": 0.33969498203332915,
+    "observed_pp": 0.1925286573690231,
+    "p": 0.2947052947052947
+   },
+   "era_2007-2010": {
+    "excess_over_null_mean_pp": 0.47499812572452227,
+    "null_mean_pp": 0.1439773901319321,
+    "null_p95_pp": 0.7921199981339324,
+    "observed_pp": 0.6189755158564544,
+    "p": 0.11788211788211789
+   },
+   "era_2011-2014": {
+    "excess_over_null_mean_pp": 0.3933469086823719,
+    "null_mean_pp": 0.09068090018556998,
+    "null_p95_pp": 0.6253840564542215,
+    "observed_pp": 0.4840278088679419,
+    "p": 0.11388611388611389
+   },
+   "era_2015-2018": {
+    "excess_over_null_mean_pp": -0.004896780535758177,
+    "null_mean_pp": 0.08973035630669413,
+    "null_p95_pp": 0.608962003253996,
+    "observed_pp": 0.08483357577093595,
+    "p": 0.5074925074925075
+   },
+   "era_2019-2022": {
+    "excess_over_null_mean_pp": 0.4502661743683293,
+    "null_mean_pp": 0.12441161871001682,
+    "null_p95_pp": 0.646812362419619,
+    "observed_pp": 0.5746777930783461,
+    "p": 0.07892107892107893
+   },
+   "era_2023-2026": {
+    "excess_over_null_mean_pp": 0.7144680728364341,
+    "null_mean_pp": 0.13558657748636233,
+    "null_p95_pp": 0.7201395734969481,
+    "observed_pp": 0.8500546503227964,
+    "p": 0.01898101898101898
+   },
+   "first_two_thirds": {
+    "excess_over_null_mean_pp": 0.2910518697745005,
+    "null_mean_pp": 0.10247088116798812,
+    "null_p95_pp": 0.3820797706809947,
+    "observed_pp": 0.3935227509424886,
+    "p": 0.04295704295704296
+   },
+   "last_third_of_period": {
+    "excess_over_null_mean_pp": 0.6044848382904969,
+    "null_mean_pp": 0.1379170836713927,
+    "null_p95_pp": 0.5365272377904315,
+    "observed_pp": 0.7424019219618896,
+    "p": 0.005994005994005994
+   },
+   "no_confirmed_future": {
+    "excess_over_null_mean_pp": 0.4289003416768673,
+    "null_mean_pp": 0.11049125957225694,
+    "null_p95_pp": 0.34287563986998953,
+    "observed_pp": 0.5393916012491242,
+    "p": 0.001998001998001998
+   },
+   "no_future_unique_one_per_base": {
+    "excess_over_null_mean_pp": 0.4673973449390494,
+    "null_mean_pp": 0.10297523099628783,
+    "null_p95_pp": 0.3614396383854987,
+    "observed_pp": 0.5703725759353372,
+    "p": 0.001998001998001998
+   },
+   "one_per_base_strategy": {
+    "excess_over_null_mean_pp": 0.4436497978877769,
+    "null_mean_pp": 0.10389020334388352,
+    "null_p95_pp": 0.3520815068924594,
+    "observed_pp": 0.5475400012316605,
+    "p": 0.001998001998001998
+   },
+   "unique_tickets": {
+    "excess_over_null_mean_pp": 0.40620519966902047,
+    "null_mean_pp": 0.11992113963288739,
+    "null_p95_pp": 0.35299971724060786,
+    "observed_pp": 0.5261263393019079,
+    "p": 0.001998001998001998
+   }
+  }
+ },
+ "h3_fair_concentration": {
+  "fair_drop_own_top": {
+   "0.005": {
+    "null_mean_pp": -0.08134400724826758,
+    "null_p95_pp": 0.1430528360567573,
+    "observed_pp": 0.3519673256228867,
+    "p": 0.001998001998001998
+   },
+   "0.01": {
+    "null_mean_pp": -0.244325610812156,
+    "null_p95_pp": -0.01975962434372804,
+    "observed_pp": 0.1925286573690231,
+    "p": 0.001998001998001998
+   },
+   "0.02": {
+    "null_mean_pp": -0.5444770777805211,
+    "null_p95_pp": -0.3231570283870484,
+    "observed_pp": -0.10217561987619492,
+    "p": 0.001998001998001998
+   }
+  },
+  "low_numbers_le19": {
+   "all_mean": 2.440301060554225,
+   "top1pct_mean": 3.3620689655172415
+  },
+  "observed": {
+   "0.005": 0.3519673256228867,
+   "0.01": 0.1925286573690231,
+   "0.02": -0.10217561987619492
+  },
+  "repeats_from_prev3": {
+   "all_mean": 1.6991105029079712,
+   "top1pct_mean": 2.1551724137931036
+  },
+  "top1pct_by_year": {
+   "2007": 2,
+   "2008": 5,
+   "2009": 0,
+   "2010": 1,
+   "2011": 1,
+   "2012": 1,
+   "2013": 0,
+   "2014": 3,
+   "2015": 1,
+   "2016": 3,
+   "2017": 2,
+   "2018": 3,
+   "2019": 2,
+   "2020": 1,
+   "2021": 2,
+   "2022": 1,
+   "2023": 8,
+   "2024": 5,
+   "2025": 13,
+   "2026": 4
+  },
+  "top1pct_draws": [
+   {
+    "contribution": 0.0054350358029003655,
+    "draw": 96000087,
+    "numbers": [
+     1,
+     10,
+     22,
+     34,
+     39
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2007
+   },
+   {
+    "contribution": 0.005500597430925944,
+    "draw": 96000211,
+    "numbers": [
+     1,
+     13,
+     18,
+     23,
+     33
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2007
+   },
+   {
+    "contribution": 0.005326027954802101,
+    "draw": 97000002,
+    "numbers": [
+     2,
+     9,
+     10,
+     24,
+     30
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2008
+   },
+   {
+    "contribution": 0.005146144541495968,
+    "draw": 97000017,
+    "numbers": [
+     1,
+     3,
+     4,
+     11,
+     28
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2008
+   },
+   {
+    "contribution": 0.00568037684487104,
+    "draw": 97000022,
+    "numbers": [
+     1,
+     16,
+     17,
+     28,
+     37
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2008
+   },
+   {
+    "contribution": 0.005186378013572084,
+    "draw": 97000035,
+    "numbers": [
+     5,
+     14,
+     17,
+     18,
+     21
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2008
+   },
+   {
+    "contribution": 0.005529622701887523,
+    "draw": 97000040,
+    "numbers": [
+     1,
+     4,
+     18,
+     23,
+     31
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2008
+   },
+   {
+    "contribution": 0.005648762826326657,
+    "draw": 99000026,
+    "numbers": [
+     1,
+     5,
+     15,
+     21,
+     25
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2010
+   },
+   {
+    "contribution": 0.0053434098980017376,
+    "draw": 100000162,
+    "numbers": [
+     4,
+     8,
+     15,
+     18,
+     38
+    ],
+    "repeats_from_prev3": 0,
+    "year": 2011
+   },
+   {
+    "contribution": 0.00614013692356028,
+    "draw": 101000082,
+    "numbers": [
+     1,
+     8,
+     9,
+     15,
+     32
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2012
+   },
+   {
+    "contribution": 0.005268663506987153,
+    "draw": 103000074,
+    "numbers": [
+     1,
+     2,
+     7,
+     8,
+     14
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2014
+   },
+   {
+    "contribution": 0.006000460038737323,
+    "draw": 103000203,
+    "numbers": [
+     3,
+     10,
+     13,
+     23,
+     34
+    ],
+    "repeats_from_prev3": 4,
+    "year": 2014
+   },
+   {
+    "contribution": 0.005471987557214747,
+    "draw": 103000205,
+    "numbers": [
+     10,
+     17,
+     18,
+     23,
+     34
+    ],
+    "repeats_from_prev3": 4,
+    "year": 2014
+   },
+   {
+    "contribution": 0.005112951817888782,
+    "draw": 104000006,
+    "numbers": [
+     12,
+     13,
+     14,
+     36,
+     37
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2015
+   },
+   {
+    "contribution": 0.005986676552971848,
+    "draw": 105000167,
+    "numbers": [
+     1,
+     2,
+     5,
+     17,
+     25
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2016
+   },
+   {
+    "contribution": 0.005309354638235047,
+    "draw": 105000176,
+    "numbers": [
+     2,
+     7,
+     9,
+     10,
+     12
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2016
+   },
+   {
+    "contribution": 0.00532390689395846,
+    "draw": 105000305,
+    "numbers": [
+     2,
+     3,
+     8,
+     19,
+     27
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2016
+   },
+   {
+    "contribution": 0.005647015463161363,
+    "draw": 106000087,
+    "numbers": [
+     3,
+     23,
+     25,
+     27,
+     34
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2017
+   },
+   {
+    "contribution": 0.0054709552135492594,
+    "draw": 106000106,
+    "numbers": [
+     11,
+     16,
+     22,
+     23,
+     38
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2017
+   },
+   {
+    "contribution": 0.0052700213076178415,
+    "draw": 107000288,
+    "numbers": [
+     1,
+     4,
+     8,
+     12,
+     14
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2018
+   },
+   {
+    "contribution": 0.006176185956313066,
+    "draw": 107000309,
+    "numbers": [
+     12,
+     14,
+     22,
+     23,
+     26
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2018
+   },
+   {
+    "contribution": 0.005685607461114079,
+    "draw": 107000311,
+    "numbers": [
+     10,
+     12,
+     14,
+     34,
+     37
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2018
+   },
+   {
+    "contribution": 0.0058025753430284675,
+    "draw": 108000099,
+    "numbers": [
+     6,
+     12,
+     17,
+     32,
+     34
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2019
+   },
+   {
+    "contribution": 0.005121294466180519,
+    "draw": 108000205,
+    "numbers": [
+     1,
+     8,
+     13,
+     17,
+     19
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2019
+   },
+   {
+    "contribution": 0.005298766043620798,
+    "draw": 109000058,
+    "numbers": [
+     9,
+     10,
+     12,
+     17,
+     20
+    ],
+    "repeats_from_prev3": 4,
+    "year": 2020
+   },
+   {
+    "contribution": 0.005828945021631408,
+    "draw": 110000059,
+    "numbers": [
+     1,
+     5,
+     19,
+     22,
+     26
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2021
+   },
+   {
+    "contribution": 0.005469514494619439,
+    "draw": 110000176,
+    "numbers": [
+     1,
+     8,
+     12,
+     17,
+     31
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2021
+   },
+   {
+    "contribution": 0.005655204014819633,
+    "draw": 111000308,
+    "numbers": [
+     2,
+     6,
+     12,
+     13,
+     28
+    ],
+    "repeats_from_prev3": 0,
+    "year": 2022
+   },
+   {
+    "contribution": 0.00616720743802156,
+    "draw": 112000012,
+    "numbers": [
+     4,
+     8,
+     12,
+     23,
+     29
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2023
+   },
+   {
+    "contribution": 0.006906843124003374,
+    "draw": 112000018,
+    "numbers": [
+     8,
+     12,
+     14,
+     28,
+     35
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2023
+   },
+   {
+    "contribution": 0.005704666813367974,
+    "draw": 112000022,
+    "numbers": [
+     6,
+     10,
+     12,
+     33,
+     36
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2023
+   },
+   {
+    "contribution": 0.005470976706899519,
+    "draw": 112000123,
+    "numbers": [
+     8,
+     10,
+     16,
+     21,
+     34
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2023
+   },
+   {
+    "contribution": 0.005509320970432124,
+    "draw": 112000127,
+    "numbers": [
+     1,
+     10,
+     14,
+     27,
+     37
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2023
+   },
+   {
+    "contribution": 0.006202104172108328,
+    "draw": 112000129,
+    "numbers": [
+     5,
+     6,
+     7,
+     34,
+     36
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2023
+   },
+   {
+    "contribution": 0.005633428201739537,
+    "draw": 112000190,
+    "numbers": [
+     1,
+     13,
+     14,
+     30,
+     38
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2023
+   },
+   {
+    "contribution": 0.005319560668704849,
+    "draw": 112000301,
+    "numbers": [
+     10,
+     11,
+     14,
+     26,
+     32
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2023
+   },
+   {
+    "contribution": 0.006919146451405618,
+    "draw": 113000103,
+    "numbers": [
+     4,
+     10,
+     12,
+     21,
+     27
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2024
+   },
+   {
+    "contribution": 0.006618620504148661,
+    "draw": 113000188,
+    "numbers": [
+     1,
+     6,
+     12,
+     29,
+     37
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2024
+   },
+   {
+    "contribution": 0.006718231719310835,
+    "draw": 113000191,
+    "numbers": [
+     2,
+     7,
+     8,
+     10,
+     12
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2024
+   },
+   {
+    "contribution": 0.007138833672832606,
+    "draw": 113000201,
+    "numbers": [
+     1,
+     2,
+     12,
+     13,
+     22
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2024
+   },
+   {
+    "contribution": 0.00643082864796249,
+    "draw": 113000231,
+    "numbers": [
+     2,
+     5,
+     10,
+     12,
+     37
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2024
+   },
+   {
+    "contribution": 0.00587031128930573,
+    "draw": 114000056,
+    "numbers": [
+     8,
+     9,
+     12,
+     22,
+     27
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005716947115616986,
+    "draw": 114000065,
+    "numbers": [
+     3,
+     4,
+     7,
+     11,
+     30
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2025
+   },
+   {
+    "contribution": 0.006372373393161347,
+    "draw": 114000109,
+    "numbers": [
+     1,
+     10,
+     19,
+     27,
+     31
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005394993360614319,
+    "draw": 114000124,
+    "numbers": [
+     10,
+     16,
+     31,
+     34,
+     38
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2025
+   },
+   {
+    "contribution": 0.006377019425266798,
+    "draw": 114000163,
+    "numbers": [
+     8,
+     14,
+     22,
+     24,
+     35
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2025
+   },
+   {
+    "contribution": 0.0055438893692303075,
+    "draw": 114000170,
+    "numbers": [
+     8,
+     11,
+     12,
+     29,
+     36
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005228127416765648,
+    "draw": 114000174,
+    "numbers": [
+     12,
+     21,
+     22,
+     38,
+     39
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2025
+   },
+   {
+    "contribution": 0.007180322266719086,
+    "draw": 114000224,
+    "numbers": [
+     7,
+     9,
+     10,
+     12,
+     28
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2025
+   },
+   {
+    "contribution": 0.006634416076922609,
+    "draw": 114000230,
+    "numbers": [
+     7,
+     9,
+     12,
+     14,
+     33
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005301504734929838,
+    "draw": 114000242,
+    "numbers": [
+     3,
+     5,
+     6,
+     12,
+     13
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005277279142353144,
+    "draw": 114000259,
+    "numbers": [
+     3,
+     4,
+     11,
+     21,
+     34
+    ],
+    "repeats_from_prev3": 3,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005564259707123591,
+    "draw": 114000265,
+    "numbers": [
+     8,
+     12,
+     19,
+     27,
+     28
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005403932405699869,
+    "draw": 114000294,
+    "numbers": [
+     2,
+     3,
+     16,
+     17,
+     29
+    ],
+    "repeats_from_prev3": 2,
+    "year": 2025
+   },
+   {
+    "contribution": 0.005135962295055689,
+    "draw": 115000011,
+    "numbers": [
+     6,
+     16,
+     17,
+     19,
+     31
+    ],
+    "repeats_from_prev3": 0,
+    "year": 2026
+   },
+   {
+    "contribution": 0.005128502727491333,
+    "draw": 115000015,
+    "numbers": [
+     2,
+     10,
+     11,
+     24,
+     37
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2026
+   },
+   {
+    "contribution": 0.005475084589590318,
+    "draw": 115000042,
+    "numbers": [
+     6,
+     8,
+     11,
+     20,
+     21
+    ],
+    "repeats_from_prev3": 1,
+    "year": 2026
+   },
+   {
+    "contribution": 0.006340574494427268,
+    "draw": 115000065,
+    "numbers": [
+     2,
+     5,
+     11,
+     12,
+     15
+    ],
+    "repeats_from_prev3": 4,
+    "year": 2026
+   }
+  ],
+  "top1pct_sum_contribution": {
+   "null_mean": 0.33949740185173166,
+   "null_p95": 0.351725906547385,
+   "observed": 0.3335218476312043,
+   "observed_share_of_total": 0.6438623240388767,
+   "p": 0.7812187812187812
+  },
+  "top1pct_win_share": {
+   "expected_mean": 0.2779724353213096,
+   "observed_mean": 0.6061812698499508
+  }
+ },
+ "hypotheses_and_criteria_written_before_results": "# 539 整族增益偏高（+0.534pp，兩種安慰劑 p=0.002）原因調查：先寫假設與判準（2026-12-28 15:55 台北，看結果前）\n資料：正式庫副本 8d2e2925（唯讀），開獎庫 dd78a5f6；選擇期 96000002–115000102，不讀之後。\nH1 真漂移（開獎本身有時間相依）：不看策略，只用開獎序列。判準：「前 W 期出現較多的號碼，下一期出現機率較高」的統計量，在打亂開獎順序的 2,000 次虛無下 p<0.01，且在多數年代段同號；效果大小換算成單注中獎率差。\nH2 假象：\n a 策略高度相關／重複票：依票序指紋去重後重算整族平均增益；判準：去重後仍超出打亂真實開獎的 95% 上界才算不是重複造成。\n b 用到未來資料的參數：拿掉 CONFIRMED_FUTURE 的策略重算；判準同上。\n c 基準算錯：隨機開獎虛無平均應≈0（已知 +0.005）；另以真實開獎、均勻隨機票直接驗算精確期望。判準：差 <0.05pp。\n d 打亂方式破壞結構：整族增益拆成「整體號碼頻率不均」（打亂真實開獎平均 +0.113）與「時間順序」（剩下的部分）；看錯開曲線是否隨 lag 衰減。\n e 資料問題：開獎表有沒有重複期、連續兩期完全相同、日期跳號。\nH3 集中在某段期間或少數期數：依年份分段算整族增益；拿掉貢獻最大的 1% 期數後重算。判準：若單一年代段占超過一半增益，或拿掉 1% 期數後不再超出安慰劑範圍，就算集中。\n結論判準：只有 H1 成立、H2 全部排除、H3 不集中，且在選擇期後段（最近 1/3）仍同號，才說「可能真的有可利用的時間相依」；即使如此也要換算對中獎機率的實際幫助，不因 p 值小就建議採用。保留期（115000102 之後）不讀，所以沒有真正的往前重現；這點在結論照實寫。\n",
+ "lottery_type": "DAILY_539",
+ "replay_db_sha256": "8d2e2925b1f97d09747ffe1891b71c3f725b2ce2ff4ac8f94b61fac0ce4cd69a",
+ "scripts": {
+  "h1_raw.py": "import sqlite3, json, numpy as np, collections\nc=sqlite3.connect(\"file:/home/claude/kelvinhuang0327/mathstatisticalanalysis/.task-data/_scratch/acc3/lottolab.db?mode=ro&immutable=1\",uri=True)\nrows=c.execute(\"select draw_number,draw_date,main_numbers_json from draws where lottery_type='DAILY_539' order by draw_number\").fetchall()\nrows=sorted([r for r in rows if int(r[0])<=115000102], key=lambda r:(r[1],int(r[0])))\nassert [int(r[0]) for r in rows]==sorted(int(r[0]) for r in rows), \"date and number order differ\"\nids=[int(r[0]) for r in rows]; dates=[r[1] for r in rows]\nX=np.zeros((len(rows),40),dtype=np.int8)\nfor i,r in enumerate(rows):\n    for n in json.loads(r[2]): X[i,n]=1\nX=X[:,1:]\nout={\"draws\":len(rows),\"first\":[ids[0],dates[0]],\"last\":[ids[-1],dates[-1]]}\n# H2e data checks\nout[\"duplicate_draw_numbers\"]=len(ids)-len(set(ids))\nsame_prev=int(sum((X[i]==X[i-1]).all() for i in range(1,len(X))))\nout[\"identical_consecutive_draws\"]=same_prev\nout[\"rows_not_5_numbers\"]=int((X.sum(1)!=5).sum())\nkey=collections.Counter(tuple(np.flatnonzero(x)) for x in X); out[\"repeated_combinations\"]=sum(v-1 for v in key.values() if v>1)\n# expected repeats of a combination among N draws: N^2/2/C(39,5)\nfrom math import comb; out[\"expected_repeated_combinations\"]=len(X)**2/2/comb(39,5)\n# H1: hot-number statistic for window W: S = mean_t sum_i (f_i - mean f)*(x_i - 5/39)\ndef stat(X,W):\n    cs=np.vstack([np.zeros((1,39)),np.cumsum(X,0)])\n    f=cs[W:-1]-cs[:-W-1]   # counts in draws t-W..t-1 for t=W..N-1\n    f=f-f.mean(1,keepdims=True)\n    x=X[W:]-5/39\n    return float((f*x).sum(1).mean())\nrng=np.random.default_rng(20261228)\nres={}\nfor W in (5,10,20,50,100):\n    s=stat(X,W)\n    null=np.array([stat(X[rng.permutation(len(X))],W) for _ in range(2000)])\n    p=(1+(null>=s).sum())/2001\n    res[W]={\"stat\":s,\"null_mean\":float(null.mean()),\"null_sd\":float(null.std()),\"z\":float((s-null.mean())/null.std()),\"p\":float(p)}\nout[\"hot_number_test\"]=res\n# effect size: P(number drawn | in top-5 by last-W freq) vs 5/39\nfor W in (10,20,50):\n    cs=np.vstack([np.zeros((1,39)),np.cumsum(X,0)]); f=cs[W:-1]-cs[:-W-1]\n    rr=rng.random(f.shape)*1e-6\n    top=np.argsort(-(f+rr),1)[:,:5]\n    hits=np.take_along_axis(X[W:],top,1).mean()\n    out.setdefault(\"top5_hot_hit_rate\",{})[W]={\"rate\":float(hits),\"uniform\":5/39,\"diff_pp\":float((hits-5/39)*100)}\n# by year segments\nyrs=np.array([int(d[:4]) for d in dates])\nseg={}\nfor a,b in ((2007,2010),(2011,2014),(2015,2018),(2019,2022),(2023,2026)):\n    m=(yrs>=a)&(yrs<=b); Xs=X[m]\n    s=stat(Xs,20); null=np.array([stat(Xs[rng.permutation(len(Xs))],20) for _ in range(500)])\n    chi=float((((Xs.sum(0)-Xs.sum()/39)**2)/(Xs.sum()/39)).sum())\n    seg[f\"{a}-{b}\"]={\"draws\":int(m.sum()),\"z_W20\":float((s-null.mean())/null.std()),\"p_W20\":float((1+(null>=s).sum())/501),\"marginal_chi2_df38\":chi}\nout[\"by_era\"]=seg\njson.dump(out,open(\"/home/claude/d539/h1_raw.json\",\"w\"),indent=1)\nprint(json.dumps(out,indent=1))\n",
+  "h1b.py": "import sqlite3, json, numpy as np\nc=sqlite3.connect(\"file:/home/claude/kelvinhuang0327/mathstatisticalanalysis/.task-data/_scratch/acc3/lottolab.db?mode=ro&immutable=1\",uri=True)\nrows=sorted([r for r in c.execute(\"select draw_number,draw_date,main_numbers_json from draws where lottery_type='DAILY_539'\") if int(r[0])<=115000102], key=lambda r:(r[1],int(r[0])))\nX=np.zeros((len(rows),39),dtype=np.int8)\nfor i,r in enumerate(rows):\n    for n in json.loads(r[2]): X[i,n-1]=1\nyrs=np.array([int(r[1][:4]) for r in rows]); N=len(X)\ndef repeats(X,k):  # mean count of numbers in draw t seen in t-1..t-k\n    prev=np.zeros_like(X)\n    for j in range(1,k+1): prev[j:]|=X[:-j]\n    return float((X[k:]&prev[k:]).sum(1).mean())\ndef overdisp(X,B):  # variance of per-number counts across blocks of B draws (summed over numbers)\n    m=len(X)//B; cnt=X[:m*B].reshape(m,B,39).sum(1)\n    return float(cnt.var(0).sum())\nrng=np.random.default_rng(7); sims=2000\nout={}\nfor name,fn,args in ((\"repeats_prev1\",repeats,(1,)),(\"repeats_prev3\",repeats,(3,)),(\"repeats_prev10\",repeats,(10,)),(\"overdispersion_block50\",overdisp,(50,)),(\"overdispersion_block100\",overdisp,(100,)),(\"overdispersion_block250\",overdisp,(250,))):\n    o=fn(X,*args); nl=np.array([fn(X[rng.permutation(N)],*args) for _ in range(sims)])\n    out[name]={\"observed\":o,\"null_mean\":float(nl.mean()),\"z\":float((o-nl.mean())/nl.std()),\"p\":float((1+(nl>=o).sum())/(sims+1))}\nfor a,b in ((2007,2010),(2011,2014),(2015,2018),(2019,2022),(2023,2026)):\n    m=(yrs>=a)&(yrs<=b); Xs=X[m]; Ns=len(Xs)\n    for name,fn,args in ((\"repeats_prev3\",repeats,(3,)),(\"overdispersion_block100\",overdisp,(100,))):\n        o=fn(Xs,*args); nl=np.array([fn(Xs[rng.permutation(Ns)],*args) for _ in range(500)])\n        out[f\"{a}-{b} {name}\"]={\"observed\":o,\"null_mean\":float(nl.mean()),\"z\":float((o-nl.mean())/nl.std()),\"p\":float((1+(nl>=o).sum())/501)}\njson.dump(out,open(\"/home/claude/d539/h1b.json\",\"w\"),indent=1)\nfor k,v in out.items(): print(f\"{k:40s} obs {v['observed']:.4f} null {v['null_mean']:.4f} z {v['z']:+.2f} p {v['p']:.3f}\")\n",
+  "h2h3.py": "import sys, json, re, hashlib, itertools, numpy as np\nsys.path.insert(0, \"tools\"); sys.path.insert(0, \"src\")\nfrom pathlib import Path\nimport msa_prediction_placebo as mp\nS=\"/home/claude/kelvinhuang0327/mathstatisticalanalysis/.task-data/_scratch/acc3\"\nd=mp.load_data(Path(S+\"/replay-backfill.sqlite3\"),\"DAILY_539\",Path(S+\"/lottolab.db\"))\nn=len(d.strategy_ids); ids=np.asarray(d.draw_ids); E=d.expected_current\nprint(\"strategies\",n,\"cells\",len(d.cell_strategy),\"draws\",len(ids),file=sys.stderr)\ndef family(success, mask=None, groups=None):\n    \"\"\"mean over strategies (or groups) of per-strategy gain, restricted to cells in mask\"\"\"\n    m=np.ones(len(success),bool) if mask is None else mask\n    st=d.cell_strategy[m]; s=success[m].astype(float); e=E[m]\n    per=np.bincount(st,minlength=n); ok=per>0\n    g=(np.bincount(st,weights=s,minlength=n)-np.bincount(st,weights=e,minlength=n))/np.maximum(per,1)\n    sel=ok if groups is None else ok&groups\n    return float(g[sel].mean()*100)\nobs=d.cell_successes.astype(bool)\n# strategy subsets\nreg=json.load(open(\"config/strategy_parameter_sources.json\"))\ndef walk(o):\n    if isinstance(o,dict):\n        if \"lookahead_status\" in o and \"strategy_id\" in o: yield o\n        for v in o.values(): yield from walk(v)\n    elif isinstance(o,list):\n        for v in o: yield from walk(v)\nfut={(e[\"strategy_id\"],e[\"strategy_version\"]) for e in walk(reg) if e[\"lottery_type\"]==\"DAILY_539\" and e[\"lookahead_status\"]==\"CONFIRMED_FUTURE\"}\nlab={(e[\"strategy_id\"],e[\"strategy_version\"]):e[\"lookahead_status\"] for e in walk(reg) if e[\"lottery_type\"]==\"DAILY_539\"}\nno_future=np.array([(d.strategy_ids[i],d.strategy_versions[i]) not in fut for i in range(n)])\nconfirmed_clean=np.array([lab.get((d.strategy_ids[i],d.strategy_versions[i]))==\"CONFIRMED_NO_FUTURE\" for i in range(n)])\n# identical ticket sequences\nfp={}\nfor i in range(n):\n    cells=np.flatnonzero(d.cell_strategy==i)\n    h=hashlib.sha256()\n    for c in cells:\n        h.update(int(d.cell_draw[c]).to_bytes(4,\"little\")); h.update(np.sort(d.ticket_masks[d.ticket_offsets[c]:d.ticket_offsets[c+1]]).tobytes())\n    fp.setdefault(h.hexdigest(),[]).append(i)\nuniq=np.zeros(n,bool)\nfor v in fp.values(): uniq[v[0]]=True\nbase=lambda s: re.sub(r\"(_layout|__.*)$\",\"\",s)\nbases={}\nfor i in range(n): bases.setdefault(base(d.strategy_ids[i]),[]).append(i)\none_per_base=np.zeros(n,bool)\nfor v in bases.values(): one_per_base[v[0]]=True\nboth=no_future&uniq&one_per_base\n# draw masks\nyrs=np.array([int(str(x)[:-6])+1911 for x in ids])\ncell_year=yrs[d.cell_draw]\neras={f\"{a}-{b}\":(cell_year>=a)&(cell_year<=b) for a,b in ((2007,2010),(2011,2014),(2015,2018),(2019,2022),(2023,2026))}\nnd=len(ids); last_third=d.cell_draw>=int(nd*2/3); first_two=~last_third\n# contribution per draw (sum over cells of success-expected, normalized per strategy periods)\nper=np.bincount(d.cell_strategy,minlength=n)\ncontrib=np.bincount(d.cell_draw,weights=(obs-E)/per[d.cell_strategy],minlength=nd)\ntop1=np.argsort(-contrib)[:max(1,nd//100)]\ndrop_top1=~np.isin(d.cell_draw,top1)\nvariants={\"all\":(None,None),\"no_confirmed_future\":(None,no_future),\"unique_tickets\":(None,uniq),\"one_per_base_strategy\":(None,one_per_base),\n \"no_future_unique_one_per_base\":(None,both),\"confirmed_no_future_only\":(None,confirmed_clean),\n \"last_third_of_period\":(last_third,None),\"first_two_thirds\":(first_two,None),\"drop_top_1pct_draws\":(drop_top1,None)}\nfor k,m in eras.items(): variants[\"era_\"+k]=(m,None)\nobserved={k:family(obs,*v) for k,v in variants.items()}\n# permuted-draw null (same machinery as the tool: shuffle real draw order)\nrng=np.random.default_rng(20261228); sims=1000\ntdi=d.cell_draw[d.ticket_cell_index]\nnull={k:[] for k in variants}\nfor s in range(sims):\n    perm=rng.permutation(nd)\n    hits=np.bitwise_count(d.ticket_masks & d.draw_main_masks[perm][tdi])\n    cw=np.logical_or.reduceat(hits>=2, d.ticket_offsets[:-1])\n    for k,v in variants.items(): null[k].append(family(cw,*v))\n    if s%100==99: print(\"sim\",s+1,file=sys.stderr,flush=True)\nres={}\nfor k in variants:\n    a=np.array(null[k]); o=observed[k]\n    res[k]={\"observed_pp\":o,\"null_mean_pp\":float(a.mean()),\"null_p95_pp\":float(np.quantile(a,0.95)),\"p\":float((1+(a>=o).sum())/(sims+1)),\n            \"excess_over_null_mean_pp\":o-float(a.mean())}\ncounts={\"strategies\":n,\"no_confirmed_future\":int(no_future.sum()),\"unique_tickets\":int(uniq.sum()),\"one_per_base\":int(one_per_base.sum()),\n \"no_future_unique_one_per_base\":int(both.sum()),\"confirmed_no_future_only\":int(confirmed_clean.sum()),\"future_strategies\":sorted(map(list,fut)),\"top1pct_draws\":[int(ids[i]) for i in sorted(top1)][:60]}\n# baseline check: exact expectation vs full enumeration for 15 random cells\nfrom math import comb\nallc=np.array([sum(1<<x for x in c) for c in itertools.combinations(range(1,40),5)],dtype=np.uint64)\nchk=[]\nfor c in rng.choice(len(E),15,replace=False):\n    tk=d.ticket_masks[d.ticket_offsets[c]:d.ticket_offsets[c+1]]\n    win=np.zeros(len(allc),bool)\n    for t in tk: win|=np.bitwise_count(allc & t)>=2\n    chk.append(abs(win.mean()-E[c]))\ncounts[\"exact_expectation_max_abs_err_15_cells\"]=float(max(chk))\njson.dump({\"counts\":counts,\"variants\":res},open(\"/home/claude/d539/h2h3.json\",\"w\"),indent=1)\nprint(json.dumps({\"counts\":{k:v for k,v in counts.items() if k!=\"top1pct_draws\"},\"variants\":res},indent=1))\n",
+  "h3fair.py": "import sys, json, numpy as np\nsys.path.insert(0, \"tools\"); sys.path.insert(0, \"src\")\nfrom pathlib import Path\nimport msa_prediction_placebo as mp\nS=\"/home/claude/kelvinhuang0327/mathstatisticalanalysis/.task-data/_scratch/acc3\"\nd=mp.load_data(Path(S+\"/replay-backfill.sqlite3\"),\"DAILY_539\",Path(S+\"/lottolab.db\"))\nn=len(d.strategy_ids); ids=np.asarray(d.draw_ids); E=d.expected_current; nd=len(ids)\nper=np.bincount(d.cell_strategy,minlength=n)\ndef fam(success, keep=None):\n    m=np.ones(len(success),bool) if keep is None else keep\n    st=d.cell_strategy[m]; p=np.bincount(st,minlength=n)\n    g=(np.bincount(st,weights=success[m].astype(float),minlength=n)-np.bincount(st,weights=E[m],minlength=n))/np.maximum(p,1)\n    return float(g[p>0].mean()*100)\ndef drop_own(success,frac):\n    contrib=np.bincount(d.cell_draw,weights=(success-E)/per[d.cell_strategy],minlength=nd)\n    k=max(1,int(round(nd*frac))); top=np.argsort(-contrib)[:k]\n    return fam(success,~np.isin(d.cell_draw,top)), top, contrib\nobs=d.cell_successes.astype(bool)\nres={\"observed\":{}}\nfor f in (0.005,0.01,0.02):\n    res[\"observed\"][f]=drop_own(obs,f)[0]\n_, top, contrib = drop_own(obs,0.01)\nrng=np.random.default_rng(20261229); sims=1000; tdi=d.cell_draw[d.ticket_cell_index]\nnull={f:[] for f in (0.005,0.01,0.02)}; null_all=[]; null_share=[]\nshare_obs=float(np.sort(contrib)[::-1][:max(1,nd//100)].sum()/contrib.sum())\nfor s in range(sims):\n    perm=rng.permutation(nd)\n    cw=np.logical_or.reduceat(np.bitwise_count(d.ticket_masks & d.draw_main_masks[perm][tdi])>=2, d.ticket_offsets[:-1])\n    null_all.append(fam(cw))\n    for f in null: null[f].append(drop_own(cw,f)[0])\n    c=np.bincount(d.cell_draw,weights=(cw-E)/per[d.cell_strategy],minlength=nd)\n    null_share.append(float(np.sort(c)[::-1][:max(1,nd//100)].sum()))\nres[\"fair_drop_own_top\"]={str(f):{\"observed_pp\":res[\"observed\"][f],\"null_mean_pp\":float(np.mean(null[f])),\"null_p95_pp\":float(np.quantile(null[f],0.95)),\n   \"p\":float((1+(np.array(null[f])>=res[\"observed\"][f]).sum())/(sims+1))} for f in null}\ntop1_obs=float(np.sort(contrib)[::-1][:max(1,nd//100)].sum())\nres[\"top1pct_sum_contribution\"]={\"observed\":top1_obs,\"null_mean\":float(np.mean(null_share)),\"null_p95\":float(np.quantile(null_share,0.95)),\"p\":float((1+(np.array(null_share)>=top1_obs).sum())/(sims+1)),\n   \"observed_share_of_total\":share_obs}\n# characterize top 1% draws\nmasks=d.draw_main_masks\ndef nums(m): return [i for i in range(1,40) if (int(m)>>i)&1]\nrep=[]; \nfor i in range(nd):\n    prev=0\n    for j in range(max(0,i-3),i): prev|=int(masks[j])\n    rep.append(bin(int(masks[i])&prev).count(\"1\"))\nrep=np.array(rep)\nyrs=np.array([int(str(x)[:-6])+1911 for x in ids])\nlow=np.array([sum(1 for x in nums(m) if x<=19) for m in masks])\nres[\"top1pct_draws\"]=[{\"draw\":int(ids[i]),\"year\":int(yrs[i]),\"numbers\":nums(masks[i]),\"repeats_from_prev3\":int(rep[i]),\"contribution\":float(contrib[i])} for i in sorted(top)]\nres[\"repeats_from_prev3\"]={\"top1pct_mean\":float(rep[top].mean()),\"all_mean\":float(rep.mean())}\nres[\"low_numbers_le19\"]={\"top1pct_mean\":float(low[top].mean()),\"all_mean\":float(low.mean())}\nres[\"top1pct_by_year\"]={int(y):int((yrs[top]==y).sum()) for y in sorted(set(yrs))}\n# how many strategies win on top draws vs expected\nst_win=np.bincount(d.cell_draw,weights=obs.astype(float),minlength=nd); st_n=np.bincount(d.cell_draw,minlength=nd); st_e=np.bincount(d.cell_draw,weights=E,minlength=nd)\nres[\"top1pct_win_share\"]={\"observed_mean\":float((st_win[top]/st_n[top]).mean()),\"expected_mean\":float((st_e[top]/st_n[top]).mean())}\njson.dump(res,open(\"/home/claude/d539/h3fair.json\",\"w\"),indent=1)\nprint(json.dumps({k:v for k,v in res.items() if k!=\"top1pct_draws\"},indent=1))\n"
+ },
+ "selection": "96000001–115000102（2007-01-01–2026-04-25），保留期不讀",
+ "task": "D539：539 整族增益偏高原因調查 r1"
+}

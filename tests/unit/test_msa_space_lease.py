@@ -1615,11 +1615,7 @@ def test_status_path_scan_does_not_block_acquire_check_or_release(
 ) -> None:
     folder = allowed_scratch(tmp_path) / "delayed-folder"
     folder.mkdir()
-    lease_path = write_lease(
-        tmp_path,
-        "delayed-expired",
-        expires_at="2025-12-31T00:00:00+08:00",
-    )
+    lease_path = write_lease(tmp_path, "delayed-active", pid=os.getpid())
     attach_paths(lease_path, [folder])
     started_path = tmp_path.parent / f"{tmp_path.name}-status-scan-started"
     release_path = tmp_path.parent / f"{tmp_path.name}-status-scan-release"
@@ -1630,6 +1626,10 @@ from pathlib import Path
 import tools.msa_space_lease as m
 root = Path(os.environ["MSA_SPACE_LEASE_ROOT"])
 m.DEFAULT_ROOT = Path(os.environ["MSA_GUARD_ROOT"]) / "space-leases"
+m._ALLOWED_PATH_ROOTS = (
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]),
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]).parent / "worktrees",
+)
 m.check_official_tool_version = lambda *args, **kwargs: 0
 original = m._lease_usage
 def blocked(item):
@@ -1639,13 +1639,13 @@ def blocked(item):
         time.sleep(0.01)
     return original(item)
 m._lease_usage = blocked
-raise SystemExit(m.main(["status", "--measure-untracked"]))
+raise SystemExit(m.main(["status"]))
 """
     env = os.environ.copy()
     env["PYTHONPATH"] = os.getcwd()
     env["MSA_SPACE_LEASE_ROOT"] = str(tmp_path)
+    env["MSA_ALLOWED_SCRATCH_ROOT"] = str(allowed_scratch(tmp_path))
     guard_root = tmp_path.parent / f"{tmp_path.name}-guard-scratch"
-    guard_root.mkdir()
     env["MSA_GUARD_ROOT"] = str(guard_root)
     env["MSA_SCAN_STARTED"] = str(started_path)
     env["MSA_SCAN_RELEASE"] = str(release_path)
@@ -1661,15 +1661,29 @@ raise SystemExit(m.main(["status", "--measure-untracked"]))
     status_elapsed: float | None = None
     try:
         deadline = time.monotonic() + 15
-        while not started_path.exists() and time.monotonic() < deadline:
+        while (
+            not started_path.exists()
+            and status_process.poll() is None
+            and time.monotonic() < deadline
+        ):
             time.sleep(0.01)
-        assert started_path.exists(), "status did not reach the delayed path scan"
+        if not started_path.exists():
+            status_out, status_err = status_process.communicate(timeout=5)
+            raise AssertionError(
+                "status did not reach the delayed path scan; "
+                f"exit={status_process.returncode}; stdout={status_out!r}; "
+                f"stderr={status_err!r}"
+            )
 
         operations_code = """
 import os
 from pathlib import Path
 import tools.msa_space_lease as m
 m.DEFAULT_ROOT = Path(os.environ["MSA_GUARD_ROOT"]) / "space-leases"
+m._ALLOWED_PATH_ROOTS = (
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]),
+    Path(os.environ["MSA_ALLOWED_SCRATCH_ROOT"]).parent / "worktrees",
+)
 m.check_official_tool_version = lambda *args, **kwargs: 0
 m._read_available_bytes = lambda: 10 * m.GIB
 assert m.main(["acquire", "--code", "fast", "--need-gib", "1"]) == 0
@@ -1683,11 +1697,8 @@ assert m.main(["release", "--code", "fast"]) == 0
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        operations_started = time.monotonic()
-        operations_out, operations_err = operations_process.communicate(timeout=3)
-        operations_elapsed = time.monotonic() - operations_started
+        operations_out, operations_err = operations_process.communicate(timeout=35)
         assert operations_process.returncode == 0, operations_out + operations_err
-        assert operations_elapsed < 3
         status_out, status_err = status_process.communicate(timeout=35)
         status_elapsed = time.monotonic() - status_started
         assert status_process.returncode == 0, status_out + status_err

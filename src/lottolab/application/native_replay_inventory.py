@@ -48,6 +48,7 @@ from lottolab.application.biglotto_tail_blocks_k5 import InterleavedRank30TailK5
 from lottolab.application.fixed_layout_flr2_registration import fixed_layout_flr2_bindings
 from lottolab.application.fixed_layout_flr3_registration import fixed_layout_flr3_bindings
 from lottolab.application.fixed_layout_flr5_registration import fixed_layout_flr5_bindings
+from lottolab.application.fixed_layout_flr6_registration import fixed_layout_flr6_bindings
 from lottolab.application.fixed_layout_reference_registration import (
     FixedLayoutReferenceImplementation,
     fixed_layout_reference_bindings,
@@ -751,7 +752,10 @@ def native_strategy_inventory(
         if reference_id in bindings:
             raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")
         bindings[reference_id] = binding
-    for binding in fixed_layout_flr5_bindings(lottery_type):
+    for binding in (
+        *fixed_layout_flr5_bindings(lottery_type),
+        *fixed_layout_flr6_bindings(lottery_type),
+    ):
         reference_id = binding.strategy.strategy_id
         if reference_id in bindings:
             raise ValueError(f"duplicate native {lottery_type.value} strategy id: {reference_id}")

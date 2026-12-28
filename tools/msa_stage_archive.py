@@ -372,7 +372,7 @@ def _preliminary_candidate(
         )
     if info.st_mtime_ns >= now_ns - int(MIN_IDLE.total_seconds() * 1_000_000_000):
         return ArchiveCandidate(safe_path, False, size, None, None, None, "最近 24 小時內有修改")
-    sidecar_reason = msa_stage_compress._sidecar_reason(safe_path)
+    sidecar_reason = msa_stage_compress._sidecar_reason(safe_path, screen_only=True)
     if sidecar_reason is not None:
         return ArchiveCandidate(safe_path, False, size, None, None, None, sidecar_reason)
     return ArchiveCandidate(
@@ -411,7 +411,7 @@ def _classify_paths(
         item.path for item in preliminaries if item.reason == "待檢查 APFS 獨占量與開檔狀態"
     ]
     if safe_paths:
-        lsof = lsof_probe(safe_paths, log_dir)
+        lsof = lsof_probe(msa_stage_compress._lsof_targets(safe_paths), log_dir)
     else:
         lsof = msa_stage_compress.LsofSnapshot(frozenset(), frozenset(), None)
     results: list[ArchiveCandidate] = []
@@ -435,6 +435,14 @@ def _classify_paths(
                 ArchiveCandidate(
                     path, False, item.logical_bytes, None, None, None, "lsof 顯示目前有程序開啟檔案"
                 )
+            )
+            continue
+        try:
+            with msa_stage_compress._acquire_idle_writer_lock(path, lsof) as writer_lock:
+                lock_note = "" if writer_lock.version is None else "; 寫入鎖檔無人持有"
+        except ValueError as exc:
+            results.append(
+                ArchiveCandidate(path, False, item.logical_bytes, None, None, None, str(exc))
             )
             continue
         try:
@@ -525,7 +533,7 @@ def _classify_paths(
                 ArchiveCandidate(path, False, item.logical_bytes, private, compressed, net, reason)
             )
             continue
-        reason = "可接續封存" if resumable else "可封存"
+        reason = ("可接續封存" if resumable else "可封存") + lock_note
         results.append(
             ArchiveCandidate(path, True, item.logical_bytes, private, compressed, net, reason)
         )
@@ -743,9 +751,13 @@ def _archive_one(
     executable: str,
     min_size: int = DEFAULT_MIN_SIZE,
     free_bytes: Callable[[Path], int] = lambda parent: shutil.disk_usage(parent).free,
+    lsof_probe: Callable[
+        [Iterable[Path], Path], msa_stage_compress.LsofSnapshot
+    ] = msa_stage_compress.inspect_user_open_files,
 ) -> ArchiveResult:
     started = time.monotonic()
     temporary: Path | None = None
+    writer_lock: msa_stage_compress.IdleWriterLock | None = None
     created_archive = False
     created_metadata = False
     keep_for_resume = False
@@ -767,9 +779,19 @@ def _archive_one(
             raise ValueError(f"來源未超過 {min_size:,} B 門檻")
         if version.mtime_ns >= time.time_ns() - int(MIN_IDLE.total_seconds() * 1_000_000_000):
             raise ValueError("來源最近 24 小時內有修改")
-        sidecar_reason = msa_stage_compress._sidecar_reason(source)
+        sidecar_reason = msa_stage_compress._sidecar_reason(source, screen_only=True)
         if sidecar_reason is not None:
             raise ValueError(sidecar_reason)
+        lock_targets = msa_stage_compress._lsof_targets([source])
+        # lsof runs before we open the lock ourselves; without a lock file there is
+        # nothing to look for and the snapshot is never consulted.
+        open_files = (
+            lsof_probe(lock_targets, log_dir)
+            if len(lock_targets) > 1
+            else msa_stage_compress.LsofSnapshot(frozenset(), frozenset(), None)
+        )
+        # Held until the original is in the Trash and read back (released in finally).
+        writer_lock = msa_stage_compress._acquire_idle_writer_lock(source, open_files)
         available = free_bytes(source.parent)
         required = estimated_archive_bytes + FREE_SPACE_HEADROOM
         if available < required:
@@ -842,8 +864,9 @@ def _archive_one(
                 raise ValueError("封存檔發佈前來源資訊改變")
             if _sha256_file(source) != original_sha:
                 raise ValueError("封存檔發佈前來源 SHA-256 改變")
-            if msa_stage_compress._sidecar_reason(source) is not None:
-                raise ValueError("封存檔發佈前出現 SQLite sidecar 或寫入鎖")
+            sidecar_reason = msa_stage_compress._sidecar_reason(source, writer_lock)
+            if sidecar_reason is not None:
+                raise ValueError(f"封存檔發佈前出現 SQLite sidecar 或寫入鎖: {sidecar_reason}")
             _fresh_open_check(source, log_dir)
             os.chmod(temporary, 0o600, follow_symlinks=False)
             temp_fd = os.open(temporary, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -880,13 +903,17 @@ def _archive_one(
             raise ValueError("封存前來源資訊改變")
         if _sha256_file(source) != original_sha:
             raise ValueError("封存前來源 SHA-256 改變")
-        if msa_stage_compress._sidecar_reason(source) is not None:
-            raise ValueError("封存前出現 SQLite sidecar 或寫入鎖")
+        sidecar_reason = msa_stage_compress._sidecar_reason(source, writer_lock)
+        if sidecar_reason is not None:
+            raise ValueError(f"封存前出現 SQLite sidecar 或寫入鎖: {sidecar_reason}")
         _fresh_open_check(source, log_dir)
         final_info = source.lstat()
         if msa_stage_compress.FileVersion.from_stat(final_info) != version:
             raise ValueError("移到 Trash 前來源資訊改變")
         keep_for_resume = True
+        lock_changed = writer_lock.changed_reason()
+        if lock_changed is not None:
+            raise ValueError(lock_changed)
         trash_path = _trash_file(source, final_info)
         if os.path.lexists(source) or not trash_path.is_file():
             raise OSError("來源移到 Trash 後讀回檢查失敗")
@@ -936,6 +963,8 @@ def _archive_one(
                     current_archive = archive.lstat()
                     if msa_stage_compress.FileVersion.from_stat(current_archive) == archive_version:
                         archive.unlink()
+        if writer_lock is not None:
+            writer_lock.release()
 
 
 def _validate_archive_input(
@@ -1371,6 +1400,7 @@ def _main(
             executable=cast(str, executable),
             min_size=min_size,
             free_bytes=free_bytes or (lambda parent: shutil.disk_usage(parent).free),
+            lsof_probe=lsof_probe,
         )
         results.append(result)
         output.write(

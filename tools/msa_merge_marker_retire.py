@@ -757,7 +757,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         root = canonical_project_root()
         scratch = root / ".task-data/_scratch"
-        if args.execute and check_main_freshness("msa_delete", ["--execute"]):
+        if args.execute and check_main_freshness("msa_merge_marker_retire", ["--execute"]):
             return 2
         if args.operation == "restore":
             ensure_idle()

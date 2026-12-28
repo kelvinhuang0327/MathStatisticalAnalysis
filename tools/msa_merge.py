@@ -191,6 +191,7 @@ if __package__:
     from .msa_merge_space import (
         SpaceEstimate,
         completion_note,
+    ensure_import_space,
         estimate_space,
         estimate_stage,
         import_space_lease,
@@ -225,6 +226,7 @@ else:
     from tools.msa_merge_space import (
         SpaceEstimate,
         completion_note,
+        ensure_import_space,
         estimate_space,
         estimate_stage,
         import_space_lease,
@@ -235,6 +237,36 @@ else:
 
 def _sha256(path: Path) -> str:
     return sha256_file(path)
+
+
+def _require_import_space(
+    estimate: SpaceEstimate,
+    target: Path,
+    space_root: Path,
+    *,
+    label: str,
+    own_code: str | None,
+    preview_passed: bool,
+    paths: Sequence[Path] = (),
+    wait_if_insufficient: bool = True,
+) -> str:
+    if own_code is None:
+        return require_space(
+            estimate,
+            shutil.disk_usage(target.parent).free,
+            space_root,
+            label=label,
+        )
+    return ensure_import_space(
+        estimate,
+        space_root,
+        label=label,
+        own_code=own_code,
+        available_bytes=lambda: shutil.disk_usage(target.parent).free,
+        preview_passed=preview_passed,
+        paths=paths,
+        wait_if_insufficient=wait_if_insufficient,
+    )
 
 
 def _readonly(path: Path) -> sqlite3.Connection:
@@ -3942,9 +3974,12 @@ def _preview_atomic_import(
     selection_bounds: dict[str, int],
     stage_run_ids: set[str],
     target_before_rows: dict[str, int] | None = None,
+    preview_path: Path | None = None,
 ) -> tuple[dict[str, Any], ActivationPlan, tuple[tuple[str, str, str, str], ...]]:
     """Simulate the staged import on a temporary APFS clone and plan stage activations."""
-    preview_path = target.parent / _atomic_preview_name(target.name)
+    if preview_path is None:
+        preview_path = target.parent / _atomic_preview_name(target.name)
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         _clonefile(target, preview_path)
         os.chmod(preview_path, 0o600)
@@ -4122,18 +4157,76 @@ def _merge_and_activate_single_version_cohorts(
     allow_identical_overlap: bool,
     accept_activated_holds: bool,
     promote_preview: bool = False,
+    preview_observer: Callable[[dict[str, Any]], None] | None = None,
+    confirmation: Callable[[dict[str, Any]], bool] | None = None,
     allow_source_mismatch: tuple[str, ...] = (),
+    backup_path: Path | None = None,
 ) -> int:
-    with ExitStack() as cleanup:
+    """Run an unchanged single import or lease the full batch preflight and write."""
+    batch_mode = preview_observer is not None or confirmation is not None or backup_path is not None
+    if promote_preview and batch_mode:
+        raise ValueError("preview promotion does not support the import queue")
+    if not execute or not batch_mode:
+        with ExitStack() as cleanup:
+            return _merge_and_activate_single_version_cohorts_impl(
+                source_arg,
+                execute=execute,
+                clone_target=clone_target,
+                allow_identical_overlap=allow_identical_overlap,
+                accept_activated_holds=accept_activated_holds,
+                preview_observer=preview_observer,
+                confirmation=confirmation,
+                allow_source_mismatch=allow_source_mismatch,
+                backup_path=backup_path,
+                promote_preview=promote_preview,
+                cleanup=cleanup,
+            )
+
+    root = canonical_project_root()
+    source = _resolve_stage_source(source_arg)
+    target = (
+        _registered_backfill_database()
+        if clone_target is None
+        else _validated_clone_target(clone_target, root)
+    )
+    require_project_database_write_ready(target)
+    estimate = estimate_stage(
+        source,
+        target,
+        floor_bytes=clone_space_requirement(source.stat().st_size),
+    )
+    backup_directory = (
+        root / "data" / "databases" / "backups" if clone_target is None else target.parent
+    )
+    approved_backup = backup_path or backup_directory / (
+        f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
+    )
+    if (
+        approved_backup.parent != backup_directory
+        or approved_backup.exists()
+        or approved_backup.is_symlink()
+    ):
+        raise ValueError("approved backup path is outside the target backup directory or exists")
+    preview = root / ".task-data" / "_scratch" / _atomic_preview_name(target.name)
+    lease_paths = (preview, approved_backup, Path(f"{target}-journal"))
+    with import_space_lease(
+        estimate,
+        lease_root(root),
+        paths=lease_paths,
+        wait_on_capacity=True,
+    ) as space_code:
         return _merge_and_activate_single_version_cohorts_impl(
             source_arg,
             execute=execute,
             clone_target=clone_target,
             allow_identical_overlap=allow_identical_overlap,
             accept_activated_holds=accept_activated_holds,
-            promote_preview=promote_preview,
+            preview_observer=preview_observer,
+            confirmation=confirmation,
             allow_source_mismatch=allow_source_mismatch,
-            cleanup=cleanup,
+            space_code=space_code,
+            backup_path=approved_backup,
+            preview_path=preview,
         )
 
 
@@ -4144,9 +4237,14 @@ def _merge_and_activate_single_version_cohorts_impl(
     clone_target: Path | None,
     allow_identical_overlap: bool,
     accept_activated_holds: bool,
-    promote_preview: bool,
-    cleanup: ExitStack,
+    preview_observer: Callable[[dict[str, Any]], None] | None = None,
+    confirmation: Callable[[dict[str, Any]], bool] | None = None,
     allow_source_mismatch: tuple[str, ...] = (),
+    space_code: str | None = None,
+    backup_path: Path | None = None,
+    preview_path: Path | None = None,
+    promote_preview: bool = False,
+    cleanup: ExitStack | None = None,
 ) -> int:
     """Merge one stage and activate its eligible single-version cohorts atomically."""
     root = canonical_project_root()
@@ -4188,11 +4286,14 @@ def _merge_and_activate_single_version_cohorts_impl(
         promote_preview=promote_preview,
     )
     space_root = lease_root(root)
-    initial_space_report = require_space(
+    initial_space_report = _require_import_space(
         estimate,
-        shutil.disk_usage(target.parent).free,
+        target,
         space_root,
         label="APFS clone-backed preview",
+        own_code=space_code,
+        preview_passed=False,
+        paths=tuple(path for path in (preview_path, backup_path) if path is not None),
     )
 
     overlap_summary = _check_target(target, source, allow_identical_overlap=allow_identical_overlap)
@@ -4220,11 +4321,11 @@ def _merge_and_activate_single_version_cohorts_impl(
             }
     else:
         target_before_rows = prepared_target_snapshot.rows
-    preview_path: Path | None = None
     preview_space_code: str | None = None
     preview_before_confirmation_sha256: str | None = None
     raw_predicted_plan: ActivationPlan
     if promote_preview:
+        assert cleanup is not None
         preview_space_code = cleanup.enter_context(import_space_lease(estimate, space_root))
         preview_result = cleanup.enter_context(
             _committed_atomic_import_preview(
@@ -4257,6 +4358,7 @@ def _merge_and_activate_single_version_cohorts_impl(
                 selection_bounds=bounds,
                 stage_run_ids=stage_run_ids,
                 target_before_rows=target_before_rows,
+                preview_path=preview_path,
             )
     predicted_plan, source_parity_guard = _guard_source_parity_plan(
         raw_predicted_plan,
@@ -4299,13 +4401,34 @@ def _merge_and_activate_single_version_cohorts_impl(
         ))
         + "; APFS clonefile is required"
     )
-    print(
-        ("預覽完成，等你輸入 y；按 y 後會驗證並將預覽換上，保留舊庫作備份。"  # noqa: RUF001
-         if promote_preview else
-         "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。"),  # noqa: RUF001
-        file=sys.stderr,
-        flush=True,
+    backup_directory = (
+        root / "data" / "databases" / "backups" if clone_target is None else target.parent
     )
+    if backup_path is not None and (
+        backup_path.parent != backup_directory
+        or backup_path.exists()
+        or backup_path.is_symlink()
+    ):
+        raise ValueError("approved backup path is outside the target backup directory or exists")
+    approval = json.loads(json.dumps({
+        "source": str(source),
+        "stage_sha256": stage_hash,
+        "manifest_sha256": manifest_hash,
+        "cells": estimate.cells,
+        "tickets": estimate.tickets,
+        "activation": _activation_plan_identity(predicted_plan)[0],
+        "backup_path": str(backup_path) if backup_path is not None else None,
+    }, sort_keys=True))
+    if preview_observer is not None:
+        preview_observer(approval)
+    if preview_observer is None and confirmation is None:
+        print(
+            ("預覽完成，等你輸入 y；按 y 後會驗證並將預覽換上，保留舊庫作備份。"  # noqa: RUF001
+             if promote_preview else
+             "預覽完成，等你輸入 y；按 y 後會再次預覽、建立備份、匯入資料、驗證並寫入異動紀錄。"),  # noqa: RUF001
+            file=sys.stderr,
+            flush=True,
+        )
     if not execute:
         print("Preview only; no database or evidence files were written.")
         return 0
@@ -4313,27 +4436,34 @@ def _merge_and_activate_single_version_cohorts_impl(
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
 
-    backup_directory = (
-        root / "data" / "databases" / "backups" if clone_target is None else target.parent
-    )
-    backup = backup_directory / (
+    backup = backup_path or backup_directory / (
         f"{target.name}.{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{uuid.uuid4().hex}.sqlite3"
     )
     print(f"Backup: {backup}")
-    if confirm_owner_write(
-        "Continue? [y/N] ",
-        notification_message=notification_text(
-            len(manifest.get("strategies", [])),
-            manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
-        ),
-    ) != "y":
+    confirmed = (
+        confirmation(approval)
+        if confirmation is not None
+        else confirm_owner_write(
+            "Continue? [y/N] ",
+            notification_message=notification_text(
+                len(manifest.get("strategies", [])),
+                manifest.get("table_rows", {}).get("replay_backfill_cells", 0),
+            ),
+        ) == "y"
+    )
+    if not confirmed:
         print("Cancelled")
         return 1
 
+    held_space_code = preview_space_code if promote_preview else space_code
+    write_space_lease = (
+        nullcontext(held_space_code)
+        if held_space_code is not None
+        else import_space_lease(estimate, space_root)
+    )
     with (
         _interrupt_to_exception(),
-        (nullcontext(preview_space_code) if promote_preview else
-         import_space_lease(estimate, space_root)) as space_code,
+        write_space_lease as active_space_code,
         _lease(lease, str(manifest["task_id"])),
         _acquire_writer_lock(target),
     ):
@@ -4342,6 +4472,7 @@ def _merge_and_activate_single_version_cohorts_impl(
         # would reject our own lease before any import work can begin.
         _check_recovery_needed(target)
         if promote_preview:
+            assert cleanup is not None
             if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
                 raise ValueError("target has SQLite sidecars after confirmation")
             target_guard = cleanup.enter_context(
@@ -4353,12 +4484,15 @@ def _merge_and_activate_single_version_cohorts_impl(
             if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
                 raise ValueError("target acquired SQLite sidecars after confirmation")
         if not promote_preview:
-            require_space(
+            _require_import_space(
                 estimate,
-                shutil.disk_usage(target.parent).free,
+                target,
                 space_root,
                 label="APFS clone-backed import after acquiring the writer lock",
-                own_code=space_code,
+                own_code=active_space_code,
+                preview_passed=True,
+                paths=tuple(path for path in (preview_path, backup) if path is not None),
+                wait_if_insufficient=False,
             )
         verified = verify_registry(root)
         if verified.status != "OK" or verified.registry_sha256 != registry.registry_sha256:
@@ -4542,12 +4676,15 @@ def _merge_and_activate_single_version_cohorts_impl(
             raise ValueError("import or activation plan changed after confirmation")
         if prepared_target_snapshot is None or _sha256(target) != prepared_target_snapshot.sha256:
             raise ValueError("target changed after confirmation")
-        require_space(
+        _require_import_space(
             estimate,
-            shutil.disk_usage(target.parent).free,
+            target,
             space_root,
             label="APFS clone-backed import after the locked preview",
-            own_code=space_code,
+            own_code=active_space_code,
+            preview_passed=True,
+            paths=tuple(path for path in (preview_path, backup) if path is not None),
+            wait_if_insufficient=False,
         )
 
         backup_artifact = _backup(

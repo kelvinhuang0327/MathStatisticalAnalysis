@@ -616,6 +616,135 @@ def test_ci_reason_distinguishes_missing_stale_and_malformed_evidence() -> None:
     assert stale["pr_ci_reason"] == "STALE_EVIDENCE"
 
 
+def test_ci_malformed_or_conflicting_fields_never_pass_or_crash() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    cases: list[tuple[str, dict[str, object], str]] = [
+        (
+            "unhashable-conclusion",
+            {
+                "statusCheckRollup": [
+                    {"status": "COMPLETED", "conclusion": {"unexpected": "object"}}
+                ]
+            },
+            "MALFORMED_EVIDENCE",
+        ),
+        (
+            "conflicting-check-head-aliases",
+            {
+                "statusCheckRollup": [
+                    {
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                        "headRefOid": "current-head",
+                        "headSha": "different-head",
+                    }
+                ]
+            },
+            "HEAD_MISMATCH",
+        ),
+        (
+            "malformed-check-head",
+            {
+                "statusCheckRollup": [
+                    {
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                        "headRefOid": {"unexpected": "object"},
+                    }
+                ]
+            },
+            "MALFORMED_EVIDENCE",
+        ),
+        (
+            "malformed-check-status",
+            {"statusCheckRollup": [{"status": ["COMPLETED"], "conclusion": "SUCCESS"}]},
+            "MALFORMED_EVIDENCE",
+        ),
+        (
+            "malformed-rollup-object",
+            {"statusCheckRollup": {"state": "SUCCESS"}},
+            "MALFORMED_EVIDENCE",
+        ),
+    ]
+    for code, details, reason in cases:
+        row = build_digest(
+            [{"code": code, "status": "IN_PROGRESS", "pr": 21}],
+            [
+                {
+                    "number": 21,
+                    "state": "OPEN",
+                    "headRefOid": "current-head",
+                    **details,
+                }
+            ],
+            [],
+            now=now,
+            previous={},
+            pr_stale=False,
+        )["tasks"][0]
+        assert row["pr_ci"] == "UNKNOWN"
+        assert row["pr_ci_reason"] == reason
+
+    malformed_summary_head = build_digest(
+        [{"code": "bad-summary-head", "status": "IN_PROGRESS", "pr": 22}],
+        [
+            {
+                "number": 22,
+                "state": "OPEN",
+                "headRefOid": "current-head",
+                "checksHeadOid": {"unexpected": "object"},
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            }
+        ],
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert malformed_summary_head["pr_ci"] == "UNKNOWN"
+    assert malformed_summary_head["pr_ci_reason"] == "MALFORMED_EVIDENCE"
+
+    empty_rollup = build_digest(
+        [{"code": "empty", "status": "IN_PROGRESS", "pr": 23}],
+        [
+            {
+                "number": 23,
+                "state": "OPEN",
+                "headRefOid": "current-head",
+                "statusCheckRollup": [],
+            }
+        ],
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert empty_rollup["pr_ci"] == "MISSING"
+    assert empty_rollup["pr_ci_reason"] == "NO_CHECKS"
+
+
+def test_ci_head_mismatch_wins_over_matching_primary_head() -> None:
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    row = build_digest(
+        [{"code": "head-alias", "status": "IN_PROGRESS", "pr": 24}],
+        [
+            {
+                "number": 24,
+                "state": "OPEN",
+                "headRefOid": "current-head",
+                "checksHeadOid": "previous-head",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
+            }
+        ],
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert row["pr_ci"] == "UNKNOWN"
+    assert row["pr_ci_reason"] == "HEAD_MISMATCH"
+
+
 def test_failure_is_not_hidden_by_pending_cancelled_or_skipped_checks() -> None:
     now = datetime(2026, 12, 25, 12, tzinfo=UTC)
     checks = [

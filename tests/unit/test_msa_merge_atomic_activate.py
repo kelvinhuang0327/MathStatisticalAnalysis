@@ -291,6 +291,13 @@ def _stage(
 def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     scratch = tmp_path / ".task-data" / "_scratch" / "atomic"
     scratch.mkdir(parents=True)
+    # The lease CLI validates every registered output path. Keep this synthetic
+    # test world inside its own temporary root without relying on the real repo.
+    monkeypatch.setattr(
+        msa_space_lease,
+        "_ALLOWED_PATH_ROOTS",
+        (*msa_space_lease._ALLOWED_PATH_ROOTS, tmp_path),
+    )
     target = scratch / "target.sqlite3"
     _create_database(target, lineage=True)
     source = _stage(tmp_path / "stage" / "stage.sqlite3")
@@ -1264,10 +1271,7 @@ def test_target_changed_after_its_check_is_refused_without_import(
     monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
 
     assert merge_module.main(
-        [
-            "--source", str(source), FLAG, "--promote-preview", "--execute",
-            "--clone-target", str(target),
-        ]
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
     ) == 1
 
     assert "target changed after confirmation" in capsys.readouterr().err
@@ -1295,12 +1299,81 @@ def test_post_write_foreign_key_violation_restores_the_original_clone(
     monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
 
     assert merge_module.main(
+        ["--source", str(source), FLAG, "--execute", "--clone-target", str(target)]
+    ) == 1
+
+    assert "foreign-key violations" in capsys.readouterr().err
+    assert target.read_bytes() == before_bytes
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_promoted_preview_refuses_a_target_changed_after_its_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    changed: list[str] = []
+    confirmation_calls: list[str] = []
+
+    def change(path: Path) -> None:
+        with sqlite3.connect(path) as connection:
+            connection.execute("PRAGMA user_version=7")
+        changed.append(_sha256(path))
+
+    def confirm(prompt: str, **_kwargs: object) -> str:
+        confirmation_calls.append(prompt)
+        return "y"
+
+    _after_preparation(monkeypatch, change)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+
+    assert merge_module.main(
         [
             "--source", str(source), FLAG, "--promote-preview", "--execute",
             "--clone-target", str(target),
         ]
     ) == 1
 
+    assert "target changed during preview" in capsys.readouterr().err
+    assert confirmation_calls == []
+    assert _sha256(target) == changed[0]
+    assert not (target.parent / "clone-merge-changelog.jsonl").exists()
+
+
+def test_promoted_preview_foreign_key_violation_is_never_promoted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, source = _world(tmp_path, monkeypatch)
+    before_bytes = target.read_bytes()
+    original_readback = merge_module._readback
+    previews: list[Path] = []
+
+    def readback_then_orphan(*args: Any, **kwargs: Any) -> None:
+        original_readback(*args, **kwargs)
+        previews.append(args[1])
+        if len(previews) == 1:  # leave the pre-confirmation preview intact
+            return
+        with sqlite3.connect(args[1]) as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("CREATE TABLE orphan_parent (id INTEGER PRIMARY KEY)")
+            connection.execute("CREATE TABLE orphan (id INTEGER REFERENCES orphan_parent(id))")
+            connection.execute("INSERT INTO orphan VALUES (404)")
+
+    def confirm(_prompt: str, **_kwargs: object) -> str:
+        return "y"
+
+    monkeypatch.setattr(merge_module, "_readback", readback_then_orphan)
+    monkeypatch.setattr(merge_module, "confirm_owner_write", confirm)
+    monkeypatch.setattr("sys.stdin", _Terminal("y\n"))
+
+    assert merge_module.main(
+        [
+            "--source", str(source), FLAG, "--promote-preview", "--execute",
+            "--clone-target", str(target),
+        ]
+    ) == 1
+
+    assert len(previews) == 2
     assert "foreign-key violations" in capsys.readouterr().err
     assert target.read_bytes() == before_bytes
     assert not (target.parent / "clone-merge-changelog.jsonl").exists()
@@ -1485,7 +1558,11 @@ def test_atomic_import_refuses_reserved_space_at_every_gate(
     )
 
     assert status == 1
-    assert "other-task" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "other-task" in captured.err
+    if moment in {"after-lock", "after-locked-preview"}:
+        assert "不等待或重試" in captured.err
+        assert "SPACE_WAIT" not in captured.out
     assert len(previews) == {
         "before-preview": 0,
         "before-prompt": 1,

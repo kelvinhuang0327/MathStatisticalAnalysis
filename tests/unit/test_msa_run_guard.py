@@ -1003,6 +1003,57 @@ def test_g2_reproduces_missing_goal_case_from_pr_679_against_pr_682(
     assert f"SIMILAR={legacy_id}" in result.stdout
 
 
+def test_legacy_goalless_scan_skips_generated_owner_indexes(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_guard_module()
+    now = datetime.fromisoformat(os.environ["MSA_RUN_GUARD_NOW"])
+    canonical_codes = (
+        "legacy-no-goal",
+        "continued-legacy-code",
+        "output-root-legacy-code",
+    )
+    isolate_guard_root.mkdir(parents=True)
+    for code in canonical_codes:
+        owner_path = isolate_guard_root / code
+        owner_path.mkdir()
+        owner = {
+            "created_at": now.isoformat(),
+            "code": code,
+            "pr": None,
+            "branch": f"v2/{code}",
+            "goal": None,
+        }
+        (owner_path / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+
+    generated_indexes = (
+        f"continued-{'a' * 64}-branch-{'b' * 64}",
+        f"output-root-{'c' * 64}",
+    )
+    source_owner = isolate_guard_root / canonical_codes[0] / "owner.json"
+    for name in generated_indexes:
+        alias_path = isolate_guard_root / name
+        alias_path.mkdir()
+        (alias_path / "owner.json").write_bytes(source_owner.read_bytes())
+
+    owner_opens = 0
+    original_path_open = Path.open
+
+    def counted_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal owner_opens
+        if path.name == "owner.json":
+            owner_opens += 1
+        return cast(Any, original_path_open(path, *args, **kwargs))
+
+    monkeypatch.setattr(Path, "open", counted_open)
+    scan = module._GuardScan([isolate_guard_root])
+    records = module._legacy_goalless_records([isolate_guard_root], scan)
+
+    assert {path.name for path, _target, _aliases in records} == set(canonical_codes)
+    assert owner_opens == len(canonical_codes)
+
+
 def test_legacy_date_folder_collision_is_rejected(
     isolate_guard_root: Path,
     tmp_path: Path,
@@ -2475,7 +2526,8 @@ def test_same_registered_identifier_wins_before_created_output_path_validation(
     assert claimed.returncode == 0, claimed.stderr
     assert duplicate.returncode == 3
     assert "DUPLICATE_RUN=" in duplicate.stdout
-    assert "不要執行 --finish" in duplicate.stdout
+    assert "WARN=不要執行 --finish。由原登記對話處理。" in duplicate.stdout
+    assert "NEXT=" not in duplicate.stdout
     assert "must name a new, non-existent directory" not in duplicate.stderr
     assert not (isolate_guard_root / "output-root-duplicate" / "DONE").exists()
 

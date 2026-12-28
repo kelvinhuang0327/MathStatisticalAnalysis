@@ -811,6 +811,14 @@ def _low_battery() -> bool:
     return state.is_low_battery
 
 
+def _space_wait_monotonic() -> float:
+    return time.monotonic()
+
+
+def _space_wait_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
 def _wait_for_item_space(
     item: Item,
     index: int,
@@ -841,7 +849,7 @@ def _wait_for_item_space(
         reserved, holders = reserved_by_others(root, free, own_code=own_code)
         available = free - reserved
         short = max(0, item.estimate.required_bytes - available)
-        now = time.monotonic()
+        now = _space_wait_monotonic()
         if started is None:
             started = now
         elapsed = now - started
@@ -884,7 +892,7 @@ def _wait_for_item_space(
             )
         sleep_for = min(poll_seconds, max(0.0, max_seconds - elapsed))
         if sleep_for > 0:
-            time.sleep(sleep_for)
+            _space_wait_sleep(sleep_for)
         if _low_battery():
             raise ValueError("low battery: connect power before continuing")
 

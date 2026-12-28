@@ -570,8 +570,8 @@ def test_space_shortage_between_imports_preserves_first(
         monkeypatch.setattr(queue.shutil, "disk_usage", empty_disk)
         return result
 
-    monkeypatch.setattr(queue.time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(queue.time, "sleep", fake_sleep)
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
     assert calls == 1
@@ -868,8 +868,8 @@ def test_k1_waits_for_other_reservation_after_confirmation_and_completes_once(
 
     monkeypatch.setattr(queue, "_plan", counting_plan)
     monkeypatch.setattr(queue, "confirm_owner_write", confirm_then_block)
-    monkeypatch.setattr(queue.time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(queue.time, "sleep", fake_sleep)
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
 
     argv = ["run", "--clone-target", str(target)]
     for source in sources:
@@ -978,8 +978,8 @@ def test_k2_mutation_during_space_wait_is_rejected_with_zero_writes(
 
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", fail_if_merge_called)
     monkeypatch.setattr(queue, "confirm_owner_write", confirm_then_block)
-    monkeypatch.setattr(queue.time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(queue.time, "sleep", fake_sleep)
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
 
     assert queue._run(items, target, target) == 1
     assert merge_calls == 0
@@ -1040,8 +1040,8 @@ def test_k3_timeout_releases_lease_and_preserves_first_import(
         now += seconds
 
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", after_first_block)
-    monkeypatch.setattr(queue.time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(queue.time, "sleep", fake_sleep)
+    monkeypatch.setattr(queue, "_space_wait_monotonic", fake_monotonic)
+    monkeypatch.setattr(queue, "_space_wait_sleep", fake_sleep)
 
     with _tty_stdin(monkeypatch):
         assert queue._run(items, target, target) == 1
@@ -1096,7 +1096,7 @@ def test_k3_ctrl_c_releases_lease_and_preserves_first_import(
         raise KeyboardInterrupt("simulated Ctrl-C")
 
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", after_first_block)
-    monkeypatch.setattr(queue.time, "sleep", interrupt_sleep)
+    monkeypatch.setattr(queue, "_space_wait_sleep", interrupt_sleep)
 
     with _tty_stdin(monkeypatch):
         assert queue._run(items, target, target) == 1

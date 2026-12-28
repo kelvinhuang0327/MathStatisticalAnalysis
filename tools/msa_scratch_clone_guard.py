@@ -2426,6 +2426,58 @@ def _remove_unmodified_clone(
     a clone that is provably unchanged and unused is removed; every doubt,
     including a failed check, keeps the files.
     """
+
+    def remove(paths: tuple[Path, ...]) -> str | None:
+        removed: list[str] = []
+        for path in paths:
+            try:
+                path.unlink()
+            except OSError as exc:
+                done = ", ".join(removed) or "nothing"
+                return f"could not remove {path.name} ({exc}); already removed: {done}"
+            removed.append(path.name)
+        return None
+
+    return _unmodified_clone_issue(
+        clone_path, record, check_lsof_status, clone_path.parent, then=remove
+    )
+
+
+def released_clone_issue(
+    clone_path: Path,
+    *,
+    source_db: Path,
+    run_guard_root: Path,
+    space_lease_root: Path,
+    lsof_output_dir: Path,
+) -> str | None:
+    """Why this is not an unmodified, unused and released clone of source_db.
+
+    Read-only: nothing is removed. None means every check passed.
+    """
+    sidecar = _holder_sidecar(clone_path)
+    record, error = _record_from_sidecar(sidecar)
+    if record is None:
+        return error or "holder record is invalid"
+    if os.path.realpath(record["source_path"]) != os.path.realpath(source_db):
+        return "clone source is not the formal replay database"
+    liveness = holder_liveness(
+        sidecar, run_guard_root=run_guard_root, space_lease_root=space_lease_root
+    )
+    if liveness.status != "RELEASED" and (liveness.status != "ORPHAN" or liveness.errors):
+        return f"holder is not released or orphaned: {liveness.status}"
+    return _unmodified_clone_issue(clone_path, record, lsof_status, lsof_output_dir)
+
+
+def _unmodified_clone_issue(
+    clone_path: Path,
+    record: dict[str, Any],
+    check_lsof_status: LsofStatusChecker,
+    lsof_output_dir: Path,
+    *,
+    then: Callable[[tuple[Path, ...]], str | None] | None = None,
+) -> str | None:
+    """Prove one clone unchanged and unused; run then() while its lock is held."""
     writer_lock = Path(f"{clone_path}.writer.lock")
     paths = (clone_path, writer_lock, _holder_sidecar(clone_path))  # removal order
     try:
@@ -2455,7 +2507,7 @@ def _remove_unmodified_clone(
         lock_device, lock_inode = before[writer_lock][:2]
 
         # Probe before opening the lock, so this process is not one of the openers.
-        observations = check_lsof_status(paths, clone_path.parent)
+        observations = check_lsof_status(paths, lsof_output_dir)
         for path in paths:
             opened, detail = observations.get(path, (None, "no result"))
             if opened is None:
@@ -2476,14 +2528,8 @@ def _remove_unmodified_clone(
                 or _clone_shape_issue(clone_path) is not None
             ):
                 return "files changed while being checked"
-            removed: list[str] = []
-            for path in paths:
-                try:
-                    path.unlink()
-                except OSError as exc:
-                    done = ", ".join(removed) or "nothing"
-                    return f"could not remove {path.name} ({exc}); already removed: {done}"
-                removed.append(path.name)
+            if then is not None:
+                return then(paths)
         finally:
             os.close(descriptor)
     except (OSError, ValueError) as exc:

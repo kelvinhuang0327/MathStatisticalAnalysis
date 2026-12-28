@@ -341,6 +341,7 @@ from tools import msa_merge_space
 msa_merge.check_official_tool_version = lambda *_args, **_kwargs: 0
 msa_merge.check_main_freshness = lambda *_args, **_kwargs: 0
 msa_merge_space.msa_space_lease.check_official_tool_version = lambda *_args, **_kwargs: 0
+msa_merge_space.msa_space_lease._ALLOWED_PATH_ROOTS = (project,)
 # Keep import lease checks in the flow while avoiding the macOS-only df path on CI.
 msa_merge_space.msa_space_lease._read_available_bytes = lambda: 100 * 1024**3
 msa_merge.canonical_project_root = lambda: project

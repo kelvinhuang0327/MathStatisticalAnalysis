@@ -6,12 +6,17 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import pytest
 from tools import msa_stage_archive as archive
+from tools import msa_stage_compress
 from tools.msa_stage_compress import LsofSnapshot
+
+from lottolab.infrastructure.persistence import replay_backfill_store
 
 OLD_MTIME_NS = 1_700_000_000_000_000_000
 TEST_NOW_NS = 1_800_000_000_000_000_000
@@ -26,6 +31,7 @@ def _database(path: Path, *, mode: int = 0o640) -> Path:
             [(f"row-{index:06d}-{'x' * 120}",) for index in range(2500)],
         )
         connection.commit()
+    connection.close()  # real lsof would otherwise see this process holding the file
     os.chmod(path, mode)
     os.utime(path, ns=(OLD_MTIME_NS, OLD_MTIME_NS))
     return path
@@ -79,6 +85,7 @@ def _archive_one(
     *,
     zstd: str,
     free_bytes: int = 8 * archive.GIB,
+    lsof_probe: Callable[[Iterable[Path], Path], LsofSnapshot] = _empty_lsof,
 ) -> archive.ArchiveResult:
     trash = path.parent / "task-trash"
     trash.mkdir(exist_ok=True)
@@ -103,6 +110,7 @@ def _archive_one(
         executable=zstd,
         min_size=0,
         free_bytes=lambda _path: free_bytes,
+        lsof_probe=lsof_probe,
     )
 
 
@@ -511,3 +519,245 @@ def test_no_zstd_is_reported_for_archive_and_restore(
     result = archive._main(["restore"], stdout=output, scratch_root=scratch_root)
     assert result == 2
     assert "找不到 zstd" in output.getvalue()
+
+
+def _locked_database(scratch_root: Path) -> tuple[Path, Path]:
+    path = _database(scratch_root / "written" / "stage.sqlite3")
+    with replay_backfill_store._acquire_writer_lock(path):
+        pass  # the real writer leaves its 0-byte lock file behind
+    lock = Path(f"{path}.writer.lock")
+    assert lock.is_file() and lock.stat().st_size == 0
+    return path, lock
+
+
+def _assert_writer_refused(path: Path) -> None:
+    with (
+        pytest.raises(PermissionError, match="writer lock is held"),
+        replay_backfill_store._acquire_writer_lock(path),
+    ):
+        pass
+
+
+def test_unheld_writer_lock_is_archivable_and_left_untouched(scratch_root: Path) -> None:
+    path, lock = _locked_database(scratch_root)
+    before = lock.lstat()
+
+    candidate = _candidate(path, scratch_root)
+
+    assert candidate.eligible, candidate.reason
+    assert "無人持有" in candidate.reason
+    assert lock.lstat() == before
+    with replay_backfill_store._acquire_writer_lock(path):
+        pass
+
+
+def test_writer_lock_held_by_another_process_blocks(
+    scratch_root: Path, monkeypatch: pytest.MonkeyPatch, zstd: str
+) -> None:
+    path, lock = _locked_database(scratch_root)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl,sys; f=open(sys.argv[1],'rb'); fcntl.flock(f, fcntl.LOCK_EX); "
+            "print('READY', flush=True); sys.stdin.readline()",
+            str(lock),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "READY"
+        candidate = _candidate(path, scratch_root)
+        result = _archive_one(path, scratch_root, monkeypatch, zstd=zstd)
+    finally:
+        holder.communicate("\n", timeout=30)
+
+    assert not candidate.eligible and "持有(有人在寫)" in candidate.reason
+    assert result.status == "FAILED" and "持有(有人在寫)" in result.reason
+    assert path.exists() and not Path(f"{path}.zst").exists()
+
+
+@pytest.mark.parametrize("access", ["readers", "writers"])
+def test_open_but_unheld_writer_lock_blocks(
+    scratch_root: Path, monkeypatch: pytest.MonkeyPatch, zstd: str, access: str
+) -> None:
+    path, lock = _locked_database(scratch_root)
+
+    def lock_is_open(_paths: Iterable[Path], _log_dir: Path) -> LsofSnapshot:
+        opened = frozenset({lock.resolve()})
+        empty: frozenset[Path] = frozenset()
+        if access == "readers":
+            return LsofSnapshot(empty, opened, None)
+        return LsofSnapshot(opened, empty, None)
+
+    candidate = _candidate(path, scratch_root, lsof_probe=lock_is_open)
+    result = _archive_one(path, scratch_root, monkeypatch, zstd=zstd, lsof_probe=lock_is_open)
+
+    assert not candidate.eligible and "鎖檔被程序開啟" in candidate.reason
+    assert result.status == "FAILED" and "鎖檔被程序開啟" in result.reason
+    assert path.exists()
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [("nonzero", "不是 0 位元組"), ("symlink", "符號連結"), ("hardlink", "硬連結數為 2")],
+)
+def test_unconfirmable_writer_lock_blocks(
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    zstd: str,
+    kind: str,
+    expected: str,
+) -> None:
+    path, lock = _locked_database(scratch_root)
+    if kind == "nonzero":
+        lock.write_bytes(b"x")
+    elif kind == "symlink":
+        target = lock.with_name("elsewhere")
+        lock.rename(target)
+        lock.symlink_to(target)
+    else:
+        os.link(lock, lock.with_name("second-link"))
+
+    candidate = _candidate(path, scratch_root)
+    result = _archive_one(path, scratch_root, monkeypatch, zstd=zstd)
+
+    assert not candidate.eligible and expected in candidate.reason
+    assert result.status == "FAILED" and expected in result.reason
+    assert path.exists()
+
+
+def test_writer_lock_of_another_owner_blocks() -> None:
+    info = os.stat_result((stat.S_IFREG | 0o644, 1, 1, 1, os.getuid() + 1, 0, 0, 0, 0, 0))
+
+    reason = msa_stage_compress._writer_lock_file_reason(info)
+
+    assert reason is not None and "擁有者" in reason
+
+
+@pytest.mark.parametrize("starts_with_lock", [True, False])
+def test_writer_lock_replaced_or_created_during_comparison_blocks(
+    scratch_root: Path, monkeypatch: pytest.MonkeyPatch, zstd: str, starts_with_lock: bool
+) -> None:
+    if starts_with_lock:
+        path, lock = _locked_database(scratch_root)
+    else:
+        path = _database(scratch_root / "never-written" / "stage.sqlite3")
+        lock = Path(f"{path}.writer.lock")
+    real_test = archive._zstd_test
+
+    def swap_lock(temporary: Path, executable: str) -> None:
+        real_test(temporary, executable)
+        replacement = lock.with_name("replacement")
+        replacement.touch()
+        os.replace(replacement, lock)
+
+    monkeypatch.setattr(archive, "_zstd_test", swap_lock)
+
+    result = _archive_one(path, scratch_root, monkeypatch, zstd=zstd)
+
+    assert result.status == "FAILED" and "在處理期間" in result.reason
+    assert path.exists()
+    assert not Path(f"{path}.zst").exists()
+    assert not Path(f"{path}.archived.json").exists()
+
+
+def test_writer_is_refused_until_archive_has_finished(
+    scratch_root: Path, monkeypatch: pytest.MonkeyPatch, zstd: str
+) -> None:
+    path, lock = _locked_database(scratch_root)
+    real_test = archive._zstd_test
+    checked: list[str] = []
+
+    def test_while_writing_is_attempted(temporary: Path, executable: str) -> None:
+        _assert_writer_refused(path)
+        checked.append("compressing")
+        real_test(temporary, executable)
+
+    monkeypatch.setattr(archive, "_zstd_test", test_while_writing_is_attempted)
+    trash = path.parent / "trash"
+    trash.mkdir()
+
+    def move_to_trash(source: Path, _expected: os.stat_result) -> Path:
+        _assert_writer_refused(path)
+        checked.append("moving")
+        destination = trash / source.name
+        source.rename(destination)
+        return destination
+
+    def no_open_check(_path: Path, _log_dir: Path) -> None:
+        return None
+
+    monkeypatch.setattr(archive, "_trash_file", move_to_trash)
+    monkeypatch.setattr(archive, "_fresh_open_check", no_open_check)
+
+    result = archive._archive_one(
+        path,
+        scratch_root,
+        scratch_root / archive.LOG_DIRECTORY_NAME,
+        estimated_archive_bytes=1024,
+        private_bytes=20 * 1024 * 1024,
+        executable=zstd,
+        min_size=0,
+        free_bytes=lambda _path: 8 * archive.GIB,
+        lsof_probe=_empty_lsof,
+    )
+
+    assert result.status == "ARCHIVED", result.reason
+    assert checked == ["compressing", "moving"]
+    assert lock.is_file() and lock.stat().st_size == 0
+    with replay_backfill_store._acquire_writer_lock(path):
+        pass
+
+
+def test_archive_and_restore_cli_round_trip_with_real_lsof(
+    scratch_root: Path, monkeypatch: pytest.MonkeyPatch, zstd: str
+) -> None:
+    if sys.platform != "darwin" or shutil.which("lsof") is None:
+        pytest.skip("current-user lsof integration needs macOS and lsof")
+    path, lock = _locked_database(scratch_root)
+    before_bytes = path.read_bytes()
+    before = path.stat()
+    trash = scratch_root.parent / "trash"
+    trash.mkdir()
+
+    def move_to_trash(source: Path, _expected: os.stat_result) -> Path:
+        destination = trash / source.name
+        source.rename(destination)
+        return destination
+
+    monkeypatch.setattr(archive, "_trash_file", move_to_trash)
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def run(*argv: str) -> tuple[int, str]:
+        output = io.StringIO()
+        code = archive._main(
+            list(argv),
+            stdin=Terminal("y\n"),
+            stdout=output,
+            scratch_root=scratch_root,
+            private_size=lambda _path: 400 * 1024 * 1024,
+            estimate=lambda _path, _executable: 1024,
+            zstd=zstd,
+        )
+        return code, output.getvalue()
+
+    listing = scratch_root / "archive-list.txt"
+    listing.write_text(f"{path}\n", encoding="utf-8")
+    code, output = run("archive", "--from-list", str(listing), "--min-size-mib", "0")
+    assert code == 0, output
+    assert not path.exists(), output
+
+    listing.write_text(f"{path}.zst\n", encoding="utf-8")
+    code, output = run("restore", "--from-list", str(listing), "--min-size-mib", "0")
+    assert code == 0, output
+    assert path.read_bytes() == before_bytes
+    assert stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(before.st_mode)
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert lock.is_file() and lock.stat().st_size == 0

@@ -730,6 +730,41 @@ def test_reboot_resume_runs_a_claimed_resumable_job_once(
     assert after["reboot_resume_pending"] is False
 
 
+def test_stop_ends_the_running_command_and_its_descendants(
+    launchd: Launchd, tmp_path: Path
+) -> None:
+    pids_path = tmp_path / "pids"
+    tree = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)'])\n"
+        "with open(sys.argv[1] + '.tmp', 'w') as output:\n"
+        "    output.write(f'{os.getpid()} {child.pid}')\n"
+        "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+        "time.sleep(60)\n"
+    )
+    # --max-minutes takes the supervised path that every production command takes.
+    launchd.submit("tree", *_python(tree, str(pids_path)), extra=("--max-minutes", "1"))
+    _until(pids_path.exists)
+    pids = [int(value) for value in pids_path.read_text(encoding="utf-8").split()]
+
+    def running(pid: int) -> bool:
+        state = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state="], capture_output=True, text=True, check=False
+        ).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    try:
+        assert all(running(pid) for pid in pids)
+        result = launchd.call("stop", "--task-id", TASK, "--name", "tree")
+        assert result.returncode == 0, result.stderr
+        assert not any(running(pid) for pid in pids)  # already gone when stop returns
+        assert launchd.status("tree")["state"] == "stopped"
+    finally:
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+
+
 def test_stop_is_limited_to_its_own_job_and_live_pid(launchd: Launchd, tmp_path: Path) -> None:
     marker = tmp_path / "started"
     launchd.submit("long", *_python(COUNT_AND_HOLD, str(marker), str(tmp_path / "never")))

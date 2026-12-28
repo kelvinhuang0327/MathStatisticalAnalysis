@@ -914,6 +914,16 @@ def _execute(directory: Path) -> int:
         return 127 if isinstance(exc, FileNotFoundError) else 126
 
 
+def _wait_until_ended(pid: int, started: str, seconds: float = 15.0) -> bool:
+    """True once this exact process is gone; launchd ends a job after bootout returns."""
+    deadline = time.monotonic() + seconds
+    while _pid_start(pid) == started:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def _stop(directory: Path, task_id: str, name: str) -> int:
     label = _label(task_id, name)
     if _load(directory, task_id, name) is None:
@@ -939,12 +949,18 @@ def _stop(directory: Path, task_id: str, name: str) -> int:
         ):
             print("refusing: pid identity changed", file=sys.stderr)
             return 1
+        started = _pid_start(pid) if pid is not None else None
         record.update(state="stopped", ended_at=_now(), exit_code=-signal.SIGTERM)
         _write(directory, record)
     _bootout(label)  # outside the lock: the job records its own exit while stopping
+    # The main process ends only after the command it runs, so its end proves the stop.
+    ended = pid is None or started is None or _wait_until_ended(pid, started)
     _release_job_space_lease(record)
     record = _load(directory, task_id, name) or record
     _show(record)
+    if not ended:
+        print(f"stop was sent, but pid {pid} is still running; check it again", file=sys.stderr)
+        return 1
     return 0
 
 

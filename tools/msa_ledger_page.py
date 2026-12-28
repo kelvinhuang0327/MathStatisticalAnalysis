@@ -1079,9 +1079,41 @@ def is_mergeable_pr(pr: JsonObject) -> bool:
     if not isinstance(raw_checks, list) or not raw_checks:
         return False
     raw_check_items = cast(list[object], raw_checks)
-    checks = _object_list(raw_check_items)
-    if len(checks) != len(raw_check_items):
+    if not _valid_check_rollup(raw_check_items):
         return False
+    checks = _object_list(raw_check_items)
+    details_status = pr.get("prDetailsStatus")
+    if details_status not in (None, "DETAILED") or pr.get("prDetailsIssue") is not None:
+        return False
+
+    raw_pr_head = pr.get("headRefOid")
+    if raw_pr_head is not None and (not isinstance(raw_pr_head, str) or not raw_pr_head.strip()):
+        return False
+    pr_head = raw_pr_head if isinstance(raw_pr_head, str) else None
+    pr_head_alias = pr.get("headSha")
+    if pr_head_alias is not None and (
+        not isinstance(pr_head_alias, str)
+        or not pr_head_alias.strip()
+        or pr_head is None
+        or pr_head_alias != pr_head
+    ):
+        return False
+    if details_status == "DETAILED" and pr_head is None:
+        return False
+    checks_head = pr.get("checksHeadOid")
+    if checks_head is not None and (
+        not isinstance(checks_head, str)
+        or not checks_head.strip()
+        or pr_head is None
+        or checks_head != pr_head
+    ):
+        return False
+
+    for check in checks:
+        for field in ("headRefOid", "headSha"):
+            check_head = check.get(field)
+            if check_head is not None and check_head != pr_head:
+                return False
     return all(
         check.get("status") == "COMPLETED" and check.get("conclusion") == "SUCCESS"
         for check in checks

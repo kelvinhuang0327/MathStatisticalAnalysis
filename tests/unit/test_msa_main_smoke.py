@@ -273,6 +273,30 @@ def test_preflight_defers_import_and_low_space(
     )
 
 
+def test_worktree_state_can_live_in_its_main_checkout_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path / "main")
+    worktree = tmp_path / "worktree"
+    _git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
+    state_dir = repo / ".task-data" / "_scratch" / "task-state"
+
+    def no_blocker(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        smoke, "_preflight_blocker", no_blocker
+    )  # pyright: ignore[reportPrivateUsage]
+    result = smoke.run_smoke(
+        worktree,
+        state_dir=state_dir,
+        selected=("msa_stage_rerun_check",),
+    )
+
+    assert result["overall"] == smoke.STATUS_UNKNOWN
+    assert (state_dir / "runs").is_dir()
+
+
 def test_dependency_map_attributes_a_merge_to_its_imported_tool(
     tmp_path: Path,
 ) -> None:

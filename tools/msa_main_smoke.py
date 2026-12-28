@@ -1013,8 +1013,16 @@ def run_smoke(
 ) -> dict[str, Any]:
     repo_root = repo_root.resolve()
     state_dir = state_dir.resolve()
-    scratch_root = (repo_root / ".task-data" / "_scratch").resolve()
-    if not state_dir.is_relative_to(scratch_root) or state_dir == scratch_root:
+    scratch_roots = {(repo_root / ".task-data" / "_scratch").resolve()}
+    git_common = Path(
+        _git(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    )
+    if git_common.name == ".git":
+        scratch_roots.add((git_common.parent / ".task-data" / "_scratch").resolve())
+    if not any(
+        state_dir.is_relative_to(scratch_root) and state_dir != scratch_root
+        for scratch_root in scratch_roots
+    ):
         raise SmokeError("state directory must be under .task-data/_scratch")
     if "b649" in str(state_dir).casefold() or any(
         part.casefold() == "lotterynew" for part in state_dir.parts

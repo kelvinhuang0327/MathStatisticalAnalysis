@@ -2210,7 +2210,8 @@ class DeleteManager:
                 or tuple(checked_markers) != original_markers
                 or tuple(checked_release) != original_release
             ):
-                raise OSError("接替證明或複本例外在執行前失效；已拒絕移動目標。")
+                subject = "接替證明" if original_markers else "複本例外"
+                raise OSError(f"{subject}在執行前失效；已拒絕移動目標。")
         if decision.action == "worktree_remove":
             timeout = _worktree_remove_timeout_seconds(decision.file_count)
             result = self._run(

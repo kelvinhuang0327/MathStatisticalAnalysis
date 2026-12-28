@@ -21,7 +21,7 @@ import stat
 import sys
 import time
 from array import array
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -237,6 +237,110 @@ def exact_reclaim_bytes(files: Sequence[ExtentFile], target_paths: set[str]) -> 
     return reclaim_bytes
 
 
+def exact_reclaim_bytes_many(
+    files: Sequence[ExtentFile], target_sets: Mapping[str, set[str]]
+) -> dict[str, int | None]:
+    """Measure many target sets in one sorted physical-range sweep."""
+    result: dict[str, int | None] = {name: None for name in target_sets}
+    by_path = {entry.path: entry for entry in files}
+    valid_names: list[str] = []
+    target_paths_by_name: dict[str, set[str]] = {}
+    for name, target_paths in target_sets.items():
+        if not target_paths:
+            result[name] = 0
+            continue
+        if not target_paths.issubset(by_path):
+            continue
+        targets = [by_path[path] for path in target_paths]
+        if any(entry.extents is None or entry.device is None for entry in targets):
+            continue
+        target_devices = {entry.device for entry in targets}
+        if any(
+            entry.extents is None and (entry.device is None or entry.device in target_devices)
+            for entry in files
+            if entry.path not in target_paths
+        ):
+            continue
+        valid_names.append(name)
+        target_paths_by_name[name] = target_paths
+        result[name] = 0
+
+    if not valid_names:
+        return result
+
+    query_index = {name: index for index, name in enumerate(valid_names)}
+    queries_by_path: dict[str, list[int]] = {}
+    for name, target_paths in target_paths_by_name.items():
+        index = query_index[name]
+        for path in target_paths:
+            queries_by_path.setdefault(path, []).append(index)
+
+    files_by_device: dict[int, list[ExtentFile]] = {}
+    for entry in files:
+        if entry.extents is not None and entry.device is not None:
+            files_by_device.setdefault(entry.device, []).append(entry)
+
+    for device_entries in files_by_device.values():
+        streams: list[Iterable[tuple[int, int, int]]] = []
+        query_indexes_by_file: list[list[int]] = []
+        for file_index, entry in enumerate(device_entries):
+            normalized = _normalized_ranges(cast(ExtentRanges, entry.extents))
+            streams.append(_tagged_range_events(file_index, normalized))
+            query_indexes_by_file.append(queries_by_path.get(entry.path, []))
+
+        events = iter(heapq.merge(*streams, key=lambda event: event[0]))
+        upcoming = next(events, None)
+        endings: list[tuple[int, int]] = []
+        active_files = 0
+        active_query_counts = [0] * len(valid_names)
+        queries_by_active_count: list[set[int]] = [
+            set() for _ in range(len(device_entries) + 1)
+        ]
+        cursor: int | None = None
+
+        while upcoming is not None or endings:
+            next_start = upcoming[0] if upcoming is not None else None
+            next_end = endings[0][0] if endings else None
+            if next_start is None:
+                coordinate = cast(int, next_end)
+            elif next_end is None:
+                coordinate = next_start
+            else:
+                coordinate = min(next_start, next_end)
+
+            if cursor is not None and coordinate > cursor and active_files:
+                length = coordinate - cursor
+                for index in queries_by_active_count[active_files]:
+                    name = valid_names[index]
+                    result[name] = cast(int, result[name]) + length
+
+            while endings and endings[0][0] == coordinate:
+                _end, file_index = heapq.heappop(endings)
+                active_files -= 1
+                for index in query_indexes_by_file[file_index]:
+                    previous_count = active_query_counts[index]
+                    if previous_count:
+                        queries_by_active_count[previous_count].remove(index)
+                    active_query_counts[index] -= 1
+                    if active_query_counts[index]:
+                        queries_by_active_count[active_query_counts[index]].add(index)
+
+            while upcoming is not None and upcoming[0] == coordinate:
+                _start, end, file_index = upcoming
+                active_files += 1
+                for index in query_indexes_by_file[file_index]:
+                    previous_count = active_query_counts[index]
+                    if previous_count:
+                        queries_by_active_count[previous_count].remove(index)
+                    active_query_counts[index] += 1
+                    queries_by_active_count[active_query_counts[index]].add(index)
+                heapq.heappush(endings, (end, file_index))
+                upcoming = next(events, None)
+            cursor = coordinate
+
+    return result
+
+
 def _known_union_bytes(files: Sequence[ExtentFile]) -> int:
     ranges_by_device: dict[int, list[ExtentRanges]] = {}
     for entry in files:
@@ -328,7 +432,10 @@ def _known_group_metrics(
         active_formal = 0
         active_immediate = 0
         active_categories = {category: 0 for category in categories}
+        active_category_keys: set[str] = set()
         active_held = {clone_key: 0 for clone_key in held_by_clone}
+        active_held_keys: set[str] = set()
+        active_held_total = 0
         cursor: int | None = None
 
         while upcoming is not None or endings:
@@ -348,13 +455,19 @@ def _known_group_metrics(
                     formal_union += length
                 if active_immediate and active_immediate == active_files:
                     immediate_reclaim += length
-                for category, count in active_categories.items():
-                    if count and count == active_files:
-                        category_reclaim[category] += length
-                for clone_key, count in active_held.items():
-                    combined = active_immediate + count
-                    if combined and combined == active_files:
+                    for clone_key in held_by_clone:
                         held_combined_reclaim[clone_key] += length
+                if len(active_category_keys) == 1:
+                    category = next(iter(active_category_keys))
+                    if active_categories[category] == active_files:
+                        category_reclaim[category] += length
+                if (
+                    active_held_total
+                    and active_immediate + active_held_total == active_files
+                    and len(active_held_keys) == 1
+                    and active_immediate != active_files
+                ):
+                    held_combined_reclaim[next(iter(active_held_keys))] += length
 
             while endings and endings[0][0] == coordinate:
                 _end, index = heapq.heappop(endings)
@@ -364,8 +477,13 @@ def _known_group_metrics(
                 active_immediate -= int(immediate)
                 if category is not None:
                     active_categories[category] -= 1
+                    if active_categories[category] == 0:
+                        active_category_keys.remove(category)
                 for clone_key in held_groups:
                     active_held[clone_key] -= 1
+                    active_held_total -= 1
+                    if active_held[clone_key] == 0:
+                        active_held_keys.remove(clone_key)
 
             while upcoming is not None and upcoming[0] == coordinate:
                 _start, end, index = upcoming
@@ -374,9 +492,14 @@ def _known_group_metrics(
                 active_formal += int(formal)
                 active_immediate += int(immediate)
                 if category is not None:
+                    if active_categories[category] == 0:
+                        active_category_keys.add(category)
                     active_categories[category] += 1
                 for clone_key in held_groups:
+                    if active_held[clone_key] == 0:
+                        active_held_keys.add(clone_key)
                     active_held[clone_key] += 1
+                    active_held_total += 1
                 heapq.heappush(endings, (end, index))
                 upcoming = next(starts, None)
             cursor = coordinate
@@ -1038,7 +1161,6 @@ def _minimal_candidate_groups(
     results: list[dict[str, object]] = []
     for group_paths in grouped.values():
         target_paths = set(group_paths)
-        reclaim = exact_reclaim_bytes(files, target_paths)
         group_candidates = [candidates_by_path[path] for path in sorted(target_paths)]
         blockers: list[dict[str, object]] = []
         held_by_clone: dict[str, list[Candidate]] = {}
@@ -1047,7 +1169,6 @@ def _minimal_candidate_groups(
                 held_by_clone.setdefault(item.clone_key, []).append(item)
         for clone_key, assets in sorted(held_by_clone.items()):
             blocker_paths = {str(item.path) for item in assets}
-            keep_only_reclaim = exact_reclaim_bytes(files, target_paths - blocker_paths)
             blockers.append(
                 {
                     "path": clone_key,
@@ -1055,7 +1176,7 @@ def _minimal_candidate_groups(
                     "holder_status": assets[0].holder_status,
                     "last_activity": assets[0].last_activity,
                     "process_open": assets[0].process_open,
-                    "reclaim_if_this_is_the_only_blocker_bytes": keep_only_reclaim,
+                    "reclaim_if_this_is_the_only_blocker_bytes": None,
                     "candidate_paths": sorted(blocker_paths),
                     "release_command": (
                         None
@@ -1074,22 +1195,12 @@ def _minimal_candidate_groups(
         results.append(
             {
                 "file_count": len(target_paths),
-                "reclaim_bytes": reclaim,
+                "reclaim_bytes": None,
                 "paths": sorted(target_paths),
                 "blockers": blockers,
             }
         )
-    return sorted(
-        results,
-        key=lambda item: (
-            -(
-                item["reclaim_bytes"]
-                if isinstance(item["reclaim_bytes"], int)
-                else -1
-            ),
-            cast(list[str], item["paths"])[0],
-        ),
-    )
+    return results
 
 
 def _format_gib(value: object) -> str:
@@ -1103,6 +1214,7 @@ def build_report(
     observed_at: str | None = None,
     snapshot_temporary: bool = False,
     discovery: dict[str, object] | None = None,
+    extra_reclaim_queries: Mapping[str, set[str]] | None = None,
 ) -> dict[str, object]:
     file_by_path = {item.path: item for item in files}
     formal_paths = _group_paths(candidates, "formal_database")
@@ -1122,6 +1234,66 @@ def build_report(
         or (discovery is not None and discovery.get("scratch_inventory_complete") is False)
     )
     formal_records = [file_by_path[path] for path in sorted(formal_paths) if path in file_by_path]
+    minimal_groups = None if uncertain_inventory else _minimal_candidate_groups(candidates, files)
+
+    held_by_clone: dict[str, list[Candidate]] = {}
+    for item in candidates:
+        if item.category == "held_copy" and item.clone_key is not None:
+            held_by_clone.setdefault(item.clone_key, []).append(item)
+
+    reclaim_queries: dict[str, set[str]] = {}
+    all_candidates_query = "all-candidates"
+    held_query_keys: dict[str, str] = {}
+    group_query_keys: list[str] = []
+    blocker_query_keys: list[list[str]] = []
+    if not uncertain_inventory:
+        reclaim_queries[all_candidates_query] = all_candidate_paths
+        if minimal_groups is not None:
+            for group_index, group in enumerate(minimal_groups):
+                group_paths = set(cast(list[str], group["paths"]))
+                group_query_key = f"minimal-group:{group_index}"
+                group_query_keys.append(group_query_key)
+                reclaim_queries[group_query_key] = group_paths
+                blockers = cast(list[dict[str, object]], group["blockers"])
+                group_blocker_keys: list[str] = []
+                for blocker_index, blocker in enumerate(blockers):
+                    blocker_query_key = f"minimal-blocker:{group_index}:{blocker_index}"
+                    group_blocker_keys.append(blocker_query_key)
+                    blocker_paths = set(cast(list[str], blocker["candidate_paths"]))
+                    reclaim_queries[blocker_query_key] = group_paths - blocker_paths
+                blocker_query_keys.append(group_blocker_keys)
+        for held_index, (clone_key, assets) in enumerate(sorted(held_by_clone.items())):
+            held_query_key = f"held-only-blocker:{held_index}"
+            held_query_keys[clone_key] = held_query_key
+            held_paths = {str(item.path) for item in assets}
+            reclaim_queries[held_query_key] = all_candidate_paths - held_paths
+        if extra_reclaim_queries is not None:
+            reclaim_queries.update(extra_reclaim_queries)
+
+    reclaim_query_results = (
+        exact_reclaim_bytes_many(files, reclaim_queries)
+        if reclaim_queries
+        else {}
+    )
+    if minimal_groups is not None:
+        for group_index, group in enumerate(minimal_groups):
+            group["reclaim_bytes"] = reclaim_query_results.get(group_query_keys[group_index])
+            blockers = cast(list[dict[str, object]], group["blockers"])
+            for blocker_index, blocker in enumerate(blockers):
+                blocker["reclaim_if_this_is_the_only_blocker_bytes"] = reclaim_query_results.get(
+                    blocker_query_keys[group_index][blocker_index]
+                )
+        minimal_groups.sort(
+            key=lambda item: (
+                -(
+                    item["reclaim_bytes"]
+                    if isinstance(item["reclaim_bytes"], int)
+                    else -1
+                ),
+                cast(list[str], item["paths"])[0],
+            )
+        )
+
     exact_metrics = _known_group_metrics(candidates, files)
     known_union = (
         cast(int, exact_metrics["physical_extent_union_bytes"])
@@ -1158,9 +1330,14 @@ def build_report(
         )
     )
     all_candidates_reclaim = (
-        None if uncertain_inventory else exact_reclaim_bytes(files, all_candidate_paths)
+        None
+        if uncertain_inventory
+        else (
+            reclaim_query_results.get(all_candidates_query)
+            if reclaim_queries
+            else exact_reclaim_bytes(files, all_candidate_paths)
+        )
     )
-    minimal_groups = None if uncertain_inventory else _minimal_candidate_groups(candidates, files)
 
     category_summaries: dict[str, object] = {}
     categories = sorted({item.category for item in candidates})
@@ -1185,10 +1362,6 @@ def build_report(
             "paths": sorted(paths),
         }
 
-    held_by_clone: dict[str, list[Candidate]] = {}
-    for item in candidates:
-        if item.category == "held_copy" and item.clone_key is not None:
-            held_by_clone.setdefault(item.clone_key, []).append(item)
     held_results: list[dict[str, object]] = []
     held_combined_reclaim = (
         cast(dict[str, int], exact_metrics["held_combined_reclaim_bytes"])
@@ -1217,7 +1390,11 @@ def build_report(
                 "reclaim_if_this_is_the_only_blocker_bytes": (
                     None
                     if uncertain_inventory
-                    else exact_reclaim_bytes(files, all_candidate_paths - paths)
+                    else (
+                        reclaim_query_results.get(held_query_keys[clone_key])
+                        if clone_key in held_query_keys
+                        else exact_reclaim_bytes(files, all_candidate_paths - paths)
+                    )
                 ),
                 "release_command": (
                     None
@@ -1248,7 +1425,7 @@ def build_report(
         }
         for item in candidates
     ]
-    return cast(
+    report = cast(
         dict[str, object],
         json.loads(
             json.dumps(
@@ -1282,6 +1459,11 @@ def build_report(
             )
         ),
     )
+    if extra_reclaim_queries is not None:
+        report["extra_reclaim_query_bytes"] = {
+            name: reclaim_query_results.get(name) for name in extra_reclaim_queries
+        }
+    return report
 
 
 def _write_outputs(

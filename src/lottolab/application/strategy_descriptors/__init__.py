@@ -38,6 +38,7 @@ class StrategyDescriptor:
         "bhy1",
         "ehg4",
         "k5_switch_r9",
+        "fixed_reference",
     ]
     behavior: ReplayBehavior = ReplayBehavior.DETERMINISTIC
     source_file: str = ""

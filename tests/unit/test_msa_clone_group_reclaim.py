@@ -115,6 +115,55 @@ def test_unknown_files_are_not_counted_as_zero() -> None:
     assert reclaim.exact_reclaim_bytes(files, {"old-clone"}) is None
 
 
+def test_many_exact_reclaim_queries_match_individual_queries() -> None:
+    files = [
+        _file("formal", 1, ((0, 10),)),
+        _file("preview", 1, ((5, 15),)),
+        _file("old", 1, ((20, 25),)),
+        _file("other-volume", 2, ((50, 70),)),
+        _file("unknown-other-volume", 2, None),
+    ]
+    queries: dict[str, set[str]] = {
+        "formal": {"formal"},
+        "preview-and-old": {"preview", "old"},
+        "empty": set(),
+        "missing": {"not-in-inventory"},
+        "unknown-retained-on-another-volume": {"formal"},
+        "unknown-retained-on-target-volume": {"other-volume"},
+        "unknown-target": {"unknown-other-volume"},
+    }
+
+    actual = reclaim.exact_reclaim_bytes_many(files, queries)
+
+    assert actual == {
+        name: reclaim.exact_reclaim_bytes(files, paths) for name, paths in queries.items()
+    }
+    assert actual["formal"] == 5
+    assert actual["preview-and-old"] == 10
+    assert actual["empty"] == 0
+    assert actual["missing"] is None
+    assert actual["unknown-retained-on-another-volume"] == 5
+    assert actual["unknown-retained-on-target-volume"] is None
+    assert actual["unknown-target"] is None
+
+
+def test_report_returns_extra_reclaim_queries_from_the_shared_sweep() -> None:
+    files = [_file("formal", 1, ((0, 10),)), _file("preview", 1, ((5, 15),))]
+    candidates = [
+        reclaim.Candidate(Path("formal"), "formal_database", "KEEP", "formal"),
+        reclaim.Candidate(Path("preview"), "expired_preview", "DELETE", "expired"),
+    ]
+
+    report = reclaim.build_report(
+        candidates,
+        files,
+        observed_at="fixed",
+        extra_reclaim_queries={"preview-only": {"preview"}},
+    )
+
+    assert report["extra_reclaim_query_bytes"] == {"preview-only": 5}
+
+
 def test_empty_reclaim_list_reports_zero_without_a_delete_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

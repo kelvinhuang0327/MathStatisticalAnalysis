@@ -123,9 +123,9 @@ def _git_bytes(repository: Path, *arguments: str, input_bytes: bytes | None = No
     return result.stdout
 
 
-def _head_python_blobs(repository: Path) -> dict[str, str]:
+def _head_python_blobs(repository: Path, treeish: str = "HEAD") -> dict[str, str]:
     output = _git_bytes(
-        repository, "ls-tree", "-rz", "--full-tree", "HEAD", "--", *SEARCH_ROOTS
+        repository, "ls-tree", "-rz", "--full-tree", treeish, "--", *SEARCH_ROOTS
     )
     blobs: dict[str, str] = {}
     for entry in output.split(b"\0"):
@@ -281,10 +281,10 @@ def _default_cache_directory(repository: Path) -> Path:
 
 
 def build_import_graph(
-    repository: Path, *, cache_dir: Path | None = None
+    repository: Path, *, cache_dir: Path | None = None, treeish: str = "HEAD"
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Return reverse and direct import edges keyed by committed repository paths."""
-    blobs = _head_python_blobs(repository)
+    blobs = _head_python_blobs(repository, treeish)
     selected_cache = cache_dir if cache_dir is not None else _default_cache_directory(repository)
     cache_path = selected_cache / "import-lists-v1.json"
     records_by_blob = _read_cache(cache_path)
@@ -347,8 +347,9 @@ def affected_files(
     *,
     transitive: bool = True,
     cache_dir: Path | None = None,
+    treeish: str = "HEAD",
 ) -> set[str]:
-    reverse, _direct = build_import_graph(repository, cache_dir=cache_dir)
+    reverse, _direct = build_import_graph(repository, cache_dir=cache_dir, treeish=treeish)
     changed = set(changed_paths)
     unknown = changed - set(reverse)
     if unknown:

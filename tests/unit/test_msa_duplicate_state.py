@@ -136,7 +136,33 @@ def test_ended_chat_waits_for_the_guard_then_continues(tmp_path: Path) -> None:
 
     verdict = _judge(tmp_path, "a1")
 
-    assert (verdict.state, verdict.retry_minutes) == ("JUST_STOPPED", 10)
+    assert (verdict.state, verdict.retry_minutes) == ("JUST_STOPPED", 12)
+
+
+def test_chat_between_turns_is_not_taken_over(tmp_path: Path) -> None:
+    # Real case: CIS1 ended a turn to wait for its queued job; its files were an hour old.
+    _register(tmp_path, "a1")
+    _progress(tmp_path, "a1", 59)
+    _codex_log(tmp_path, 0, "task_started", "task_complete")
+
+    verdict = _judge(tmp_path, "a1")
+
+    assert (verdict.state, verdict.retry_minutes) == ("JUST_STOPPED", 30)
+
+
+def test_merged_branch_with_fresh_files_is_still_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real case: BRM2's branch was merged while its acceptance was still writing files.
+    def inferred(_path: Path, _owner: dict[str, object]) -> bool:
+        return True
+
+    monkeypatch.setattr(guard, "inferred_done_for_status", inferred)
+    _register(tmp_path, "a1")
+    _progress(tmp_path, "a1", 0)
+    _codex_log(tmp_path, 19, "task_started", "task_complete")
+
+    assert _judge(tmp_path, "a1").state == "IN_PROGRESS"
 
 
 def test_files_newer_than_the_ended_chat_mean_somebody_else_is_working(tmp_path: Path) -> None:

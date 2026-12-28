@@ -279,24 +279,24 @@ def classify(
     base = replace(base, evidence=(f"files_idle_minutes={idle}", chat.describe()))
     if chat.status == "working":
         return replace(base, state="IN_PROGRESS")
-    if blocked is None or guard.inferred_done_for_status(path, owner):
-        return replace(base, state="MERGED" if merged else "INTERRUPTED")
-    chat_idle = chat.idle_minutes
-    if chat_idle is None or idle + HANDOVER_MINUTES < chat_idle:
-        # Files newer than the owner's last turn mean somebody else is writing them.
-        return replace(base, state="IN_PROGRESS")
-    basis = guard._parent_stopped_basis(  # pyright: ignore[reportPrivateUsage]
-        path, code, roots[0], now
-    )
-    if basis is not None:
-        return replace(base, state="INTERRUPTED", evidence=(*base.evidence, basis))
-    printed = re.search(r"idle_minutes=(\d+)", blocked)
-    counted = int(printed.group(1)) if printed else 0
-    return replace(
-        base,
-        state="JUST_STOPPED",
-        retry_minutes=max(1, guard.PARENT_IDLE_MINUTES - counted),
-    )
+    waits: list[int] = []
+    if blocked is not None:
+        basis = guard._parent_stopped_basis(  # pyright: ignore[reportPrivateUsage]
+            path, code, roots[0], now
+        )
+        if basis is not None:
+            return replace(base, state="INTERRUPTED", evidence=(*base.evidence, basis))
+        if chat.idle_minutes is None or idle + HANDOVER_MINUTES < chat.idle_minutes:
+            # Files newer than the owner's last turn mean somebody else is writing them.
+            return replace(base, state="IN_PROGRESS")
+        printed = re.search(r"idle_minutes=(\d+)", blocked)
+        waits.append(guard.PARENT_IDLE_MINUTES - (int(printed.group(1)) if printed else 0))
+    if chat.idle_minutes is not None and chat.idle_minutes < guard.PARENT_IDLE_MINUTES:
+        # A chat that only waits for a job or CI ends its turn and comes back.
+        waits.append(guard.PARENT_IDLE_MINUTES - chat.idle_minutes)
+    if waits:
+        return replace(base, state="JUST_STOPPED", retry_minutes=max(1, *waits))
+    return replace(base, state="MERGED" if merged else "INTERRUPTED")
 
 
 def _continuation_codes(

@@ -9,6 +9,7 @@ import os
 import plistlib
 import sqlite3
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -2826,6 +2827,86 @@ def test_execute_batch_rechecks_each_target_after_protection_changes(
         "MOVED_TO_TRASH",
         "BLOCKED_ON_RECHECK",
     ]
+
+
+def test_execute_rechecks_running_worktree_process_after_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "process-worktree")
+    started: list[subprocess.Popen[str]] = []
+    executed: list[str] = []
+
+    class StartProcessOnConfirm(FakeInput):
+        def readline(self, size: int = -1) -> str:
+            process = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=worktree,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            started.append(process)
+            time.sleep(0.2)
+            return "y\n"
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "WORKTREE_REMOVED", "unexpected fixture execution"
+
+    def no_recent_use(
+        _manager: msa_delete.DeleteManager, _target: str, *, cached_only: bool = False
+    ) -> None:
+        del _manager, _target, cached_only
+
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent_use)
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    output = io.StringIO()
+    try:
+        status = context.manager().run(
+            str(worktree),
+            execute=True,
+            stdin=StartProcessOnConfirm("y\n", interactive=True),
+            stdout=output,
+        )
+    finally:
+        for process in started:
+            process.terminate()
+            process.wait(timeout=5)
+
+    assert status == 1
+    assert executed == []
+    assert "工作樹有執行中的程序" in output.getvalue()
+    assert f"PID {started[0].pid}" in output.getvalue()
+
+
+def test_batch_preview_reuses_one_process_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    first = tmp_path / "first-worktree"
+    second = tmp_path / "second-worktree"
+    manager = context.manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    manager._batch_worktree_entries = [  # pyright: ignore[reportPrivateUsage]
+        {"worktree": str(first)},
+        {"worktree": str(second)},
+    ]
+    calls: list[tuple[Path, ...]] = []
+
+    def scan(
+        roots: tuple[Path, ...],
+    ) -> dict[Path, list[msa_delete.msa_update_main.ProcessAssessment]]:
+        calls.append(tuple(roots))
+        return {root.resolve(): [] for root in roots}
+
+    monkeypatch.setattr(msa_delete.msa_update_main, "inspect_processes_by_checkout", scan)
+
+    assert manager._processes_using_worktree(first) == []  # pyright: ignore[reportPrivateUsage]
+    assert manager._processes_using_worktree(second) == []  # pyright: ignore[reportPrivateUsage]
+    assert calls == [(first, second)]
 
 
 def test_batch_snapshot_expires_and_scan_error_blocks_every_target(

@@ -1532,6 +1532,8 @@ def _restore(backup: Path, target: Path, original_hash: str) -> None:
 def _verify_target_integrity(target: Path) -> None:
     """Keep both post-write checks used by activation merges."""
     with closing(_readonly(target)) as connection:
+        # Index lookups revisit pages; the 2 MB default rereads the database many times over.
+        configure_cache(connection)
         reporter = ProgressReporter("integrity_check", 1)
         reporter.attach(connection)
         try:

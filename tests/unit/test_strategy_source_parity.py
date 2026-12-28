@@ -139,3 +139,52 @@ def test_layout_entry_requires_matching_parent(tmp_path: Path) -> None:
         load_strategy_source_parity(path)
 
     assert error.value.reason_code == "LAYOUT_PARENT_MISSING"
+
+
+def test_pwl1_power_13_have_one_final_source_disposition_each() -> None:
+    expected = {
+        "power_biglotto_backtest_10bet": "SAME",
+        "power_biglotto_five_me_5bet": "SAME",
+        "power_biglotto_tme_3bet": "SAME",
+        "power_biglotto_exhaustive_audit_3bet": "SAME",
+        "power_biglotto_random_core_satellite_3bet": "SAME",
+        "power_biglotto_random_zone_split_3bet": "SAME",
+        "power_biglotto_zone_split_3bet": "SAME",
+        "power_biglotto_core_satellite_12bet": "DIFFERENT",
+        "power_biglotto_high_prize_trend_7bet": "DIFFERENT",
+        "power_biglotto_attention_replay_1bet": "UNRESOLVED",
+        "power_biglotto_must_hit_top6_1bet": "UNRESOLVED",
+        "power_biglotto_two_bet_final_2bet": "UNRESOLVED",
+        "power_biglotto_two_bet_final_2bet_layout": "UNRESOLVED",
+    }
+    registry = load_strategy_source_parity()
+    entries = [
+        entry
+        for entry in registry.entries.values()
+        if entry.lottery_type == "POWER_LOTTO" and entry.strategy_id in expected
+    ]
+
+    assert len(entries) == len(expected) == 13
+    assert {entry.strategy_id for entry in entries} == set(expected)
+    for entry in entries:
+        assert entry.conclusion == expected[entry.strategy_id]
+        assert entry.compared_periods == 100
+        if entry.conclusion == "SAME":
+            assert entry.different_periods == 0
+            assert not entry.blocks_activation
+        elif entry.conclusion == "DIFFERENT":
+            assert entry.different_periods == 100
+            assert entry.blocks_activation
+        else:
+            assert entry.different_periods is None
+            assert entry.blocks_activation
+        assert entry.reason.strip()
+        assert "待確認" not in entry.reason
+        assert entry.evidence_path.strip()
+
+    layout = next(
+        entry
+        for entry in entries
+        if entry.strategy_id == "power_biglotto_two_bet_final_2bet_layout"
+    )
+    assert layout.inherited_from_strategy_id == "power_biglotto_two_bet_final_2bet"

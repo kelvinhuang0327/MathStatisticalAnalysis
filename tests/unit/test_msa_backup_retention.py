@@ -602,6 +602,8 @@ def test_preview_changes_nothing_and_writes_no_log(env: Env) -> None:
     assert code == 0
     assert "只預覽，沒有刪除任何東西" in text
     assert "預估可回收私有大小" in text
+    assert "備份私有大小合計接近 0" in text
+    assert "tools/msa_clone_group_reclaim.py" in text
     assert snapshot(env.backups) == before_backups
     assert env.changelog.read_bytes() == before_changelog
     assert not env.log.exists()
@@ -822,7 +824,7 @@ def patch_per_user_lsof(
         if command[-1:] == ["-v"]:
             response = version or FakeProcess(0, stderr=MACOS_LSOF_VERSION)
             assert kwargs["timeout"] == 15
-        elif "-F0pfn" in command:
+        elif "-F0pcfn" in command:
             response = FakeProcess(1)
             assert kwargs["timeout"] == 60
         else:
@@ -867,7 +869,7 @@ def test_macos_lsof_version_and_per_user_sentinel_prove_clear_status(
     reason = check(target, coverage_probe=probe)
     assert calls == [
         ["/fake/lsof", "-v"],
-        ["/fake/lsof", "-nP", "-F0pfn", "--", str(target.resolve())],
+        ["/fake/lsof", "-nP", "-F0pcfn", "--", str(target.resolve())],
         ["/fake/lsof", "-nP", "-w", "-F", "pn", "-u", str(os.getuid())],
     ]
     assert reason is None
@@ -955,7 +957,7 @@ def test_macos_version_does_not_clear_unsafe_backup(
     runtime = dataclass_replace(env.runtime(), open_check=open_check)
     plan = msa_backup_retention.build_plan(runtime, keep=1)
     rows = by_name(plan)
-    assert calls[-1] == ["/fake/lsof", "-nP", "-F0pfn", "--", str(target.resolve())]
+    assert calls[-1] == ["/fake/lsof", "-nP", "-F0pcfn", "--", str(target.resolve())]
     assert rows[T1].action == "SKIP" and reason in rows[T1].reason
     assert rows[T3].action == "KEEP"
     assert not plan.deletions and not unlinks
@@ -973,7 +975,7 @@ def test_lsof_check_treats_open_unknown_and_failed_as_not_deletable(
     assert "UNKNOWN" in (check(target) or "")
     assert calls == [
         ["/fake/lsof", "-v"],
-        ["/fake/lsof", "-nP", "-F0pfn", "--", str(target)],
+        ["/fake/lsof", "-nP", "-F0pcfn", "--", str(target)],
     ]
 
     alias = tmp_path / "backup-alias.sqlite3"
@@ -1198,6 +1200,133 @@ def test_both_backup_sources_skip_unknown_open_status(env: Env) -> None:
     assert "UNKNOWN" in rows[listed.name].reason
     assert rows[orphan.name].action == "SKIP"
     assert "UNKNOWN" in rows[orphan.name].reason
+
+
+def test_atomic_exchange_backup_is_kept_when_it_is_the_only_backup(env: Env) -> None:
+    backup = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange"
+    )
+
+    row = by_name(env.plan())[backup.name]
+
+    assert row.action == "KEEP"
+
+
+def test_atomic_exchange_backup_retention_keeps_newest_and_lists_older(env: Env) -> None:
+    older = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange", data=b"old"
+    )
+    newer = env.add_backup(
+        T2, "2026-12-13T07:04:25+00:00", kind="atomic_exchange", data=b"new"
+    )
+
+    rows = by_name(env.plan())
+
+    assert rows[newer.name].action == "KEEP"
+    assert rows[older.name].action == "DELETE"
+
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=env.runtime(), stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert not older.exists()
+    assert newer.is_file()
+
+
+def test_open_atomic_exchange_backup_is_never_deleted(env: Env) -> None:
+    backup = env.add_backup(
+        T1, "2026-12-12T13:14:39+00:00", kind="atomic_exchange"
+    )
+    env.open_paths.add(str(backup))
+
+    row = by_name(env.plan())[backup.name]
+    output = io.StringIO()
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=env.runtime(), stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert row.action == "SKIP"
+    assert "仍被開啟" in row.reason
+    assert backup.is_file()
+
+
+def test_execute_reports_open_pid_and_does_not_unlink_backup(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    older = env.add_backup(T1, "2026-12-12T13:14:39+00:00")
+    env.add_backup(T3, "2026-12-13T07:04:25+00:00")
+    output_record = f"p123\0\ncworker\0\nf3r\0\nn{older}\0\n"
+    patch_lsof(monkeypatch, found=True, result=FakeProcess(0, stdout=output_record))
+    runtime = dataclass_replace(
+        env.runtime(), open_check=msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    )
+    unlinks: list[Path] = []
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", unlinks.append)
+    output = io.StringIO()
+
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=runtime, stdin=TtyInput("y\n"), stdout=output
+    )
+
+    assert code == 0
+    assert older.exists()
+    assert unlinks == []
+    assert "PID 123（worker）" in output.getvalue()
+    assert "等它結束後重跑" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "truncated",
+        "missing_pid",
+        "missing_fd",
+        "filename_newline",
+        "extra_newline",
+        "stderr",
+        "unknown_field",
+    ],
+)
+def test_execute_never_unlinks_backup_when_lsof_is_incomplete(
+    env: Env, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    older = env.add_backup(T1, "2026-12-12T13:14:39+00:00")
+    env.add_backup(T3, "2026-12-13T07:04:25+00:00")
+    valid = f"p123\0\ncworker\0\nf3r\0\nn{older}\0\n"
+    outputs = {
+        "truncated": valid[:-2],
+        "missing_pid": f"cworker\0\nf3r\0\nn{older}\0\n",
+        "missing_fd": f"p123\0\ncworker\0\nn{older}\0\n",
+        "filename_newline": f"p123\0\ncworker\0\nf3r\0\nn{older}\ncontinued\0\n",
+        "extra_newline": f"p123\0\ncworker\0\nf3r\0\nn{older}\0\n\n",
+        "stderr": valid,
+        "unknown_field": f"p123\0\nxunknown\0\nf3r\0\nn{older}\0\n",
+    }
+    patch_lsof(
+        monkeypatch,
+        found=True,
+        result=FakeProcess(
+            0,
+            stdout=outputs[case],
+            stderr="lsof: warning" if case == "stderr" else "",
+        ),
+    )
+    runtime = dataclass_replace(
+        env.runtime(), open_check=msa_backup_retention._lsof_open_reason  # pyright: ignore[reportPrivateUsage]
+    )
+    unlinks: list[Path] = []
+    monkeypatch.setattr(msa_backup_retention.os, "unlink", unlinks.append)
+
+    code = msa_backup_retention.main(
+        ["--execute"], runtime=runtime, stdin=TtyInput("y\n"), stdout=io.StringIO()
+    )
+
+    assert code == 0
+    assert older.exists()
+    assert unlinks == []
 
 
 def test_execute_rechecks_open_state_and_identity_before_unlink(

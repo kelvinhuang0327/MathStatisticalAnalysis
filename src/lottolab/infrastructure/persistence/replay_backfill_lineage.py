@@ -465,25 +465,152 @@ def resolve_execution_lineage_groups(
     This is only a cohort identity selector. It does not define a Run target universe,
     denominator, completeness, provenance, score, or ranking result.
     """
+    return _resolve_execution_lineage_groups(connection)
+
+
+def resolve_execution_lineage_groups_for_strategies(
+    connection: sqlite3.Connection,
+    lottery_type: str,
+    strategy_ids: frozenset[str],
+) -> tuple[ExecutionLineageResolution, ...]:
+    """Resolve only the requested strategy identities for lightweight status reads."""
+    if not strategy_ids:
+        return ()
+    return _resolve_execution_lineage_groups(connection, lottery_type, strategy_ids)
+
+
+_EXECUTION_COHORT_COLUMNS = (
+    "lottery_type",
+    "strategy_id",
+    "strategy_version",
+    "execution_version",
+)
+
+
+def _find_execution_cohort_index(connection: sqlite3.Connection) -> str | None:
+    """Return an index on replay_backfill_cells whose leading columns are the cohort key."""
+    for index_row in connection.execute("PRAGMA index_list(replay_backfill_cells)"):
+        index_name = cast(str, index_row[1])
+        quoted = index_name.replace('"', '""')
+        columns = tuple(
+            cast(str, col_row[2])
+            for col_row in connection.execute(f'PRAGMA index_info("{quoted}")')
+        )
+        if columns[:4] == _EXECUTION_COHORT_COLUMNS:
+            return index_name
+    return None
+
+
+def _distinct_cohort_column_values(
+    connection: sqlite3.Connection,
+    quoted_index: str,
+    prefix: tuple[str, ...],
+) -> list[str]:
+    """Enumerate distinct values for the next cohort column via equality-prefix seeks."""
+    column = _EXECUTION_COHORT_COLUMNS[len(prefix)]
+    prefix_clause = " AND ".join(
+        f"{name}=?" for name in _EXECUTION_COHORT_COLUMNS[: len(prefix)]
+    )
+    found: list[str] = []
+    if prefix_clause:
+        first_sql = (
+            f'SELECT {column} FROM replay_backfill_cells INDEXED BY "{quoted_index}" '
+            f"WHERE {prefix_clause} ORDER BY {column} LIMIT 1"
+        )
+        next_sql = (
+            f'SELECT {column} FROM replay_backfill_cells INDEXED BY "{quoted_index}" '
+            f"WHERE {prefix_clause} AND {column}>? ORDER BY {column} LIMIT 1"
+        )
+    else:
+        first_sql = (
+            f'SELECT {column} FROM replay_backfill_cells INDEXED BY "{quoted_index}" '
+            f"ORDER BY {column} LIMIT 1"
+        )
+        next_sql = (
+            f'SELECT {column} FROM replay_backfill_cells INDEXED BY "{quoted_index}" '
+            f"WHERE {column}>? ORDER BY {column} LIMIT 1"
+        )
+    row = connection.execute(first_sql, prefix).fetchone()
+    while row is not None:
+        last = cast(str, row[0])
+        found.append(last)
+        row = connection.execute(next_sql, (*prefix, last)).fetchone()
+    return found
+
+
+def _observed_execution_versions_by_seek(
+    connection: sqlite3.Connection,
+    index_name: str,
+    lottery_type: str | None,
+    strategy_ids: frozenset[str] | None,
+) -> dict[ExecutionCohortKey, set[str]]:
+    quoted_index = index_name.replace('"', '""')
+    observed: dict[ExecutionCohortKey, set[str]] = {}
+    lotteries = (
+        [lottery_type]
+        if lottery_type is not None
+        else _distinct_cohort_column_values(connection, quoted_index, ())
+    )
+    for lottery in lotteries:
+        strategies = (
+            sorted(strategy_ids)
+            if strategy_ids is not None
+            else _distinct_cohort_column_values(connection, quoted_index, (lottery,))
+        )
+        for sid in strategies:
+            versions = _distinct_cohort_column_values(connection, quoted_index, (lottery, sid))
+            for sv in versions:
+                executions = _distinct_cohort_column_values(
+                    connection, quoted_index, (lottery, sid, sv)
+                )
+                if executions:
+                    observed[(lottery, sid, sv)] = set(executions)
+    return observed
+
+
+def _resolve_execution_lineage_groups(
+    connection: sqlite3.Connection,
+    lottery_type: str | None = None,
+    strategy_ids: frozenset[str] | None = None,
+) -> tuple[ExecutionLineageResolution, ...]:
     owns_transaction = not connection.in_transaction
     if owns_transaction:
         connection.execute("BEGIN")
     try:
         verify_execution_lineage_schema(connection)
-        observed: dict[ExecutionCohortKey, set[str]] = {}
-        for row in connection.execute(
-            "SELECT lottery_type,strategy_id,strategy_version,execution_version "
-            "FROM replay_backfill_cells"
-        ):
-            key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[:3]))
-            observed.setdefault(key, set()).add(cast(str, row[3]))
+        filters: list[str] = []
+        parameters: list[str] = []
+        if lottery_type is not None:
+            filters.append("lottery_type=?")
+            parameters.append(lottery_type)
+        if strategy_ids is not None:
+            filters.append(f"strategy_id IN ({','.join('?' for _ in strategy_ids)})")
+            parameters.extend(sorted(strategy_ids))
+        filter_sql = f" WHERE {' AND '.join(filters)}" if filters else ""
+
+        cohort_index = _find_execution_cohort_index(connection)
+        observed: dict[ExecutionCohortKey, set[str]]
+        if cohort_index is not None:
+            observed = _observed_execution_versions_by_seek(
+                connection, cohort_index, lottery_type, strategy_ids
+            )
+        else:
+            observed = {}
+            for row in connection.execute(
+                "SELECT lottery_type,strategy_id,strategy_version,execution_version "
+                f"FROM replay_backfill_cells{filter_sql}",
+                parameters,
+            ):
+                key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[:3]))
+                observed.setdefault(key, set()).add(cast(str, row[3]))
 
         decisions: dict[ExecutionCohortKey, list[RawExecutionDecisionRow]] = {}
         for row in connection.execute(
             "SELECT decision_type,execution_version,replacement_execution_version,"
             "decision_actor,decision_basis,source_locator,source_sha256,"
             "lottery_type,strategy_id,strategy_version "
-            "FROM replay_backfill_execution_lineage"
+            f"FROM replay_backfill_execution_lineage{filter_sql}",
+            parameters,
         ):
             key = cast(ExecutionCohortKey, tuple(cast(str, value) for value in row[7:10]))
             raw_decision: RawExecutionDecisionRow = tuple(row[:7])

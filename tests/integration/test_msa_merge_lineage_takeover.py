@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 from tests.msa_tool_version_support import stub_official_tool_version
-from tools import msa_merge, msa_merge_lineage_takeover
+from tools import msa_merge, msa_merge_lineage_takeover, msa_space_lease
 from tools.msa_ranking_acceptance import ranking_items
 
 from lottolab.application.historical_replay_adapters import (
@@ -58,8 +58,11 @@ pytestmark = pytest.mark.synthetic
 
 
 @pytest.fixture(autouse=True)
-def allow_synthetic_cli_version_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+def allow_synthetic_cli_version_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     stub_official_tool_version(monkeypatch, msa_merge)
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (tmp_path,))
 
 FLAG = "--take-over-lineage"
 # Warm-ups of three and one draws, as the two Big Lotto K=10 candidates have 300 and 1.

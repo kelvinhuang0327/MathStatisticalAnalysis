@@ -15,6 +15,13 @@ function row(overrides: Record<string, unknown> = {}) {
     strategy_name: 'Included synthetic strategy',
     registered: true,
     strategy_version: 'v1',
+    source_parity: {
+      conclusion: 'NOT_CHECKED',
+      compared_periods: null,
+      different_periods: null,
+      repaired_strategy_id: null,
+      repaired_strategy_enabled: null,
+    },
     parameter_source_category: 'SOURCE_UNKNOWN',
     parameter_lookahead_status: 'UNDETERMINED',
     parameter_source_text: '參數：來源不明',
@@ -202,6 +209,20 @@ describe('explicit read-only ranking preview', () => {
       await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
         .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
       expect(request).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('rejects a missing or malformed source parity result', async () => {
+    const missing = row() as Record<string, unknown>
+    delete missing.source_parity
+    const malformed = [
+      payload({ items: [missing] }),
+      payload({ items: [row({ source_parity: { conclusion: 'SAME', compared_periods: 1, different_periods: 2 } })] }),
+    ]
+    for (const body of malformed) {
+      const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
+      await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, request))
+        .rejects.toMatchObject({ kind: 'MALFORMED_RESPONSE' })
     }
   })
 
@@ -397,5 +418,40 @@ describe('explicit read-only ranking preview', () => {
     const result = await fetchOfficialRankingWithExclusionRecording(lottery, window, request)
     expect(result.excluded_items).toMatchObject(body.excluded_items)
     expect(request.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'POST'])
+  })
+
+  it('accepts CONFIRMED_FUTURE_PARAMETERS exclusion reason and count', async () => {
+    const body = payload({
+      eligibility_summary: {
+        strategy_versions: 2,
+        included: 1,
+        excluded: 1,
+        excluded_by_reason: {
+          NO_MANIFEST: 0,
+          CUTOFF_UNKNOWN: 0,
+          SOURCE_UNKNOWN: 0,
+          CONFIRMED_FUTURE_PARAMETERS: 1,
+        },
+      },
+      excluded_items: [
+        row({
+          strategy_id: 'power_biglotto_elite_7bet_layout',
+          strategy_version: 'v0.1-p638-wave4+layout_v1',
+          parameter_source_category: 'BACKTEST_SELECTED',
+          parameter_lookahead_status: 'CONFIRMED_FUTURE',
+          parameter_source_text: '參數：按回測勝率挑選；確認用到未來資料，期別未記錄（沿用大樂透原策略）',
+          rank: null,
+          comparison_rank: null,
+          comparison_group_id: null,
+          comparison_group_size: null,
+          comparison_note: 'NOT_RANKED',
+          ranking_exclusion_reason: 'CONFIRMED_FUTURE_PARAMETERS',
+        }),
+      ],
+    })
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(response(body))
+    const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, request)
+    expect(result.excluded_items).toHaveLength(1)
+    expect(result.excluded_items?.[0]?.ranking_exclusion_reason).toBe('CONFIRMED_FUTURE_PARAMETERS')
   })
 })

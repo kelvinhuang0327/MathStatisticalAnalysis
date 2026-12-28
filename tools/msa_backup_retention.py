@@ -29,6 +29,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
@@ -38,7 +39,9 @@ from typing import Literal, Protocol, TextIO, cast
 
 if __package__:
     from .msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -53,7 +56,9 @@ if __package__:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -402,9 +407,9 @@ def _read_changelog(path: Path) -> tuple[list[_ChangelogBackup], int]:
         kind = kind_value if isinstance(kind_value, str) else None
         time_value = record.get("time_utc")
         parsed = _parse_time(time_value)
-        if kind == "apfs_clone" and parsed is None:
+        if kind in {"apfs_clone", "atomic_exchange"} and parsed is None:
             raise RetentionError(
-                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 apfs_clone，但 time_utc 缺少或"
+                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 {kind}，但 time_utc 缺少或"
                 "無法解析；無法判斷哪一份最新，整批停止。"
             )
         entry = _ChangelogBackup(
@@ -514,11 +519,11 @@ def _classify_changelog_entry(entry: _ChangelogBackup, runtime: Runtime) -> tupl
     name_reason = _name_skip_reason(path.name)
     if name_reason is not None:
         return _row(path, "SKIP", name_reason, runtime, info=info, entry=entry), False
-    if entry.kind != "apfs_clone":
+    if entry.kind not in {"apfs_clone", "atomic_exchange"}:
         reason = (
             "changelog 標示 full_copy 備份，不處理"
             if entry.kind == "full_copy"
-            else f"changelog 的 backup_kind={entry.kind!r}，不是 apfs_clone，不處理"
+            else f"changelog 的 backup_kind={entry.kind!r}，不是受支援的備份類型，不處理"
         )
         return _row(path, "SKIP", reason, runtime, info=info, entry=entry), False
     if not _name_is_backup_shaped(path.name):
@@ -767,7 +772,7 @@ def print_plan(plan: Plan, output: TextIO) -> None:
     output.write(f"備份資料夾：{plan.backups_dir}\n")
     output.write(
         f"MERGE_CHANGELOG.jsonl 共 {plan.changelog_rows} 筆；"
-        f"只留最新 {plan.keep} 份 apfs_clone 備份\n"
+        f"只留最新 {plan.keep} 份 apfs_clone／atomic_exchange 備份\n"
     )
     for row in plan.rows:
         if row.change_counter is not None:
@@ -792,6 +797,12 @@ def print_plan(plan: Plan, output: TextIO) -> None:
         "（私有大小只是估計：幾份 clone 彼此共用的區塊，要全部刪掉才會釋放。）\n"
         "（clone 的建立時間沿用原檔，不是備份時間；排序只看 changelog 時間。）\n"
     )
+    if known <= NEAR_ZERO_RECLAIM_BYTES and unknown == 0 and plan.deletions:
+        output.write(
+            "備份私有大小合計接近 0；複本共用區塊可能要和其他舊複本整組刪除才會釋出，請執行：\n"
+            f"cd {CANONICAL_REPO} && {CANONICAL_REPO}/.venv/bin/python -B "
+            "tools/msa_clone_group_reclaim.py\n"
+        )
 
 
 def _append_log(path: Path, record: dict[str, object]) -> None:
@@ -804,15 +815,19 @@ def _append_log(path: Path, record: dict[str, object]) -> None:
         os.fsync(stream.fileno())
 
 
-def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
-    """Parse complete NUL-delimited ``-F0pfn`` output without printing it."""
+def _parse_lsof_names(stdout: str) -> tuple[tuple[int, str | None, str], ...] | None:
+    """Parse complete ``-F0pcfn`` rows, including lsof's single separator LF."""
     if not stdout:
         return ()
-    if not stdout.endswith("\0") or "\r" in stdout:
+    if "\r" in stdout:
         return None
-    fields = stdout[:-1].split("\0")
-    names: list[str] = []
-    have_pid = False
+    normalized = stdout.replace("\0\n", "\0")
+    if not normalized.endswith("\0") or "\n" in normalized:
+        return None
+    fields = normalized[:-1].split("\0")
+    rows: list[tuple[int, str | None, str]] = []
+    pid: int | None = None
+    command: str | None = None
     have_fd = False
     have_name = False
     for field in fields:
@@ -820,30 +835,49 @@ def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
             return None
         key, value = field[0], field[1:]
         if key == "p":
-            if have_fd and not have_name:
+            if pid is not None and (not have_fd or not have_name):
                 return None
             if not value.isascii() or not value.isdecimal() or int(value) < 1:
                 return None
-            have_pid = True
+            pid = int(value)
+            command = None
             have_fd = False
             have_name = False
+        elif key == "c":
+            if pid is None or command is not None or have_fd or not value:
+                return None
+            if any(unicodedata.category(character) == "Cc" for character in value):
+                return None
+            command = value
         elif key == "f":
-            if not have_pid or not value or (have_fd and not have_name):
+            if pid is None or not value or (have_fd and not have_name):
                 return None
             have_fd = True
             have_name = False
         elif key == "n":
-            if not have_fd or not value or not value.startswith("/"):
+            if pid is None or not have_fd or have_name or not value or not value.startswith("/"):
                 return None
-            if any(ord(character) < 32 for character in value):
+            if any(unicodedata.category(character) == "Cc" for character in value):
                 return None
-            names.append(value)
+            rows.append((pid, command, value))
             have_name = True
         else:
             return None
-    if have_fd and not have_name:
+    if pid is not None and (not have_fd or not have_name):
         return None
-    return tuple(names)
+    return tuple(rows)
+
+
+def _format_lsof_open_reason(records: Sequence[tuple[int, str | None, str]]) -> str:
+    processes: dict[int, str | None] = {}
+    for pid, command, _name in records:
+        if pid not in processes or (processes[pid] is None and command is not None):
+            processes[pid] = command
+    labels = [
+        f"PID {pid}（{command}）" if command is not None else f"PID {pid}"
+        for pid, command in sorted(processes.items())
+    ]
+    return f"lsof 顯示目標檔案仍被開啟：{'、'.join(labels)}；等它結束後重跑，不處理"
 
 
 # macOS lsof 4.91 prints the entire -v banner on stderr. Match the full reply,
@@ -1085,7 +1119,7 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
     if version_result.returncode != 0 or version is None or version_result.args != version_argv:
         return "lsof 工具版本或版本輸出不完整，無法核實占用狀態，不處理"
 
-    argv = [lsof, "-nP", "-F0pfn", "--", str(target)]
+    argv = [lsof, "-nP", "-F0pcfn", "--", str(target)]
     try:
         result = subprocess.run(
             argv,
@@ -1107,7 +1141,7 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
         return "lsof 輸出格式無效或遭截斷，完整性 UNKNOWN，不處理"
 
     if names:
-        for raw_name in names:
+        for _pid, _command, raw_name in names:
             try:
                 alias_info = Path(raw_name).stat()
             except OSError:
@@ -1116,7 +1150,7 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
                 return "lsof 列出的檔案身分與目標不同，無法核實，不處理"
         if not _identity_is_unchanged(path, identity):
             return "目標在 lsof 查詢期間被替換或變更，不處理"
-        return "lsof 顯示目標檔案仍被開啟，不處理"
+        return _format_lsof_open_reason(names)
 
     if result.returncode not in {0, 1}:
         return f"lsof 結束碼 {result.returncode}，無法確認檔案沒有被開啟，不處理"

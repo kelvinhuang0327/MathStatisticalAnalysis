@@ -87,6 +87,176 @@ def _cells_by_rowid(
         )
 
 
+def _distinct_run_cell_run_ids(connection: sqlite3.Connection) -> list[str]:
+    """Enumerate distinct run_ids in replay_backfill_run_cells via PK skip-scan."""
+    found: list[str] = []
+    row = connection.execute(
+        "SELECT run_id FROM replay_backfill_run_cells ORDER BY run_id LIMIT 1"
+    ).fetchone()
+    while row is not None:
+        last = str(row[0])
+        found.append(last)
+        row = connection.execute(
+            "SELECT run_id FROM replay_backfill_run_cells "
+            "WHERE run_id>? ORDER BY run_id LIMIT 1",
+            (last,),
+        ).fetchone()
+    return found
+
+
+_MAX_CACHED_RUN_ROWIDS = 1_000_000
+
+
+def _all_lottery_run_ids(connection: sqlite3.Connection, lottery_type: str) -> list[str]:
+    """Return all run_ids whose manifest targets lottery_type (metadata only, no draw reads)."""
+    return [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT run_id FROM replay_backfill_runs "
+            "WHERE json_valid(manifest_json) "
+            "AND json_extract(manifest_json,'$.lottery_type')=? "
+            "ORDER BY run_id",
+            (lottery_type,),
+        )
+    ]
+
+
+def _unlinked_lottery_cell_rowids(
+    connection: sqlite3.Connection,
+    lottery_type: str,
+    cell_bound: str,
+    cell_parameters: tuple[object, ...],
+    own_run_ids: Sequence[str],
+    all_run_cell_run_ids: Sequence[str] | None = None,
+    cached_run_rowids: dict[str, array[int]] | None = None,
+    cache_run_ids: set[str] | None = None,
+) -> Generator[int]:
+    """Yield ascending rowids of lottery cells not linked to any run, in bounded memory."""
+    max_row = connection.execute(
+        "SELECT MAX(c.rowid) FROM replay_backfill_cells c WHERE c.lottery_type=?" + cell_bound,
+        cell_parameters,
+    ).fetchone()
+    if max_row is None or max_row[0] is None:
+        return
+    max_rowid = int(max_row[0])
+    if max_rowid <= 0:
+        return
+    # Fast O(1)-memory path when no run links exist at all.
+    if connection.execute("SELECT 1 FROM replay_backfill_run_cells LIMIT 1").fetchone() is None:
+        last_rowid = 0
+        while True:
+            batch = [
+                int(row[0])
+                for row in connection.execute(
+                    "SELECT c.rowid FROM replay_backfill_cells c "
+                    "WHERE c.rowid>? AND c.lottery_type=?" + cell_bound + " "
+                    "ORDER BY c.rowid LIMIT ?",
+                    (last_rowid, *cell_parameters, _ROWIDS_PER_STATEMENT),
+                )
+            ]
+            if not batch:
+                return
+            yield from batch
+            last_rowid = batch[-1]
+
+    # Compact bitset: 1 bit per rowid (~326 KiB for 2.6M cells, ~1 KiB for 8K cells).
+    bits = bytearray((max_rowid >> 3) + 1)
+    remaining_count = 0
+    for (rowid,) in connection.execute(
+        "SELECT c.rowid FROM replay_backfill_cells c WHERE c.lottery_type=?" + cell_bound,
+        cell_parameters,
+    ):
+        r = int(rowid)
+        idx = r >> 3
+        mask = 1 << (r & 7)
+        if not (bits[idx] & mask):
+            bits[idx] |= mask
+            remaining_count += 1
+    if remaining_count == 0:
+        return
+    cached_total = 0
+    for run_id in own_run_ids:
+        should_cache = (
+            cached_run_rowids is not None
+            and cache_run_ids is not None
+            and run_id in cache_run_ids
+            and cached_total < _MAX_CACHED_RUN_ROWIDS
+        )
+        run_buffer: array[int] | None = array("q") if should_cache else None
+        for (rowid,) in connection.execute(
+            "SELECT c.rowid FROM replay_backfill_run_cells r "
+            "JOIN replay_backfill_cells c ON c.cell_identity=r.cell_identity "
+            "WHERE r.run_id=? ORDER BY r.cell_identity",
+            (run_id,),
+        ):
+            r = int(rowid)
+            if run_buffer is not None:
+                run_buffer.append(r)
+                cached_total += 1
+                if cached_total > _MAX_CACHED_RUN_ROWIDS:
+                    run_buffer = None
+            if r <= max_rowid:
+                idx = r >> 3
+                mask = 1 << (r & 7)
+                if bits[idx] & mask:
+                    bits[idx] &= ~mask
+                    remaining_count -= 1
+        if run_buffer is not None and cached_run_rowids is not None:
+            cached_run_rowids[run_id] = run_buffer
+        if remaining_count == 0:
+            return
+
+    own_run_set = set(own_run_ids)
+    distinct_runs = (
+        list(all_run_cell_run_ids)
+        if all_run_cell_run_ids is not None
+        else _distinct_run_cell_run_ids(connection)
+    )
+    other_run_ids = [run_id for run_id in distinct_runs if run_id not in own_run_set]
+
+    batch_rowids: list[int] = []
+    for byte_index, byte_value in enumerate(bits):
+        if not byte_value:
+            continue
+        base = byte_index << 3
+        for bit in range(8):
+            if byte_value & (1 << bit):
+                batch_rowids.append(base + bit)
+                if len(batch_rowids) >= _ROWIDS_PER_STATEMENT:
+                    yield from _filter_unlinked_batch(connection, batch_rowids, other_run_ids)
+                    batch_rowids = []
+    if batch_rowids:
+        yield from _filter_unlinked_batch(connection, batch_rowids, other_run_ids)
+
+
+def _filter_unlinked_batch(
+    connection: sqlite3.Connection,
+    batch_rowids: list[int],
+    other_run_ids: Sequence[str],
+) -> Generator[int]:
+    if not other_run_ids:
+        yield from batch_rowids
+        return
+    candidate_by_id: dict[str, int] = {
+        str(row[1]): int(row[0])
+        for row in _cells_by_rowid(connection, "c.cell_identity", batch_rowids, "", ())
+    }
+    if not candidate_by_id:
+        return
+    for other_run_id in other_run_ids:
+        chunk = list(candidate_by_id)
+        if not chunk:
+            return
+        placeholders = ",".join("?" for _ in chunk)
+        for (linked_id,) in connection.execute(
+            "SELECT cell_identity FROM replay_backfill_run_cells "
+            f"WHERE run_id=? AND cell_identity IN ({placeholders})",
+            (other_run_id, *chunk),
+        ):
+            candidate_by_id.pop(str(linked_id), None)
+    yield from sorted(candidate_by_id.values())
+
+
 def _cells_in_order[T](
     connection: sqlite3.Connection,
     columns: str,
@@ -94,6 +264,8 @@ def _cells_in_order[T](
     condition: str,
     parameters: tuple[object, ...],
     build: Callable[[tuple[Any, ...]], T],
+    *,
+    skip_missing: bool = False,
 ) -> Generator[T]:
     """Read one batch at a time in physical order and hand it out in ``order``."""
     for start in range(0, len(order), _CELLS_PER_BATCH):
@@ -103,6 +275,8 @@ def _cells_in_order[T](
             for row in _cells_by_rowid(connection, columns, batch, condition, parameters)
         }
         for rowid in batch:
+            if skip_missing and rowid not in built:
+                continue
             yield built.pop(rowid)
 
 
@@ -787,40 +961,88 @@ def _database_official_ranking_snapshot(
                 )
                 method_filter = ""
                 method_parameters: tuple[object, ...] = ()
+                cached_run_rowids: dict[str, array[int]] = {}
+                unlinked_filter = " AND c.lottery_type=?" + cell_bound
                 if version_filter is None:
-                    for (run_id,) in connection.execute(
-                        "SELECT DISTINCT run_id FROM replay_backfill_run_cells"
-                    ):
-                        if safe_run_ids is None or run_id in safe_run_ids:
-                            run_ids.add(run_id)
+                    all_run_cell_run_ids: list[str] | None = None
+                    if safe_run_ids is None:
+                        all_run_cell_run_ids = _distinct_run_cell_run_ids(connection)
+                        run_ids.update(all_run_cell_run_ids)
+                    else:
+                        for safe_run_id in safe_run_ids:
+                            if (
+                                safe_run_id in manifest_ids
+                                or connection.execute(
+                                    "SELECT 1 FROM replay_backfill_run_cells "
+                                    "WHERE run_id=? LIMIT 1",
+                                    (safe_run_id,),
+                                ).fetchone()
+                                is not None
+                            ):
+                                run_ids.add(safe_run_id)
                     run_ids.update(manifest_ids)
-                    unlinked_filter = (
-                        " AND c.cell_identity NOT IN (SELECT r.cell_identity "
-                        "FROM replay_backfill_run_cells r)"
+                    all_own_runs = sorted(
+                        set(manifest_ids) | set(_all_lottery_run_ids(connection, lottery_type))
                     )
-                    for row in connection.execute(
-                        f"SELECT {_CELL_COLUMNS},{_TICKET_COUNT} "
-                        "FROM replay_backfill_cells c NOT INDEXED "
-                        "WHERE c.lottery_type=?" + cell_bound + unlinked_filter + " "
-                        "ORDER BY c.rowid",
+                    unlinked_batch: list[int] = []
+                    for unlinked_rowid in _unlinked_lottery_cell_rowids(
+                        connection,
+                        lottery_type,
+                        cell_bound,
                         cell_parameters,
+                        all_own_runs,
+                        all_run_cell_run_ids,
+                        cached_run_rowids=cached_run_rowids,
+                        cache_run_ids=set(manifest_ids),
                     ):
-                        item: JsonObject = dict(
-                            zip(columns, row[: len(columns)], strict=True)
-                        )
-                        item.update(
-                            {
-                                "run_id": "UNLINKED",
-                                "scope_status": "UNLINKED",
-                                "tickets": [],
-                                "ticket_count": row[10],
-                                "ranking_window_included": True,
-                            }
-                        )
-                        item["source_history_provenance_status"] = source_history_provenance(
-                            row[len(columns)]
-                        )
-                        yield item
+                        unlinked_batch.append(unlinked_rowid)
+                        if len(unlinked_batch) >= _ROWIDS_PER_STATEMENT:
+                            for row in _cells_by_rowid(
+                                connection,
+                                f"{_CELL_COLUMNS},{_TICKET_COUNT}",
+                                unlinked_batch,
+                                unlinked_filter,
+                                cell_parameters,
+                            ):
+                                item: JsonObject = dict(
+                                    zip(columns, row[1 : 1 + len(columns)], strict=True)
+                                )
+                                item.update(
+                                    {
+                                        "run_id": "UNLINKED",
+                                        "scope_status": "UNLINKED",
+                                        "tickets": [],
+                                        "ticket_count": row[11],
+                                        "ranking_window_included": True,
+                                    }
+                                )
+                                item["source_history_provenance_status"] = (
+                                    source_history_provenance(row[1 + len(columns)])
+                                )
+                                yield item
+                            unlinked_batch = []
+                    if unlinked_batch:
+                        for row in _cells_by_rowid(
+                            connection,
+                            f"{_CELL_COLUMNS},{_TICKET_COUNT}",
+                            unlinked_batch,
+                            unlinked_filter,
+                            cell_parameters,
+                        ):
+                            item = dict(zip(columns, row[1 : 1 + len(columns)], strict=True))
+                            item.update(
+                                {
+                                    "run_id": "UNLINKED",
+                                    "scope_status": "UNLINKED",
+                                    "tickets": [],
+                                    "ticket_count": row[11],
+                                    "ranking_window_included": True,
+                                }
+                            )
+                            item["source_history_provenance_status"] = source_history_provenance(
+                                row[1 + len(columns)]
+                            )
+                            yield item
                 else:
                     method_pairs: list[tuple[str, str]] = []
                     for raw_key in sorted(version_filter):
@@ -881,6 +1103,166 @@ def _database_official_ranking_snapshot(
                     matrix_reason = "; ".join(matrix_errors) or None
                     target_ids = target_ids_by_run.get(run_id, ())
                     run_manifest_ids = manifest_ids.get(run_id, set())
+                    window_undetermined = run_id not in manifest_ids or (
+                        run_id in invalid_runs and not run_manifest_ids
+                    )
+                    use_index_scoped_run_read = (
+                        version_filter is None and not window_undetermined
+                    )
+                    if use_index_scoped_run_read:
+                        target_draw_to_chunk: dict[str, int] = {
+                            draw_id: idx // 700 for idx, draw_id in enumerate(target_ids)
+                        }
+                        chunk_count = (len(target_ids) + 699) // 700
+                        chunk_rowids: list[array[int]] = [
+                            array("q") for _ in range(chunk_count)
+                        ]
+                        in_manifest_rowids: set[int] = set()
+                        window_rowid_to_chunk: dict[int, int] = {}
+                        for strategy, version, execution, dataset in expected_identities:
+                            for rowid, draw_id in connection.execute(
+                                "SELECT c.rowid,c.target_draw_id FROM replay_backfill_cells c "
+                                "WHERE c.lottery_type=? AND c.strategy_id=? "
+                                "AND c.strategy_version=? AND c.execution_version=? "
+                                "AND c.dataset_identity=?" + cell_bound,
+                                (
+                                    lottery_type,
+                                    strategy,
+                                    version,
+                                    execution,
+                                    dataset,
+                                    *cell_parameters[1:],
+                                ),
+                            ):
+                                if draw_id in run_manifest_ids:
+                                    in_manifest_rowids.add(rowid)
+                                    chunk_index = target_draw_to_chunk.get(draw_id)
+                                    if chunk_index is not None:
+                                        window_rowid_to_chunk[rowid] = chunk_index
+                        non_manifest_rowids = array("q")
+                        cached_rowids = cached_run_rowids.pop(run_id, None)
+                        run_rowid_iter = (
+                            iter(cached_rowids)
+                            if cached_rowids is not None
+                            else (
+                                int(row[0])
+                                for row in connection.execute(
+                                    "SELECT c.rowid FROM replay_backfill_run_cells r "
+                                    "JOIN replay_backfill_cells c "
+                                    "ON c.cell_identity=r.cell_identity "
+                                    "WHERE r.run_id=? ORDER BY r.cell_identity",
+                                    (run_id,),
+                                )
+                            )
+                        )
+                        for rowid in run_rowid_iter:
+                            if rowid in in_manifest_rowids:
+                                chunk_index = window_rowid_to_chunk.get(rowid)
+                                if chunk_index is not None:
+                                    chunk_rowids[chunk_index].append(rowid)
+                            else:
+                                non_manifest_rowids.append(rowid)
+                        if non_manifest_rowids:
+                            yield from _cells_in_order(
+                                connection,
+                                f"{_CELL_COLUMNS},{_TICKET_COUNT}",
+                                non_manifest_rowids,
+                                cell_filter,
+                                (*cell_parameters, *method_parameters),
+                                partial(
+                                    scoped_cell,
+                                    run_id,
+                                    expected_identities,
+                                    run_manifest_ids,
+                                    False,
+                                ),
+                                skip_missing=True,
+                            )
+                            if not include_execution_lineage and target_draw_to_chunk:
+                                extra_by_chunk: dict[int, set[int]] = {}
+                                for row in _cells_by_rowid(
+                                    connection,
+                                    "c.target_draw_id",
+                                    non_manifest_rowids,
+                                    cell_filter,
+                                    (*cell_parameters, *method_parameters),
+                                ):
+                                    chunk_index = target_draw_to_chunk.get(row[1])
+                                    if chunk_index is not None:
+                                        extra_by_chunk.setdefault(chunk_index, set()).add(
+                                            int(row[0])
+                                        )
+                                if extra_by_chunk:
+                                    # Rebuild affected chunks in exact r.cell_identity order.
+                                    rebuilt_chunks: dict[int, array[int]] = {
+                                        idx: array("q") for idx in extra_by_chunk
+                                    }
+                                    for (rowid,) in connection.execute(
+                                        "SELECT c.rowid FROM replay_backfill_run_cells r "
+                                        "JOIN replay_backfill_cells c "
+                                        "ON c.cell_identity=r.cell_identity "
+                                        "WHERE r.run_id=? ORDER BY r.cell_identity",
+                                        (run_id,),
+                                    ):
+                                        chunk_index = window_rowid_to_chunk.get(rowid)
+                                        if chunk_index in rebuilt_chunks:
+                                            rebuilt_chunks[chunk_index].append(rowid)
+                                        else:
+                                            for idx, extras in extra_by_chunk.items():
+                                                if rowid in extras:
+                                                    rebuilt_chunks[idx].append(rowid)
+                                    for idx, merged in rebuilt_chunks.items():
+                                        chunk_rowids[idx] = merged
+                        for strategy, version, execution, dataset in sorted(
+                            expected_identities
+                        ):
+                            yield {
+                                "cell_identity": (
+                                    f"MANIFEST_EXPECTED:{run_id}:{strategy}:{version}:"
+                                    f"{execution}:{dataset}"
+                                ),
+                                "run_id": run_id,
+                                "scope_status": (
+                                    "WINDOW_UNDETERMINED"
+                                    if run_id in unresolved_runs
+                                    else "MANIFEST"
+                                ),
+                                "strategy_id": strategy,
+                                "strategy_version": version,
+                                "execution_version": execution,
+                                "dataset_identity": dataset,
+                                "target_draw_id": "",
+                                "target_draw_date": "",
+                                "execution_status": "MISSING",
+                                "tickets": [],
+                                "ranking_window_included": False,
+                                "manifest_expected": True,
+                                "manifest_matrix_valid": matrix_valid,
+                                "manifest_matrix_reason": matrix_reason,
+                                "manifest_expected_cells": run_expected_cells.get(run_id),
+                                **manifest_scoring_metadata.get(run_id, {}),
+                            }
+                        if not all_expected_identities and matrix_errors:
+                            yield {
+                                "run_id": run_id,
+                                "run_diagnostic": "INVALID_MANIFEST_NO_STRATEGY_IDENTITY",
+                                "manifest_matrix_reason": matrix_reason or "unknown reason",
+                            }
+                        for chunk in chunk_rowids:
+                            if not chunk:
+                                continue
+                            for cell in _cells_in_order(
+                                connection,
+                                f"{_CELL_COLUMNS},{_TICKET_ROWS}",
+                                chunk,
+                                cell_filter,
+                                (*cell_parameters, *method_parameters),
+                                partial(joined_cell, run_id, expected_identities),
+                                skip_missing=True,
+                            ):
+                                if cell is not None:
+                                    yield cell
+                        continue
                     run_cell_query = (
                         "SELECT c.rowid,c.cell_identity,c.strategy_id,c.strategy_version,"
                         "c.execution_version,c.dataset_identity,c.target_draw_id "

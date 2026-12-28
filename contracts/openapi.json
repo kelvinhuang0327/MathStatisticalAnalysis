@@ -19080,6 +19080,11 @@
           "SOURCE_UNKNOWN": {
             "type": "integer",
             "title": "Source Unknown"
+          },
+          "CONFIRMED_FUTURE_PARAMETERS": {
+            "type": "integer",
+            "title": "Confirmed Future Parameters",
+            "default": 0
           }
         },
         "type": "object",
@@ -19301,6 +19306,9 @@
           "strategy_version": {
             "type": "string",
             "title": "Strategy Version"
+          },
+          "source_parity": {
+            "$ref": "#/components/schemas/OfficialRankingSourceParity"
           },
           "parameter_source_category": {
             "type": "string",
@@ -19797,7 +19805,8 @@
                 "enum": [
                   "NO_MANIFEST",
                   "CUTOFF_UNKNOWN",
-                  "SOURCE_UNKNOWN"
+                  "SOURCE_UNKNOWN",
+                  "CONFIRMED_FUTURE_PARAMETERS"
                 ]
               },
               {
@@ -19813,6 +19822,7 @@
           "strategy_name",
           "registered",
           "strategy_version",
+          "source_parity",
           "parameter_source_category",
           "parameter_lookahead_status",
           "parameter_source_text",
@@ -19901,6 +19911,77 @@
           "matrix_reason"
         ],
         "title": "OfficialRankingRunDiagnostic"
+      },
+      "OfficialRankingSourceParity": {
+        "properties": {
+          "conclusion": {
+            "type": "string",
+            "enum": [
+              "SAME",
+              "TIE_ONLY",
+              "DIFFERENT",
+              "UNSEEDED",
+              "UNRESOLVED",
+              "NOT_CHECKED",
+              "UNAVAILABLE"
+            ],
+            "title": "Conclusion"
+          },
+          "compared_periods": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compared Periods"
+          },
+          "different_periods": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Different Periods"
+          },
+          "repaired_strategy_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repaired Strategy Id"
+          },
+          "repaired_strategy_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repaired Strategy Enabled"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "conclusion",
+          "compared_periods",
+          "different_periods",
+          "repaired_strategy_id",
+          "repaired_strategy_enabled"
+        ],
+        "title": "OfficialRankingSourceParity"
       },
       "OverviewPrefixCount": {
         "type": "integer",
@@ -21193,7 +21274,8 @@
             "enum": [
               "NO_MANIFEST",
               "CUTOFF_UNKNOWN",
-              "SOURCE_UNKNOWN"
+              "SOURCE_UNKNOWN",
+              "CONFIRMED_FUTURE_PARAMETERS"
             ],
             "title": "Exclusion Reason"
           }

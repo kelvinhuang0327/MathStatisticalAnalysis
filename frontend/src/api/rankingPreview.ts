@@ -21,10 +21,18 @@ export interface RankingPreviewResponse {
 
 const BASELINE_POLICY = 'UNIFORM_IID_LEGAL_TICKETS_WITH_REPLACEMENT'
 const SCOPE_STATUSES = new Set(['MANIFEST', 'OUTSIDE_MANIFEST', 'UNLINKED', 'WINDOW_UNDETERMINED'])
-const EXCLUSION_REASONS = new Set(['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'])
+const EXCLUSION_REASONS = new Set([
+  'NO_MANIFEST',
+  'CUTOFF_UNKNOWN',
+  'SOURCE_UNKNOWN',
+  'CONFIRMED_FUTURE_PARAMETERS',
+])
 const COMPARISON_NOTES = new Set([
   'NOT_RANKED', 'SINGLE_ROW_GROUP', 'DUPLICATE_STRATEGY', 'DRAW_EVIDENCE_MISMATCH',
   'DRAW_EVIDENCE_UNVERIFIED', 'TICKET_EVIDENCE_UNVERIFIED',
+])
+const SOURCE_PARITY_CONCLUSIONS = new Set([
+  'SAME', 'TIE_ONLY', 'DIFFERENT', 'UNSEEDED', 'UNRESOLVED', 'NOT_CHECKED', 'UNAVAILABLE',
 ])
 const DERIVED_GAIN_TOLERANCE = 1e-9
 
@@ -137,6 +145,15 @@ function isOfficialRankingRow(value: unknown): value is RankingRow {
   if (row.ranking_exclusion_reason !== undefined
       && row.ranking_exclusion_reason !== null
       && (typeof row.ranking_exclusion_reason !== 'string' || !EXCLUSION_REASONS.has(row.ranking_exclusion_reason))) return false
+  if (!isRecord(row.source_parity)) return false
+  const parity = row.source_parity
+  if (typeof parity.conclusion !== 'string' || !SOURCE_PARITY_CONCLUSIONS.has(parity.conclusion)
+      || !(parity.compared_periods === null || isCount(parity.compared_periods))
+      || !(parity.different_periods === null || isCount(parity.different_periods))
+      || (parity.different_periods !== null && parity.compared_periods !== null
+        && (parity.different_periods as number) > (parity.compared_periods as number))
+      || !(parity.repaired_strategy_id === null || typeof parity.repaired_strategy_id === 'string')
+      || !(parity.repaired_strategy_enabled === null || typeof parity.repaired_strategy_enabled === 'boolean')) return false
   return true
 }
 
@@ -198,7 +215,9 @@ export function isValidOfficialRankingResponse(
   if (!['strategy_versions', 'included', 'excluded'].every(key => isCount(summary[key]))) return false
   const reasonCounts = summary.excluded_by_reason
   if (!isRecord(reasonCounts)
-      || !['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'].every(key => isCount(reasonCounts[key]))) return false
+      || !['NO_MANIFEST', 'CUTOFF_UNKNOWN', 'SOURCE_UNKNOWN'].every(key => isCount(reasonCounts[key]))
+      || (reasonCounts.CONFIRMED_FUTURE_PARAMETERS !== undefined
+        && !isCount(reasonCounts.CONFIRMED_FUTURE_PARAMETERS))) return false
   if (!isRecord(value.parameter_source_summary)) return false
   const sourceSummary = value.parameter_source_summary
   if (!isCount(sourceSummary.items_total)

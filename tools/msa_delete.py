@@ -6,6 +6,10 @@ Usage:
     python tools/msa_delete.py --from-list /absolute/path/to/targets.txt
     python tools/msa_delete.py --execute --from-list /absolute/path/to/targets.txt
 
+A MERGE_PENDING.json marker protects its whole folder, with one exception: a
+released, unmodified, unused clone of the formal replay database that the marker
+does not point at may be moved to Trash on its own (not in files-only previews).
+
 The default is a preview. Execution requires an interactive stdin and an exact
 ``y`` confirmation. There is intentionally no confirmation bypass.
 Batch lists contain one absolute path per line; blank lines, comments, and
@@ -43,13 +47,21 @@ from pathlib import Path
 from typing import TextIO, TypeGuard, cast
 
 if __package__:
-    from . import msa_scratch_clone_guard, msa_stage_superseded
-    from .msa_main_freshness import check_main_freshness, check_official_tool_version
+    from . import msa_scratch_clone_guard, msa_stage_superseded, msa_update_main
+    from .msa_main_freshness import (
+        check_main_freshness,
+        check_official_tool_version,
+        tool_dependency_change_report,
+    )
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools import msa_scratch_clone_guard, msa_stage_superseded
-    from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
+    from tools import msa_scratch_clone_guard, msa_stage_superseded, msa_update_main
+    from tools.msa_main_freshness import (
+        check_main_freshness,
+        check_official_tool_version,
+        tool_dependency_change_report,
+    )
     from tools.msa_space_snapshot import private_size_for_path
 
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
@@ -77,6 +89,7 @@ WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS = 5 * 60
 COMMAND_TIMEOUT_RETURN_CODE = 124
 PROTECTION_SNAPSHOT_MAX_AGE_SECONDS = 300
 PROTECTION_SCAN_TIMEOUT_SECONDS = 120
+NEAR_ZERO_RECLAIM_BYTES = 1024 * 1024
 _PARSE_CACHE_MAX_ENTRIES = 256
 _PARSE_CACHE_MAX_TOTAL_BYTES = 2 * 1024 * 1024
 _PARSE_CACHE_MAX_INPUT_BYTES = 64 * 1024
@@ -524,10 +537,27 @@ def _recheck_execution_guard(
         reasons.append("tools/protected_paths.txt 的 SHA-256 在確認期間改變")
 
     origin_head = _runtime_git_revision(runtime, runtime.origin_ref)
+    # A checkout strictly behind origin is acceptable only when every delete-tool
+    # dependency is unchanged since the preview. Local commits never are.
+    origin_accepted = False
     if current.main_head is None or origin_head is None:
         reasons.append(f"無法確認主 checkout HEAD 與 {runtime.origin_ref}")
-    elif current.main_head != origin_head:
+    elif current.main_head == origin_head:
+        origin_accepted = True
+    elif not _runtime_git_is_ancestor(runtime, current.main_head, origin_head):
         reasons.append(f"主 checkout HEAD 不等於 {runtime.origin_ref}")
+    else:
+        report = (
+            tool_dependency_change_report(main_checkout, "msa_delete", since=initial.main_head)
+            if initial.main_head is not None
+            else None
+        )
+        if report is None:
+            reasons.append("無法判斷刪除工具的相依檔是否改變")
+        elif report[1]:
+            reasons.append(f"刪除工具的相依檔有變：{'、'.join(report[1])}")
+        else:
+            origin_accepted = True
 
     if freshness_status != 0:
         reasons.append("重新 freshness 檢查未通過")
@@ -545,15 +575,12 @@ def _recheck_execution_guard(
             reasons.append("目前 HEAD 不是預覽時 HEAD 的後代")
         elif ancestor_status is None:
             reasons.append("無法確認目前 HEAD 是否為預覽時 HEAD 的後代")
-        if current.main_head != origin_head:
-            # The origin mismatch above already states the failed condition.
-            pass
         if freshness_status != 0:
             # The freshness failure above already states the failed condition.
             pass
         if not (
             ancestor_status is True
-            and current.main_head == origin_head
+            and origin_accepted
             and freshness_status == 0
             and delete_script_hashes_match
             and clone_guard_hashes_match
@@ -713,10 +740,14 @@ class DeleteManager:
         self._superseded_batch: list[Path] = []
         self._superseded_hashes: dict[Path, tuple[tuple[int, ...], str]] = {}
         self._superseded_markers: dict[Path, tuple[Path, ...]] = {}
+        self._released_clone_proofs: dict[Path, tuple[str, ...]] = {}
         self._batch_protections: ProtectionSnapshot | None = None
         self._batch_snapshot_at = 0.0
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
         self._batch_worktree_entries: list[dict[str, str]] | None = None
+        self._worktree_process_assessments: dict[
+            Path, list[msa_update_main.ProcessAssessment]
+        ] | None = None
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
         self._scan_timeout_override: int | None = None
         self.main_head_advanced = False
@@ -741,6 +772,26 @@ class DeleteManager:
         self._origin_product_reference_cache_bytes = 0
         self._origin_product_reference_cache_hits = 0
         self._origin_product_reference_cache_misses = 0
+
+    def _processes_using_worktree(
+        self, path: Path
+    ) -> list[msa_update_main.ProcessAssessment]:
+        if self._worktree_process_assessments is None:
+            targets = [path]
+            if self._batch_cache_enabled and self._batch_worktree_entries is not None:
+                targets = [
+                    Path(entry["worktree"])
+                    for entry in self._batch_worktree_entries
+                    if entry.get("worktree")
+                ]
+            self._worktree_process_assessments = msa_update_main.inspect_processes_by_checkout(
+                targets
+            )
+        return [
+            item
+            for item in self._worktree_process_assessments.get(path.resolve(), [])
+            if item.category != "只用到虛擬環境或資料夾路徑"
+        ]
 
     def _run_retryable_scan(
         self,
@@ -1280,6 +1331,7 @@ class DeleteManager:
 
         # Rebuild every protection source after confirmation, immediately before action.
         self._superseded_hashes.clear()
+        self._worktree_process_assessments = None
         current = self.evaluate(target)
         if not current.allowed or current.action != decision.action:
             self._print_result(current, output_stream)
@@ -1409,12 +1461,20 @@ class DeleteManager:
             )
         else:
             proof_markers: list[Path] = []
+            released_proof: list[str] = []
             merge_pending_reason, merge_pending_error = _merge_pending_guard(
                 path, scratch_root, scratch_root / "merge_pending_audit" / "merged_verified.json",
                 runtime=self.runtime, batch=self._superseded_batch,
                 hash_cache=self._superseded_hashes, proof_markers=proof_markers,
+                released_proof=released_proof,
             )
             self._superseded_markers[path] = tuple(proof_markers)
+            if not merge_pending_reason and not merge_pending_error:
+                previous = self._released_clone_proofs.get(path)
+                if previous is not None and previous != tuple(released_proof):
+                    merge_pending_reason = "預覽後複本或待合併標記已改變；請重新預覽。"
+                elif released_proof:
+                    self._released_clone_proofs[path] = tuple(released_proof)
         if merge_pending_reason:
             return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
         if merge_pending_error:
@@ -1505,6 +1565,40 @@ class DeleteManager:
             None,
         )
         if matching_worktree:
+            try:
+                active_processes = self._processes_using_worktree(path)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法安全確認執行中的程序；拒絕移除：{exc}",
+                )
+            if active_processes:
+                process_lines: list[str] = []
+                for item in active_processes:
+                    if not item.elapsed:
+                        return Decision(
+                            False,
+                            target,
+                            path,
+                            "none",
+                            size_bytes,
+                            f"無法解析 PID {item.pid} 執行時間；拒絕移除。",
+                        )
+                    process_lines.append(
+                        f"PID {item.pid}，已執行 {item.elapsed}，關聯：{item.reason}"
+                    )
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    "工作樹有執行中的程序；拒絕移除：" + "；".join(process_lines),
+                )
             if snapshot.gh_error:
                 return Decision(
                     False,
@@ -1664,13 +1758,19 @@ class DeleteManager:
             return Decision(
                 False, target, path, "none", size_bytes, f"無法安全計算目標大小：{size_error}"
             )
+        released_note = (
+            "同資料夾有待合併標記，但標記指向另一個檔；目標是已釋放且未修改的正式庫複本。"
+            if path in self._released_clone_proofs
+            else ""
+        )
         return Decision(
             True,
             target,
             path,
             action,
             size_bytes,
-            (
+            released_note
+            + (
                 "保護清單、產品程式路徑、LaunchAgents、crontab 與 worktree 狀態"
                 "均已檢查，沒有重疊；將移到 Trash。"
             ),
@@ -2169,21 +2269,30 @@ class DeleteManager:
         if decision.path is None:
             raise OSError("missing target path")
         original_markers = self._superseded_markers.get(decision.path, ())
-        if original_markers:
+        original_release = self._released_clone_proofs.get(decision.path, ())
+        if original_markers or original_release:
             # The target itself must be hashed again at action time. Keep the
             # batch cache for replacement files, whose metadata is rechecked.
             self._superseded_hashes.pop(decision.path, None)
             scratch_root = (self.runtime.main_checkout or CANONICAL_REPO) / ".task-data/_scratch"
             checked_markers: list[Path] = []
+            checked_release: list[str] = []
             reason, error = _merge_pending_guard(
                 decision.path,
                 scratch_root,
                 scratch_root / "merge_pending_audit/merged_verified.json",
                 runtime=self.runtime, batch=self._superseded_batch,
                 hash_cache=self._superseded_hashes, proof_markers=checked_markers,
+                released_proof=checked_release,
             )
-            if reason or error or tuple(checked_markers) != original_markers:
-                raise OSError("接替證明在執行前失效；已拒絕移動目標。")
+            if (
+                reason
+                or error
+                or tuple(checked_markers) != original_markers
+                or tuple(checked_release) != original_release
+            ):
+                subject = "接替證明" if original_markers else "複本例外"
+                raise OSError(f"{subject}在執行前失效；已拒絕移動目標。")
         if decision.action == "worktree_remove":
             timeout = _worktree_remove_timeout_seconds(decision.file_count)
             result = self._run(
@@ -2676,6 +2785,7 @@ def _merge_pending_guard(
     batch: list[Path] | None = None,
     hash_cache: dict[Path, tuple[tuple[int, ...], str]] | None = None,
     proof_markers: list[Path] | None = None,
+    released_proof: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
     if files_only_preview:
         return _merge_pending_guard_for_file(target, scratch_root, audit_path, runtime)
@@ -2742,6 +2852,8 @@ def _merge_pending_guard(
         entries: list[dict[str, object]] | None = None
         if audit_path.is_file():
             entries, _ = _load_merged_verified_entries(audit_path)
+        release_candidate = released_proof is not None and _has_clone_holder(target)
+        blocking: list[Path] = []
         for marker in unmatched_markers:
             stage_db, stage_sha256 = stage_records[marker]
             if entries is not None and any(
@@ -2771,8 +2883,69 @@ def _merge_pending_guard(
                 if proof_markers is not None:
                     proof_markers.append(marker)
                 continue
-            return f"含待合併暫存庫：{marker}", None
+            blocking.append(marker)
+            if not release_candidate:
+                break
+        if blocking:
+            blocked = f"含待合併暫存庫：{blocking[0]}"
+            if released_proof is None or not release_candidate or scan_error:
+                return blocked, None
+            issue = _released_clone_exception(
+                target,
+                {marker: stage_records[marker][0] for marker in blocking},
+                scratch_root,
+                main_checkout,
+                runtime.log_root if runtime else scratch_root,
+                released_proof,
+            )
+            if issue:
+                return f"{blocked}；已釋放複本例外不符：{issue}", None
     return None, scan_error
+
+
+def _has_clone_holder(target: Path) -> bool:
+    return _is_plain_file(target) and os.path.lexists(f"{target}{_HOLDER_JSON_SUFFIX}")
+
+
+def _released_clone_exception(
+    target: Path,
+    marker_stages: dict[Path, Path],
+    scratch_root: Path,
+    main_checkout: Path,
+    log_root: Path,
+    proof: list[str],
+) -> str | None:
+    """Why pending markers above target still block it; None fills proof."""
+    try:
+        info = target.lstat()
+        evidence = [
+            f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+        ]
+        for marker, stage_db in sorted(marker_stages.items()):
+            content = marker.read_bytes()
+            payload = json.loads(content)
+            if not _is_string_keyed_dict(payload) or payload.get("db_path") != str(stage_db):
+                return f"待合併標記在檢查期間改變：{marker}"
+            stage_info = stage_db.stat()
+            if (stage_info.st_dev, stage_info.st_ino) == (info.st_dev, info.st_ino) or (
+                _same_path(stage_db, target)
+            ):
+                return f"待合併標記指向目標本身：{marker}"
+            evidence.append(f"{marker}:{hashlib.sha256(content).hexdigest()}")
+        log_root.mkdir(parents=True, exist_ok=True)
+        issue = msa_scratch_clone_guard.released_clone_issue(
+            target,
+            source_db=main_checkout / "data/databases/replay-backfill.sqlite3",
+            run_guard_root=scratch_root,
+            space_lease_root=scratch_root / "space-leases",
+            lsof_output_dir=log_root,
+        )
+    except Exception as exc:
+        return f"無法完成檢查：{type(exc).__name__}: {exc}"
+    if issue:
+        return issue
+    proof.extend(evidence)
+    return None
 
 
 def _merge_pending_guard_for_file(
@@ -3604,6 +3777,12 @@ def _write_batch_summary(
     )
     output.write("複本之間共用的區塊不在私有大小內，實際回收以執行後的 df 差值為準。\n")
     output.write("移到 Trash 後空間可能尚未釋放。\n")
+    if private_total is not None and private_total <= NEAR_ZERO_RECLAIM_BYTES and allowed:
+        output.write(
+            "批次私有大小合計接近 0；複本共用區塊可能要整組刪除才會釋出，請執行：\n"
+            f"cd {CANONICAL_REPO} && {CANONICAL_REPO}/.venv/bin/python -B "
+            "tools/msa_clone_group_reclaim.py\n"
+        )
     output.flush()
     return allowed, blocked
 
@@ -3625,6 +3804,7 @@ def _write_confirmation_summary(
     )
     output.write(
         "確認期間若主 checkout 快轉至 origin/main，會依新 HEAD 逐項重查；"
+        "origin/main 前進但刪除工具的相依檔沒變時照常執行；"
         "其他安全檢查變動仍會整批取消。\n"
     )
     output.write("==================================\n")
@@ -3828,6 +4008,7 @@ def _execute_batch(
                 skipped.append(target)
                 continue
 
+            manager._worktree_process_assessments = None  # pyright: ignore[reportPrivateUsage]
             current = manager.evaluate(target)
             stale_reason = _recent_use_block(manager, target)
             if stale_reason:
@@ -3954,6 +4135,8 @@ def _run_batch(
         targets, list_snapshot = _read_target_list(list_path)
         manager._superseded_batch = [Path(target) for target in targets]  # pyright: ignore[reportPrivateUsage]
     if not files_only_preview:
+        # Prime worktree metadata so the shared process scan covers the whole batch.
+        manager._worktree_entries()  # pyright: ignore[reportPrivateUsage]
         manager.prepare_recent_conversation_paths(targets)
         recency_observed_ns = time.time_ns()
         for target in targets:

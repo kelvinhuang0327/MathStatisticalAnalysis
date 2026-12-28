@@ -47,9 +47,24 @@ CREATE TABLE replay_backfill_tickets (
 """
 
 
+_SEED_AROUND_BOUND = "".join(
+    f"INSERT INTO replay_backfill_cells VALUES('{kind}-{draw}','BIG_LOTTO','{draw}',"
+    "'2026-01-01','s','1','1','d','SUCCEEDED','{}');"
+    for kind in ("linked", "unlinked")
+    for draw in ("115000011", "115000012")
+) + "".join(
+    f"INSERT INTO replay_backfill_run_cells VALUES('run','linked-{draw}');"
+    for draw in ("115000011", "115000012")
+) + (
+    "INSERT INTO replay_backfill_runs(run_id,manifest_json) VALUES('run',"
+    """'{"lottery_type":"BIG_LOTTO","target_draw_ids":["115000011"]}');"""
+)
+
+
 class InstrumentedStore:
-    def __init__(self, ranking_read_mode: object) -> None:
+    def __init__(self, ranking_read_mode: object, *, seed: str = "") -> None:
         self.ranking_read_mode = ranking_read_mode
+        self.seed = seed
         self.open_count = 0
         self.sql: list[str] = []
 
@@ -58,6 +73,7 @@ class InstrumentedStore:
         self.open_count += 1
         connection = sqlite3.connect(":memory:")
         connection.executescript(_SCHEMA)
+        connection.executescript(self.seed)
         connection.set_trace_callback(self.sql.append)
         try:
             yield connection
@@ -157,18 +173,41 @@ def test_explicit_selection_bound_reaches_target_and_cell_sql(
 
     monkeypatch.setattr(ranking_reads, "selection_upper_bound", selection_upper_bound)
     monkeypatch.setattr(replay_backfill_lineage, "resolve_execution_lineage_groups", no_lineage)
-    store = InstrumentedStore(DrawReadMode.EXPERIMENT)
+    store = InstrumentedStore(DrawReadMode.EXPERIMENT, seed=_SEED_AROUND_BOUND)
     projection = SelectionBoundProjection("BIG_LOTTO", "115000011")
 
-    _read_snapshot(store, "BIG_LOTTO", projection)
+    with ranking_reads.official_ranking_snapshot(
+        cast(SQLiteBackfillStore, store),
+        "BIG_LOTTO",
+        selection_projection=projection,
+    ) as (_targets, cells, _lineage):
+        yielded = list(cells)
 
+    # One linked and one unlinked cell on each side of the bound.
+    assert sorted(cell["cell_identity"] for cell in yielded if cell.get("target_draw_id")) == [
+        "linked-115000011",
+        "unlinked-115000011",
+    ]
     assert store.open_count == 1
     target_sql = [sql for sql in store.sql if "FROM replay_backfill_targets" in sql]
-    cell_sql = [sql for sql in store.sql if "FROM replay_backfill_cells c NOT INDEXED" in sql]
     assert len(target_sql) == 1
     assert "CAST(target_draw_id AS INTEGER)<=115000011" in target_sql[0]
-    assert len(cell_sql) == 1
-    assert "CAST(c.target_draw_id AS INTEGER)<=115000011" in cell_sql[0]
+    # Every read of cell data carries the bound; rowid-only lookups may not.
+    cell_sql = [
+        sql
+        for sql in store.sql
+        if "replay_backfill_cells c" in sql
+        and not sql.startswith("SELECT c.rowid FROM replay_backfill_run_cells r ")
+    ]
+    assert any("c.payload_json" in sql or "c.cell_identity," in sql for sql in cell_sql)
+    # The manifest-date lookup reads only draw dates, for IDs in a bounded manifest.
+    unbounded = [
+        sql
+        for sql in cell_sql
+        if "CAST(c.target_draw_id AS INTEGER)<=115000011" not in sql
+        and not sql.startswith("SELECT c.target_draw_id,c.target_draw_date FROM ")
+    ]
+    assert unbounded == []
     assert all("<=115000012" not in sql for sql in store.sql)
 
 

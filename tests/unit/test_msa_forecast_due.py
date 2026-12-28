@@ -544,3 +544,68 @@ def test_due_text_identifies_no_weekly_registration_and_owner_write_command(
     assert "--holder wkn1-weekly-forecast-due-check" in commands["preview"]
     assert "--write" in commands["write_owner_only"]
     assert "forward-weekly-any-prize/records.jsonl" in commands["write_owner_only"]
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    ((73 * 3600, "正常"), (71 * 3600, "需處理"), (0, "需處理"), (-60, "需處理")),
+)
+def test_progress_summary_deadline_thresholds(seconds: int, expected: str) -> None:
+    raw: dict[str, object] = {
+        "commands": {"preview": "preview", "write_owner_only": "write"},
+        "big_lotto_schedule": {
+            "status": "齊全",
+            "next_draw_number": "115000118",
+            "next_draw_date": "2027-01-01",
+        },
+        "lotteries": {
+            lottery: {
+                "weekly_registration": lottery == "DAILY_539",
+                "next_deadline_taipei": (
+                    "2027-01-04T20:00+08:00" if lottery == "DAILY_539" else None
+                ),
+                "remaining_seconds": seconds if lottery == "DAILY_539" else None,
+                "remaining": "71 小時" if lottery == "DAILY_539" else None,
+                "drawn_unsettled_count": 0,
+                "last_local_draw_date": "2026-12-24",
+            }
+            for lottery in due.LOTTERIES
+        },
+    }
+    summary = due.progress_summary(raw, now=datetime(2026, 12, 31, tzinfo=due.TAIPEI))
+    rows = cast(list[dict[str, object]], summary["lotteries"])
+    daily = next(row for row in rows if row["lottery"] == "DAILY_539")
+    power = next(row for row in rows if row["lottery"] == "POWER_LOTTO")
+    assert daily["status"] == expected
+    assert power["status"] == "沒有登記，無法驗證"
+    assert cast(int, daily["draws_behind"]) >= 1
+    assert cast(int, power["draws_behind"]) >= 1
+
+
+def test_progress_summary_marks_unsettled_and_cross_year_lag() -> None:
+    raw: dict[str, object] = {
+        "commands": {"preview": "preview", "write_owner_only": "write"},
+        "big_lotto_schedule": {
+            "status": "齊全",
+            "next_draw_number": "115000118",
+            "next_draw_date": "2027-01-08",
+        },
+        "lotteries": {
+            lottery: {
+                "weekly_registration": lottery == "DAILY_539",
+                "next_deadline_taipei": (
+                    "2027-01-04T20:00+08:00" if lottery == "DAILY_539" else None
+                ),
+                "remaining_seconds": 10 * 86_400 if lottery == "DAILY_539" else None,
+                "remaining": "10 天" if lottery == "DAILY_539" else None,
+                "drawn_unsettled_count": 1 if lottery == "DAILY_539" else 0,
+                "last_local_draw_date": "2026-12-22",
+            }
+            for lottery in due.LOTTERIES
+        },
+    }
+    summary = due.progress_summary(raw, now=datetime(2027, 1, 4, tzinfo=due.TAIPEI))
+    rows = cast(list[dict[str, object]], summary["lotteries"])
+    daily = next(row for row in rows if row["lottery"] == "DAILY_539")
+    assert daily["status"] == "需處理"
+    assert daily["draws_behind"] == 10

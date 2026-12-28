@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: RUF001 -- Traditional Chinese CLI output uses full-width punctuation.
 """Read-only, shared planning inventory with a crash-recoverable cache."""
 
 from __future__ import annotations
@@ -316,6 +317,15 @@ def collect_slots() -> dict[str, Any]:
     return {"capacity": capacity, "short_capacity": 1, "active": active, "waiting": waiting}
 
 
+def collect_forward_forecast() -> dict[str, Any]:
+    worktree_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(worktree_root))
+    from tools import msa_forecast_due
+
+    root = msa_forecast_due.main_checkout_root(worktree_root)
+    return msa_forecast_due.collect_progress_summary(root)
+
+
 SOURCES = {
     "claims": collect_claims,
     "tasks": collect_tasks,
@@ -324,6 +334,7 @@ SOURCES = {
     "space": collect_space,
     "checkout": collect_git,
     "heavy_slots": collect_slots,
+    "forward_forecast": collect_forward_forecast,
 }
 
 
@@ -443,7 +454,9 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
 def valid(snapshot: Any, commit: str, max_age: float) -> bool:
     try:
         age = (datetime.now(UTC) - parsed_time(snapshot["created_at"])).total_seconds()
-        return snapshot["main_commit"] == commit and 0 <= age < max_age
+        fields = cast(dict[str, Any], snapshot["fields"])
+        has_forecast_source = isinstance(fields.get("forward_forecast"), dict)
+        return snapshot["main_commit"] == commit and has_forecast_source and 0 <= age < max_age
     except (KeyError, TypeError, ValueError):
         return False
 
@@ -508,12 +521,32 @@ def snapshot(max_age: float, refresh: bool) -> dict[str, Any]:
 
 
 def render(result: dict[str, Any]) -> str:
-    fields = result["fields"]
+    fields = cast(dict[str, Any], result["fields"])
     lines = [
         "近 3 小時已被認領的題目",
         json.dumps(fields["claims"], ensure_ascii=False),
         "需要 Owner 處理的急件",
     ]
+    forecast_field_value = fields.get("forward_forecast")
+    forecast_field = cast(dict[str, Any], forecast_field_value)
+    if not isinstance(forecast_field_value, dict):
+        forecast_field = {"value": "UNKNOWN", "reason": "快照缺少前瞻預測資料"}
+    forecast = cast(object, forecast_field.get("value", "UNKNOWN"))
+    if isinstance(forecast, dict):
+        lines.append("前瞻預測：")
+        for row in cast(list[dict[str, Any]], forecast["lotteries"]):
+            lines.append(
+                f"  {row['label']}：{row['status']}；下次期限 "
+                f"{row['next_deadline_taipei'] or '無每週期限'}；剩餘 "
+                f"{row['remaining'] or '—'}；未結算 {row['unsettled_count']} 筆；"
+                f"開獎資料落後 {row['draws_behind']} 期。"
+            )
+        commands = cast(dict[str, str], forecast["commands"])
+        lines.append("  預覽指令：" + commands["preview"])
+        lines.append("  Owner 登記指令：" + commands["write_owner_only"])
+    else:
+        reason = cast(str, forecast_field.get("reason", "檢查失敗"))
+        lines.append(f"前瞻預測：無法判斷（{reason}）")
     space = fields["space"]["value"]
     if isinstance(space, dict) and space["available_bytes"] < 5 * 1024**3:
         lines.append(f"可用空間低於 5 GiB: {space['available_bytes'] / 1024**3:.2f} GiB")

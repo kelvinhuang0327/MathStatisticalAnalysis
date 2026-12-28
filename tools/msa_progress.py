@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from array import array
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -50,7 +51,15 @@ Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 EXCLUSION_POLICY_SCHEMA = "msa-ranking-coverage-exclusions/1"
 INCOMPLETE_CELL_STATUSES = frozenset({"FAILED", "MISSING", "PARTIAL"})
-_FORMAL_COUNT_CACHE_VERSION = 3
+_FORMAL_COUNT_CACHE_VERSION = 4
+BOUNDED_CELL_ROWIDS_SQL = (
+    "SELECT rowid{coverage_columns} FROM replay_backfill_cells{index_hint} "
+    "WHERE lottery_type=? AND CAST(target_draw_id AS INTEGER) <= ?"
+)
+RUN_CELL_ROWIDS_SQL = (
+    "SELECT rc.run_id,c.rowid FROM replay_backfill_run_cells AS rc "
+    "LEFT JOIN replay_backfill_cells AS c USING(cell_identity)"
+)
 _SOURCE_SUFFIXES = (
     "__source_order_v1",
     "__source_parity_v1",
@@ -473,7 +482,12 @@ def read_formal_inventory(
                 expected_cells_by_run[run_id] = target_count * strategy_count
                 lottery_by_run[run_id] = lottery
         actual_counts = read_bounded_cell_counts(
-            connection, before, selection_ends, lottery_by_run, cache_root
+            connection,
+            before,
+            selection_ends,
+            lottery_by_run,
+            cache_root,
+            unknown_run_ids=unknown_run_ids,
         )
         for _lottery, counts in actual_counts.items():
             for run_id, cell_count in counts.items():
@@ -550,8 +564,10 @@ def read_bounded_cell_counts(
     selection_ends: Mapping[str, str],
     lottery_by_run: Mapping[str, str],
     cache_root: Path | None,
+    *,
+    unknown_run_ids: set[str] | None = None,
 ) -> dict[str, dict[str, int]]:
-    """Count selected cells from the run index, subtracting indexed overflow."""
+    """Mark bounded cell rowids, then count linked rows in one run-cell scan."""
     key_data = {
         "cache_version": _FORMAL_COUNT_CACHE_VERSION,
         "database_stat": list(database_stat),
@@ -590,17 +606,17 @@ def read_bounded_cell_counts(
                                 parsed[str(run_id)] = parsed_count
                             counts[str(lottery)] = parsed
                         if set(counts) == set(LOTTERY_ORDER):
+                            if unknown_run_ids is not None:
+                                raw_unknown = cache_document.get("unknown_run_ids", [])
+                                if not isinstance(raw_unknown, list) or not all(
+                                    isinstance(run_id, str)
+                                    for run_id in cast(list[object], raw_unknown)
+                                ):
+                                    raise ValueError("invalid cached unknown run ids")
+                                unknown_run_ids.update(cast(list[str], raw_unknown))
                             return counts
             except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
                 pass
-        # This index-only scan reads run identifiers, not draw data. Python
-        # aggregates the total before subtracting the bounded overflow rows.
-        totals: dict[str, int] = {}
-        for (run_id,) in connection.execute(
-            "SELECT run_id FROM replay_backfill_run_cells"
-        ):
-            run_key = str(run_id)
-            totals[run_key] = totals.get(run_key, 0) + 1
         indexes = {
             str(row[1])
             for row in connection.execute("PRAGMA index_list(replay_backfill_cells)")
@@ -610,28 +626,81 @@ def read_bounded_cell_counts(
             if "replay_backfill_filter" in indexes
             else ""
         )
-        overflow_by_run: dict[str, int] = {}
+        maximum_rowid = cast(
+            int,
+            connection.execute(
+                "SELECT COALESCE(MAX(rowid),0) FROM replay_backfill_cells"
+            ).fetchone()[0],
+        )
+        bounded_lottery_by_rowid = bytearray(int(maximum_rowid) + 1)
+        coverage_group_by_rowid = array("I", [0]) * (int(maximum_rowid) + 1)
+        coverage_group_codes: dict[tuple[str, str], int] = {}
+        cell_columns = {
+            str(row[1]) for row in connection.execute("PRAGMA table_info(replay_backfill_cells)")
+        }
+        has_coverage_columns = {"strategy_id", "target_draw_id"}.issubset(cell_columns)
+        coverage_columns = ",strategy_id,target_draw_id" if has_coverage_columns else ""
+        lottery_codes = {lottery: index + 1 for index, lottery in enumerate(LOTTERY_ORDER)}
         for lottery in LOTTERY_ORDER:
             upper_bound = int(selection_ends[lottery])
-            for (run_id,) in connection.execute(
-                "SELECT rc.run_id FROM replay_backfill_cells AS c"
-                + index_hint
-                + " JOIN replay_backfill_run_cells AS rc "
-                "USING(cell_identity) WHERE c.lottery_type=? "
-                "AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?)",
+            query = BOUNDED_CELL_ROWIDS_SQL.format(
+                coverage_columns=coverage_columns,
+                index_hint=index_hint,
+            )
+            for row in connection.execute(
+                query,
                 (lottery, upper_bound),
             ):
-                run_key = str(run_id)
-                overflow_by_run[run_key] = overflow_by_run.get(run_key, 0) + 1
+                rowid = row[0]
+                rowid_index = cast(int, rowid)
+                bounded_lottery_by_rowid[rowid_index] = lottery_codes[lottery]
+                if has_coverage_columns:
+                    coverage_identity = (str(row[1]), str(row[2]))
+                    group_code = coverage_group_codes.setdefault(
+                        coverage_identity, len(coverage_group_codes) + 1
+                    )
+                    coverage_group_by_rowid[rowid_index] = group_code
         counts: dict[str, dict[str, int]] = {lottery: {} for lottery in LOTTERY_ORDER}
-        for run_id, count in totals.items():
-            bounded_count = count - overflow_by_run.get(run_id, 0)
-            lottery = lottery_by_run.get(run_id, LOTTERY_ORDER[0])
-            if bounded_count > 0:
-                counts[lottery][run_id] = bounded_count
+        observed_lotteries_by_run: dict[str, set[str]] = {}
+        observed_groups_by_run: dict[str, set[int]] = {}
+        linked_rows = cast(Iterable[tuple[object, object]], connection.execute(RUN_CELL_ROWIDS_SQL))
+        for raw_run_id, rowid in linked_rows:
+            run_key = str(raw_run_id)
+            if rowid is None:
+                if unknown_run_ids is not None:
+                    unknown_run_ids.add(run_key)
+                continue
+            rowid_index = cast(int, rowid)
+            code = bounded_lottery_by_rowid[rowid_index]
+            if code == 0:
+                continue
+            lottery = LOTTERY_ORDER[code - 1]
+            observed_lotteries_by_run.setdefault(run_key, set()).add(lottery)
+            group_code = coverage_group_by_rowid[rowid_index]
+            groups = observed_groups_by_run.setdefault(run_key, set())
+            if has_coverage_columns and group_code in groups and unknown_run_ids is not None:
+                unknown_run_ids.add(run_key)
+            groups.add(group_code)
+            counts[lottery][run_key] = counts[lottery].get(run_key, 0) + 1
+        if unknown_run_ids is not None:
+            unknown_run_ids.update(
+                run_id
+                for run_id, lotteries in observed_lotteries_by_run.items()
+                if len(lotteries) > 1
+            )
+            unknown_run_ids.update(
+                run_id
+                for lottery, lottery_counts in counts.items()
+                for run_id in lottery_counts
+                if run_id in lottery_by_run and lottery_by_run[run_id] != lottery
+            )
         if cache_path is not None:
             serialized = json.loads(json.dumps(counts))
-            cache_document = {"key": cache_key, "counts": serialized}
+            cache_document = {
+                "key": cache_key,
+                "counts": serialized,
+                "unknown_run_ids": sorted(unknown_run_ids or ()),
+            }
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=cache_root, delete=False
             ) as temporary:
@@ -1693,7 +1762,7 @@ def _pct_text(value: object) -> str:
     return "—" if value is None else f"{cast(float, value):.1f}%"
 
 
-def collect_report(repo_root: Path) -> dict[str, object]:
+def collect_report(repo_root: Path, *, with_ranking: bool = False) -> dict[str, object]:
     """Collect current source, formal inventory, and bounded pending manifests."""
     main_root = resolve_main_checkout_root(repo_root)
     lease = main_root / "data" / "databases" / "locks" / "replay-backfill.sqlite3.lease.json"
@@ -1748,36 +1817,37 @@ def collect_report(repo_root: Path) -> dict[str, object]:
     )
     if database_stat != formal.database_stat:
         raise ProgressError("正式回放庫在整段進度讀取期間有變動；本次結果作廢，請重跑。")
-    ranking_snapshot: dict[str, object] | None
-    try:
-        ranking_snapshot = read_official_full_ranked_identities(
-            database,
-            main_commit=main_commit,
+    ranking_snapshot: dict[str, object] | None = None
+    if with_ranking:
+        try:
+            ranking_snapshot = read_official_full_ranked_identities(
+                database,
+                main_commit=main_commit,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+            ranking_snapshot = {
+                "window": "FULL",
+                "main_commit": main_commit,
+                "lineage_verified": False,
+                "ui_comparable": False,
+                "status": f"UNKNOWN：{type(exc).__name__}: {exc}",
+            }
+        if lease.exists():
+            raise ImportInProgressError(
+                f"正式庫匯入租約在排行讀取期間出現（{lease}）；本次結果作廢，請重跑。"
+            )
+        try:
+            database_metadata = database.stat()
+        except OSError as exc:
+            raise ProgressError(f"排行讀取後無法確認正式回放庫狀態：{database}: {exc}") from exc
+        database_stat = (
+            database_metadata.st_dev,
+            database_metadata.st_ino,
+            database_metadata.st_size,
+            database_metadata.st_mtime_ns,
         )
-    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
-        ranking_snapshot = {
-            "window": "FULL",
-            "main_commit": main_commit,
-            "lineage_verified": False,
-            "ui_comparable": False,
-            "status": f"UNKNOWN：{type(exc).__name__}: {exc}",
-        }
-    if lease.exists():
-        raise ImportInProgressError(
-            f"正式庫匯入租約在排行讀取期間出現（{lease}）；本次結果作廢，請重跑。"
-        )
-    try:
-        database_metadata = database.stat()
-    except OSError as exc:
-        raise ProgressError(f"排行讀取後無法確認正式回放庫狀態：{database}: {exc}") from exc
-    database_stat = (
-        database_metadata.st_dev,
-        database_metadata.st_ino,
-        database_metadata.st_size,
-        database_metadata.st_mtime_ns,
-    )
-    if database_stat != formal.database_stat:
-        raise ProgressError("正式回放庫在排行讀取期間有變動；本次結果作廢，請重跑。")
+        if database_stat != formal.database_stat:
+            raise ProgressError("正式回放庫在排行讀取期間有變動；本次結果作廢，請重跑。")
     for path, before in manifest_stats.items():
         metadata = path.stat()
         if (metadata.st_size, metadata.st_mtime_ns) != before:
@@ -1809,11 +1879,16 @@ def collect_report(repo_root: Path) -> dict[str, object]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="輸出 JSON 格式")
+    parser.add_argument(
+        "--with-ranking",
+        action="store_true",
+        help="另外計算完整排行快照（耗時較長）",
+    )
     args = parser.parse_args(argv)
     repo_root = Path(__file__).resolve().parents[1]
     started = time.monotonic()
     try:
-        report = collect_report(repo_root)
+        report = collect_report(repo_root, with_ranking=args.with_ranking)
     except ImportInProgressError as exc:
         print(str(exc), file=sys.stderr)
         return 2

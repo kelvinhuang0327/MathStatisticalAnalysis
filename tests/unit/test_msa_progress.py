@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -12,6 +13,8 @@ from typing import cast
 
 import pytest
 from tools import msa_progress as progress
+
+from lottolab.infrastructure.persistence.replay_backfill_store import SCHEMA_SQL
 
 
 def _manifest(
@@ -92,6 +95,41 @@ def test_pending_files_dedupe_and_report_outside_strategy_and_missing_exclusion(
     denominator = cast(dict[str, object], report["denominator"])
     assert denominator["exclusion_entries_not_in_current_list"] == ["retired-id"]
     assert report["uncovered_count"] == 1
+
+
+def test_small_report_preserves_enabled_method_and_lottery_counts() -> None:
+    identities = {
+        ("BIG_LOTTO", "big-a", "v1"),
+        ("BIG_LOTTO", "big-b", "v1"),
+        ("DAILY_539", "daily-a", "v1"),
+        ("POWER_LOTTO", "power-a", "v1"),
+    }
+    enabled = {
+        ("BIG_LOTTO", "big-a", "v1"),
+        ("DAILY_539", "daily-a", "v1"),
+        ("POWER_LOTTO", "power-a", "v1"),
+    }
+    report = progress.build_report(
+        main_commit="1" * 40,
+        executable=identities,
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=enabled,
+        imported_run_ids=set(),
+        stage_summaries=[],
+    )
+
+    assert report["enabled"] == {
+        "definition": "正式回放庫 replay_backfill_execution_lineage 的 ACTIVATE 決策",
+        "count": 3,
+        "by_lottery": {"BIG_LOTTO": 1, "DAILY_539": 1, "POWER_LOTTO": 1},
+        "method_count": 3,
+    }
+    denominator = cast(dict[str, object], report["denominator"])
+    methods = cast(dict[str, object], report["methods"])
+    assert denominator["count"] == 4
+    assert methods["enabled"] == 3
+    assert methods["denominator"] == 4
 
 
 def test_pending_file_union_is_order_independent_and_keeps_version_identity(tmp_path: Path) -> None:
@@ -477,6 +515,29 @@ def test_expired_ranking_snapshot_is_unknown_instead_of_using_enabled_count() ->
     assert snapshot["ranked"] is None
 
 
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [(["--json"], False), (["--json", "--with-ranking"], True)],
+)
+def test_progress_cli_ranking_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    expected: bool,
+) -> None:
+    seen: list[bool] = []
+
+    def collect(_repo_root: Path, *, with_ranking: bool = False) -> dict[str, object]:
+        seen.append(with_ranking)
+        return {"ranking_snapshot": None}
+
+    monkeypatch.setattr(progress, "collect_report", collect)
+
+    assert progress.main(arguments) == 0
+    assert seen == [expected]
+    assert '"ranking_snapshot": null' in capsys.readouterr().out
+
+
 def test_malformed_and_incomplete_manifests_are_reported(tmp_path: Path) -> None:
     broken_path = tmp_path / "broken.json"
     broken_path.write_text("{broken", encoding="utf-8")
@@ -553,7 +614,7 @@ def test_formal_cell_count_cache_serializes_concurrent_readers(tmp_path: Path) -
         local = sqlite3.connect(database)
         local.set_trace_callback(
             lambda sql: seen_run_counts.append(1)
-            if "SELECT run_id FROM replay_backfill_run_cells" in sql
+            if "LEFT JOIN replay_backfill_cells" in sql
             else None
         )
         try:
@@ -573,17 +634,39 @@ def test_formal_cell_count_cache_serializes_concurrent_readers(tmp_path: Path) -
     assert results[0]["BIG_LOTTO"] == {"run": 1}
     assert len(seen_run_counts) == 1
 
-    plan = connection.execute(
-        "EXPLAIN QUERY PLAN SELECT rc.run_id "
-        "FROM replay_backfill_cells AS c INDEXED BY replay_backfill_filter "
-        "JOIN replay_backfill_run_cells AS rc USING(cell_identity) "
-        "WHERE c.lottery_type=? AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?) "
-        "GROUP BY rc.run_id",
-        ("BIG_LOTTO", 1),
+    schema_connection = sqlite3.connect(":memory:")
+    schema_connection.executescript(SCHEMA_SQL)
+    bounded_sql = progress.BOUNDED_CELL_ROWIDS_SQL.format(
+        coverage_columns=",strategy_id,target_draw_id",
+        index_hint=" INDEXED BY replay_backfill_filter"
+    )
+    bounded_plan = schema_connection.execute(
+        f"EXPLAIN QUERY PLAN {bounded_sql}", ("BIG_LOTTO", 1)
     ).fetchall()
-    plan_text = " ".join(str(row) for row in plan)
-    assert "replay_backfill_filter" in plan_text
-    assert "SEARCH c USING INTEGER PRIMARY KEY" not in plan_text
+    bounded_plan_text = " ".join(str(row) for row in bounded_plan)
+    assert "COVERING INDEX replay_backfill_filter" in bounded_plan_text
+    joined_plan = schema_connection.execute(
+        f"EXPLAIN QUERY PLAN {progress.RUN_CELL_ROWIDS_SQL}"
+    ).fetchall()
+    joined_details = [str(row[3]) for row in joined_plan]
+    assert joined_details[0] == "SCAN rc"
+    assert any("SEARCH c USING COVERING INDEX" in detail for detail in joined_details)
+    assert not any("SCAN c" in detail for detail in joined_details)
+
+    overflow_sql = (
+        "SELECT rc.run_id FROM replay_backfill_cells AS c"
+        " INDEXED BY replay_backfill_filter JOIN replay_backfill_run_cells AS rc"
+        " USING(cell_identity) WHERE c.lottery_type=?"
+        " AND NOT (CAST(c.target_draw_id AS INTEGER) <= ?)"
+    )
+    old_plan = schema_connection.execute(
+        f"EXPLAIN QUERY PLAN {overflow_sql}", ("BIG_LOTTO", 1)
+    ).fetchall()
+    old_details = [str(row[3]) for row in old_plan]
+    assert old_details[0].startswith("SEARCH c USING INDEX replay_backfill_filter")
+    assert old_details[1] == "SCAN rc"
+    assert old_details != joined_details
+    schema_connection.close()
 
 
 def test_formal_cell_count_cache_recomputes_for_new_database_version(tmp_path: Path) -> None:
@@ -614,6 +697,150 @@ def test_formal_cell_count_cache_recomputes_for_new_database_version(tmp_path: P
 
     assert counts["BIG_LOTTO"] == {"run": 1}
     assert refreshed["BIG_LOTTO"] == {"run": 2}
+
+
+def test_formal_cell_count_cache_rejects_version_three(tmp_path: Path) -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, strategy_id TEXT, target_draw_id TEXT);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
+        "INSERT INTO replay_backfill_cells VALUES('one','BIG_LOTTO','1');"
+        "INSERT INTO replay_backfill_run_cells VALUES('run','one');"
+    )
+    database_stat = (1, 2, 3, 4)
+    selection = {lottery: "1" for lottery in progress.LOTTERY_ORDER}
+    old_key = hashlib.sha256(
+        json.dumps(
+            {
+                "cache_version": 3,
+                "database_stat": list(database_stat),
+                "selection_ends": selection,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    (cache_root / "msa-progress-formal-counts.json").write_text(
+        json.dumps(
+            {
+                "key": old_key,
+                "counts": {
+                    "BIG_LOTTO": {"run": 999},
+                    "DAILY_539": {},
+                    "POWER_LOTTO": {},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    counts = progress.read_bounded_cell_counts(
+        connection, database_stat, selection, {"run": "BIG_LOTTO"}, cache_root
+    )
+
+    assert counts["BIG_LOTTO"] == {"run": 1}
+    connection.close()
+
+
+def test_formal_cell_counts_use_cell_lottery_and_mark_dangling_and_mixed_runs(
+    tmp_path: Path,
+) -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        "CREATE TABLE replay_backfill_cells("
+        "cell_identity TEXT, lottery_type TEXT, strategy_id TEXT, target_draw_id TEXT);"
+        "CREATE INDEX replay_backfill_filter ON replay_backfill_cells(lottery_type,target_draw_id);"
+        "CREATE TABLE replay_backfill_run_cells(run_id TEXT, cell_identity TEXT);"
+        "INSERT INTO replay_backfill_cells VALUES"
+        "('inside','DAILY_539','single','1'),('overflow-1','BIG_LOTTO','out-1','2'),"
+        "('overflow-2','BIG_LOTTO','out-2','3'),('overflow-3','BIG_LOTTO','out-3','4'),"
+        "('mixed-big','BIG_LOTTO','big','1'),('mixed-power','POWER_LOTTO','power','1'),"
+        "('replacement-a','BIG_LOTTO','same-strategy','1'),"
+        "('replacement-b','BIG_LOTTO','same-strategy','1');"
+        "INSERT INTO replay_backfill_run_cells VALUES"
+        "('unlisted-run','inside'),('many-overflow','overflow-1'),"
+        "('many-overflow','overflow-2'),('many-overflow','overflow-3'),"
+        "('mixed-run','mixed-big'),('mixed-run','mixed-power'),"
+        "('duplicate-replacement','replacement-a'),"
+        "('duplicate-replacement','replacement-b'),"
+        "('dangling-run','absent-cell');"
+    )
+    unknown: set[str] = set()
+    counts = progress.read_bounded_cell_counts(
+        connection,
+        (1, 2, 3, 4),
+        {lottery: "1" for lottery in progress.LOTTERY_ORDER},
+        {"many-overflow": "BIG_LOTTO", "mixed-run": "BIG_LOTTO"},
+        None,
+        unknown_run_ids=unknown,
+    )
+
+    assert counts["DAILY_539"] == {"unlisted-run": 1}
+    assert counts["BIG_LOTTO"] == {"mixed-run": 1}
+    assert counts["POWER_LOTTO"] == {"mixed-run": 1}
+    assert "many-overflow" not in counts["BIG_LOTTO"]
+    assert unknown == {"mixed-run", "dangling-run", "duplicate-replacement"}
+
+
+def test_formal_cell_count_sql_steps_scale_linearly() -> None:
+    def make_database(size: int) -> sqlite3.Connection:
+        connection = sqlite3.connect(":memory:")
+        connection.executescript(SCHEMA_SQL)
+        cells = [
+            (
+                f"cell-{index}",
+                "BIG_LOTTO",
+                f"strategy-{index}",
+                "v1",
+                "exec-v1",
+                "dataset-v1",
+                "100" if index < size * 9 // 10 else "200",
+                "2026-01-01",
+                "COMPLETE",
+                f"result-{index}",
+                "{}",
+                1,
+            )
+            for index in range(size)
+        ]
+        connection.executemany(
+            "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", cells
+        )
+        connection.executemany(
+            "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
+            [("run", f"cell-{index}") for index in range(size)],
+        )
+        return connection
+
+    def measure(size: int) -> int:
+        connection = make_database(size)
+        steps = 0
+
+        def count_steps() -> int:
+            nonlocal steps
+            steps += 100
+            return 0
+
+        connection.set_progress_handler(count_steps, 100)
+        counts = progress.read_bounded_cell_counts(
+            connection,
+            (1, 2, 3, 4),
+            {lottery: "100" for lottery in progress.LOTTERY_ORDER},
+            {"run": "BIG_LOTTO"},
+            None,
+        )
+        connection.set_progress_handler(None, 0)
+        assert counts["BIG_LOTTO"] == {"run": size * 9 // 10}
+        connection.close()
+        return steps
+
+    steps_1000 = measure(1000)
+    steps_2000 = measure(2000)
+    assert steps_1000 > 0
+    assert steps_2000 / steps_1000 < 3
 
 
 def test_formal_cell_count_waiter_recovers_after_lock_holder_is_killed(

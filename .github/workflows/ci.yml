@@ -24,12 +24,16 @@ jobs:
       - name: Select affected backend tests
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           FULL_CI: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
         run: |
           set -euo pipefail
           selection="$RUNNER_TEMP/msa-ci-selection.json"
-          args=(--base "$BASE_SHA" --head "$PR_HEAD_SHA")
+          base_ref="$BASE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          fi
+          args=(--base "$base_ref" --head HEAD)
           if [[ "$FULL_CI" == "true" ]]; then args+=(--full-ci); fi
           python3 -B tools/msa_ci_select_tests.py "${args[@]}" > "$selection"
           printf 'MSA_CI_SELECTION_FILE=%s\n' "$selection" >> "$GITHUB_ENV"
@@ -139,13 +143,17 @@ jobs:
         id: selection
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           FULL_CI: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           SHARD_ID: shard-1
         run: |
           set -euo pipefail
           selection="$RUNNER_TEMP/msa-ci-selection.json"
-          args=(--base "$BASE_SHA" --head "$PR_HEAD_SHA")
+          base_ref="$BASE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          fi
+          args=(--base "$base_ref" --head HEAD)
           if [[ "$FULL_CI" == "true" ]]; then args+=(--full-ci); fi
           python3 -B tools/msa_ci_select_tests.py "${args[@]}" > "$selection"
           printf 'MSA_CI_SELECTION_FILE=%s\n' "$selection" >> "$GITHUB_ENV"
@@ -177,13 +185,17 @@ jobs:
         id: selection
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           FULL_CI: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           SHARD_ID: shard-2
         run: |
           set -euo pipefail
           selection="$RUNNER_TEMP/msa-ci-selection.json"
-          args=(--base "$BASE_SHA" --head "$PR_HEAD_SHA")
+          base_ref="$BASE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          fi
+          args=(--base "$base_ref" --head HEAD)
           if [[ "$FULL_CI" == "true" ]]; then args+=(--full-ci); fi
           python3 -B tools/msa_ci_select_tests.py "${args[@]}" > "$selection"
           printf 'MSA_CI_SELECTION_FILE=%s\n' "$selection" >> "$GITHUB_ENV"
@@ -215,13 +227,17 @@ jobs:
         id: selection
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           FULL_CI: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           SHARD_ID: shard-3
         run: |
           set -euo pipefail
           selection="$RUNNER_TEMP/msa-ci-selection.json"
-          args=(--base "$BASE_SHA" --head "$PR_HEAD_SHA")
+          base_ref="$BASE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          fi
+          args=(--base "$base_ref" --head HEAD)
           if [[ "$FULL_CI" == "true" ]]; then args+=(--full-ci); fi
           python3 -B tools/msa_ci_select_tests.py "${args[@]}" > "$selection"
           printf 'MSA_CI_SELECTION_FILE=%s\n' "$selection" >> "$GITHUB_ENV"
@@ -253,13 +269,17 @@ jobs:
         id: selection
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           FULL_CI: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           SHARD_ID: shard-4
         run: |
           set -euo pipefail
           selection="$RUNNER_TEMP/msa-ci-selection.json"
-          args=(--base "$BASE_SHA" --head "$PR_HEAD_SHA")
+          base_ref="$BASE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          fi
+          args=(--base "$base_ref" --head HEAD)
           if [[ "$FULL_CI" == "true" ]]; then args+=(--full-ci); fi
           python3 -B tools/msa_ci_select_tests.py "${args[@]}" > "$selection"
           printf 'MSA_CI_SELECTION_FILE=%s\n' "$selection" >> "$GITHUB_ENV"
@@ -291,13 +311,17 @@ jobs:
         id: selection
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           FULL_CI: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           SHARD_ID: shard-5
         run: |
           set -euo pipefail
           selection="$RUNNER_TEMP/msa-ci-selection.json"
-          args=(--base "$BASE_SHA" --head "$PR_HEAD_SHA")
+          base_ref="$BASE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          fi
+          args=(--base "$base_ref" --head HEAD)
           if [[ "$FULL_CI" == "true" ]]; then args+=(--full-ci); fi
           python3 -B tools/msa_ci_select_tests.py "${args[@]}" > "$selection"
           printf 'MSA_CI_SELECTION_FILE=%s\n' "$selection" >> "$GITHUB_ENV"
@@ -329,13 +353,17 @@ jobs:
         id: selection
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
           FULL_CI: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           SHARD_ID: shard-6
         run: |
           set -euo pipefail
           selection="$RUNNER_TEMP/msa-ci-selection.json"
-          args=(--base "$BASE_SHA" --head "$PR_HEAD_SHA")
+          base_ref="$BASE_SHA"
+          if [[ "$EVENT_NAME" == "pull_request" ]] && git rev-parse --verify -q HEAD^2 >/dev/null; then
+            base_ref="HEAD^1"
+          fi
+          args=(--base "$base_ref" --head HEAD)
           if [[ "$FULL_CI" == "true" ]]; then args+=(--full-ci); fi
           python3 -B tools/msa_ci_select_tests.py "${args[@]}" > "$selection"
           printf 'MSA_CI_SELECTION_FILE=%s\n' "$selection" >> "$GITHUB_ENV"

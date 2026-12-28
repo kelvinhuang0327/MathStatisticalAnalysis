@@ -75,11 +75,18 @@ def _changes(base: str, head: str) -> list[tuple[str, str, str | None]]:
     return changes
 
 
+def _is_pytest_file(path: str) -> bool:
+    name = Path(path).name
+    return path.startswith("tests/") and (
+        (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
+    )
+
+
 def _all_test_files(treeish: str = "HEAD") -> list[str]:
     paths = _git("ls-tree", "-r", "--name-only", treeish, "--", "tests").decode(
         "utf-8"
     )
-    return sorted(path for path in paths.splitlines() if path.endswith(".py"))
+    return sorted(path for path in paths.splitlines() if _is_pytest_file(path))
 
 
 def _tests_mentioning(treeish: str, text: str) -> set[str]:
@@ -108,9 +115,11 @@ def _tests_mentioning(treeish: str, text: str) -> set[str]:
         raise RuntimeError(f"git grep for test references failed: {detail}")
     prefix = treeish.encode("utf-8") + b":"
     return {
-        line.removeprefix(prefix).decode("utf-8")
+        path
         for line in result.stdout.splitlines()
         if line.startswith(prefix)
+        for path in (line.removeprefix(prefix).decode("utf-8"),)
+        if _is_pytest_file(path)
     }
 
 
@@ -238,6 +247,8 @@ def select_tests(base: str, head: str, *, full_ci: bool = False) -> dict[str, An
                 return _fallback(
                     f"test fixture or sample changed: {current}", changed_paths, treeish=head
                 )
+            if current == "AGENTS.md":
+                continue
             if not current.endswith(".py"):
                 return _fallback(
                     f"non-Python dependency cannot be traced: {current}",
@@ -249,16 +260,30 @@ def select_tests(base: str, head: str, *, full_ci: bool = False) -> dict[str, An
                     f"Python path outside analyzed roots: {current}", changed_paths, treeish=head
                 )
 
+        agents_changed = any(
+            status.startswith(("A", "M", "T")) and (new_path or old_path) == "AGENTS.md"
+            for status, old_path, new_path in changes
+        )
         python_changes = [
             old_path
             for status, old_path, new_path in changes
             if status.startswith(("A", "M", "T")) and (new_path or old_path).endswith(".py")
         ]
-        if not python_changes:
+        if not python_changes and not agents_changed:
             return _fallback("no safely analyzable Python changes", changed_paths, treeish=head)
 
         selected: dict[str, set[str]] = {}
         tests = set(_all_test_files(head))
+        if agents_changed:
+            agents_matches = _tests_mentioning(head, "AGENTS.md") & tests
+            if not agents_matches:
+                return _fallback(
+                    "no test reader could be traced for AGENTS.md",
+                    changed_paths,
+                    treeish=head,
+                )
+            for test in sorted(agents_matches):
+                selected.setdefault(test, set()).add("test source mentions AGENTS.md")
         for path in python_changes:
             if path in tests:
                 selected.setdefault(path, set()).add(f"test file changed: {path}")
@@ -277,7 +302,7 @@ def select_tests(base: str, head: str, *, full_ci: bool = False) -> dict[str, An
                 matches: set[str] = set()
                 for alias in aliases:
                     if alias:
-                        matches.update(_tests_mentioning(head, alias))
+                        matches.update(_tests_mentioning(head, alias) & tests)
                 for test in matches:
                     selected.setdefault(test, set()).add(
                         f"test source mentions changed module {source} (dynamic-load safeguard)"
@@ -292,10 +317,17 @@ def select_tests(base: str, head: str, *, full_ci: bool = False) -> dict[str, An
             selected.setdefault(path, set()).add("architecture test suite runs on every PR")
         if not selected:
             return _fallback("affected test set is empty or uncertain", changed_paths, treeish=head)
+        reason = (
+            "affected tests traced from changed Python files and AGENTS.md"
+            if python_changes and agents_changed
+            else "affected tests traced from AGENTS.md"
+            if agents_changed
+            else "affected tests traced from changed Python files"
+        )
         return {
             "schema_version": 1,
             "run_all": False,
-            "reason": "affected tests traced from changed Python files",
+            "reason": reason,
             "changed_paths": changed_paths,
             "tests": [
                 {"path": path, "reasons": sorted(reasons)}

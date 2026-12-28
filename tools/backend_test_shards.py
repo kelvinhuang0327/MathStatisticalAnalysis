@@ -334,6 +334,8 @@ def _selected_test_files(node_ids: list[str]) -> set[str]:
     if not selection_file:
         return {_test_file_for_node_id(node_id) for node_id in node_ids}
     payload = json.loads(Path(selection_file).read_text(encoding="utf-8"))
+    if payload.get("run_all") is True:
+        return {_test_file_for_node_id(node_id) for node_id in node_ids}
     tests = payload.get("tests")
     if not isinstance(tests, list):
         raise ValueError("CI selector report does not contain a tests list")

@@ -785,7 +785,18 @@ def _apply_ranking_check(
 ) -> JsonObject:
     if lottery not in LOTTERIES or window not in WINDOWS:
         raise ValueError("ranking check requires a supported lottery and window")
-    rows = _ranking_rows(database, lottery, window)
+    from tools import msa_ranking_acceptance as ranking_acceptance
+
+    cache_status = ranking_acceptance.exact_expectation_cache_status()
+    ranking_acceptance._print_exact_expectation_cache_status(  # pyright: ignore[reportPrivateUsage]
+        cache_status, warn_for_big_lotto=lottery == "BIG_LOTTO"
+    )
+    with ranking_acceptance.track_exact_expectation_cache_usage() as cache_usage:
+        rows = _ranking_rows(database, lottery, window)
+    final_cache_status = ranking_acceptance.exact_expectation_cache_result(
+        cache_status, cache_usage
+    )
+    ranking_acceptance.print_exact_expectation_cache_usage(final_cache_status)
     rated_rows = [row for row in rows if row.get("rate") is not None]
     api_rate_keys = {
         (str(row.get("strategy_id", "")), str(row.get("strategy_version") or ""))
@@ -868,6 +879,7 @@ def _apply_ranking_check(
         "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "lottery_type": lottery,
         "window": window,
+        "exact_expectation_cache": final_cache_status,
         "checked_strategy_count": checked,
         "non_null_rate_count": checked_with_rate,
         "null_rate_count": checked - checked_with_rate,

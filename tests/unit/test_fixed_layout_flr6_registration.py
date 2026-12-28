@@ -4,6 +4,9 @@ from math import comb
 import pytest
 
 from lottolab.application.biglotto_searched_layouts_r4 import current_best_big_lotto
+from lottolab.application.fixed_layout_flr6_r3_control_registration import (
+    FIXED_LAYOUT_FLR6_R3_CONTROL_SPECS,
+)
 from lottolab.application.fixed_layout_flr6_registration import (
     FIXED_LAYOUT_FLR6_SPECS,
     fixed_layout_flr6_bindings,
@@ -48,8 +51,10 @@ def test_flr6_registered_once_without_derived_variants() -> None:
     lottery = LotteryType.BIG_LOTTO
     bindings, accounts = native_strategy_inventory(lottery, include_explicit_k5_research=True)
     ids = [b.strategy.strategy_id for b in bindings if "_flr6" in b.strategy.strategy_id]
-    assert sorted(ids) == sorted(s.strategy_id for s in FIXED_LAYOUT_FLR6_SPECS)
-    for key in ids:
+    references = [s.strategy_id for s in FIXED_LAYOUT_FLR6_SPECS]
+    controls = [s.strategy_id for s in FIXED_LAYOUT_FLR6_R3_CONTROL_SPECS]
+    assert sorted(ids) == sorted(references + controls)
+    for key in references:
         assert accounts[key]["selection_layout_status"] == "NOT_DERIVED_FIXED_LAYOUT_REFERENCE"
     assert fixed_layout_flr6_bindings(LotteryType.DAILY_539) == ()
     assert fixed_layout_flr6_bindings(LotteryType.POWER_LOTTO) == ()

@@ -53,6 +53,13 @@ def _reported_basetemp(stdout: str) -> Path:
     return Path(matches[0])
 
 
+def _reported_repo_root(stdout: str) -> Path:
+    prefix = "MSA_PYTEST_REPO_ROOT="
+    matches = [line.removeprefix(prefix) for line in stdout.splitlines() if line.startswith(prefix)]
+    assert len(matches) == 1, stdout
+    return Path(matches[0])
+
+
 def _require_tmp_path_outside_system_temp_roots(tmp_path: Path) -> None:
     resolved = tmp_path.resolve()
     for root in (Path("/tmp").resolve(), Path("/var/tmp").resolve()):
@@ -339,6 +346,79 @@ def test_allows_safe_short_options_with_a_probe_target(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "MSA_PYTEST_BASETEMP=" in result.stdout
+    assert _reported_repo_root(result.stdout) == REPO_ROOT.resolve()
+
+
+def test_expected_repo_root_accepts_the_repository_and_symlink_alias(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    alias = tmp_path / "repository alias"
+    alias.symlink_to(REPO_ROOT, target_is_directory=True)
+    probe = tmp_path / "test_expected_repo_root_probe.py"
+    probe.write_text(
+        "import os\n"
+        "def test_expected_root_is_not_forwarded_to_nested_tests():\n"
+        "    assert 'MSA_PYTEST_EXPECTED_ROOT' not in os.environ\n",
+        encoding="utf-8",
+    )
+
+    result = _run_helper(
+        str(probe),
+        tmpdir=scratch,
+        extra_environment={"MSA_PYTEST_EXPECTED_ROOT": str(alias)},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _reported_repo_root(result.stdout) == REPO_ROOT.resolve()
+    assert "MSA_PYTEST_BASETEMP=" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "expected_root_kind",
+    ["empty", "relative", "missing", "different"],
+)
+def test_invalid_expected_repo_root_fails_before_cleanup_or_temp_creation(
+    tmp_path: Path, expected_root_kind: str
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    sentinel = scratch / "keep.txt"
+    sentinel.write_text("caller-owned\n", encoding="utf-8")
+    missing = tmp_path / "missing repository"
+    different = tmp_path / "other repository"
+    different.mkdir()
+    expected_roots = {
+        "empty": "",
+        "relative": "relative-repository",
+        "missing": str(missing),
+        "different": str(different),
+    }
+    interpreter = tmp_path / "recording-python"
+    interpreter.write_text(
+        "#!/bin/sh\nprintf 'called\\n' >> \"$PYTEST_PYTHON_CALL_LOG\"\nexit 0\n",
+        encoding="utf-8",
+    )
+    interpreter.chmod(0o755)
+    call_log = tmp_path / "python-calls.txt"
+    probe = tmp_path / "test_expected_repo_root_rejection_probe.py"
+    probe.write_text("def test_probe():\n    assert True\n", encoding="utf-8")
+
+    result = _run_helper(
+        str(probe),
+        tmpdir=scratch,
+        extra_environment={
+            "MSA_PYTEST_EXPECTED_ROOT": expected_roots[expected_root_kind],
+            "MSA_PYTHON_EXECUTABLE": str(interpreter),
+            "PYTEST_PYTHON_CALL_LOG": str(call_log),
+        },
+    )
+
+    assert result.returncode == 73, result.stdout + result.stderr
+    assert "MSA_PYTEST_REPO_ROOT=" not in result.stdout
+    assert "MSA_PYTEST_BASETEMP=" not in result.stdout
+    assert not call_log.exists()
+    assert sentinel.read_text(encoding="utf-8") == "caller-owned\n"
+    assert list(scratch.iterdir()) == [sentinel]
 
 
 def test_full_suite_partition_covers_each_certificate_once(

@@ -1446,6 +1446,7 @@ def test_two_process_checks_choose_same_yield_set_without_changing_lease_files(
 ) -> None:
     child_code = (
         "from tools import msa_space_lease as lease; "
+        "lease.check_official_tool_version=lambda *args: 0; "
         "lease._read_available_bytes=lambda: int(2.6 * lease.GIB); "
         "raise SystemExit(lease.main(['check','--code',CODE]))"
     )

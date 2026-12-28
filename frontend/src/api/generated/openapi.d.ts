@@ -4680,6 +4680,7 @@ export interface components {
           "strategy_name": string
           "registered": boolean
           "strategy_version": string
+          "source_parity": components['schemas']["OfficialRankingSourceParity"]
           "parameter_source_category": "RULES_OR_MATH" | "BACKTEST_SELECTED" | "PORTED_ONLY" | "SOURCE_UNKNOWN" | "PENDING_AUDIT"
           "parameter_lookahead_status": "CONFIRMED_NO_FUTURE" | "CONFIRMED_FUTURE" | "UNDETERMINED" | "NOT_AUDITED"
           "parameter_source_text": string
@@ -4744,6 +4745,13 @@ export interface components {
           "baseline"?: null
           "delta"?: null
           "rank"?: null
+        }
+    "OfficialRankingSourceParity": {
+          "conclusion": "SAME" | "TIE_ONLY" | "DIFFERENT" | "UNSEEDED" | "UNRESOLVED" | "NOT_CHECKED" | "UNAVAILABLE"
+          "compared_periods": number | null
+          "different_periods": number | null
+          "repaired_strategy_id": string | null
+          "repaired_strategy_enabled": boolean | null
         }
     "OverviewPrefixCount": 10 | 15 | 20
     "P638CurrentRankingPageResponse": {

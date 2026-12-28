@@ -538,6 +538,7 @@ def test_openapi_declares_one_get_with_strict_response_models(
     assert set(ranking_row_model["properties"]) == {
         "strategy_id",
         "strategy_name",
+        "source_parity",
         "registered",
         "strategy_version",
         "parameter_source_category",

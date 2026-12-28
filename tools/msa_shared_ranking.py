@@ -883,6 +883,23 @@ class CalculationBusy(Exception):
     """Another guarded process is still calculating this exact request."""
 
 
+class CalculationInterrupted(Exception):
+    """The calculation child was terminated by a signal."""
+
+    def __init__(self, signal_number: int) -> None:
+        self.signal_number = signal_number
+        super().__init__(f"calculation terminated by signal {signal_number}")
+
+
+def require_successful_child(returncode: int, command: list[str]) -> None:
+    import subprocess
+
+    if returncode < 0:
+        raise CalculationInterrupted(-returncode)
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, command)
+
+
 def _calculation_lock_fd(shared: Path, key: str) -> int:
     if shared.is_symlink() or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         raise ValueError("invalid calculation lock")
@@ -1062,8 +1079,7 @@ def _calculate_snapshot_locked(
                 raise ValueError("ranking child handshake is unavailable")
             child.stdin.write(b"1")
             child.stdin.close()
-            if child.wait() != 0:
-                raise subprocess.CalledProcessError(child.returncode, command)
+            require_successful_child(child.wait(), command)
         except BaseException:
             if child.poll() is None:
                 child.terminate()
@@ -1723,6 +1739,9 @@ def main() -> int:
     except CalculationBusy as exc:
         print(f"等待既有計算: {exc}", file=sys.stderr)
         return 75
+    except CalculationInterrupted as exc:
+        print(f"計算中斷: {exc}", file=sys.stderr)
+        return min(255, 128 + exc.signal_number)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"無法判斷: {exc}", file=sys.stderr)
         return 2

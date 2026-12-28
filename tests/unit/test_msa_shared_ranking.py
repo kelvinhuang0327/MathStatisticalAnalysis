@@ -859,6 +859,17 @@ def test_calculation_lock_remains_held_by_child_after_parent_closes_fd(tmp_path:
     assert not shared.calculation_busy(tmp_path, key)
 
 
+def test_child_signal_is_distinct_from_calculation_error() -> None:
+    import subprocess
+
+    with pytest.raises(shared.CalculationInterrupted) as interrupted:
+        shared.require_successful_child(-9, ["worker"])
+    assert interrupted.value.signal_number == 9
+    with pytest.raises(subprocess.CalledProcessError):
+        shared.require_successful_child(1, ["worker"])
+    shared.require_successful_child(0, ["worker"])
+
+
 def test_child_does_not_start_without_parent_handshake(tmp_path: Path) -> None:
     import subprocess
     import sys

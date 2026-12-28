@@ -1234,6 +1234,109 @@ def test_stale_checkout_rejects_changed_or_unknown_inputs(
     assert "msa_update_main.py" in str(caught.value)
 
 
+def _progress_gate_git(repository: Path, *arguments: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repository), *arguments],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _progress_gate_repository(tmp_path: Path, changed_path: str) -> tuple[Path, str, str]:
+    repository = tmp_path / "progress-input-repository"
+    repository.mkdir()
+    _progress_gate_git(repository, "init", "-b", "main")
+    files = {
+        "tools/msa_progress.py": (
+            "from app.strategy_registry import STRATEGIES\n"
+            "def collect(): return STRATEGIES\n"
+        ),
+        "src/app/__init__.py": "",
+        "src/app/strategy_registry.py": (
+            "from app.strategy_descriptors.alpha import STRATEGY\n"
+            "STRATEGIES = (STRATEGY,)\n"
+        ),
+        "src/app/strategy_descriptors/__init__.py": "",
+        "src/app/strategy_descriptors/alpha.py": "STRATEGY = 'alpha'\n",
+        "config/ranking_coverage_exclusions.json": "{}\n",
+        "config/strategy_source_parity.json": "{}\n",
+        "config/holdout_boundaries.json": "{}\n",
+        "config/holdout_legacy_strategies.json": "{}\n",
+        "docs/unrelated.md": "initial\n",
+    }
+    for relative, content in files.items():
+        destination = repository / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+    _progress_gate_git(repository, "add", ".")
+    _progress_gate_git(
+        repository,
+        "-c",
+        "user.name=Progress test",
+        "-c",
+        "user.email=progress@example.invalid",
+        "commit",
+        "-m",
+        "base",
+    )
+    old_commit = _progress_gate_git(repository, "rev-parse", "HEAD")
+    _progress_gate_git(repository, "checkout", "-b", "ahead")
+    target = repository / changed_path
+    target.write_text(target.read_text(encoding="utf-8") + "changed\n", encoding="utf-8")
+    _progress_gate_git(repository, "add", changed_path)
+    _progress_gate_git(
+        repository,
+        "-c",
+        "user.name=Progress test",
+        "-c",
+        "user.email=progress@example.invalid",
+        "commit",
+        "-m",
+        "changed input",
+    )
+    ahead_commit = _progress_gate_git(repository, "rev-parse", "HEAD")
+    _progress_gate_git(repository, "checkout", "main")
+    return repository, old_commit, ahead_commit
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "tools/msa_progress.py",
+        "config/ranking_coverage_exclusions.json",
+        "config/strategy_source_parity.json",
+        "config/holdout_boundaries.json",
+        "config/holdout_legacy_strategies.json",
+        "src/app/strategy_descriptors/alpha.py",
+    ],
+)
+def test_stale_checkout_rejects_each_progress_input(
+    tmp_path: Path, changed_path: str
+) -> None:
+    repository, _old_commit, ahead_commit = _progress_gate_repository(tmp_path, changed_path)
+
+    with pytest.raises(progress.ProgressError, match=changed_path):
+        progress.ensure_source_matches_origin_main(repository, ahead_commit)
+
+
+def test_stale_checkout_allows_unrelated_change(tmp_path: Path) -> None:
+    repository, old_commit, ahead_commit = _progress_gate_repository(
+        tmp_path, "docs/unrelated.md"
+    )
+
+    result = progress.ensure_source_matches_origin_main(repository, ahead_commit)
+
+    assert result == {
+        "status": "UNCHANGED_INPUTS",
+        "computed_at_commit": old_commit,
+        "compared_to_commit": ahead_commit,
+        "behind_commits": 1,
+    }
+
+
 def test_replacement_pairs_use_only_documented_suffixes() -> None:
     identities = {
         ("BIG_LOTTO", "native-a", "v1"),

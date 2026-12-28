@@ -9,6 +9,7 @@ import os
 import plistlib
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -150,7 +151,12 @@ def _context(
     (repo / "tools").mkdir()
     (repo / "src/lottolab/product.py").write_text(product_source, encoding="utf-8")
     (repo / "tools/fake_tool.py").write_text("# synthetic tool\n", encoding="utf-8")
-    (repo / "tools/msa_delete.py").write_text("# synthetic delete tool\n", encoding="utf-8")
+    (repo / "tools/msa_delete.py").write_text(
+        "from tools import msa_scratch_clone_guard\n", encoding="utf-8"
+    )
+    (repo / "tools/msa_main_freshness.py").write_text(
+        "# synthetic freshness check\n", encoding="utf-8"
+    )
     (repo / "tools/msa_scratch_clone_guard.py").write_text(
         "# synthetic clone guard\n", encoding="utf-8"
     )
@@ -1554,7 +1560,9 @@ def test_non_descendant_head_change_is_rejected_after_confirmation(tmp_path: Pat
     assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
 
 
-def test_remote_advance_without_local_fast_forward_is_rejected(tmp_path: Path) -> None:
+def test_unrelated_remote_advance_without_local_fast_forward_is_executed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     context = _context(tmp_path)
     target = tmp_path / "remote-ahead-target.txt"
     target.write_text("keep", encoding="utf-8")
@@ -1572,6 +1580,7 @@ def test_remote_advance_without_local_fast_forward_is_rejected(tmp_path: Path) -
             _git(publisher, "push", "origin", "main")
             return super().readline(size)
 
+    executed = _record_executions(monkeypatch)
     output = io.StringIO()
     status = context.manager().run(
         str(target),
@@ -1580,10 +1589,10 @@ def test_remote_advance_without_local_fast_forward_is_rejected(tmp_path: Path) -
         stdout=output,
     )
 
-    assert status != 0
-    assert target.read_text(encoding="utf-8") == "keep"
-    assert "重新 freshness 檢查未通過" in output.getvalue()
-    assert _log_records(context)[0]["result"] == "BLOCKED_ON_RECHECK"
+    assert status == 0
+    assert executed == [str(target)]
+    assert "main 前進 1 個提交，與刪除工具無關" in output.getvalue()
+    assert _log_records(context)[0]["result"] == "MOVED_TO_TRASH"
 
 
 def test_main_fast_forward_after_confirmation_is_rechecked_and_executed(
@@ -3608,3 +3617,198 @@ def test_crontab_source_is_fresh_even_when_parser_cache_is_warm(
     assert any(item.path == second for item in second_paths)
     assert sum(call == ["crontab", "-l"] for call in context.external.calls) == 2
     assert manager._path_parse_cache_misses == 2  # pyright: ignore[reportPrivateUsage]
+
+
+def _record_executions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    executed: list[str] = []
+
+    def fake_execute(
+        _manager: msa_delete.DeleteManager, decision: msa_delete.Decision
+    ) -> tuple[str, str]:
+        executed.append(decision.target)
+        return "MOVED_TO_TRASH", "synthetic fixture action"
+
+    monkeypatch.setattr(msa_delete.DeleteManager, "_execute", fake_execute)
+    return executed
+
+
+def _publisher(context: Context, tmp_path: Path) -> Path:
+    origin = _git(context.repo, "remote", "get-url", "origin")
+    publisher = tmp_path / "publisher"
+    _git(tmp_path, "clone", origin, str(publisher))
+    _git(publisher, "config", "user.name", "MSA G2 test")
+    _git(publisher, "config", "user.email", "msa-g2-test@example.invalid")
+    return publisher
+
+
+def _publish(publisher: Path, relative: str) -> None:
+    with (publisher / relative).open("a", encoding="utf-8") as handle:
+        handle.write("# advanced on main\n")
+    _git(publisher, "add", relative)
+    _git(publisher, "commit", "-m", f"advance {relative}")
+    _git(publisher, "push", "origin", "main")
+
+
+class _DuringConfirmation(FakeInput):
+    def __init__(self, action: Callable[[], None]):
+        super().__init__("y\n", interactive=True)
+        self.action = action
+
+    def readline(self, size: int = -1) -> str:
+        self.action()
+        return super().readline(size)
+
+
+def _execute_with(context: Context, target: Path, action: Callable[[], None]) -> tuple[int, str]:
+    output = io.StringIO()
+    status = msa_delete.main(
+        ["--execute", str(target)],
+        runtime=context.runtime(),
+        stdin=_DuringConfirmation(action),
+        stdout=output,
+    )
+    return status, output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        "tools/msa_delete.py",
+        "tools/msa_scratch_clone_guard.py",
+        "tools/protected_paths.txt",
+        "tools/msa_main_freshness.py",
+    ],
+)
+def test_remote_dependency_advance_during_confirmation_cancels_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dependency: str
+) -> None:
+    context = _context(tmp_path)
+    publisher = _publisher(context, tmp_path)
+    target = tmp_path / "dependency-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    executed = _record_executions(monkeypatch)
+
+    status, output = _execute_with(context, target, lambda: _publish(publisher, dependency))
+
+    assert status != 0
+    assert executed == []
+    assert f"刪除工具的相依檔有變：{dependency}" in output
+    assert _log_records(context)[-1]["result"] == "BLOCKED_ON_RECHECK"
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected_status"),
+    [("README.md", 0), ("tools/msa_scratch_clone_guard.py", 2)],
+)
+def test_checkout_already_behind_at_preview_is_judged_by_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str, expected_status: int
+) -> None:
+    context = _context(tmp_path)
+    _publish(_publisher(context, tmp_path), relative)
+    target = tmp_path / "behind-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    executed = _record_executions(monkeypatch)
+
+    status, _ = _execute_with(context, target, lambda: None)
+
+    assert status == expected_status
+    assert executed == ([str(target)] if expected_status == 0 else [])
+
+
+def test_behind_checkout_is_blocked_when_fetch_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    publisher = _publisher(context, tmp_path)
+    target = tmp_path / "fetch-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    executed = _record_executions(monkeypatch)
+
+    def advance_then_lose_remote() -> None:
+        _publish(publisher, "README.md")
+        _git(context.repo, "fetch", "origin")
+        _git(context.repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+
+    status, output = _execute_with(context, target, advance_then_lose_remote)
+
+    assert status != 0
+    assert executed == []
+    assert "git fetch origin 失敗，無法確認最新的 origin/main" in output
+
+
+def test_behind_checkout_with_tracked_modification_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    publisher = _publisher(context, tmp_path)
+    target = tmp_path / "dirty-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    executed = _record_executions(monkeypatch)
+
+    def advance_and_modify() -> None:
+        _publish(publisher, "README.md")
+        (context.repo / "src/lottolab/product.py").write_text("# edited\n", encoding="utf-8")
+
+    status, output = _execute_with(context, target, advance_and_modify)
+
+    assert status != 0
+    assert executed == []
+    assert "主 checkout 有已追蹤檔案的修改" in output
+
+
+def test_dependency_fast_forward_followed_by_unrelated_advance_is_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    publisher = _publisher(context, tmp_path)
+    target = tmp_path / "mixed-target.txt"
+    target.write_text("keep", encoding="utf-8")
+    executed = _record_executions(monkeypatch)
+
+    def fast_forward_then_advance() -> None:
+        _publish(publisher, "tools/msa_main_freshness.py")
+        _git(context.repo, "fetch", "origin")
+        _git(context.repo, "merge", "--ff-only", "origin/main")
+        _publish(publisher, "README.md")
+
+    status, output = _execute_with(context, target, fast_forward_then_advance)
+
+    assert status != 0
+    assert executed == []
+    assert "刪除工具的相依檔有變：tools/msa_main_freshness.py" in output
+
+
+@pytest.mark.parametrize("change", ["open_pr", "uncommitted"])
+def test_batch_skips_only_the_worktree_that_changed_after_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    context = _context(tmp_path)
+    worktrees: list[Path] = []
+    for name in ("first", "second"):
+        worktree = _new_pushed_worktree(context, tmp_path / f"{name}-worktree", f"{name}-branch")
+        _age_pushed_worktree(context, worktree)
+        worktrees.append(worktree)
+    publisher = _publisher(context, tmp_path)
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("".join(f"{path}\n" for path in worktrees), encoding="utf-8")
+    executed = _record_executions(monkeypatch)
+
+    def change_second() -> None:
+        _publish(publisher, "README.md")
+        if change == "open_pr":
+            context.external.gh_rows = [{"headRefName": "second-branch"}]
+        else:
+            (worktrees[1] / "pushed.txt").write_text("edited\n", encoding="utf-8")
+
+    output = io.StringIO()
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=_DuringConfirmation(change_second),
+        stdout=output,
+    )
+
+    assert status == 0, output.getvalue()
+    assert executed == [str(worktrees[0])]
+    assert "與刪除工具無關" in output.getvalue()
+    assert _log_records(context)[-1]["result"] == "BLOCKED_ON_RECHECK"

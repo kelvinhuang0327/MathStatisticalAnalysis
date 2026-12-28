@@ -74,16 +74,6 @@ def _is_inside(path: Path, root: Path) -> bool:
     return True
 
 
-def _cwd_for_pid(pid: int) -> Path | None:
-    result = _run(["lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn"], cwd=Path.cwd())
-    if result.returncode != 0:
-        return None
-    for line in result.stdout.splitlines():
-        if line.startswith("n"):
-            return Path(line[1:])
-    return None
-
-
 def _process_kind(comm: str, command_line: str) -> str | None:
     executable_names = [Path(comm).name.lower()]
     command_executable = command_line.split(maxsplit=1)
@@ -123,23 +113,41 @@ class ProcessAssessment:
     reason: str
     files: tuple[str, ...] = ()
     legacy_blocked: bool = False
+    elapsed: str = ""
 
 
-def _process_environment(pid: int, *, cwd: Path) -> str | None:
-    """Return only PYTHONPATH from ps output; never expose other environment values."""
-    result = _run(["ps", "eww", "-p", str(pid)], cwd=cwd)
-    if result.returncode != 0:
-        return None
-    matches = re.findall(r"(?:^|\s)PYTHONPATH=([^\s]+)", result.stdout)
+def _process_environment_value(output: str) -> str | None:
+    matches = re.findall(r"(?:^|\s)PYTHONPATH=([^\s]+)", output)
     if not matches:
         return ""
-    match = re.search(r"(?:^|\s)PYTHONPATH=([^\s]+)", result.stdout)
+    match = re.search(r"(?:^|\s)PYTHONPATH=([^\s]+)", output)
     assert match is not None
-    remainder = result.stdout[match.end() :].lstrip()
-    next_token = remainder.split(maxsplit=1)[0] if remainder else ""
-    if "\\" in match.group(1) or (next_token and "=" not in next_token):
+    if "\\" in match.group(1):
         return None
     return matches[-1]
+
+
+def _parse_cwd_listing(output: str) -> dict[int, Path]:
+    paths: dict[int, Path] = {}
+    current_pid: int | None = None
+    for line in output.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            current_pid = int(line[1:])
+        elif line.startswith("n") and current_pid is not None:
+            paths[current_pid] = Path(line[1:])
+    return paths
+
+
+def _ancestor_checkouts(path: Path, checkouts: set[Path]) -> set[Path]:
+    try:
+        candidate = path.resolve()
+    except OSError:
+        return set()
+    matches: set[Path] = set()
+    for parent in (candidate, *candidate.parents):
+        if parent in checkouts:
+            matches.add(parent)
+    return matches
 
 
 def _module_file(module: str, roots: Sequence[Path]) -> Path | None:
@@ -222,10 +230,16 @@ def classify_process(
     main_checkout: Path,
     cwd: Path | None,
     pythonpath: str | None,
+    *,
+    block_working_directory: bool = False,
 ) -> ProcessAssessment:
     root = main_checkout.resolve()
     if cwd is None:
         return ProcessAssessment(pid, kind, "不明", "無法讀取工作目錄")
+    if block_working_directory and _is_inside(cwd, root):
+        return ProcessAssessment(
+            pid, kind, "在用主 checkout 的程式", f"工作目錄在主 checkout: {cwd.resolve()}"
+        )
     script, module, detail = _script_and_module(command_line, cwd)
     if pythonpath is None:
         return ProcessAssessment(pid, kind, "不明", "無法讀取 PYTHONPATH; " + detail)
@@ -347,6 +361,16 @@ def classify_process(
 
     if detail == "inline code imports standard-library modules only":
         return ProcessAssessment(pid, kind, "只用到虛擬環境或資料夾路徑", detail)
+    if detail == "inline Python source; imported files cannot be enumerated":
+        if any(_is_inside(path, root) for path in roots) or (
+            pth_path is not None and _is_inside(pth_path, root)
+        ):
+            return ProcessAssessment(
+                pid, kind, "不明", "inline Python 搜尋路徑涵蓋主 checkout,匯入檔案無法列出"
+            )
+        return ProcessAssessment(
+            pid, kind, "只用到虛擬環境或資料夾路徑", "inline Python 搜尋路徑沒有主 checkout"
+        )
     if pth_path is not None and _is_inside(pth_path, root):
         return ProcessAssessment(
             pid,
@@ -362,17 +386,31 @@ def classify_process(
     return ProcessAssessment(pid, kind, "不明", f"無法列出實際載入檔案; {detail}")
 
 
-def inspect_processes(main_checkout: Path) -> list[ProcessAssessment]:
-    """Classify Python, pytest, and uvicorn processes using checkout code."""
-    process_names = _run(["ps", "-axo", "pid=,comm="], cwd=main_checkout)
+def inspect_processes_by_checkout(
+    checkouts: Sequence[Path],
+) -> dict[Path, list[ProcessAssessment]]:
+    """Classify relevant processes against several checkouts from one ps scan."""
+    roots = tuple(dict.fromkeys(path.resolve() for path in checkouts))
+    found_by_root: dict[Path, list[ProcessAssessment]] = {root: [] for root in roots}
+    if not roots:
+        return found_by_root
+    scan_root = roots[0]
+    process_names = _run(["ps", "-axo", "pid=,comm="], cwd=scan_root)
     if process_names.returncode != 0:
         raise OSError(process_names.stderr.strip() or "cannot inspect running processes")
-    command_lines = _run(["ps", "-axo", "pid=,args="], cwd=main_checkout)
+    command_lines = _run(["ps", "-axo", "pid=,args="], cwd=scan_root)
     if command_lines.returncode != 0:
         raise OSError(command_lines.stderr.strip() or "cannot inspect running processes")
+    elapsed_lines = _run(["ps", "-axo", "pid=,etime="], cwd=scan_root)
+    if elapsed_lines.returncode != 0:
+        raise OSError(elapsed_lines.stderr.strip() or "cannot inspect process elapsed time")
     names_by_pid = _parse_ps_column(process_names.stdout)
     commands_by_pid = _parse_ps_column(command_lines.stdout)
-    found: list[ProcessAssessment] = []
+    elapsed_by_pid = _parse_ps_column(elapsed_lines.stdout)
+    own_pid = os.getpid()
+    if own_pid not in names_by_pid or own_pid not in commands_by_pid:
+        raise OSError("cannot parse process listing: current process is missing")
+    candidates: dict[int, tuple[str, str]] = {}
     for pid, command_line in commands_by_pid.items():
         if pid == os.getpid():
             continue
@@ -380,14 +418,76 @@ def inspect_processes(main_checkout: Path) -> list[ProcessAssessment]:
         kind = _process_kind(comm, command_line)
         if kind is None:
             continue
-        cwd = _cwd_for_pid(pid)
-        pythonpath = _process_environment(pid, cwd=main_checkout)
-        assessment = classify_process(pid, kind, command_line, main_checkout, cwd, pythonpath)
-        legacy_blocked = (cwd is not None and _is_inside(cwd, main_checkout)) or (
-            str(main_checkout) in command_line
+        candidates[pid] = (kind, command_line)
+    if not candidates:
+        return found_by_root
+    process_ids = ",".join(str(pid) for pid in candidates)
+    environment_lines = _run(["ps", "eww", "-p", process_ids], cwd=scan_root)
+    if environment_lines.returncode != 0:
+        raise OSError(environment_lines.stderr.strip() or "cannot inspect process environments")
+    cwd_listing = _run(["lsof", "-a", "-d", "cwd", "-Fn", "-p", process_ids], cwd=scan_root)
+    if cwd_listing.returncode not in {0, 1}:
+        raise OSError(cwd_listing.stderr.strip() or "cannot inspect process working directories")
+    cwd_by_pid = _parse_cwd_listing(cwd_listing.stdout)
+    environment_by_pid = _parse_ps_column(environment_lines.stdout)
+    root_set = set(roots)
+    for pid, (kind, command_line) in candidates.items():
+        elapsed = elapsed_by_pid.get(pid)
+        if not elapsed:
+            continue  # The process ended after the command snapshot.
+        cwd = cwd_by_pid.get(pid)
+        environment_line = environment_by_pid.get(pid)
+        pythonpath = (
+            None if environment_line is None else _process_environment_value(environment_line)
         )
-        found.append(replace(assessment, legacy_blocked=legacy_blocked))
-    return found
+        if cwd is None or pythonpath is None:
+            relevant_roots = roots
+        else:
+            script, module, detail = _script_and_module(command_line, cwd)
+            related_paths = [Path(item) for item in pythonpath.split(os.pathsep) if item]
+            related_paths.append(cwd)
+            if script is not None:
+                related_paths.append(script)
+            tokens = shlex.split(command_line) if detail != "cannot parse process command" else []
+            if tokens and ("/" in tokens[0] or Path(tokens[0]).is_absolute()):
+                related_paths.append(Path(tokens[0]))
+            if module is not None:
+                module_roots = [
+                    Path(item).resolve() for item in pythonpath.split(os.pathsep) if item
+                ]
+                module_roots.append(cwd.resolve())
+                module_path = _module_file(module, module_roots)
+                if module_path is not None:
+                    related_paths.append(module_path)
+            for index, token in enumerate(tokens[:-1]):
+                if token == "--app-dir":
+                    app_dir = Path(tokens[index + 1])
+                    related_paths.append(app_dir if app_dir.is_absolute() else cwd / app_dir)
+            relevant: set[Path] = set()
+            for related_path in related_paths:
+                relevant.update(_ancestor_checkouts(related_path, root_set))
+            relevant_roots = tuple(root for root in roots if root in relevant)
+        for root in relevant_roots:
+            assessment = classify_process(
+                pid,
+                kind,
+                command_line,
+                root,
+                cwd,
+                pythonpath,
+                block_working_directory=True,
+            )
+            assessment = replace(assessment, elapsed=elapsed)
+            legacy_blocked = (cwd is not None and _is_inside(cwd, root)) or (
+                str(root) in command_line
+            )
+            found_by_root[root].append(replace(assessment, legacy_blocked=legacy_blocked))
+    return found_by_root
+
+
+def inspect_processes(main_checkout: Path) -> list[ProcessAssessment]:
+    """Classify Python, pytest, and uvicorn processes using checkout code."""
+    return inspect_processes_by_checkout((main_checkout,))[main_checkout.resolve()]
 
 
 def list_relevant_processes(main_checkout: Path) -> list[str]:

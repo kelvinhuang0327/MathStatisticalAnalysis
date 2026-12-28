@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from array import array
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -1753,11 +1753,46 @@ def render_text(report: Mapping[str, object]) -> str:
         f"{summary['enabled_methods']}／{summary['denominator_methods']}＝"
         f"{_pct_text(summary['method_percent'])}）。"
     )
+    forward_value = report.get("forward_forecast")
+    forward = cast(dict[str, object], forward_value) if isinstance(forward_value, dict) else None
+    if isinstance(forward, dict):
+        lines.append("前瞻預測：")
+        rows = cast(list[dict[str, object]], forward.get("lotteries", []))
+        for row in rows:
+            deadline = row.get("next_deadline_taipei") or "無每週期限"
+            remaining = row.get("remaining") or "—"
+            lines.append(
+                f"  {row['label']}：{row['status']}；下次期限 {deadline}；剩餘 {remaining}；"
+                f"未結算 {row['unsettled_count']} 筆；開獎資料落後 {row['draws_behind']} 期。"
+            )
+        commands = cast(dict[str, str], forward.get("commands", {}))
+        if commands.get("preview"):
+            lines.append(f"  預覽指令：{commands['preview']}")
+        if commands.get("write_owner_only"):
+            lines.append(f"  Owner 登記指令：{commands['write_owner_only']}")
+    elif forward_value is not None:
+        lines.append(f"前瞻預測：無法判斷（{forward_value}）")
     return "\n".join(lines)
 
 
 def _pct_text(value: object) -> str:
     return "—" if value is None else f"{cast(float, value):.1f}%"
+
+
+def collect_forward_forecast(
+    main_root: Path,
+    *,
+    collector: Callable[[Path], dict[str, object]] | None = None,
+) -> dict[str, object] | str:
+    """Keep forecast failures visible without failing the main progress report."""
+    try:
+        if collector is None:
+            from tools import msa_forecast_due
+
+            collector = msa_forecast_due.collect_progress_summary
+        return collector(main_root)
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
 
 
 def collect_report(repo_root: Path, *, with_ranking: bool = False) -> dict[str, object]:
@@ -1893,6 +1928,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ProgressError as exc:
         print(f"無法計算進度：{exc}", file=sys.stderr)
         return 1
+    main_root = resolve_main_checkout_root(repo_root)
+    report["forward_forecast"] = collect_forward_forecast(main_root)
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))

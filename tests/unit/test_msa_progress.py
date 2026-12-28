@@ -132,6 +132,42 @@ def test_small_report_preserves_enabled_method_and_lottery_counts() -> None:
     assert methods["denominator"] == 4
 
 
+def test_render_text_shows_forecast_failure_without_changing_report() -> None:
+    report = progress.build_report(
+        main_commit="a" * 40,
+        executable=set(),
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids=set(),
+        stage_summaries=[],
+    )
+    report["forward_forecast"] = "FileNotFoundError: records.jsonl missing"
+
+    rendered = progress.render_text(report)
+
+    assert "前瞻預測：無法判斷（FileNotFoundError: records.jsonl missing）" in rendered  # noqa: RUF001
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    (
+        (FileNotFoundError("records.jsonl missing"), "FileNotFoundError"),
+        (ValueError("records.jsonl line 1 is invalid JSON"), "ValueError"),
+    ),
+)
+def test_forward_forecast_failures_are_returned_as_unknown(
+    error: Exception, message: str
+) -> None:
+    def fail(_root: Path) -> dict[str, object]:
+        raise error
+
+    result = progress.collect_forward_forecast(Path("/unused"), collector=fail)
+
+    assert isinstance(result, str)
+    assert message in result
+
+
 def test_pending_file_union_is_order_independent_and_keeps_version_identity(tmp_path: Path) -> None:
     first_run = "run-first"
     second_run = "run-second"
@@ -532,6 +568,10 @@ def test_progress_cli_ranking_is_opt_in(
         return {"ranking_snapshot": None}
 
     monkeypatch.setattr(progress, "collect_report", collect)
+    def checkout_root(_root: Path) -> Path:
+        return Path("/missing")
+
+    monkeypatch.setattr(progress, "resolve_main_checkout_root", checkout_root)
 
     assert progress.main(arguments) == 0
     assert seen == [expected]

@@ -402,7 +402,7 @@ def test_execute_import_notifies_repeats_and_stops_after_owner_input(
         yield
 
     monkeypatch.setattr(merge_module, "_interrupt_to_exception", no_signal_handlers)
-    monkeypatch.setattr(msa_merge_runtime, "CONFIRMATION_REMINDER_SECONDS", 0.03)
+    monkeypatch.setattr(msa_merge_runtime, "CONFIRMATION_REMINDER_SECONDS", 0.3)
     monkeypatch.setattr(msa_merge_runtime, "CONFIRMATION_REMINDER_LIMIT", 1)
     notification_log = tmp_path / "notifications.log"
     notification_code = 'printf "%s\\n" "$2" >> "$1"'

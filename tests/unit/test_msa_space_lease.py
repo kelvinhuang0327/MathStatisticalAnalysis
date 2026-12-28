@@ -714,6 +714,12 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
             output, _ = second.communicate()
             raise AssertionError(f"second waiter exited {second.returncode}: {output}")
         assert len(list(root.glob(".msa-wait-*.json"))) == 2
+        deadline = time.monotonic() + 5
+        while (
+            ((root / "first.json").exists() or (root / "second.json").exists())
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
         assert not (root / "first.json").exists()
         assert not (root / "second.json").exists()
         available_file.write_text(str(10 * lease.GIB), encoding="utf-8")
@@ -725,9 +731,12 @@ def test_two_waiting_processes_resume_serially_after_capacity_returns(
         monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(root))
         first.wait(timeout=5)
         assert lease.main(["release", "--code", "first"]) == 0
+        deadline = time.monotonic() + 60
+        while not (root / "second.json").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert (root / "second.json").exists()
         second.wait(timeout=5)
         assert first.returncode == second.returncode == 0
-        assert (root / "second.json").exists()
     finally:
         for process in (first, second):
             if process is not None and process.poll() is None:

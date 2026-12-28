@@ -328,7 +328,10 @@ def _known_group_metrics(
         active_formal = 0
         active_immediate = 0
         active_categories = {category: 0 for category in categories}
+        active_category_keys: set[str] = set()
         active_held = {clone_key: 0 for clone_key in held_by_clone}
+        active_held_keys: set[str] = set()
+        active_held_total = 0
         cursor: int | None = None
 
         while upcoming is not None or endings:
@@ -348,13 +351,19 @@ def _known_group_metrics(
                     formal_union += length
                 if active_immediate and active_immediate == active_files:
                     immediate_reclaim += length
-                for category, count in active_categories.items():
-                    if count and count == active_files:
-                        category_reclaim[category] += length
-                for clone_key, count in active_held.items():
-                    combined = active_immediate + count
-                    if combined and combined == active_files:
+                    for clone_key in held_by_clone:
                         held_combined_reclaim[clone_key] += length
+                if len(active_category_keys) == 1:
+                    category = next(iter(active_category_keys))
+                    if active_categories[category] == active_files:
+                        category_reclaim[category] += length
+                if (
+                    active_held_total
+                    and active_immediate + active_held_total == active_files
+                    and len(active_held_keys) == 1
+                    and active_immediate != active_files
+                ):
+                    held_combined_reclaim[next(iter(active_held_keys))] += length
 
             while endings and endings[0][0] == coordinate:
                 _end, index = heapq.heappop(endings)
@@ -364,8 +373,13 @@ def _known_group_metrics(
                 active_immediate -= int(immediate)
                 if category is not None:
                     active_categories[category] -= 1
+                    if active_categories[category] == 0:
+                        active_category_keys.remove(category)
                 for clone_key in held_groups:
                     active_held[clone_key] -= 1
+                    active_held_total -= 1
+                    if active_held[clone_key] == 0:
+                        active_held_keys.remove(clone_key)
 
             while upcoming is not None and upcoming[0] == coordinate:
                 _start, end, index = upcoming
@@ -374,9 +388,14 @@ def _known_group_metrics(
                 active_formal += int(formal)
                 active_immediate += int(immediate)
                 if category is not None:
+                    if active_categories[category] == 0:
+                        active_category_keys.add(category)
                     active_categories[category] += 1
                 for clone_key in held_groups:
+                    if active_held[clone_key] == 0:
+                        active_held_keys.add(clone_key)
                     active_held[clone_key] += 1
+                    active_held_total += 1
                 heapq.heappush(endings, (end, index))
                 upcoming = next(starts, None)
             cursor = coordinate

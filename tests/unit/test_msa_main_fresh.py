@@ -1037,8 +1037,10 @@ def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
         "/opt/homebrew/Cellar/python@3.13/3.13.2/Frameworks/"
         "Python.framework/Versions/3.13/bin/python3.13"
     )
+    own_pid = os.getpid()
     comm_output = "\n".join(
         (
+            f"{own_pid} pytest",
             "101 /opt/homebrew/Ce",
             "102 Code Helper (Renderer)",
             "103 /usr/local/bin/pytest",
@@ -1048,6 +1050,7 @@ def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
     )
     args_output = "\n".join(
         (
+            f"{own_pid} pytest -q tests/unit/test_msa_main_fresh.py",
             "102 /Applications/Visual Studio Code.app/Code Helper (Renderer) --type=renderer",
             f"104 /usr/local/bin/uvicorn --app-dir '{main_checkout}' app:app",
             f"101 {homebrew_python} -c import_time {main_checkout}",
@@ -1066,7 +1069,12 @@ def test_process_listing_joins_ps_columns_by_pid_and_keeps_process_types(
             return subprocess.CompletedProcess(args, 0, args_output, "")
         if args == ["ps", "-axo", "pid=,etime="]:
             return subprocess.CompletedProcess(
-                args, 0, "101 00:10\n102 00:10\n103 00:10\n104 00:10\n105 00:10", ""
+                args,
+                0,
+                "\n".join(
+                    f"{pid} 00:10" for pid in (own_pid, 101, 102, 103, 104, 105)
+                ),
+                "",
             )
         if args[:3] == ["ps", "eww", "-p"]:
             return subprocess.CompletedProcess(

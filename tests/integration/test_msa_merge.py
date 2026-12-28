@@ -341,6 +341,7 @@ from tools import msa_merge_space
 msa_merge.check_official_tool_version = lambda *_args, **_kwargs: 0
 msa_merge.check_main_freshness = lambda *_args, **_kwargs: 0
 msa_merge_space.msa_space_lease.check_official_tool_version = lambda *_args, **_kwargs: 0
+msa_merge_space.msa_space_lease._ALLOWED_PATH_ROOTS = (project,)
 # Keep import lease checks in the flow while avoiding the macOS-only df path on CI.
 msa_merge_space.msa_space_lease._read_available_bytes = lambda: 100 * 1024**3
 msa_merge.canonical_project_root = lambda: project
@@ -2050,13 +2051,21 @@ def test_import_refuses_reserved_space_at_every_gate(
 
     monkeypatch.setattr("builtins.input", answer)
     monkeypatch.setattr(merge, "_acquire_writer_lock", lock_then_reserve)
+    run_lease_command = msa_merge_space._run_lease_command  # pyright: ignore[reportPrivateUsage]
+
+    def timeout_wait(root: Path, arguments: list[str]) -> tuple[int, str]:
+        if arguments[0] == "wait":
+            return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+        return run_lease_command(root, arguments)
+
+    monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
     if moment == "before-prompt":
         reserve()
 
     assert run_interactive(monkeypatch, case, "y") == 1
 
     captured = capsys.readouterr()
-    assert "other-task" in captured.err
+    assert "other-task" in captured.out + captured.err
     assert bool(prompts) is (moment != "before-prompt")
     _assert_nothing_written(case, before)
 
@@ -2072,6 +2081,14 @@ def test_import_refuses_when_measured_requirement_does_not_fit_or_is_unknown(
     before = case.target.read_bytes()
     if fault == "measured-requirement":
         monkeypatch.setattr(msa_merge_space, "MARGIN_BYTES", 100 * _SPACE_GIB)
+        run_lease_command = msa_merge_space._run_lease_command  # pyright: ignore[reportPrivateUsage]
+
+        def timeout_wait(root: Path, arguments: list[str]) -> tuple[int, str]:
+            if arguments[0] == "wait":
+                return 4, "WAIT_TIMEOUT import waited_minutes=60.00"
+            return run_lease_command(root, arguments)
+
+        monkeypatch.setattr(msa_merge_space, "_run_lease_command", timeout_wait)
     else:
 
         def unreadable(_source: Path) -> tuple[int, int]:

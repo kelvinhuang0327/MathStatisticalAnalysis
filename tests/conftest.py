@@ -39,3 +39,4 @@ def isolate_msa_merge_space_lease(
 
     monkeypatch.setattr(lease, "check_official_tool_version", allow)
     monkeypatch.setattr(lease, "DEFAULT_ROOT", tmp_path / "scratch" / "space-leases")
+    monkeypatch.setattr(lease, "_ALLOWED_PATH_ROOTS", (*lease._ALLOWED_PATH_ROOTS, tmp_path))

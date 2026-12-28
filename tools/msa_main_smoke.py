@@ -465,12 +465,27 @@ class GitLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 if spec is not None:
                     spec.loader_state = candidate
                 return spec
+        for root in roots:
+            directory = root + module_path
+            probe = subprocess.run(
+                ["git", "cat-file", "-e", revision + ":" + directory],
+                cwd=repo, check=False, capture_output=True,
+            )
+            if probe.returncode == 0:
+                spec = importlib.util.spec_from_loader(fullname, self, is_package=True)
+                if spec is not None:
+                    spec.loader_state = directory + "/"
+                return spec
         if fullname == "lottolab" or fullname.startswith("lottolab."):
             raise ModuleNotFoundError("module absent from historical revision: " + fullname)
         return None
 
     def exec_module(self, module):
         candidate = module.__spec__.loader_state
+        if candidate.endswith("/"):
+            module.__file__ = str(repo / candidate)
+            module.__path__ = [str(repo / candidate)]
+            return
         source = subprocess.run(
             ["git", "show", revision + ":" + candidate],
             cwd=repo, check=True, capture_output=True,
@@ -1486,6 +1501,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="persistent state directory under .task-data/_scratch",
     )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        help="repository whose official tools and revision history are checked",
+    )
     parser.add_argument("--only", choices=CHECKS, action="append")
     parser.add_argument("--tool-ref", help="run the selected official tools from this git commit")
     parser.add_argument(
@@ -1531,7 +1551,11 @@ def _parse_caps(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = (
+        args.repo_root.expanduser().resolve()
+        if args.repo_root is not None
+        else Path(__file__).resolve().parents[1]
+    )
     state_dir = (
         args.state_dir
         if args.state_dir is not None

@@ -146,6 +146,14 @@ def test_missing_baseline_never_reports_normal() -> None:
     assert differences == []
 
 
+def test_cli_accepts_explicit_main_checkout_root() -> None:
+    args = smoke.build_parser().parse_args(
+        ["--repo-root", "/tmp/main-checkout", "--only", "msa_progress"]
+    )
+
+    assert args.repo_root == Path("/tmp/main-checkout")
+
+
 @pytest.mark.parametrize(
     ("current", "expected"),
     [
@@ -340,6 +348,50 @@ def test_dependency_map_attributes_a_merge_to_its_imported_tool(
     assert impact.by_check["msa_progress"] == ("1206",)
     assert impact.by_check["msa_merge_status"] == ()
     assert impact.changed_checks == ("msa_progress",)
+
+
+def test_historical_runner_loads_namespace_packages_from_git(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path / "repo")
+    namespace = repo / "src" / "lottolab" / "research"
+    namespace.mkdir()
+    (namespace / "candidate.py").write_text("VALUE = 7\n", encoding="utf-8")
+    (repo / "tools" / "msa_progress.py").write_text(
+        "from lottolab.research import candidate\nprint(candidate.VALUE)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(
+        repo,
+        "-c",
+        "user.name=Smoke Test",
+        "-c",
+        "user.email=smoke@example.invalid",
+        "commit",
+        "-m",
+        "add namespace package",
+    )
+    revision = _git(repo, "rev-parse", "HEAD")
+    command = smoke._command(  # pyright: ignore[reportPrivateUsage]
+        "msa_progress",
+        repo,
+        stage_db=None,
+        ranking_db=None,
+        snapshot_path=repo / "snapshot.json",
+        tool_ref=revision,
+    )
+    assert command is not None
+    result = subprocess.run(
+        command,
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "7" in result.stdout
 
 
 def test_five_merges_without_tool_dependencies_are_skipped_under_thirty_seconds(

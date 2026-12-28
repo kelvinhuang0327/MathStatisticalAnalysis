@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from fractions import Fraction
+from pathlib import Path
 from typing import cast
 
 import pytest
+from tools import f4k10_evolution_fixed_ten as f4k10
 
 from lottolab.research.biglotto_fixed_ten_completion import (
     FixedTenCompletionError,
@@ -143,6 +145,80 @@ def test_freezing_rejects_history_cutoff_at_or_after_target() -> None:
             source_stage_visible_rows=618,
             source_stage_warmup_rows=551,
         )
+
+
+def _synthetic_frozen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    records = [_source_record([1, 2, 3, 4, 5, 6])]
+    monkeypatch.setattr(f4k10, "FROZEN_STAGE_VISIBLE_ROWS", 552)
+    monkeypatch.setattr(f4k10, "FROZEN_STAGE_WARMUP_ROWS", 551)
+    monkeypatch.setattr(f4k10, "FROZEN_EXCLUDED_TARGET_IDS", ())
+    frozen = freeze_prefix_portfolios(
+        records,
+        sample_upper_bound="101000096",
+        source_stage_visible_rows=552,
+        source_stage_warmup_rows=551,
+        seed="F4K10-evolution-fixed-ten-completion-seed-v1",
+    )
+    monkeypatch.setattr(f4k10, "FROZEN_SOURCE_TICKET_DIGEST", frozen["source_ticket_digest"])
+    monkeypatch.setattr(f4k10, "FROZEN_TICKET_DIGEST", frozen["frozen_ticket_digest"])
+    return records, frozen
+
+
+def test_score_validation_rebuilds_frozen_tickets_from_source_without_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records, frozen = _synthetic_frozen(monkeypatch)
+    payload = cast(dict[str, object], json.loads(str(records[0]["payload_json"])))
+    payload.pop("winning_numbers")
+    records[0]["payload_json"] = json.dumps(payload)
+
+    f4k10.validate_frozen_source(records, frozen)
+
+
+@pytest.mark.parametrize("field", ["source_ticket_digest", "frozen_ticket_digest", "seed"])
+def test_score_validation_rejects_changed_frozen_identity(
+    field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records, frozen = _synthetic_frozen(monkeypatch)
+    changed = cast(dict[str, object], json.loads(json.dumps(frozen)))
+    changed[field] = "changed"
+
+    with pytest.raises(FixedTenCompletionError):
+        f4k10.validate_frozen_source(records, changed)
+
+
+def test_score_validation_rejects_changed_period_roster(monkeypatch: pytest.MonkeyPatch) -> None:
+    records, frozen = _synthetic_frozen(monkeypatch)
+    changed = cast(dict[str, object], json.loads(json.dumps(frozen)))
+    periods = cast(list[dict[str, object]], changed["periods"])
+    periods.append(json.loads(json.dumps(periods[0])))
+
+    with pytest.raises(FixedTenCompletionError, match="frozen source digest"):
+        f4k10.validate_frozen_source(records, changed)
+
+
+def test_score_validation_rejects_duplicate_source_cell(monkeypatch: pytest.MonkeyPatch) -> None:
+    records, frozen = _synthetic_frozen(monkeypatch)
+    duplicate = cast(dict[str, object], json.loads(json.dumps(records[0])))
+    duplicate["target_draw_id"] = "101000031"
+    payload = cast(dict[str, object], json.loads(str(duplicate["payload_json"])))
+    payload["target_draw_id"] = "101000031"
+    payload["cutoff_draw_id"] = "101000030"
+    duplicate["payload_json"] = json.dumps(payload)
+
+    with pytest.raises(FixedTenCompletionError, match="duplicate cell"):
+        f4k10.validate_frozen_source([*records, duplicate], frozen)
+
+
+def test_experiment_tool_imports_from_current_worktree() -> None:
+    assert Path(__file__).resolve().parents[2] == f4k10.ROOT
+
+
+def test_scoring_rejects_changed_selection_denominator_before_reading_outcomes() -> None:
+    with pytest.raises(FixedTenCompletionError, match="denominator changed"):
+        f4k10.validate_selection_period_denominator(1)
 
 
 @pytest.mark.parametrize(

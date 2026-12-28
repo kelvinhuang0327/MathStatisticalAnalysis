@@ -445,11 +445,10 @@ def _fingerprint_ticket_block(
     cursor = connection.execute(
         "SELECT c.strategy_id,c.strategy_version,t.cell_identity,t.ticket_position,"
         "t.main_numbers_json,t.special_numbers_json,t.main_hit_count,t.special_hit,t.prize_tier "
-        "FROM replay_backfill_tickets AS t NOT INDEXED "
-        "CROSS JOIN replay_backfill_cells AS c "
-        "WHERE t.rowid>=? AND t.rowid<? AND c.cell_identity=t.cell_identity "
-        "AND c.lottery_type=?" + bound_clause + " ORDER BY t.rowid",
-        (rowid_start, rowid_end, lottery_type, *bound_values),
+        "FROM replay_backfill_cells AS c "
+        "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
+        "WHERE c.lottery_type=? AND t.rowid>=? AND t.rowid<?" + bound_clause + " ORDER BY t.rowid",
+        (lottery_type, rowid_start, rowid_end, *bound_values),
     )
     hashers: dict[str, Any] = {}
     digests: dict[str, Any] = {}

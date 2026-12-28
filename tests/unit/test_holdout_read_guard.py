@@ -631,3 +631,54 @@ def test_ticket_family_audit_holdout_read_fails(tmp_path: Path) -> None:
         ticket_family_audit.load_database_evidence(
             [summary], database=backfill_db, draw_database=draw_db
         )
+
+
+def test_independent_prize_recount_holdout_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import msa_independent_prize_recount as recount
+
+    from lottolab.application.holdout.promotion import reserved_draw_ids
+
+    holdout, _deferred = reserved_draw_ids("BIG_LOTTO")
+    draw_number = min(holdout)
+
+    def loose_bound(_lottery: str, _mode: recount.DrawReadMode) -> int:
+        return draw_number
+
+    monkeypatch.setattr(recount, "draw_upper_bound", loose_bound)
+    with sqlite3.connect(":memory:") as connection:
+        connection.row_factory = sqlite3.Row
+        connection.executescript(
+            """
+            CREATE TABLE replay_backfill_cells (
+                cell_identity, target_draw_id, target_draw_date, execution_status,
+                payload_json, lottery_type, strategy_id, strategy_version,
+                execution_version, dataset_identity);
+            CREATE TABLE replay_backfill_run_cells (run_id, cell_identity);
+            CREATE TABLE replay_backfill_targets (
+                run_id, lottery_type, target_draw_id, target_draw_date,
+                actual_main_numbers_json, actual_special_numbers_json, source_identity);
+            CREATE TABLE draws (
+                lottery_type, draw_number, draw_date, main_numbers_json,
+                special_numbers_json);
+            """
+        )
+        connection.execute(
+            "INSERT INTO draws VALUES ('BIG_LOTTO', ?, '', '[]', '[]')", (str(draw_number),)
+        )
+        row = dict.fromkeys(
+            (
+                "run_id",
+                "strategy_id",
+                "strategy_version",
+                "execution_version",
+                "dataset_identity",
+            ),
+            "x",
+        )
+        with pytest.raises(HoldoutReadError):
+            recount._read_evidence(  # pyright: ignore[reportPrivateUsage]
+                connection,
+                connection,
+                {**row, "lottery": "BIG_LOTTO", "evaluation_ids": [str(draw_number)]},
+                draw_number,
+            )

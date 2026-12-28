@@ -89,6 +89,7 @@ WORKTREE_REMOVE_MAX_TIMEOUT_SECONDS = 5 * 60
 COMMAND_TIMEOUT_RETURN_CODE = 124
 PROTECTION_SNAPSHOT_MAX_AGE_SECONDS = 300
 PROTECTION_SCAN_TIMEOUT_SECONDS = 120
+NEAR_ZERO_RECLAIM_BYTES = 1024 * 1024
 _PARSE_CACHE_MAX_ENTRIES = 256
 _PARSE_CACHE_MAX_TOTAL_BYTES = 2 * 1024 * 1024
 _PARSE_CACHE_MAX_INPUT_BYTES = 64 * 1024
@@ -3718,6 +3719,12 @@ def _write_batch_summary(
     )
     output.write("複本之間共用的區塊不在私有大小內，實際回收以執行後的 df 差值為準。\n")
     output.write("移到 Trash 後空間可能尚未釋放。\n")
+    if private_total is not None and private_total <= NEAR_ZERO_RECLAIM_BYTES and allowed:
+        output.write(
+            "批次私有大小合計接近 0；複本共用區塊可能要整組刪除才會釋出，請執行：\n"
+            f"cd {CANONICAL_REPO} && {CANONICAL_REPO}/.venv/bin/python -B "
+            "tools/msa_clone_group_reclaim.py\n"
+        )
     output.flush()
     return allowed, blocked
 

@@ -151,6 +151,7 @@ _ALLOWED_LOADERS: dict[str, str] = {
 
 # Entry points with their own guard call (own draw SQL or an allow-listed loader).
 _GUARDED_ENTRIES: dict[str, str] = {
+    "tools/msa_independent_prize_recount.py": "test_independent_prize_recount_holdout_read_fails",
     "tools/msa_ticket_family_audit.py": "test_ticket_family_audit_holdout_read_fails",
     "tools/msa_biglotto_selection_evidence.py": "test_selection_evidence_holdout_read_fails",
     "tools/msa_forward_scoreboard.py": "test_forward_scoreboard_holdout_read_fails",

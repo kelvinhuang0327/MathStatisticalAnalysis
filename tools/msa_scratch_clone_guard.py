@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -418,9 +419,12 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _source_verification_paths(source: Path) -> tuple[Path, Path]:
+def _source_verification_paths(
+    source: Path, *, create: bool = True
+) -> tuple[Path, Path]:
     directory = _canonical_project_root() / ".task-data" / "_scratch" / "clone-source-verified"
-    directory.mkdir(parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
     if any(part.is_symlink() for part in (directory, *directory.parents)):
         raise ValueError("source verification directory must not contain symlinks")
     key = hashlib.sha256(os.fsencode(str(source.resolve(strict=True)))).hexdigest()
@@ -517,7 +521,7 @@ def _source_verification_digest(value: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None:
+def _write_source_verification(record_path: Path, value: dict[str, Any]) -> tuple[int, int]:
     try:
         metadata = record_path.lstat()
     except FileNotFoundError:
@@ -525,22 +529,26 @@ def _write_source_verification(record_path: Path, value: dict[str, Any]) -> None
     else:
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
             raise ValueError("source verification record must be a regular, non-symlink file")
-    _atomic_write_json(record_path, value, replace=True)
+    return _atomic_write_json(record_path, value, replace=True)
+
+
+def _matches_verification(record: dict[str, Any], identity: dict[str, int | str]) -> bool:
+    # A reboot renumbers st_dev. The inode, timestamps and shared physical blocks
+    # still identify the source, so the device is not compared.
+    if any(record.get(key) != value for key, value in identity.items() if key != "device"):
+        return False
+    return (
+        isinstance(record.get("sha256"), str)
+        and isinstance(record.get("verified_at"), str)
+        and record.get("quick_check") == "ok"
+        and record.get("record_sha256") == _source_verification_digest(record)
+    )
 
 
 def _verify_clone_by_reuse(
     source: Path, clone: Path, record: dict[str, Any], identity: dict[str, int | str]
 ) -> bool:
-    # A reboot renumbers st_dev. The inode, timestamps and shared physical blocks
-    # still identify the source, so the device is not compared.
-    if any(record.get(key) != value for key, value in identity.items() if key != "device"):
-        return False
-    if (
-        not isinstance(record.get("sha256"), str)
-        or not isinstance(record.get("verified_at"), str)
-        or record.get("quick_check") != "ok"
-        or record.get("record_sha256") != _source_verification_digest(record)
-    ):
+    if not _matches_verification(record, identity):
         return False
     if not _same_physical_blocks(source, clone, int(identity["size_bytes"])):
         return False
@@ -721,6 +729,122 @@ def _lsof_clear_args(options: list[str]) -> tuple[bool, str | None]:
     return True, None
 
 
+def pre_import_hint(script: str, arguments: Sequence[str]) -> None:
+    command = [
+        sys.executable, "-B", str(Path(script).resolve()), *arguments, "--allow-pre-import-backup"
+    ]
+    print("唯讀工作可改用匯入前的狀態", file=sys.stderr)
+    print(shlex.join(command), file=sys.stderr)
+
+
+def _require_closed_for_writes(backup: Path) -> None:
+    # An open read handle is a positive control for lsof visibility. Other
+    # readers (including the import's integrity check) need not block us.
+    with backup.open("rb") as probe:
+        try:
+            result = subprocess.run(
+                ["lsof", "-nP", "-Fpa", "--", str(backup)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("backup writer check timed out") from exc
+        lines = result.stdout.splitlines()
+        if (
+            result.returncode or result.stderr or f"p{os.getpid()}" not in lines
+            or f"f{probe.fileno()}" not in lines
+            or lines.count("ar") != sum(line.startswith("f") for line in lines)
+        ):
+            raise ValueError("backup is open for writing or cannot be checked")
+
+
+def _regular_snapshot(path: Path) -> FileSnapshot:
+    snapshot = _sqlite_file_snapshot(path)
+    if snapshot is None or path.lstat().st_nlink != 1:
+        raise ValueError(f"expected a regular file without hardlinks or symlinks: {path}")
+    return snapshot
+
+
+@dataclass(frozen=True, slots=True)
+class PreImportBackup:
+    path: Path
+    sha256: str
+    snapshots: dict[Path, FileSnapshot]
+
+    @property
+    def notice(self) -> str:
+        return f"內容是匯入前的狀態 | {self.path.name} | SHA-256 {self.sha256}"
+
+    def require_digest(self, digest: str) -> None:
+        if digest != self.sha256:
+            raise ValueError("pre-import backup SHA-256 differs from last after_sha256")
+
+    def validate(self) -> None:
+        for item in self.snapshots:
+            if item.resolve(strict=True) != item:
+                raise ValueError(f"symlink in pre-import path: {item}")
+        _require_closed_for_writes(self.path)
+        for suffix in _SIDECAR_SUFFIXES:
+            if _lexists(Path(f"{self.path}{suffix}")):
+                raise ValueError(f"pre-import backup has a SQLite sidecar: {suffix}")
+        if any(_regular_snapshot(item) != before for item, before in self.snapshots.items()):
+            raise ValueError("pre-import backup, lease or changelog changed")
+
+
+def _json_record(raw: bytes) -> dict[str, object]:
+    value: object = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return cast(dict[str, object], value)
+
+
+def pre_import_backup(source: Path) -> PreImportBackup | None:
+    """Only a merge lease permits substitution. A busy writer alone does not."""
+    directory = source.parent
+    lease = directory / "locks" / f"{source.name}.lease.json"
+    if not _lexists(lease):
+        return None
+    if directory != _canonical_project_root() / "data" / "databases":
+        raise ValueError("pre-import backup requires a formal database")
+    log = directory / "MERGE_CHANGELOG.jsonl"
+    backups = directory / "backups"
+    for item in (source, lease, log, backups):
+        if item.resolve(strict=True) != item:
+            raise ValueError(f"symlink in pre-import path: {item}")
+    _regular_snapshot(source)
+    snapshots = {item: _regular_snapshot(item) for item in (lease, log)}
+    lease_data = _json_record(lease.read_bytes())
+    if lease_data.get("mode") != "WRITE":
+        raise ValueError("invalid formal merge lease")
+    pid = lease_data.get("creator_pid")
+    if type(pid) is not int or not 0 < pid < 2**31 or not _pid_alive(pid):
+        raise ValueError("formal merge lease has no live writer")
+    started = _aware_datetime(lease_data.get("started_at"))
+    if started and snapshots[log][3] >= started.timestamp() * 1_000_000_000:
+        raise ValueError("changelog already advanced during this lease")
+    last = b""
+    with log.open("rb") as stream:
+        for line in stream:
+            last = line
+    if not last.endswith(b"\n"):
+        raise ValueError("missing or incomplete last MERGE_CHANGELOG record")
+    entry = _json_record(last)
+    if entry.get("target", str(source)) != str(source):
+        raise ValueError("last MERGE_CHANGELOG record does not match the source")
+    digest = entry.get("after_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid last MERGE_CHANGELOG after_sha256")
+    # Use the newest timestamped candidate only. Never search older backups
+    # for a matching hash when the newest is partial or unsafe.
+    pattern = re.compile(re.escape(source.name) + r"\.\d{8}T\d{6}Z\.[\w-]+\.sqlite3")
+    backup = max((p for p in backups.iterdir() if pattern.fullmatch(p.name)), default=None)
+    if backup is None:
+        raise ValueError("no pre-import backup available")
+    snapshots[backup] = _regular_snapshot(backup)
+    result = PreImportBackup(backup, digest, snapshots)
+    result.validate()
+    return result
+
+
 class TemporaryScratchDbClone:
     """Create a verified read-only SQLite clone and remove only its own files."""
 
@@ -863,7 +987,12 @@ class TemporaryApfsReadonlyScratchDbClone:
         purpose: str | None = None,
         owner_pid: int | None = None,
         full_verify: bool = False,
+        allow_pre_import_backup: bool = False,
     ) -> None:
+        self.requested_source = Path(source_db)
+        self.allow_pre_import_backup = allow_pre_import_backup
+        self.backup: PreImportBackup | None = None
+        self._new_verification: tuple[Path, tuple[int, int]] | None = None
         self.source_db = Path(source_db)
         self.scratch_dir = Path(scratch_dir)
         self.min_reserve_bytes = min_reserve_bytes
@@ -897,6 +1026,11 @@ class TemporaryApfsReadonlyScratchDbClone:
         if self._active:
             raise RuntimeError("APFS scratch clone context is already active")
 
+        self._new_verification = None
+        self.backup = (
+            pre_import_backup(self.requested_source) if self.allow_pre_import_backup else None
+        )
+        self.source_db = self.backup.path if self.backup else self.requested_source
         assert_apfs_clone_headroom(
             self.source_db,
             self.scratch_dir,
@@ -952,15 +1086,35 @@ class TemporaryApfsReadonlyScratchDbClone:
             if merge_issue is not None:
                 raise ActiveMergeWriteError(merge_issue)
             self._write_holder_record()
+            if self.backup:
+                self.backup.validate()
             return self.path
         except BaseException as exc:
             try:
-                self._cleanup_owned_files()
+                self._cleanup_owned_files(rejected=True)
             except OSError as cleanup_error:
                 raise cleanup_error from exc
             finally:
                 self._active = False
             raise
+
+    def matches_pre_import_copy(
+        self, database: Path, registered: Path, holder: dict[str, Any]
+    ) -> bool:
+        """Bind a report to the live context even after backup retention runs."""
+        return (
+            self._active
+            and self.backup is not None
+            and self.requested_source.samefile(registered)
+            and database == self.path
+            and self._clone_identity is not None
+            and _identity(database) == self._clone_identity
+            and _identity(_holder_sidecar(database)) == self._holder_identity
+            and holder.get("source_path") == str(self.backup.path)
+            and holder.get("source_sha256") == self.backup.sha256
+            and holder.get("pre_import_backup") == self.backup.notice
+            and holder.get("source_size_bytes") == database.stat().st_size
+        )
 
     def _write_holder_record(self) -> None:
         self._holder_path = _holder_sidecar(self.path)
@@ -970,6 +1124,9 @@ class TemporaryApfsReadonlyScratchDbClone:
             self.purpose,
             owner_pid=self.owner_pid,
         )
+        if self.backup:
+            record["pre_import_backup"] = self.backup.notice
+            record["source_sha256"] = self.backup.sha256
         record["verification_mode"] = self.verification_mode
         record["verification_record_time"] = self.verification_record_time
         self._holder_identity = _atomic_write_json(
@@ -978,7 +1135,8 @@ class TemporaryApfsReadonlyScratchDbClone:
 
     def _verify_clone(self) -> None:
         record_path, lock_path = _source_verification_paths(self.source_db)
-        lock_fd = os.open(
+        # Serialize backup verification without leaving a new lock file on rejection.
+        lock_fd = os.open(record_path.parent, os.O_RDONLY) if self.backup else os.open(
             lock_path,
             os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
             0o600,
@@ -998,6 +1156,8 @@ class TemporaryApfsReadonlyScratchDbClone:
             try:
                 identity = _source_verification_identity(self.source_db)
             except ValueError:
+                if self.backup:
+                    raise
                 self._full_verify_clone()
                 self.verification_mode = "FULL"
                 self.verification_record_time = datetime.now(UTC).isoformat(
@@ -1010,11 +1170,15 @@ class TemporaryApfsReadonlyScratchDbClone:
                 and record is not None
                 and _verify_clone_by_reuse(self.source_db, self.path, record, identity)
             ):
+                if self.backup:
+                    self.backup.require_digest(record["sha256"])
                 self.verification_mode = "REUSED"
                 self.verification_record_time = str(record["verified_at"])
                 return
 
             source_digest = self._full_verify_clone()
+            if self.backup:
+                self.backup.validate()
             self.verification_mode = "FULL"
             self.verification_record_time = datetime.now(UTC).isoformat(
                 timespec="seconds"
@@ -1030,7 +1194,9 @@ class TemporaryApfsReadonlyScratchDbClone:
             }
             verification["record_sha256"] = _source_verification_digest(verification)
             if locked:
-                _write_source_verification(record_path, verification)
+                published = _write_source_verification(record_path, verification)
+                if self.backup:
+                    self._new_verification = record_path, published
         finally:
             if locked:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -1050,6 +1216,8 @@ class TemporaryApfsReadonlyScratchDbClone:
                 f"APFS clone size mismatch: source_bytes={source_size}, clone_bytes={clone_size}"
             )
         source_digest = _sha256_file(self.source_db)
+        if self.backup:
+            self.backup.require_digest(source_digest)
         clone_digest = _sha256_file(self.path)
         if clone_digest != source_digest:
             raise ValueError("APFS clone SHA-256 mismatch")
@@ -1069,7 +1237,9 @@ class TemporaryApfsReadonlyScratchDbClone:
             raise ValueError("APFS clone changed during verification")
         return source_digest
 
-    def _cleanup_owned_files(self) -> None:
+    def _cleanup_owned_files(self, *, rejected: bool = False) -> None:
+        if rejected and self._new_verification:
+            _remove_owned_sidecar(*self._new_verification)
         _remove_owned_sidecar(self._holder_path, self._holder_identity)
         if (
             self.clone_path is not None
@@ -1091,7 +1261,7 @@ class TemporaryApfsReadonlyScratchDbClone:
         traceback: object,
     ) -> Literal[False]:
         try:
-            self._cleanup_owned_files()
+            self._cleanup_owned_files(rejected=exception is not None)
         except OSError as cleanup_error:
             if exception is not None:
                 raise cleanup_error from exception
@@ -1118,6 +1288,7 @@ def _persistent_apfs_clone(
     owner_pid: int | None = None,
     clone_file: CloneFile | None = None,
     full_verify: bool = False,
+    allow_pre_import_backup: bool = False,
 ) -> dict[str, object]:
     if not destination.is_absolute() or ".." in destination.parts:
         raise ValueError("dest must be an absolute path without parent traversal")
@@ -1137,6 +1308,7 @@ def _persistent_apfs_clone(
         purpose=purpose,
         owner_pid=owner_pid,
         full_verify=full_verify,
+        allow_pre_import_backup=allow_pre_import_backup,
     )
     clone_identity: tuple[int, int] | None = None
     holder_identity: tuple[int, int] | None = None
@@ -1184,6 +1356,8 @@ def _persistent_apfs_clone(
                 if _identity(sidecar) != holder_identity:
                     raise RuntimeError("published holder record identity changed")
                 _fsync_directory(destination.parent)
+                if context.backup:
+                    context.backup.validate()
                 published = True
             except BaseException:
                 _remove_owned_sidecar(writer_lock, writer_lock_identity)
@@ -2311,6 +2485,9 @@ def _clone_cli(
     owner_pid: int | None = None,
     full_verify: bool = False,
     now: datetime | None = None,
+    *,
+    allow_pre_import_backup: bool = False,
+    retry: Sequence[str] = (),
 ) -> int:
     try:
         project_root = _canonical_project_root()
@@ -2329,24 +2506,23 @@ def _clone_cli(
             file=sys.stderr,
         )
     try:
+        options: dict[str, Any] = {}
         if full_verify:
-            result = _persistent_apfs_clone(
-                source,
-                destination,
-                holder=holder,
-                purpose=purpose,
-                owner_pid=owner_pid,
-                full_verify=True,
-            )
-        else:
-            result = _persistent_apfs_clone(
-                source,
-                destination,
-                holder=holder,
-                purpose=purpose,
-                owner_pid=owner_pid,
-            )
+            options["full_verify"] = True
+        if allow_pre_import_backup:
+            options["allow_pre_import_backup"] = True
+        result = _persistent_apfs_clone(
+            source, destination, holder=holder, purpose=purpose, owner_pid=owner_pid, **options
+        )
     except (OSError, RuntimeError, ValueError) as exc:
+        if not allow_pre_import_backup and (
+            isinstance(exc, ActiveMergeWriteError)
+            or (
+                isinstance(exc, (ActiveSQLiteWalError, ActiveSQLiteJournalError))
+                and _active_merge_write_issue(source)
+            )
+        ):
+            pre_import_hint(__file__, retry)
         print(json.dumps({"created": False, "error": str(exc)}, ensure_ascii=False))
         return 2
     print(json.dumps({"created": True, **result}, ensure_ascii=False, sort_keys=True))
@@ -2613,8 +2789,18 @@ def _release_cli(
     return 0
 
 
-def _check_cli(source_path: Path, dest_dir: Path) -> int:
+def _check_cli(source_path: Path, dest_dir: Path, *, allow_pre_import_backup: bool = False) -> int:
     try:
+        backup = pre_import_backup(source_path) if allow_pre_import_backup else None
+        if backup:
+            source_path = backup.path
+            record_path, _ = _source_verification_paths(source_path, create=False)
+            record = _read_source_verification(record_path)
+            if record and _matches_verification(record, _source_verification_identity(source_path)):
+                backup.require_digest(record["sha256"])
+            else:
+                backup.require_digest(_sha256_file(source_path))
+            backup.validate()
         report = _measure_clone_headroom(
             source_path,
             dest_dir,
@@ -2641,7 +2827,7 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
     except (OSError, ValueError):
         path_allowed = False
 
-    backup_allowed = path_allowed and report.free_bytes >= report.required_bytes
+    backup_allowed = backup is None and path_allowed and report.free_bytes >= report.required_bytes
     apfs_report = _measure_apfs_clone_headroom(
         source_path,
         dest_dir,
@@ -2650,6 +2836,8 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
     wal_issue = _active_wal_issue(source_path)
     journal_issue = _active_journal_issue(source_path)
     merge_issue = _active_merge_write_issue(source_path)
+    if merge_issue and not allow_pre_import_backup:
+        pre_import_hint(__file__, ["check", "--source", str(source_path), "--dest", str(dest_dir)])
     source_lock_issue = wal_issue or journal_issue or merge_issue
     apfs_allowed = (
         path_allowed
@@ -2657,6 +2845,7 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
         and source_lock_issue is None
     )
     payload = {
+        **({"pre_import_backup": backup.notice, "source_sha256": backup.sha256} if backup else {}),
         # Keep the original top-level fields, now reflecting the recommended mode.
         "allowed": apfs_allowed,
         "suggested_mode": "apfs_readonly",
@@ -2678,7 +2867,7 @@ def _check_cli(source_path: Path, dest_dir: Path) -> int:
             },
         },
     }
-    print(json.dumps(payload, separators=(",", ":")))
+    print(json.dumps(payload, separators=(",", ":"), ensure_ascii=backup is None))
     return 0 if apfs_allowed else 1
 
 
@@ -2697,6 +2886,11 @@ def main(argv: list[str] | None = None) -> int:
     clone_parser.add_argument("--purpose")
     clone_parser.add_argument("--owner-pid", type=_positive_pid)
     clone_parser.add_argument("--full-verify", action="store_true")
+    for command in (check_parser, clone_parser):
+        command.add_argument(
+            "--allow-pre-import-backup", action="store_true",
+            help="during a merge lease, use a verified pre-import backup for read-only work",
+        )
     holders_parser = subparsers.add_parser(
         "holders", help="inventory holder records and old clones"
     )
@@ -2719,7 +2913,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.command == "check":
-        return _check_cli(args.source, args.dest)
+        return _check_cli(
+            args.source, args.dest, allow_pre_import_backup=args.allow_pre_import_backup
+        )
     if args.command == "clone":
         return _clone_cli(
             args.source,
@@ -2728,6 +2924,8 @@ def main(argv: list[str] | None = None) -> int:
             args.purpose,
             args.owner_pid,
             args.full_verify,
+            retry=sys.argv[1:] if argv is None else argv,
+            allow_pre_import_backup=args.allow_pre_import_backup,
         )
     if args.command == "holders":
         if args.report_only and args.delete_list is not None:

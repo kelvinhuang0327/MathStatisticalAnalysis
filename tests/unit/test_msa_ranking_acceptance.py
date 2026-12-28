@@ -1,9 +1,12 @@
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import json
 import sqlite3
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +15,11 @@ import pytest
 from tools import msa_ranking_acceptance as acceptance
 
 from lottolab.application import replay_official_ranking, replay_strategy_inventory
+from lottolab.application.replay_official_ranking import (
+    BigLottoExpectations,
+    portfolio_geometry_key,
+    portfolio_geometry_key_json,
+)
 from lottolab.infrastructure.persistence import project_database_paths, replay_backfill_store
 
 
@@ -310,7 +318,7 @@ def test_snapshot_command_opens_copy_read_only(
     args = ["snapshot", "--db", str(copy), "--out", str(out), "--lottery", "BIG_LOTTO"]
     assert acceptance.main(args) == 0
     expected = _snapshot([_run()])
-    expected["exact_expectation_cache"] = {"state": "ABSENT"}
+    expected["exact_expectation_cache"] = {"state": "ABSENT", "hits": 0, "misses": 0}
     assert json.loads(out.read_text()) == expected
 
 
@@ -385,13 +393,220 @@ def test_expectation_cache_status_rejects_legacy_exact_expectation_table(
     ]
 
 
+@pytest.mark.parametrize(
+    ("scenario", "expected_state", "expected_hits", "expected_misses"),
+    [
+        ("registered", "ACTIVE", 1, 0),
+        ("absent", "ABSENT", 0, 1),
+        ("legacy", "REJECTED", 0, 1),
+        ("override", "ACTIVE", 1, 0),
+        ("missing-group", "PARTIAL", 1, 1),
+    ],
+)
+def test_snapshot_uses_resolved_cache_and_records_actual_hits_and_misses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_state: str,
+    expected_hits: int,
+    expected_misses: int,
+) -> None:
+    registered_cache = tmp_path / "registered-cache.sqlite3"
+    override_cache = tmp_path / "override-cache.sqlite3"
+    cached_tickets = ((1, 2, 3, 4, 5, 6),)
+    missing_tickets = ((1, 2, 3, 4, 5, 6), (1, 2, 7, 8, 9, 10))
+    cached_key = portfolio_geometry_key(cached_tickets)
+    cache_pair = BigLottoExpectations(Fraction(4654, 249711), Fraction(7729, 249711))
+    fallback_pair = BigLottoExpectations(Fraction(1, 10), Fraction(1, 9))
+
+    def write_cache(path: Path, *, include_sentinel: bool) -> None:
+        with sqlite3.connect(path) as connection:
+            connection.execute(replay_official_ranking.EXACT_EXPECTATION_SCHEMA)
+            if include_sentinel:
+                key = portfolio_geometry_key_json(cached_key)
+                connection.execute(
+                    "INSERT INTO exact_any_prize_expectation VALUES (1,?,?,?,?)",
+                    (key, *cache_pair.cache_values(1, key)),
+                )
+
+    if scenario in {"registered", "missing-group"}:
+        write_cache(registered_cache, include_sentinel=True)
+    elif scenario == "override":
+        write_cache(registered_cache, include_sentinel=False)
+        write_cache(override_cache, include_sentinel=True)
+    elif scenario == "legacy":
+        with sqlite3.connect(registered_cache) as connection:
+            connection.execute(
+                "CREATE TABLE exact_expectation "
+                "(ticket_count INTEGER, geometry_key TEXT, current TEXT, checksum TEXT)"
+            )
+
+    cache_env = "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
+    monkeypatch.delenv(cache_env, raising=False)
+    if scenario == "override":
+        monkeypatch.setenv(cache_env, str(override_cache))
+
+    registered_path = (
+        str(registered_cache)
+        if scenario in {"registered", "override", "missing-group", "legacy"}
+        else None
+    )
+
+    def resolve_cache_environment(environment: Mapping[str, str]) -> dict[str, str]:
+        selected = environment.get(cache_env)
+        if selected:
+            return {cache_env: selected}
+        if registered_path:
+            return {cache_env: registered_path}
+        return {}
+
+    monkeypatch.setattr(
+        project_database_paths,
+        "project_database_environment",
+        resolve_cache_environment,
+    )
+    ranking_calls: list[Fraction] = []
+
+    def aggregate(_lottery: str, _window: str, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        ranking_calls.append(replay_official_ranking.exact_portfolio_probability(cached_tickets))
+        if scenario == "missing-group":
+            ranking_calls.append(
+                replay_official_ranking.exact_portfolio_probability(missing_tickets)
+            )
+        return [_item("cache-probe", "0.5")]
+
+    monkeypatch.setattr(replay_official_ranking, "aggregate_ranking", aggregate)
+
+    def fallback_expectation(*_args: object) -> BigLottoExpectations:
+        return fallback_pair
+
+    monkeypatch.setattr(
+        replay_official_ranking,
+        "compute_geometry_expectations",
+        fallback_expectation,
+    )
+    monkeypatch.setattr(
+        replay_strategy_inventory,
+        "load_replay_strategy_inventory",
+        lambda: SimpleNamespace(items=[]),
+    )
+
+    replay_official_ranking.configure_exact_expectation_cache(None)
+    replay_official_ranking._geometry_probability.cache_clear()
+    try:
+        status = acceptance.exact_expectation_cache_status()
+        expected_preflight_state = {
+            "registered": "ACTIVE",
+            "absent": "ABSENT",
+            "legacy": "REJECTED",
+            "override": "ACTIVE",
+            "missing-group": "ACTIVE",
+        }[scenario]
+        assert status["state"] == expected_preflight_state, status
+        if scenario == "override":
+            assert status["path"] == str(override_cache.resolve())
+        snapshot = acceptance.take_snapshot(
+            _FakeStore(), ["BIG_LOTTO"], ["FULL"], cache_status=status
+        )
+        cache_result = snapshot["exact_expectation_cache"]
+        assert cache_result["state"] == expected_state
+        assert cache_result["hits"] == expected_hits
+        assert cache_result["misses"] == expected_misses
+        assert ranking_calls[0] == (
+            cache_pair.current if expected_hits else fallback_pair.current
+        )
+        if scenario == "missing-group":
+            assert ranking_calls[1] == fallback_pair.current
+    finally:
+        replay_official_ranking.configure_exact_expectation_cache(None)
+        replay_official_ranking._geometry_probability.cache_clear()
+
+
+def test_cache_setting_is_cleared_when_a_process_moves_to_no_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache.sqlite3"
+    tickets = ((1, 2, 3, 4, 5, 6),)
+    key = portfolio_geometry_key_json(portfolio_geometry_key(tickets))
+    pair = BigLottoExpectations(Fraction(4654, 249711), Fraction(7729, 249711))
+    with sqlite3.connect(cache) as connection:
+        connection.execute(replay_official_ranking.EXACT_EXPECTATION_SCHEMA)
+        connection.execute(
+            "INSERT INTO exact_any_prize_expectation VALUES (1,?,?,?,?)",
+            (key, *pair.cache_values(1, key)),
+        )
+
+    cache_env = "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
+    monkeypatch.setenv(cache_env, str(cache))
+
+    def selected_environment(environment: Mapping[str, str]) -> dict[str, str]:
+        selected = environment.get(cache_env)
+        return {cache_env: selected} if selected else {}
+
+    monkeypatch.setattr(
+        project_database_paths,
+        "project_database_environment",
+        selected_environment,
+    )
+
+    def aggregate(_lottery: str, _window: str, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        replay_official_ranking.exact_portfolio_probability(tickets)
+        return [_item("cache-probe", "0.5")]
+
+    monkeypatch.setattr(replay_official_ranking, "aggregate_ranking", aggregate)
+    monkeypatch.setattr(
+        replay_strategy_inventory,
+        "load_replay_strategy_inventory",
+        lambda: SimpleNamespace(items=[]),
+    )
+
+    def fallback_expectation(*_args: object) -> BigLottoExpectations:
+        return BigLottoExpectations(Fraction(1, 10), Fraction(1, 9))
+
+    monkeypatch.setattr(
+        replay_official_ranking,
+        "compute_geometry_expectations",
+        fallback_expectation,
+    )
+
+    replay_official_ranking.configure_exact_expectation_cache(None)
+    replay_official_ranking._geometry_probability.cache_clear()
+    try:
+        with_cache = acceptance.take_snapshot(
+            _FakeStore(),
+            ["BIG_LOTTO"],
+            ["FULL"],
+            cache_status=acceptance.exact_expectation_cache_status(),
+        )
+        monkeypatch.delenv(cache_env)
+        without_cache = acceptance.take_snapshot(
+            _FakeStore(),
+            ["BIG_LOTTO"],
+            ["FULL"],
+            cache_status=acceptance.exact_expectation_cache_status(),
+        )
+        assert with_cache["exact_expectation_cache"]["hits"] == 1
+        assert without_cache["exact_expectation_cache"] == {
+            "state": "ABSENT",
+            "hits": 0,
+            "misses": 1,
+        }
+    finally:
+        replay_official_ranking.configure_exact_expectation_cache(None)
+        replay_official_ranking._geometry_probability.cache_clear()
+
+
+@pytest.mark.parametrize("cache_state", ["ABSENT", "REJECTED"])
 def test_require_expectation_cache_fails_before_database_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cache_state: str,
 ) -> None:
     monkeypatch.setattr(
         acceptance,
         "exact_expectation_cache_status",
-        lambda: {"state": "REJECTED", "reason": "legacy schema"},
+        lambda: {"state": cache_state, "reason": "legacy schema"},
     )
 
     def unexpected_open(*_: Any, **__: Any) -> Any:
@@ -413,10 +628,112 @@ def test_require_expectation_cache_fails_before_database_read(
 
     assert code == 2
     stderr = capsys.readouterr().err
-    assert "精確期望快取: REJECTED reason=legacy schema" in stderr
-    assert "FULL 可能超過一小時" in stderr
-    assert "tools/msa_build_exact_expectation_cache.py" in stderr
+    assert f"精確期望快取: {cache_state}" in stderr
+    if cache_state == "REJECTED":
+        assert "FULL 可能超過一小時" in stderr
+        assert "tools/msa_build_exact_expectation_cache.py" in stderr
     assert "refusing before database read" in stderr
+
+
+def test_require_expectation_cache_rejects_an_unregistered_override_before_database_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registered = tmp_path / "registered-cache.sqlite3"
+    override = tmp_path / "override-cache.sqlite3"
+    with sqlite3.connect(override) as connection:
+        connection.execute(replay_official_ranking.EXACT_EXPECTATION_SCHEMA)
+    cache_env = "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
+    monkeypatch.setenv(cache_env, str(override))
+
+    def selected_cache(environment: Mapping[str, str]) -> dict[str, str]:
+        selected = environment.get(cache_env, str(registered))
+        return {cache_env: selected}
+
+    monkeypatch.setattr(project_database_paths, "project_database_environment", selected_cache)
+
+    def unexpected_open(*_: Any, **__: Any) -> Any:
+        raise AssertionError("database must not be opened")
+
+    monkeypatch.setattr(replay_backfill_store, "SQLiteBackfillStore", unexpected_open)
+    code = acceptance.main(
+        [
+            "snapshot",
+            "--db",
+            str(tmp_path / "does-not-exist.db"),
+            "--out",
+            str(tmp_path / "out.json"),
+            "--lottery",
+            "BIG_LOTTO",
+            "--require-expectation-cache",
+        ]
+    )
+
+    assert code == 2
+    stderr = capsys.readouterr().err
+    assert "精確期望快取: ACTIVE" in stderr
+    assert "selected cache is not the registered cache" in stderr
+    assert "refusing before database read" in stderr
+
+
+def test_require_expectation_cache_rejects_a_missing_geometry_group_after_ranking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = tmp_path / "copy.db"
+    database.write_bytes(b"scratch database")
+    out = tmp_path / "snapshot.json"
+    monkeypatch.setattr(
+        acceptance,
+        "exact_expectation_cache_status",
+        lambda: {"state": "ACTIVE", "path": str(tmp_path / "cache.db"), "entries": 1},
+    )
+    monkeypatch.setattr(
+        acceptance,
+        "_registered_exact_expectation_cache_path",
+        lambda: tmp_path / "cache.db",
+    )
+
+    def allow_copy(_database: Path) -> None:
+        return None
+
+    def open_fake_store(*_args: object, **_kwargs: object) -> _FakeStore:
+        return _FakeStore()
+
+    def partial_snapshot(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        return {
+            "rankings": {},
+            "exact_expectation_cache": {"state": "PARTIAL", "hits": 1, "misses": 1},
+        }
+
+    monkeypatch.setattr(acceptance, "_refuse_official_database", allow_copy)
+    monkeypatch.setattr(
+        replay_backfill_store,
+        "SQLiteBackfillStore",
+        open_fake_store,
+    )
+    monkeypatch.setattr(
+        acceptance,
+        "take_snapshot",
+        partial_snapshot,
+    )
+
+    code = acceptance.main(
+        [
+            "snapshot",
+            "--db",
+            str(database),
+            "--out",
+            str(out),
+            "--lottery",
+            "BIG_LOTTO",
+            "--require-expectation-cache",
+        ]
+    )
+
+    assert code == 2
+    assert not out.exists()
+    assert "at least one exact expectation was not served by the cache" in capsys.readouterr().err
 
 
 def test_refuses_clone_when_registered_source_size_changed(
@@ -1137,9 +1454,17 @@ def test_snapshot_cli_passes_selection_bounds_path(
         lotteries: Any,
         windows: Any,
         selection_bounds_path: Path | None = None,
+        *,
+        cache_status: dict[str, Any],
     ) -> dict[str, Any]:
         seen.append(selection_bounds_path)
-        return _strict_snapshot([_strict_row(0)])
+        snapshot = _strict_snapshot([_strict_row(0)])
+        snapshot["exact_expectation_cache"] = {
+            **cache_status,
+            "hits": 0,
+            "misses": 0,
+        }
+        return snapshot
 
     def fake_env(_: object) -> dict[str, str]:
         return {"LOTTOLAB_REPLAY_BACKFILL_DB": str(official)}
@@ -1168,5 +1493,5 @@ def test_snapshot_cli_passes_selection_bounds_path(
     assert code == 0
     assert seen == [bounds_path]
     expected = _strict_snapshot([_strict_row(0)])
-    expected["exact_expectation_cache"] = {"state": "ABSENT"}
+    expected["exact_expectation_cache"] = {"state": "ABSENT", "hits": 0, "misses": 0}
     assert json.loads(out.read_text(encoding="utf-8")) == expected

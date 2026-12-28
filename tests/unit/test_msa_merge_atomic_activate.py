@@ -291,6 +291,13 @@ def _stage(
 def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     scratch = tmp_path / ".task-data" / "_scratch" / "atomic"
     scratch.mkdir(parents=True)
+    # The lease CLI validates every registered output path. Keep this synthetic
+    # test world inside its own temporary root without relying on the real repo.
+    monkeypatch.setattr(
+        msa_space_lease,
+        "_ALLOWED_PATH_ROOTS",
+        (*msa_space_lease._ALLOWED_PATH_ROOTS, tmp_path),
+    )
     target = scratch / "target.sqlite3"
     _create_database(target, lineage=True)
     source = _stage(tmp_path / "stage" / "stage.sqlite3")

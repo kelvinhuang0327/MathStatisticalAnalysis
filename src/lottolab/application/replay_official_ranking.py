@@ -27,6 +27,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, TypeGuard, cast
 
+from lottolab.application.big_lotto_bitparallel_probability import evaluate_big_lotto_bitparallel
 from lottolab.application.biglotto_best_layout import Tickets, validate_big_lotto_tickets
 from lottolab.application.geometry_class_probability import (
     geometry_class_composition_count,
@@ -50,7 +51,6 @@ from lottolab.domain.prize_evaluation import (
 from lottolab.research.b649_official_any_prize_exact import (
     DrawMasks,
     all_main_draw_masks,
-    evaluate_portfolio,
 )
 from lottolab.research.b649_official_ranked_prize_exact import (
     evaluate_portfolio as evaluate_ranked_portfolio,
@@ -66,9 +66,16 @@ _exact_expectation_cache_lock = Lock()
 _exact_expectation_cache_path: str | None = None
 _exact_expectation_cache_connection: sqlite3.Connection | None = None
 _logger = logging.getLogger(__name__)
+_DEFAULT_BITPARALLEL_EVALUATOR = evaluate_big_lotto_bitparallel
+# Keep the established module-level evaluation hook for callers and tests that
+# replace the slow-route evaluator. Its production implementation is now exact
+# and bit-parallel; the independent reference remains in the research engine.
+evaluate_portfolio = _DEFAULT_BITPARALLEL_EVALUATOR
 
 # K3 sample medians at this ceiling are 10x+ for 4-10 tickets and within 10% for 11+.
-GEOMETRY_CLASS_COMPOSITION_MAX = 150_000
+# Local process_time measurements put grouped counting at 0.10-0.23 s through
+# 430k compositions and about 1.5 s near 2m; bit-parallel was 0.1-0.4 s.
+GEOMETRY_CLASS_COMPOSITION_MAX = 450_000
 
 # Win definition shared by every lottery in the ranking.
 RANKING_WIN_DEFINITION = "OFFICIAL_ANY_PRIZE"
@@ -292,14 +299,19 @@ def ranking_draws() -> DrawMasks:
 def compute_geometry_expectations(
     key: tuple[tuple[int, int], ...], ticket_count: int
 ) -> BigLottoExpectations:
-    """Return both exact events, routing small class spaces to grouped counting."""
+    """Return both exact events using the faster exact route for this geometry."""
     composition_count = geometry_class_composition_count(key, ticket_count)
     if composition_count <= GEOMETRY_CLASS_COMPOSITION_MAX:
         rule_o, current = geometry_class_expectations(key, ticket_count)
         return BigLottoExpectations(rule_o, current)
 
     tickets = representative_tickets_from_geometry_key(key, ticket_count)
-    result = evaluate_portfolio(tickets, draws=ranking_draws())
+    evaluator = (
+        evaluate_portfolio
+        if evaluate_portfolio is not _DEFAULT_BITPARALLEL_EVALUATOR
+        else evaluate_big_lotto_bitparallel
+    )
+    result = evaluator(tickets)
     return BigLottoExpectations(result.m3_plus, result.official_any_prize)
 
 

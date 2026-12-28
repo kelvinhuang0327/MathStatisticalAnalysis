@@ -1272,19 +1272,27 @@ def _exec_command(command: Sequence[str], *, slot_held: bool) -> None:
     os.execvpe(command[0], list(command), environment)
 
 
-def _terminate_group(process: subprocess.Popen[bytes], grace: float = 1.0) -> None:
-    """Signal only the process group created for our own child."""
-    if process.poll() is not None:
-        return
+def _signal_group(process: subprocess.Popen[bytes], signal_number: int) -> bool:
+    """Signal only the process group created for our own child; False once it is empty."""
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    with suppress(subprocess.TimeoutExpired):
-        process.wait(timeout=grace)
-    # The direct child may exit while a descendant ignores SIGTERM.
-    with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(process.pid, signal_number)
+    except (ProcessLookupError, PermissionError):  # macOS: EPERM when only zombies are left
+        return False
+    return True
+
+
+def _terminate_group(process: subprocess.Popen[bytes], grace: float = 1.0) -> None:
+    """End our own child's whole process group, descendants included."""
+    alive = _signal_group(process, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    # The direct child may exit first. Its descendants keep the same grace, because a
+    # nested slot tool among them still has to end the command it supervises.
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.02)
+        process.poll()  # reap the direct child so that an empty group disappears
+        alive = _signal_group(process, 0)
+    if alive:
+        _signal_group(process, signal.SIGKILL)
     if process.poll() is None:
         process.wait()
 
@@ -1309,25 +1317,29 @@ def _run_supervised(
     environment[ATTEMPTED_ENVIRONMENT_VARIABLE] = "1"
     if lease is not None:
         environment[HELD_ENVIRONMENT_VARIABLE] = "1"
-    try:
-        process = subprocess.Popen(
-            list(command), env=environment, start_new_session=True,
-            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
-        )
-    except OSError as exc:
-        if lease is not None:
-            lease.close()
-        run_cleanup()
-        print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
-        return 127 if exc.errno == errno.ENOENT else 126
+    # The command gets its own session, so a stop sent to this tool never reaches it.
+    # Catch the stop before the command starts and end the whole command group ourselves.
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     terminated_by_signal: list[int] = []
 
     def handle_sigterm(signum: int, _frame: object) -> None:
         terminated_by_signal.append(signum)
 
-    if on_cleanup is not None:
-        signal.signal(signal.SIGTERM, handle_sigterm)
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    try:
+        process = subprocess.Popen(
+            list(command), env=environment, start_new_session=True,
+            stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+        )
+    except OSError as exc:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        if lease is not None:
+            lease.close()
+        run_cleanup()
+        print(f"msa_heavy_slot.py: cannot execute {command[0]}: {exc}", file=sys.stderr)
+        return 127 if exc.errno == errno.ENOENT else 126
+    # A slot holder waits longer than a nested tool, which has to finish its own stop first.
+    stop_grace = 3.0 if lease is not None else 1.0
     started = time.monotonic()
     time_limit_seconds = max_minutes * 60 if max_minutes is not None else None
     test_limit = os.environ.get("MSA_HEAVY_SLOT_TEST_TIME_LIMIT_SECONDS")
@@ -1360,7 +1372,7 @@ def _run_supervised(
         last_update = 0.0
         while process.poll() is None:
             if terminated_by_signal:
-                _terminate_group(process)
+                _terminate_group(process, stop_grace)
                 if lease is not None:
                     lease.close()
                 run_cleanup()
@@ -1413,16 +1425,20 @@ def _run_supervised(
                     return 75
             time.sleep(0.25)
         code = process.wait()
+        if terminated_by_signal:  # stopped just as the command ended: end what it left behind
+            _terminate_group(process, stop_grace)
         if lease is not None:
             lease.close()
         run_cleanup()
         if code < 0:
+            signal.signal(signal.SIGTERM, previous_sigterm)
             os.kill(os.getpid(), -code)
             time.sleep(0.1)
         return code
     finally:
-        if on_cleanup is not None:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+        if process.poll() is None:  # Ctrl-C or an error: never leave the command running
+            _terminate_group(process, stop_grace)
+        signal.signal(signal.SIGTERM, previous_sigterm)
         run_cleanup()
 
 

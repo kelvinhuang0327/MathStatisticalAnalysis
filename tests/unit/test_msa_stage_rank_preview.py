@@ -647,3 +647,57 @@ def test_compare_fails_closed_when_official_database_cannot_be_read(
     _register_official(monkeypatch, {})
     assert preview.main([str(stage), "--compare-official"]) == 2
     assert "無法判定" in capsys.readouterr().err
+
+
+def test_compare_treats_confirmed_future_unranked_strategy_as_kept(
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lottolab.application import strategy_parameter_sources
+
+    official = tmp_path / "official.sqlite3"
+    stage = tmp_path / "stage.sqlite3"
+    _create_stage(official)
+    _create_stage(stage)
+    draw_id = _draw_ids(500, 1)[0]
+    for db in (official, stage):
+        with sqlite3.connect(db) as connection:
+            _add_run(
+                connection,
+                run_id="cf-run",
+                lottery="BIG_LOTTO",
+                strategy_id="cf-strategy",
+                draw_ids=[draw_id],
+                statuses={draw_id: "COMPLETE"},
+            )
+    _activate_lineage(official)
+    registry_path = tmp_path / "sources.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "entries": [
+                    {
+                        "lottery_type": "BIG_LOTTO",
+                        "strategy_id": "cf-strategy",
+                        "strategy_version": "v1",
+                        "category": "BACKTEST_SELECTED",
+                        "lookahead_status": "CONFIRMED_FUTURE",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        strategy_parameter_sources, "DEFAULT_PARAMETER_SOURCE_PATH", registry_path
+    )
+    assert preview.main([str(stage), "--official-database", str(official), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    [strategy] = payload["comparison"]["databases"][0]["strategies"]
+    assert strategy["verdict"] == "KEPT"
+    assert strategy["lost_windows"] == []
+    assert any(
+        reason["type"] == "OFFICIAL_RANKING_EXCLUSION"
+        and "CONFIRMED_FUTURE_PARAMETERS" in reason["detail"]
+        for reason in strategy["reasons"]
+    )

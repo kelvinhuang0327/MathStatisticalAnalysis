@@ -455,7 +455,12 @@ def _stage_detail(
     reasons = _stage_reasons(targets, strategy_cells)
     if not standings["FULL"]["ranked"] and not reasons:
         explanations = sorted(
-            {str(row["unknown_reason"]) for row in matching["FULL"] if row.get("unknown_reason")}
+            {
+                str(value)
+                for row in matching["FULL"]
+                for value in (row.get("unknown_reason"), row.get("ranking_exclusion_reason"))
+                if value
+            }
         )
         reasons.append(
             {

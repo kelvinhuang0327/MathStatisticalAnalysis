@@ -1,5 +1,7 @@
 # MathStatisticalAnalysis 專案規則（v2，2026-12-09 起）
 
+- 新策略優先登記在 `src/lottolab/application/strategy_descriptors/`，讓新增策略不必同步改多份測試中的全域清單。
+
 ## 唯一目標
 
 - 策略好壞只看歷史回測成功率。資料要正確，每一期都不能用到未來資料，否則成功率無效。理論、模擬、CI 只能當輔助。
@@ -15,6 +17,7 @@
 
 ## 工作方式
 
+- 規劃前先執行 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -B /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/tools/msa_planner_snapshot.py`。
 - 規劃出稿前先用 `tools/msa_topic_claim.py` 原子認領題目，不必讀完整份 README。
 - 新策略優先用 `src/lottolab/application/strategy_descriptors/` 登記。
 - 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。未完成結案要用 `--next` 留一句下一步；需要 Owner 接手時加 `--next-by owner`。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。工具自動產生的唯讀彙整頁不算派工帳本，不得手動填寫。

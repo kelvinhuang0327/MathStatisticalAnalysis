@@ -17,7 +17,12 @@ from fractions import Fraction
 from pathlib import Path
 from typing import cast
 
-from lottolab.application.holdout.promotion import selection_upper_bound
+from lottolab.application.holdout.promotion import (
+    DrawReadMode,
+    draw_upper_bound,
+    selection_upper_bound,
+)
+from lottolab.application.holdout.read_guard import guard_draw_read
 
 LOTTERIES = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
 WINDOWS = ("FULL", "RECENT_50")
@@ -752,12 +757,24 @@ def load_database_evidence(
             key = (summary.lottery, summary.window)
             if not summary.ranked:
                 continue
-            end = EXPECTED_ENDS[summary.lottery]
+            identity = summary.identity
+            end = draw_upper_bound(summary.lottery, DrawReadMode.EXPERIMENT)
+            if end != EXPECTED_ENDS[summary.lottery]:
+                raise ValueError(f"configured experiment draw bound changed for {summary.lottery}")
             if selection_upper_bound(summary.lottery) != end:
                 raise ValueError(f"configured selection upper bound changed for {summary.lottery}")
-            identity = summary.identity
+            target_ids = tuple(
+                _integer(draw_id, "guarded target_draw_id", minimum=1)
+                for draw_id in guard_draw_read(
+                    summary.lottery,
+                    tuple(str(draw_id) for draw_id in summary.target_ids),
+                    entry_point="tools/msa_ticket_family_audit.py",
+                )
+            )
+            if target_ids != summary.target_ids:
+                raise ValueError(f"holdout guard changed target IDs for {identity}")
             ticket_rows: dict[int, dict[str, object]] = {}
-            for chunk in _chunked(summary.target_ids):
+            for chunk in _chunked(target_ids):
                 placeholders = ",".join("?" for _ in chunk)
                 query = (
                     "SELECT c.cell_identity,c.target_draw_id,c.target_draw_date,c.execution_status,"
@@ -807,8 +824,8 @@ def load_database_evidence(
                         "draw_main": _number_tuple(record[9], "actual_main_numbers_json"),
                         "draw_special": _number_tuple(record[10], "actual_special_numbers_json"),
                     }
-            if set(ticket_rows) != set(summary.target_ids):
-                missing = sorted(set(summary.target_ids) - set(ticket_rows))
+            if set(ticket_rows) != set(target_ids):
+                missing = sorted(set(target_ids) - set(ticket_rows))
                 raise ValueError(f"DB evidence mismatch for {identity}; missing={missing[:1]}")
 
             all_cells = [str(value["cell_identity"]) for value in ticket_rows.values()]

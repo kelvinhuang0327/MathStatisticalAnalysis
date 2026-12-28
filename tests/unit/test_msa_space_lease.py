@@ -1670,6 +1670,7 @@ import os
 from pathlib import Path
 import tools.msa_space_lease as m
 m.DEFAULT_ROOT = Path(os.environ["MSA_GUARD_ROOT"]) / "space-leases"
+m.check_official_tool_version = lambda *args, **kwargs: 0
 m._read_available_bytes = lambda: 10 * m.GIB
 assert m.main(["acquire", "--code", "fast", "--need-gib", "1"]) == 0
 assert m.main(["check", "--code", "fast"]) == 0

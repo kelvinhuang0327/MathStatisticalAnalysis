@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import TextIO, TypeGuard, cast
 
 if __package__:
-    from . import msa_scratch_clone_guard, msa_stage_superseded
+    from . import msa_scratch_clone_guard, msa_stage_superseded, msa_update_main
     from .msa_main_freshness import (
         check_main_freshness,
         check_official_tool_version,
@@ -56,7 +56,7 @@ if __package__:
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools import msa_scratch_clone_guard, msa_stage_superseded
+    from tools import msa_scratch_clone_guard, msa_stage_superseded, msa_update_main
     from tools.msa_main_freshness import (
         check_main_freshness,
         check_official_tool_version,
@@ -745,6 +745,9 @@ class DeleteManager:
         self._batch_snapshot_at = 0.0
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
         self._batch_worktree_entries: list[dict[str, str]] | None = None
+        self._worktree_process_assessments: dict[
+            Path, list[msa_update_main.ProcessAssessment]
+        ] | None = None
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
         self._scan_timeout_override: int | None = None
         self.main_head_advanced = False
@@ -769,6 +772,26 @@ class DeleteManager:
         self._origin_product_reference_cache_bytes = 0
         self._origin_product_reference_cache_hits = 0
         self._origin_product_reference_cache_misses = 0
+
+    def _processes_using_worktree(
+        self, path: Path
+    ) -> list[msa_update_main.ProcessAssessment]:
+        if self._worktree_process_assessments is None:
+            targets = [path]
+            if self._batch_cache_enabled and self._batch_worktree_entries is not None:
+                targets = [
+                    Path(entry["worktree"])
+                    for entry in self._batch_worktree_entries
+                    if entry.get("worktree")
+                ]
+            self._worktree_process_assessments = msa_update_main.inspect_processes_by_checkout(
+                targets
+            )
+        return [
+            item
+            for item in self._worktree_process_assessments.get(path.resolve(), [])
+            if item.category != "只用到虛擬環境或資料夾路徑"
+        ]
 
     def _run_retryable_scan(
         self,
@@ -1308,6 +1331,7 @@ class DeleteManager:
 
         # Rebuild every protection source after confirmation, immediately before action.
         self._superseded_hashes.clear()
+        self._worktree_process_assessments = None
         current = self.evaluate(target)
         if not current.allowed or current.action != decision.action:
             self._print_result(current, output_stream)
@@ -1541,6 +1565,40 @@ class DeleteManager:
             None,
         )
         if matching_worktree:
+            try:
+                active_processes = self._processes_using_worktree(path)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法安全確認執行中的程序；拒絕移除：{exc}",
+                )
+            if active_processes:
+                process_lines: list[str] = []
+                for item in active_processes:
+                    if not item.elapsed:
+                        return Decision(
+                            False,
+                            target,
+                            path,
+                            "none",
+                            size_bytes,
+                            f"無法解析 PID {item.pid} 執行時間；拒絕移除。",
+                        )
+                    process_lines.append(
+                        f"PID {item.pid}，已執行 {item.elapsed}，關聯：{item.reason}"
+                    )
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    "工作樹有執行中的程序；拒絕移除：" + "；".join(process_lines),
+                )
             if snapshot.gh_error:
                 return Decision(
                     False,
@@ -3950,6 +4008,7 @@ def _execute_batch(
                 skipped.append(target)
                 continue
 
+            manager._worktree_process_assessments = None  # pyright: ignore[reportPrivateUsage]
             current = manager.evaluate(target)
             stale_reason = _recent_use_block(manager, target)
             if stale_reason:
@@ -4076,6 +4135,8 @@ def _run_batch(
         targets, list_snapshot = _read_target_list(list_path)
         manager._superseded_batch = [Path(target) for target in targets]  # pyright: ignore[reportPrivateUsage]
     if not files_only_preview:
+        # Prime worktree metadata so the shared process scan covers the whole batch.
+        manager._worktree_entries()  # pyright: ignore[reportPrivateUsage]
         manager.prepare_recent_conversation_paths(targets)
         recency_observed_ns = time.time_ns()
         for target in targets:

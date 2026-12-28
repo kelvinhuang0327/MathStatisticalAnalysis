@@ -789,6 +789,86 @@ def test_process_classifier_allows_other_worktree_data_args_and_stdlib(tmp_path:
     assert stdlib.category == "只用到虛擬環境或資料夾路徑"
 
 
+def test_process_classifier_covers_worktree_execution_relationships_and_exclusions(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "worktree"
+    target.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    script = outside / "worker.py"
+    script.write_text("pass\n", encoding="utf-8")
+    module = target / "pkg/worker.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("pass\n", encoding="utf-8")
+    prefix_sibling = tmp_path / "worktree-sibling"
+    prefix_sibling.mkdir()
+
+    related = [
+        msa_update_main.classify_process(
+            11,
+            "python",
+            f"python {script}",
+            target,
+            target,
+            "",
+            block_working_directory=True,
+        ),
+        msa_update_main.classify_process(
+            12, "python", f"python {target / 'worker.py'}", target, outside, ""
+        ),
+        msa_update_main.classify_process(
+            13, "python", "python -m pkg.worker", target, outside, str(target)
+        ),
+        msa_update_main.classify_process(
+            14, "python", f"python {script}", target, outside, str(target / "src")
+        ),
+    ]
+    text_argument = msa_update_main.classify_process(
+        15,
+        "python",
+        f"python {script} {target / 'input.db'}",
+        target,
+        outside,
+        "",
+    )
+    prefix_only = msa_update_main.classify_process(
+        16, "python", f"python {script}", target, prefix_sibling, str(prefix_sibling / "src")
+    )
+
+    assert all(item.category == "在用主 checkout 的程式" for item in related)
+    assert [item.pid for item in related] == [11, 12, 13, 14]
+    assert "工作目錄" in related[0].reason
+    assert text_argument.category == "只用到虛擬環境或資料夾路徑"
+    assert prefix_only.category == "只用到虛擬環境或資料夾路徑"
+
+
+def test_process_scan_allows_process_that_has_just_exited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_processes(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+        del cwd
+        own_process = f"{os.getpid()} python\n"
+        return subprocess.CompletedProcess(args, 0, own_process, "")
+
+    monkeypatch.setattr(msa_update_main, "_run", no_processes)
+
+    assert msa_update_main.inspect_processes_by_checkout((tmp_path,))[tmp_path.resolve()] == []
+
+
+def test_process_scan_fails_closed_when_ps_cannot_be_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def invalid_listing(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+        del cwd
+        return subprocess.CompletedProcess(args, 0, "not a pid listing\n", "")
+
+    monkeypatch.setattr(msa_update_main, "_run", invalid_listing)
+
+    with pytest.raises(OSError, match="current process is missing"):
+        msa_update_main.inspect_processes_by_checkout((tmp_path,))
+
+
 def test_process_files_are_compared_with_pending_update(tmp_path: Path) -> None:
     main = tmp_path / "main"
     tools = main / "tools"

@@ -17,6 +17,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import zlib
 from collections.abc import Generator, Iterator, Mapping
@@ -39,6 +40,11 @@ _WINDOWS = frozenset({"FULL", "RECENT_750", "RECENT_300", "RECENT_50"})
 _CELL_FINGERPRINT_BLOCK_ROWS = 300_000
 _TICKET_FINGERPRINT_BLOCK_ROWS = 2_000_000
 _TICKET_FINGERPRINT_BATCH_ROWS = 500
+MAX_FINGERPRINT_WORKERS = 2
+_MAX_FINGERPRINT_WORKERS = MAX_FINGERPRINT_WORKERS
+_PARALLEL_FINGERPRINT_MIN_BYTES = 512 * 1024 * 1024
+_STRATEGY_FINGERPRINT_BLOCKS = 8
+_PARENT_WATCHDOG_POLL_SECONDS = 0.2
 # Leave headroom below the 20,000-cell case where caching dominated peak memory.
 _MAX_MATERIALIZED_SUMMARY_CELLS = 10_000
 
@@ -136,6 +142,120 @@ def _is_disabled() -> bool:
         "yes",
         "on",
     }
+
+
+def _is_disposable_scratch_database(database: Path) -> bool:
+    """Disposable copies under .task-data/_scratch never read or write shared summaries."""
+    try:
+        resolved = database.expanduser().resolve(strict=False)
+        scratch = (_project_root() / ".task-data" / "_scratch").resolve(strict=False)
+        return resolved.is_relative_to(scratch)
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def _install_parent_watchdog(parent_pid: int) -> None:
+    """Exit the worker process promptly if its parent dies (SIGTERM or SIGKILL)."""
+    if os.getppid() != parent_pid:
+        os._exit(1)
+
+    def watch() -> None:
+        while True:
+            time.sleep(_PARENT_WATCHDOG_POLL_SECONDS)
+            if os.getppid() != parent_pid:
+                os._exit(1)
+
+    thread = threading.Thread(target=watch, name="ranking-fingerprint-watchdog", daemon=True)
+    thread.start()
+
+
+def _find_cells_cohort_index(connection: sqlite3.Connection) -> str | None:
+    """Return an index on replay_backfill_cells starting with (lottery_type, strategy_id)."""
+    expected = ("lottery_type", "strategy_id", "strategy_version", "execution_version")
+    fallback: str | None = None
+    for index_row in connection.execute("PRAGMA index_list(replay_backfill_cells)"):
+        index_name = cast(str, index_row[1])
+        quoted = index_name.replace('"', '""')
+        columns = tuple(
+            cast(str, col_row[2])
+            for col_row in connection.execute(f'PRAGMA index_info("{quoted}")')
+        )
+        if columns[:4] == expected:
+            return index_name
+        if fallback is None and columns[:2] == expected[:2]:
+            fallback = index_name
+    return fallback
+
+
+def _distinct_lottery_strategies(
+    connection: sqlite3.Connection, lottery_type: str
+) -> list[str]:
+    """Enumerate distinct strategy_ids for one lottery via equality-prefix index seeks."""
+    index_name = _find_cells_cohort_index(connection)
+    index_clause = (
+        f'INDEXED BY "{index_name.replace(chr(34), chr(34) * 2)}"' if index_name else ""
+    )
+    found: list[str] = []
+    row = connection.execute(
+        f"SELECT strategy_id FROM replay_backfill_cells {index_clause} "
+        "WHERE lottery_type=? ORDER BY strategy_id LIMIT 1",
+        (lottery_type,),
+    ).fetchone()
+    while row is not None:
+        last = cast(str, row[0])
+        found.append(last)
+        row = connection.execute(
+            f"SELECT strategy_id FROM replay_backfill_cells {index_clause} "
+            "WHERE lottery_type=? AND strategy_id>? ORDER BY strategy_id LIMIT 1",
+            (lottery_type, last),
+        ).fetchone()
+    return found
+
+
+def _distinct_run_cell_run_ids(connection: sqlite3.Connection) -> list[str]:
+    """Enumerate distinct run_ids in replay_backfill_run_cells via PK skip-scan."""
+    found: list[str] = []
+    row = connection.execute(
+        "SELECT run_id FROM replay_backfill_run_cells ORDER BY run_id LIMIT 1"
+    ).fetchone()
+    while row is not None:
+        last = str(row[0])
+        found.append(last)
+        row = connection.execute(
+            "SELECT run_id FROM replay_backfill_run_cells "
+            "WHERE run_id>? ORDER BY run_id LIMIT 1",
+            (last,),
+        ).fetchone()
+    return found
+
+
+def _own_lottery_run_ids(
+    connection: sqlite3.Connection, lottery_type: str, upper_bound: int | None
+) -> list[str]:
+    """Return all run_ids whose manifest targets lottery_type (metadata only)."""
+    _ = upper_bound
+    return [
+        str(row[0])
+        for row in connection.execute(
+            "SELECT run_id FROM replay_backfill_runs "
+            "WHERE json_valid(manifest_json) "
+            "AND json_extract(manifest_json,'$.lottery_type')=? "
+            "ORDER BY run_id",
+            (lottery_type,),
+        )
+    ]
+
+
+def _strategy_ranges(strategies: list[str], max_blocks: int) -> list[tuple[str, str]]:
+    if not strategies:
+        return []
+    blocks = max(1, min(max_blocks, len(strategies)))
+    chunk_size = (len(strategies) + blocks - 1) // blocks
+    ranges: list[tuple[str, str]] = []
+    for start in range(0, len(strategies), chunk_size):
+        chunk = strategies[start : start + chunk_size]
+        ranges.append((chunk[0], chunk[-1]))
+    return ranges
 
 
 def _source_exceeds_materialized_summary_limit(
@@ -432,6 +552,136 @@ def _finish_partition_fingerprint(value: object) -> str:
     return digest.hexdigest()
 
 
+def _fingerprint_cell_strategy_block(
+    connection: sqlite3.Connection,
+    lottery_type: str,
+    upper_bound: int | None,
+    strategy_start: str,
+    strategy_end: str,
+) -> dict[str, str]:
+    bound_clause = (
+        " AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(c.target_draw_id AS INTEGER)<=?"
+        if upper_bound is not None
+        else ""
+    )
+    bound_values: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    index_name = _find_cells_cohort_index(connection)
+    index_clause = (
+        f'INDEXED BY "{index_name.replace(chr(34), chr(34) * 2)}"' if index_name else ""
+    )
+    hashers: dict[str, Any] = {}
+    for row in connection.execute(
+        "SELECT c.cell_identity,c.lottery_type,c.strategy_id,c.strategy_version,"
+        "c.execution_version,c.dataset_identity,c.target_draw_id,c.target_draw_date,"
+        "c.execution_status,c.result_identity,c.attempts "
+        f"FROM replay_backfill_cells c {index_clause} "
+        "WHERE c.lottery_type=? AND c.strategy_id>=? AND c.strategy_id<=?" + bound_clause,
+        (lottery_type, strategy_start, strategy_end, *bound_values),
+    ):
+        _cell_identity, _cell_lottery, strategy_id, strategy_version = row[:4]
+        method_key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+        _update_fingerprint(hashers, method_key, "cell", (row[0], row[1], *row[4:]))
+    return {key: _finish_partition_fingerprint(value) for key, value in hashers.items()}
+
+
+def _fingerprint_ticket_strategy_block(
+    connection: sqlite3.Connection,
+    lottery_type: str,
+    upper_bound: int | None,
+    strategy_start: str,
+    strategy_end: str,
+) -> dict[str, str]:
+    """Visit each own-lottery cell at most once via its unique index, with no temp sort."""
+    bound_clause = (
+        " AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(c.target_draw_id AS INTEGER)<=?"
+        if upper_bound is not None
+        else ""
+    )
+    bound_values: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    index_name = _find_cells_cohort_index(connection)
+    index_clause = (
+        f'INDEXED BY "{index_name.replace(chr(34), chr(34) * 2)}"' if index_name else ""
+    )
+    cursor = connection.execute(
+        "SELECT c.strategy_id,c.strategy_version,t.cell_identity,t.ticket_position,"
+        "t.main_numbers_json,t.special_numbers_json,t.main_hit_count,t.special_hit,t.prize_tier "
+        f"FROM replay_backfill_cells AS c {index_clause} "
+        "JOIN replay_backfill_tickets AS t ON t.cell_identity=c.cell_identity "
+        "WHERE c.lottery_type=? AND c.strategy_id>=? AND c.strategy_id<=?" + bound_clause,
+        (lottery_type, strategy_start, strategy_end, *bound_values),
+    )
+    hashers: dict[str, Any] = {}
+    digests: dict[str, Any] = {}
+    pending_rows: dict[str, list[tuple[object, ...]]] = {}
+
+    def flush(key: str) -> None:
+        rows = pending_rows[key]
+        if rows:
+            digests.setdefault(key, hashlib.blake2b(digest_size=16)).update(
+                repr(rows).encode("utf-8")
+            )
+            rows.clear()
+
+    while rows := cursor.fetchmany(5000):
+        for row in rows:
+            strategy_id, strategy_version = row[:2]
+            if not isinstance(strategy_id, str) or not isinstance(strategy_version, str):
+                key = "__unlinked__"
+            else:
+                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+            method_rows = pending_rows.setdefault(key, [])
+            method_rows.append(tuple(row[2:]))
+            if len(method_rows) >= _TICKET_FINGERPRINT_BATCH_ROWS:
+                flush(key)
+    for key in pending_rows:
+        flush(key)
+    for key, digest in digests.items():
+        _update_fingerprint(hashers, key, "ticket_strategy_block", (digest.hexdigest(),))
+    return {key: _finish_partition_fingerprint(value) for key, value in hashers.items()}
+
+
+def _fingerprint_run_cell_runs_block(
+    connection: sqlite3.Connection,
+    lottery_type: str,
+    upper_bound: int | None,
+    run_ids: list[str],
+) -> dict[str, str]:
+    bound_clause = (
+        " AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(c.target_draw_id AS INTEGER)<=?"
+        if upper_bound is not None
+        else ""
+    )
+    bound_values: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
+    accumulators: dict[str, list[int]] = {}
+    linked_cell_ids: set[object] = set()
+    for run_id in run_ids:
+        cursor = connection.execute(
+            "SELECT r.run_id,r.cell_identity,c.strategy_id,c.strategy_version "
+            "FROM replay_backfill_run_cells AS r "
+            "JOIN replay_backfill_cells AS c ON c.cell_identity=r.cell_identity "
+            "WHERE r.run_id=? AND c.lottery_type=?" + bound_clause + " ORDER BY r.cell_identity",
+            (run_id, lottery_type, *bound_values),
+        )
+        for found_run_id, cell_identity, strategy_id, strategy_version in cursor:
+            if isinstance(strategy_id, str) and isinstance(strategy_version, str):
+                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+            else:
+                key = "__unkeyed__"
+            linked_cell_ids.add(cell_identity)
+            row_hash = _fingerprint_row_hash("run_cell", (found_run_id, cell_identity))
+            acc = accumulators.setdefault(key, [0, 0])
+            acc[0] += 1
+            acc[1] = (acc[1] + row_hash) & ((1 << 64) - 1)
+    result = {
+        key: json.dumps(acc, separators=(",", ":")) for key, acc in accumulators.items()
+    }
+    result["__linked_cell_ids__"] = json.dumps(list(linked_cell_ids), separators=(",", ":"))
+    return result
+
+
 def _fingerprint_cell_block(
     connection: sqlite3.Connection,
     lottery_type: str,
@@ -520,6 +770,7 @@ def _fingerprint_unlinked_cells_and_tickets(
     lottery_type: str,
     upper_bound: int | None,
     linked_cell_ids: set[object],
+    own_run_ids: set[str] | None = None,
 ) -> dict[str, str]:
     bound_clause = (
         " AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
@@ -528,8 +779,8 @@ def _fingerprint_unlinked_cells_and_tickets(
         else ""
     )
     bound_values: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
-    invalid_ticket_cell_ids: set[object] = set()
     hashers: dict[str, Any] = {}
+    candidate_rows: dict[object, tuple[object, ...]] = {}
     sentinel_cell_ids: list[object] = []
     for row in connection.execute(
         "SELECT c.cell_identity,c.lottery_type,c.strategy_id,c.strategy_version,"
@@ -541,12 +792,46 @@ def _fingerprint_unlinked_cells_and_tickets(
         cell_identity, _cell_lottery, strategy_id, strategy_version = row[:4]
         is_unlinked = cell_identity not in linked_cell_ids
         if is_unlinked:
-            _update_fingerprint(hashers, "__unlinked__", "cell", tuple(row))
-        if is_unlinked or not isinstance(strategy_id, str) or not isinstance(
-            strategy_version, str
-        ):
-            invalid_ticket_cell_ids.add(cell_identity)
+            candidate_rows[cell_identity] = tuple(row)
+        elif not isinstance(strategy_id, str) or not isinstance(strategy_version, str):
             sentinel_cell_ids.append(cell_identity)
+
+    if candidate_rows and own_run_ids is not None:
+        other_run_ids = [
+            run_id
+            for run_id in _distinct_run_cell_run_ids(connection)
+            if run_id not in own_run_ids
+        ]
+        if other_run_ids:
+            candidate_ids = [str(cid) for cid in candidate_rows]
+            for other_run_id in other_run_ids:
+                for start in range(0, len(candidate_ids), 500):
+                    chunk = candidate_ids[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for (found_id,) in connection.execute(
+                        "SELECT cell_identity FROM replay_backfill_run_cells "
+                        f"WHERE run_id=? AND cell_identity IN ({placeholders})",
+                        (other_run_id, *chunk),
+                    ):
+                        linked_cell_ids.add(found_id)
+                        row_tuple = candidate_rows.get(found_id)
+                        if row_tuple is not None:
+                            sid, sv = row_tuple[2], row_tuple[3]
+                            key = (
+                                json.dumps([sid, sv], separators=(",", ":"))
+                                if isinstance(sid, str) and isinstance(sv, str)
+                                else "__unkeyed__"
+                            )
+                            _update_fingerprint(hashers, key, "run_cell", (other_run_id, found_id))
+            for found_id in list(candidate_rows):
+                if found_id in linked_cell_ids:
+                    row_tuple = candidate_rows.pop(found_id)
+                    if not isinstance(row_tuple[2], str) or not isinstance(row_tuple[3], str):
+                        sentinel_cell_ids.append(found_id)
+
+    for cell_identity, row_tuple in candidate_rows.items():
+        _update_fingerprint(hashers, "__unlinked__", "cell", row_tuple)
+        sentinel_cell_ids.append(cell_identity)
 
     ticket_digest = hashlib.blake2b(digest_size=16)
     pending_rows: list[tuple[object, ...]] = []
@@ -697,9 +982,19 @@ def _safe_manifest_query(
     )
 
 
-def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[str, str]:
-    database, lottery_type, upper_bound, partition = arguments
+def _fingerprint_partition(
+    arguments: tuple[str, str, int | None, str] | tuple[str, str, int | None, str, int | None],
+) -> dict[str, str]:
+    if len(arguments) == 5:
+        database, lottery_type, upper_bound, partition, parent_pid = arguments
+    else:
+        database, lottery_type, upper_bound, partition = arguments
+        parent_pid = None
+    if parent_pid is not None and os.getppid() != parent_pid:
+        os._exit(1)
     connection = _open_fingerprint_database(database)
+    if parent_pid is not None:
+        connection.set_progress_handler(lambda: int(os.getppid() != parent_pid), 10_000)
     hashers: dict[str, Any] = {}
     bound_clause = (
         " AND c.target_draw_id<>'' AND c.target_draw_id NOT GLOB '*[^0-9]*' "
@@ -709,7 +1004,28 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
     )
     bound_values: tuple[object, ...] = () if upper_bound is None else (upper_bound,)
     try:
-        if partition.startswith("cell-block:"):
+        if partition.startswith("cell-strategy-block:"):
+            strategy_start, strategy_end = cast(
+                list[str], json.loads(partition.removeprefix("cell-strategy-block:"))
+            )
+            return _fingerprint_cell_strategy_block(
+                connection, lottery_type, upper_bound, strategy_start, strategy_end
+            )
+        elif partition.startswith("ticket-strategy-block:"):
+            strategy_start, strategy_end = cast(
+                list[str], json.loads(partition.removeprefix("ticket-strategy-block:"))
+            )
+            return _fingerprint_ticket_strategy_block(
+                connection, lottery_type, upper_bound, strategy_start, strategy_end
+            )
+        elif partition.startswith("run-cell-runs-block:"):
+            run_ids = cast(
+                list[str], json.loads(partition.removeprefix("run-cell-runs-block:"))
+            )
+            return _fingerprint_run_cell_runs_block(
+                connection, lottery_type, upper_bound, run_ids
+            )
+        elif partition.startswith("cell-block:"):
             _, raw_start, raw_end = partition.split(":", maxsplit=2)
             return _fingerprint_cell_block(
                 connection,
@@ -803,17 +1119,16 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
                     )
             membership_query = (
                 "SELECT r.run_id,c.strategy_id,c.strategy_version "
-                "FROM replay_backfill_run_cells AS r NOT INDEXED "
-                "CROSS JOIN replay_backfill_cells AS c "
-                "WHERE r.cell_identity=c.cell_identity AND c.lottery_type=?" + bound_clause
+                "FROM replay_backfill_run_cells AS r "
+                "JOIN replay_backfill_cells AS c ON c.cell_identity=r.cell_identity "
+                "WHERE r.run_id=? AND c.lottery_type=?" + bound_clause
             )
-            for run_id, strategy_id, strategy_version in connection.execute(
-                membership_query, (lottery_type, *bound_values)
-            ):
-                if str(run_id) not in safe_runs:
-                    continue
-                key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
-                run_methods.setdefault(str(run_id), set()).add(key)
+            for safe_run_id in sorted(safe_runs):
+                for run_id, strategy_id, strategy_version in connection.execute(
+                    membership_query, (safe_run_id, lottery_type, *bound_values)
+                ):
+                    key = json.dumps([strategy_id, strategy_version], separators=(",", ":"))
+                    run_methods.setdefault(str(run_id), set()).add(key)
             for key, rows in inventory_rows.items():
                 for row in rows:
                     _update_fingerprint(hashers, key, "inventory", row)
@@ -886,6 +1201,25 @@ def _fingerprint_partition(arguments: tuple[str, str, int | None, str]) -> dict[
         connection.close()
 
 
+def _terminate_executor_workers(workers: ProcessPoolExecutor) -> None:
+    processes = getattr(workers, "_processes", None)
+    if isinstance(processes, dict):
+        for process in list(cast(dict[object, Any], processes).values()):
+            with contextlib.suppress(OSError, ProcessLookupError, ValueError):
+                if process.is_alive():
+                    process.terminate()
+        deadline = time.monotonic() + 2.0
+        for process in list(cast(dict[object, Any], processes).values()):
+            remaining = max(0.0, deadline - time.monotonic())
+            with contextlib.suppress(OSError, ProcessLookupError, ValueError):
+                process.join(timeout=remaining)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=1.0)
+    with contextlib.suppress(Exception):
+        workers.shutdown(wait=False, cancel_futures=True)
+
+
 def source_version_fingerprints(
     database: Path, lottery_type: str, upper_bound: int | None
 ) -> dict[str, str] | None:
@@ -898,23 +1232,8 @@ def source_version_fingerprints(
         resolved = str(database.expanduser().resolve(strict=True))
         fingerprint_connection = _open_fingerprint_database(resolved)
         try:
-            max_cell_query = "SELECT max(rowid) FROM replay_backfill_cells WHERE lottery_type=?"
-            max_cell_parameters: tuple[object, ...] = (lottery_type,)
-            if upper_bound is not None:
-                max_cell_query += (
-                    " AND target_draw_id<>'' AND target_draw_id NOT GLOB '*[^0-9]*' "
-                    "AND CAST(target_draw_id AS INTEGER)<=?"
-                )
-                max_cell_parameters += (upper_bound,)
-            max_cell_rowid_row = fingerprint_connection.execute(
-                max_cell_query, max_cell_parameters
-            ).fetchone()
-            max_run_cell_rowid_row = fingerprint_connection.execute(
-                "SELECT max(rowid) FROM replay_backfill_run_cells"
-            ).fetchone()
-            max_ticket_rowid_row = fingerprint_connection.execute(
-                "SELECT max(rowid) FROM replay_backfill_tickets"
-            ).fetchone()
+            strategies = _distinct_lottery_strategies(fingerprint_connection, lottery_type)
+            own_runs = _own_lottery_run_ids(fingerprint_connection, lottery_type, upper_bound)
             lineage_exists = fingerprint_connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' "
                 "AND name='replay_backfill_execution_lineage'"
@@ -930,27 +1249,20 @@ def source_version_fingerprints(
             )
         finally:
             fingerprint_connection.close()
-        max_cell_rowid = (
-            0 if max_cell_rowid_row is None or max_cell_rowid_row[0] is None
-            else int(max_cell_rowid_row[0])
-        )
-        for rowid_start in range(0, max_cell_rowid + 1, _CELL_FINGERPRINT_BLOCK_ROWS):
-            rowid_end = rowid_start + _CELL_FINGERPRINT_BLOCK_ROWS
-            partitions.append(f"cell-block:{rowid_start}:{rowid_end}")
-        max_ticket_rowid = (
-            0 if max_ticket_rowid_row is None or max_ticket_rowid_row[0] is None
-            else int(max_ticket_rowid_row[0])
-        )
-        for rowid_start in range(0, max_ticket_rowid + 1, _TICKET_FINGERPRINT_BLOCK_ROWS):
-            rowid_end = rowid_start + _TICKET_FINGERPRINT_BLOCK_ROWS
-            partitions.append(f"ticket-block:{rowid_start}:{rowid_end}")
-        max_run_cell_rowid = (
-            0 if max_run_cell_rowid_row is None or max_run_cell_rowid_row[0] is None
-            else int(max_run_cell_rowid_row[0])
-        )
-        for rowid_start in range(0, max_run_cell_rowid + 1, 700_000):
-            rowid_end = rowid_start + 700_000
-            partitions.append(f"run-cell-block:{rowid_start}:{rowid_end}")
+        for strategy_start, strategy_end in _strategy_ranges(
+            strategies, _STRATEGY_FINGERPRINT_BLOCKS
+        ):
+            bounds_json = json.dumps([strategy_start, strategy_end], separators=(",", ":"))
+            partitions.append(f"cell-strategy-block:{bounds_json}")
+            partitions.append(f"ticket-strategy-block:{bounds_json}")
+        if own_runs:
+            run_blocks = max(1, min(_MAX_FINGERPRINT_WORKERS, len(own_runs)))
+            run_chunk_size = (len(own_runs) + run_blocks - 1) // run_blocks
+            for start in range(0, len(own_runs), run_chunk_size):
+                chunk = own_runs[start : start + run_chunk_size]
+                partitions.append(
+                    "run-cell-runs-block:" + json.dumps(chunk, separators=(",", ":"))
+                )
         max_lineage_rowid = (
             0 if max_lineage_rowid_row is None or max_lineage_rowid_row[0] is None
             else int(max_lineage_rowid_row[0])
@@ -959,17 +1271,35 @@ def source_version_fingerprints(
             for rowid_start in range(0, max_lineage_rowid + 1, 200_000):
                 rowid_end = rowid_start + 200_000
                 partitions.append(f"execution-lineage-block:{rowid_start}:{rowid_end}")
-        arguments = [(resolved, lottery_type, upper_bound, partition) for partition in partitions]
-        if Path(resolved).stat().st_size >= 512 * 1024 * 1024:
-            with ProcessPoolExecutor(max_workers=4) as workers:
+        if Path(resolved).stat().st_size >= _PARALLEL_FINGERPRINT_MIN_BYTES:
+            parent_pid = os.getpid()
+            parallel_arguments = [
+                (resolved, lottery_type, upper_bound, partition, parent_pid)
+                for partition in partitions
+            ]
+            workers = ProcessPoolExecutor(
+                max_workers=_MAX_FINGERPRINT_WORKERS,
+                initializer=_install_parent_watchdog,
+                initargs=(parent_pid,),
+            )
+            try:
                 outputs: list[dict[str, str]] = list(
-                    workers.map(_fingerprint_partition, arguments)
+                    workers.map(_fingerprint_partition, parallel_arguments)
                 )
+            except BaseException:
+                _terminate_executor_workers(workers)
+                raise
+            else:
+                workers.shutdown(wait=True)
         else:
-            outputs = [_fingerprint_partition(argument) for argument in arguments]
+            serial_arguments = [
+                (resolved, lottery_type, upper_bound, partition, None)
+                for partition in partitions
+            ]
+            outputs = [_fingerprint_partition(argument) for argument in serial_arguments]
         linked_cell_ids: set[object] = set()
         for partition, output in zip(partitions, outputs, strict=True):
-            if not partition.startswith("run-cell-block:"):
+            if not partition.startswith(("run-cell-block:", "run-cell-runs-block:")):
                 continue
             raw_linked_cell_ids = output.pop("__linked_cell_ids__", "[]")
             linked_value: object = json.loads(raw_linked_cell_ids)
@@ -979,7 +1309,7 @@ def source_version_fingerprints(
         connection = _open_fingerprint_database(resolved)
         try:
             unlinked_output = _fingerprint_unlinked_cells_and_tickets(
-                connection, lottery_type, upper_bound, linked_cell_ids
+                connection, lottery_type, upper_bound, linked_cell_ids, set(own_runs)
             )
         finally:
             connection.close()
@@ -987,9 +1317,40 @@ def source_version_fingerprints(
         outputs.append(unlinked_output)
     except (OSError, sqlite3.Error, TypeError, ValueError, RuntimeError):
         return None
+    # Merge run-cell-runs-block accumulators so per-strategy hashes are invariant to chunking.
+    merged_run_cells: dict[str, list[int]] = {}
+    normalized_partitions: list[tuple[str, dict[str, str]]] = []
+    for partition, output in zip(partitions, outputs, strict=True):
+        if partition.startswith("run-cell-runs-block:"):
+            for key, raw_acc in output.items():
+                count, total = cast(list[int], json.loads(raw_acc))
+                acc = merged_run_cells.setdefault(key, [0, 0])
+                acc[0] += count
+                acc[1] = (acc[1] + total) & ((1 << 64) - 1)
+            continue
+        label = (
+            "cell-strategy-block"
+            if partition.startswith("cell-strategy-block:")
+            else (
+                "ticket-strategy-block"
+                if partition.startswith("ticket-strategy-block:")
+                else partition
+            )
+        )
+        normalized_partitions.append((label, output))
+    if merged_run_cells:
+        normalized_partitions.append(
+            (
+                "run-cell-runs-block",
+                {
+                    key: _finish_partition_fingerprint({"run_cell": acc})
+                    for key, acc in merged_run_cells.items()
+                },
+            )
+        )
     keys: set[str] = set()
     schema_hash = ""
-    for output in outputs:
+    for _label, output in normalized_partitions:
         keys.update(output)
         candidate = output.get("__schema__")
         if candidate is not None:
@@ -998,11 +1359,11 @@ def source_version_fingerprints(
     for key in sorted(keys - {"__schema__"}):
         digest = hashlib.sha256()
         digest.update(b"schema\x00" + schema_hash.encode("ascii") + b"\x00")
-        for partition, output in zip(partitions, outputs, strict=True):
+        for label, output in normalized_partitions:
             partition_fingerprint = output.get(key)
             if partition_fingerprint is None:
                 continue
-            digest.update(partition.encode("ascii") + b"\x00")
+            digest.update(label.encode("ascii") + b"\x00")
             digest.update(partition_fingerprint.encode("ascii") + b"\x00")
         fingerprints[key] = digest.hexdigest()
     return fingerprints
@@ -1143,6 +1504,18 @@ def _cached_summary(
                 metrics.read_seconds = time.perf_counter() - read_started
                 metrics.total_seconds = time.perf_counter() - started
             return
+
+        database_path: object = getattr(store, "database", None)
+        if isinstance(database_path, (str, os.PathLike)):
+            resolved_path = Path(os.fspath(cast(str | os.PathLike[str], database_path)))
+            if _is_disposable_scratch_database(resolved_path):
+                read_started = time.perf_counter()
+                with loader() as snapshot:
+                    yield snapshot
+                    metrics.read_seconds = time.perf_counter() - read_started
+                    metrics.maximum_target_draw_id = _maximum_target_id(snapshot[0])
+                    metrics.total_seconds = time.perf_counter() - started
+                return
 
         try:
             context = _context(
@@ -1441,6 +1814,7 @@ def cached_official_ranking_snapshot(
 
 
 __all__ = [
+    "MAX_FINGERPRINT_WORKERS",
     "SUMMARY_DIRECTORY_ENV",
     "SUMMARY_DISABLED_ENV",
     "SummaryMetrics",

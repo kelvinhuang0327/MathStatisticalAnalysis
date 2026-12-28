@@ -17,7 +17,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-
 from tests.msa_tool_version_support import stub_official_tool_version
 from tests.unit.test_msa_delete import Context, FakeInput, _context
 from tools import msa_delete

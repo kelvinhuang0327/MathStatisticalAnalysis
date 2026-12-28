@@ -357,8 +357,11 @@ def test_historical_runner_loads_namespace_packages_from_git(
     namespace = repo / "src" / "lottolab" / "research"
     namespace.mkdir()
     (namespace / "candidate.py").write_text("VALUE = 7\n", encoding="utf-8")
+    (repo / "tools" / "helper.py").write_text("VALUE = 9\n", encoding="utf-8")
     (repo / "tools" / "msa_progress.py").write_text(
-        "from lottolab.research import candidate\nprint(candidate.VALUE)\n",
+        "from lottolab.research import candidate\n"
+        "from tools import helper\n"
+        "print(candidate.VALUE + helper.VALUE)\n",
         encoding="utf-8",
     )
     _git(repo, "add", "-A")
@@ -391,7 +394,7 @@ def test_historical_runner_loads_namespace_packages_from_git(
     )
 
     assert result.returncode == 0, result.stderr
-    assert "7" in result.stdout
+    assert "16" in result.stdout
 
 
 def test_five_merges_without_tool_dependencies_are_skipped_under_thirty_seconds(

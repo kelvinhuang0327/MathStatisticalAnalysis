@@ -65,6 +65,7 @@ GIB = 1024**3
 HEAVY_MIN_GIB = 3.0
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 _MAX_LEASE_BYTES = sys.maxsize
+_IMPORT_LEASE_CODE = re.compile(r"msa-(?:merge-import|import-queue)-\d+")
 IDLE_TIMEOUT_MINUTES = 30
 MAX_HEAVY_LEASES = 2
 WAIT_POLL_SECONDS = 30
@@ -324,9 +325,27 @@ def _allocated_bytes(paths: list[str]) -> _AllocationSize:
     return _AllocationSize(allocated_bytes, fallback_files)
 
 
+def _held_by_running_import(lease: Lease) -> bool:
+    """Whether another live process is importing into the files of this lease.
+
+    Reading the APFS private size of a large clone delays every write to that file.
+    One check of the 22 GB import preview held back a formal import for minutes.
+    """
+    pid = lease["pid"]
+    return (
+        pid is not None
+        and pid != os.getpid()
+        and _IMPORT_LEASE_CODE.fullmatch(lease["code"]) is not None
+        and _audit_pid(pid) != "PID_GONE"
+    )
+
+
 def _lease_usage(lease: Lease) -> tuple[int, int]:
     paths = lease.get("paths")
     if paths is None:
+        return 0, 0
+    if _held_by_running_import(lease):
+        # Counting nothing as used keeps the whole reservation, which never frees extra space.
         return 0, 0
     measured = _allocated_bytes(paths)
     fallback_files = getattr(measured, "fallback_files", 0)
@@ -386,6 +405,8 @@ def _lease_usage_suffix(
     paths = lease.get("paths", [])
     if not paths:
         return ""
+    if _held_by_running_import(lease):
+        return " used_bytes=UNMEASURED used_gib=UNMEASURED measurement=匯入進行中"
     if usage_by_lease is None:
         used_bytes, fallback_files = _lease_usage(lease)
     else:
@@ -565,7 +586,7 @@ def _audit_record(
                 missing_paths.append(str(path))
             else:
                 existing_paths.append(str(path))
-        if paths:
+        if paths and not _held_by_running_import(lease):
             measured = _allocated_bytes(paths)
             private_bytes = int(measured)
             fallback_files = getattr(measured, "fallback_files", 0)

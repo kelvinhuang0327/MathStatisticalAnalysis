@@ -2730,3 +2730,85 @@ def test_two_process_acquisitions_contend_for_last_heavy_slot_twenty_times(
             results = list(executor.map(acquire_process, (1, 2)))
 
         assert sorted(result.returncode for result in results) == [0, 4]
+
+
+def _import_lease(tmp_path: Path, code: str, pid: int) -> Path:
+    preview_file = allowed_scratch(tmp_path) / ".formal.atomic-preview.sqlite3"
+    preview_file.write_bytes(b"x" * 8192)
+    path = write_lease(tmp_path, code, 2, pid=pid, created_at="2025-01-01T00:00:00+08:00")
+    attach_paths(path, [preview_file])
+    return preview_file
+
+
+def _record_private_size(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    measured: list[str] = []
+
+    def private_size(path: str | os.PathLike[str]) -> int:
+        measured.append(os.fspath(path))
+        return lease.GIB
+
+    monkeypatch.setattr(lease, "private_size_for_path", private_size)
+    return measured
+
+
+@pytest.mark.parametrize("prefix", ["msa-merge-import", "msa-import-queue"])
+@pytest.mark.parametrize("command", ["check", "status", "preview", "acquire", "wait", "audit"])
+def test_files_of_an_import_running_elsewhere_are_never_measured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prefix: str,
+    command: str,
+) -> None:
+    other_pid = os.getppid()
+    _import_lease(tmp_path, f"{prefix}-{other_pid}", other_pid)
+    write_lease(tmp_path, "mine", 1, created_at="2025-01-02T00:00:00+08:00")
+    measured = _record_private_size(monkeypatch)
+    arguments = {
+        "check": ["--code", "mine"],
+        "status": [],
+        "preview": ["--code", "new", "--need-gib", "1"],
+        "acquire": ["--code", "new", "--need-gib", "1"],
+        "wait": ["--code", "new", "--need-gib", "1", "--max-minutes", "1"],
+        "audit": ["--json"],
+    }[command]
+
+    assert lease.main([command, *arguments]) == 0
+
+    assert measured == []
+    output = capsys.readouterr().out
+    if command in {"status", "preview"}:
+        assert "used_gib=UNMEASURED measurement=匯入進行中" in output
+
+
+@pytest.mark.parametrize("owner", ["self", "gone", "ordinary-task"])
+def test_other_leases_are_still_measured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    pid = os.getpid() if owner == "self" else os.getppid()
+    code = "ordinary-task" if owner == "ordinary-task" else f"msa-merge-import-{pid}"
+    preview_file = _import_lease(tmp_path, code, pid)
+    if owner == "gone":
+
+        def gone(_pid: object) -> str:
+            return "PID_GONE"
+
+        monkeypatch.setattr(lease, "_audit_pid", gone)
+    measured = _record_private_size(monkeypatch)
+    entry = lease._read_lease(tmp_path / f"{code}.json")  # pyright: ignore[reportPrivateUsage]
+
+    assert lease._lease_usage(entry) == (lease.GIB, 0)  # pyright: ignore[reportPrivateUsage]
+    assert measured == [str(preview_file)]
+
+
+def test_unmeasured_import_keeps_its_whole_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    other_pid = os.getppid()
+    _import_lease(tmp_path, f"msa-merge-import-{other_pid}", other_pid)
+    _record_private_size(monkeypatch)
+    monkeypatch.setattr(lease, "_read_available_bytes", lambda: 3 * lease.GIB)
+
+    assert acquire("too-big", "1.5") == 4
+    assert "reserved_gib=2.000" in capsys.readouterr().out
+    assert acquire("fits", "1") == 0

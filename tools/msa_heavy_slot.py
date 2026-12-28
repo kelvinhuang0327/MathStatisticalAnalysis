@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -615,7 +616,10 @@ def wait_for_slot(
 
 
 def status_lines(
-    *, directory: Path | None = None, capacity: int = DEFAULT_CAPACITY
+    *,
+    directory: Path | None = None,
+    capacity: int = DEFAULT_CAPACITY,
+    task_status: bool = False,
 ) -> list[str]:
     """Return a snapshot of locked slots and live FIFO waiters."""
 
@@ -625,7 +629,8 @@ def status_lines(
     busy = _busy_slots(selected_directory, capacity)
     busy += _busy_slots(selected_directory, SHORT_CAPACITY, "short")
     lines.extend(f"ACTIVE {entry}" for entry in busy)
-    for path, value in _active_waiters(selected_directory, Path("")):
+    waiters = _active_waiters(selected_directory, Path(""))
+    for path, value in waiters:
         label = str(value.get("label", "unknown"))
         pid = value.get("pid", "?")
         ticket = value.get("ticket", path.name)
@@ -636,14 +641,280 @@ def status_lines(
     lines.append(f"MSA_HEAVY_SLOT_ACTIVE={len(busy)}")
     lines.append(f"MSA_HEAVY_SLOT_GENERAL_ACTIVE={sum('lane=short' not in item for item in busy)}")
     lines.append(f"MSA_HEAVY_SLOT_SHORT_ACTIVE={sum('lane=short' in item for item in busy)}")
+    if task_status:
+        lines.extend(_task_status_lines(selected_directory, busy, waiters))
     return lines
+
+
+def _task_status_lines(
+    directory: Path,
+    busy: Sequence[str],
+    waiters: Sequence[tuple[Path, dict[str, Any]]],
+) -> list[str]:
+    """Enrich the lock snapshot after all slot locks have been released."""
+    jobs_root = _guard_scratch_root() / "heavy-jobs"
+    labels = [
+        entry.split("label=", 1)[1].split(" ", 1)[0]
+        for entry in busy
+        if "label=" in entry
+    ]
+    labels.extend(str(value.get("label", "unknown")) for _, value in waiters)
+    jobs = _jobs_by_label(jobs_root, labels)
+    cache_path = directory / "task-status-cache.json"
+    cache = _load_task_status_cache(cache_path)
+    now = time.time()
+    details: dict[str, tuple[str, str, str]] = {}
+    for label in dict.fromkeys(labels):
+        job = jobs.get(label)
+        task_id = job.get("task_id") if job else label
+        if not isinstance(task_id, str):
+            details[label] = ("不明", "對話結束時間不明", "停止指令不提供 (job 紀錄缺失或損壞)")
+            continue
+        item = cache.get(task_id)
+        if item is None or now - item[0] >= 300:
+            item = _classify_task(task_id, now)
+            cache[task_id] = item
+        state, ended = item[1], item[2]
+        details[label] = (
+            state,
+            f"對話結束 {ended} 分鐘前" if ended is not None else "對話結束時間不明",
+            "",
+        )
+    _save_task_status_cache(cache_path, cache)
+    output: list[str] = []
+    stale_orphans: list[str] = []
+    for entry in busy:
+        match = re.search(r"label=(\S+) pid=(\d+)", entry)
+        if match is None:
+            continue
+        label, pid_text = match.groups()
+        state, ended, _ = details[label]
+        job = jobs.get(label) or _job_for_process(jobs_root, label, int(pid_text))
+        stop = _safe_stop_command(job, jobs_root) if job else None
+        command = f"停止指令: {stop}" if stop else "停止指令不提供 (PID 身分未驗證)"
+        output.append(f"TASK_STATUS label={label} pid={pid_text} 任務={state} {ended} {command}")
+    for _, value in waiters:
+        label = str(value.get("label", "unknown"))
+        pid = value.get("pid")
+        if not isinstance(pid, int):
+            continue
+        state, ended, _ = details[label]
+        job = jobs.get(label) or _job_for_process(jobs_root, label, pid)
+        stop = _safe_stop_command(job, jobs_root) if job else None
+        command = f"停止指令: {stop}" if stop else "停止指令不提供 (PID 身分未驗證)"
+        output.append(f"TASK_STATUS label={label} pid={pid} 任務={state} {ended} {command}")
+    for entry in busy:
+        match = re.search(
+            r"label=(\S+) .*?occupied_minutes=([0-9.]+) paused_minutes=([0-9.]+)", entry
+        )
+        if match is None or float(match.group(2)) - float(match.group(3)) <= 60:
+            continue
+        label = match.group(1)
+        if details.get(label, ("不明", "", ""))[0] in {"已合併", "沒有人在做"}:
+            stale_orphans.append(label)
+    if stale_orphans and waiters:
+        for _, value in waiters:
+            output.append(
+                f"WAITING_ALERT label={value.get('label', 'unknown')} "
+                f"長占用工作={','.join(stale_orphans)} (超過 60 分鐘且已合併或沒有人在做)"
+            )
+    return output
+
+
+def _jobs_by_label(root: Path, labels: Sequence[str]) -> dict[str, dict[str, Any]]:
+    wanted = set(labels)
+    candidates: dict[str, list[dict[str, Any]]] = {}
+    try:
+        paths = root.glob("*/*/job.json")
+        for path in paths:
+            if not wanted:
+                break
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(value, dict):
+                continue
+            record = cast(dict[str, Any], value)
+            keys = (record.get("label"), record.get("task_id"))
+            for key in keys:
+                if isinstance(key, str) and key in wanted:
+                    candidates.setdefault(key, []).append(record)
+    except OSError:
+        pass
+    found: dict[str, dict[str, Any]] = {}
+    for key, records in candidates.items():
+        live = [
+            record
+            for record in records
+            if record.get("state") in {"running", "waiting_resources", "queued"}
+        ]
+        # Never guess which of two jobs with the same task label should be stopped.
+        if len(live) == 1:
+            found[key] = live[0]
+        elif not live and len(records) == 1:
+            found[key] = records[0]
+    return found
+
+
+def _job_for_process(root: Path, label: str, pid: int) -> dict[str, Any] | None:
+    """Disambiguate same-task jobs only when the lock holder descends from one job PID."""
+    matches: list[dict[str, Any]] = []
+    try:
+        for path in root.glob("*/*/job.json"):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(value, dict):
+                continue
+            record = cast(dict[str, Any], value)
+            if (
+                record.get("task_id") == label
+                and record.get("state") in {"running", "waiting_resources", "queued"}
+                and isinstance(record.get("pid"), int)
+            ):
+                matches.append(record)
+    except OSError:
+        return None
+    ancestors: set[int] = {pid}
+    for _ in range(8):
+        parent = _process_parent(pid)
+        if parent is None or parent <= 1 or parent in ancestors:
+            break
+        ancestors.add(parent)
+        pid = parent
+    matching = [record for record in matches if record.get("pid") in ancestors]
+    return matching[0] if len(matching) == 1 else None
+
+
+def _load_task_status_cache(path: Path) -> dict[str, tuple[float, str, int | None]]:
+    try:
+        value: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    result: dict[str, tuple[float, str, int | None]] = {}
+    raw_cache = cast(dict[str, object], value)
+    for key, item in raw_cache.items():
+        if not isinstance(item, list):
+            continue
+        raw_item = cast(list[object], item)
+        if (
+            len(raw_item) == 3
+            and isinstance(raw_item[0], (int, float))
+            and isinstance(raw_item[1], str)
+            and (raw_item[2] is None or isinstance(raw_item[2], int))
+        ):
+            result[key] = (float(raw_item[0]), raw_item[1], raw_item[2])
+    return result
+
+
+def _save_task_status_cache(path: Path, cache: Mapping[str, tuple[float, str, int | None]]) -> None:
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text(
+            json.dumps({key: list(value) for key, value in cache.items()}), encoding="utf-8"
+        )
+        os.replace(temporary, path)
+    except OSError:
+        with suppress(OSError):
+            temporary.unlink()
+
+
+def _classify_task(task_id: str, now: float) -> tuple[float, str, int | None]:
+    tool = Path(__file__).resolve().with_name("msa_duplicate_state.py")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", str(tool), task_id],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return (now, "不明", None)
+    fields = dict(
+        line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
+    )
+    state = fields.get("STATE")
+    if result.returncode != 0 or state is None:
+        rendered = "不明"
+    elif state == "MERGED":
+        rendered = "已合併"
+    elif state in {"IN_PROGRESS", "OWN_TASK"}:
+        rendered = "進行中"
+    elif state in {"INTERRUPTED", "NEEDS_OWNER", "COMPLETED", "RELEASED"}:
+        rendered = "沒有人在做"
+    else:
+        rendered = "不明"
+    match = re.search(r"chat=ended chat_idle_minutes=(\d+)", fields.get("EVIDENCE", ""))
+    ended = int(match.group(1)) if match else None
+    # A continued chain is live only when its newest registration is live.
+    if rendered == "進行中" and fields.get("CONTINUED"):
+        rendered = "進行中 (已被接續)"
+    return (now, rendered, ended)
+
+
+def _safe_stop_command(job: Mapping[str, Any], jobs_root: Path) -> str | None:
+    task_id, name = job.get("task_id"), job.get("name")
+    pid, pid_start, label = job.get("pid"), job.get("pid_start"), job.get("label")
+    if (
+        not isinstance(task_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id)
+        or not isinstance(name, str)
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", name)
+        or not isinstance(pid, int)
+        or not isinstance(pid_start, str)
+        or job.get("state") not in {"running", "waiting_resources", "queued"}
+        or label != f"com.msa.heavyjob.{task_id}.{name}"
+        or _process_start(pid) != pid_start
+    ):
+        return None
+    main_root = _guard_scratch_root().parents[1]
+    script = main_root / "tools" / "msa_heavy_submit.py"
+    command = [sys.executable, "-B", str(script), "stop", "--task-id", task_id, "--name", name]
+    return shlex.join(command)
+
+
+def _process_start(pid: int) -> str | None:
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def _process_parent(pid: int) -> int | None:
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "ppid="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        return int(result.stdout.strip()) if result.returncode == 0 else None
+    except ValueError:
+        return None
 
 
 def _usage() -> str:
     return (
         "Usage: msa_heavy_slot.py run --label <name> [--wait-forever] "
         "[--max-minutes 1..5] [--resumable] [--min-free-gib N] "
-        "[--min-free-memory-percent N] -- <command> [args...] | status"
+        "[--min-free-memory-percent N] -- <command> [args...] | status [--task-status]"
     )
 
 
@@ -898,9 +1169,13 @@ def _run_supervised(
 
 def main(arguments: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if arguments is None else arguments)
-    if args == ["status"]:
+    if args in (["status"], ["status", "--task-status"]):
         try:
-            for line in status_lines(directory=_lock_directory(), capacity=_capacity()):
+            for line in status_lines(
+                directory=_lock_directory(),
+                capacity=_capacity(),
+                task_status="--task-status" in args,
+            ):
                 print(line)
         except OSError as exc:
             print(f"MSA_HEAVY_SLOT_STATUS=unavailable reason={exc}")

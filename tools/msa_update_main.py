@@ -755,10 +755,12 @@ def _merged_clean_worktrees(main_checkout: Path, *, workers: int = 1) -> list[Pa
         if msa_delete.protected_overlap(path, protected, prepared_protections) is not None:
             continue
         unchecked.append(path)
+
+    def is_clean(path: Path) -> bool:
+        return _clean_worktree_status(path, main_checkout)
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        clean = list(
-            executor.map(lambda path: _clean_worktree_status(path, main_checkout), unchecked)
-        )
+        clean = list(executor.map(is_clean, unchecked))
     return sorted((path for path, ok in zip(unchecked, clean, strict=True) if ok), key=str)
 
 
@@ -904,13 +906,18 @@ def _remove_merged_locked(
     targets: list[str] = []
     decisions: list[Any] = []
     blocked = 0
+
+    def assess(name: str) -> Any:
+        return msa_delete.assess_recent_use(manager, name)
+
+    def judge(item: tuple[Path, Any]) -> Any:
+        return manager.evaluate(str(item[0]))
+
     # These scans only read, and none of them removes anything, so they run
     # side by side. The recheck after the confirmation stays one at a time.
     with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
         manager.prepare_recent_conversation_paths(names)
-        assessments = executor.map(
-            lambda name: msa_delete.assess_recent_use(manager, name), names
-        )
+        assessments = executor.map(assess, names)
         idle: list[Path] = []
         for path, name, assessment in zip(candidates, names, assessments, strict=True):
             manager.cache_recent_use_assessment(name, assessment)
@@ -925,7 +932,7 @@ def _remove_merged_locked(
             if len(targets) >= limit:
                 break
             group = ranked[start : start + REMOVE_SCAN_WORKERS]
-            judged = executor.map(lambda item: manager.evaluate(str(item[0])), group)
+            judged = executor.map(judge, group)
             for (path, size), decision in zip(group, judged, strict=True):
                 if len(targets) >= limit:
                     break

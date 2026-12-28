@@ -310,13 +310,15 @@ def _fake_launcher_tree(tmp_path: Path, *, attempt_future_read: bool = False) ->
     driver = tmp_path / "tools/driver.py"
     driver.parent.mkdir()
     driver.write_text(
-        "import argparse\nfrom pathlib import Path\n"
+        "import argparse, subprocess, sys\nfrom pathlib import Path\n"
         "def take_strict_snapshot():\n"
         "    return {'provenance':{}, 'rankings':{'BIG_LOTTO/FULL':["
         "{'strategy_id':'a','strategy_version':'v'}]}}\n"
         "def main():\n"
         "    p=argparse.ArgumentParser(); p.add_argument('--db')\n"
         "    p.add_argument('--out',type=Path)\n"
+        "    subprocess.run([sys.executable, '-c', 'pass'], stdout=subprocess.DEVNULL, "
+        "stderr=subprocess.DEVNULL, check=True)\n"
         "    take_strict_snapshot(); p.parse_args().out.write_text('12345')\n"
         "    return 0\n",
         encoding="utf-8",

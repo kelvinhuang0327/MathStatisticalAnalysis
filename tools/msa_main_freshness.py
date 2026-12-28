@@ -551,9 +551,10 @@ def tool_dependency_paths(repo_root: str, tool_name: str) -> frozenset[str] | No
             return None
     except OSError:
         return None
-    return frozenset(
-        path.relative_to(root).as_posix() for path in found | initializers
-    ) | frozenset(data_paths)
+    listed = found if tool_name == "msa_merge" else found | initializers
+    return frozenset(path.relative_to(root).as_posix() for path in listed) | frozenset(
+        data_paths
+    )
 
 
 def merge_dependency_paths(repo_root: str) -> frozenset[str] | None:

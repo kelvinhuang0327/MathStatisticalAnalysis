@@ -174,6 +174,48 @@ def load_strategy_parameter_sources(
     return StrategyParameterSourceRegistry(entries)
 
 
+def require_strategy_parameter_sources(
+    path: Path = DEFAULT_PARAMETER_SOURCE_PATH,
+) -> StrategyParameterSourceRegistry:
+    """Load source labels fail-closed; raise if the registry is missing or malformed."""
+    registry = load_strategy_parameter_sources(path)
+    if not registry.available:
+        raise ValueError(
+            f"strategy parameter sources unavailable: {registry.failure_reason}"
+        )
+    return registry
+
+
+def confirmed_future_parameter_keys(
+    registry: StrategyParameterSourceRegistry,
+) -> frozenset[ParameterKey]:
+    """Return all keys confirmed to use future data."""
+    if not registry.available:
+        raise ValueError(
+            f"strategy parameter sources unavailable: {registry.failure_reason}"
+        )
+    return frozenset(
+        key
+        for key, source in registry.entries.items()
+        if source.lookahead_status == "CONFIRMED_FUTURE"
+    )
+
+
+def is_confirmed_future_parameter(
+    lottery_type: str,
+    strategy_id: str,
+    strategy_version: str,
+    *,
+    path: Path = DEFAULT_PARAMETER_SOURCE_PATH,
+) -> bool:
+    """Return True if this strategy version is marked CONFIRMED_FUTURE."""
+    registry = require_strategy_parameter_sources(path)
+    return (
+        registry.resolve(lottery_type, strategy_id, strategy_version).lookahead_status
+        == "CONFIRMED_FUTURE"
+    )
+
+
 def source_fields_for_row(
     registry: StrategyParameterSourceRegistry,
     *,

@@ -308,7 +308,12 @@ def _snapshot_ranking_partitions(
 
 
 def _eligibility_summary_comparison(actual_value: object, expected: JsonObject) -> JsonObject:
-    required_reasons = ("NO_MANIFEST", "CUTOFF_UNKNOWN", "SOURCE_UNKNOWN")
+    required_reasons = (
+        "NO_MANIFEST",
+        "CUTOFF_UNKNOWN",
+        "SOURCE_UNKNOWN",
+        "CONFIRMED_FUTURE_PARAMETERS",
+    )
     if not isinstance(actual_value, dict):
         return {
             "status": "INDETERMINATE",

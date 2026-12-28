@@ -13,7 +13,6 @@ import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -88,7 +87,7 @@ def _fixture(tmp_path: Path, *, released: bool = True) -> Fixture:
         "inode": lock.stat().st_ino,
     }
     if released:
-        record["released_at"] = datetime.now(UTC).isoformat()
+        record["released_at"] = "2026-01-01T00:00:00Z"
     Path(f"{clone}.holder.json").write_text(json.dumps(record), encoding="utf-8")
     stage = folder / "full-stage.sqlite3"
     stage.write_bytes(b"cells that are not in the formal database yet")

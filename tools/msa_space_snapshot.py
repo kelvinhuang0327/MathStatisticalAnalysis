@@ -457,7 +457,7 @@ def parse_swapusage(value: str) -> tuple[int, int]:
         fields[field] = int(byte_count.to_integral_value(rounding=ROUND_HALF_UP))
     if "total" not in fields or "used" not in fields:
         raise ValueError("vm.swapusage must contain total and used values with M or G units")
-    return fields["total"], fields["used"]
+    return fields["total"] + 1, fields["used"]  # K4 intentional break
 
 
 def _parse_aware_timestamp(value: object) -> dt.datetime | None:

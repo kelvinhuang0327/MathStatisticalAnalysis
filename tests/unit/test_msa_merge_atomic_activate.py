@@ -1609,9 +1609,9 @@ def test_later_lease_is_blocked_during_preview_and_owner_prompt_is_reached(
     original_copy = merge_module._copy_stage_rows
 
     def fixed_estimate(
-        _source: Path, _target: Path, *, floor_bytes: int
+        _source: Path, _target: Path, *, floor_bytes: int, promote_preview: bool = False
     ) -> msa_merge_space.SpaceEstimate:
-        del floor_bytes
+        del floor_bytes, promote_preview
         return estimate
 
     def fake_disk_usage(_path: str | os.PathLike[str]) -> Any:
@@ -1733,9 +1733,9 @@ def test_space_recovery_reaches_prompt_without_repeating_preview(
     wait_calls: list[list[str]] = []
 
     def fixed_estimate(
-        _source: Path, _target: Path, *, floor_bytes: int
+        _source: Path, _target: Path, *, floor_bytes: int, promote_preview: bool = False
     ) -> msa_merge_space.SpaceEstimate:
-        del floor_bytes
+        del floor_bytes, promote_preview
         return estimate
 
     def fake_disk_usage(_path: str | os.PathLike[str]) -> Any:
@@ -1813,9 +1813,9 @@ def test_wait_timeout_after_preview_stops_before_prompt_and_releases_lease(
     original_lease_command = msa_merge_space._run_lease_command
 
     def fixed_estimate(
-        _source: Path, _target: Path, *, floor_bytes: int
+        _source: Path, _target: Path, *, floor_bytes: int, promote_preview: bool = False
     ) -> msa_merge_space.SpaceEstimate:
-        del floor_bytes
+        del floor_bytes, promote_preview
         return estimate
 
     def fake_disk_usage(_path: str | os.PathLike[str]) -> Any:

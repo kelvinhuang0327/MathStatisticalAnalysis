@@ -681,8 +681,9 @@ def test_nested_future_draw_is_rejected() -> None:
     assert not shared.bounded_row({"nested": {"target_ids": ["1", "11"]}}, 10)
 
 
+@pytest.mark.parametrize("termination_state", ["stopped", "failed"])
 def test_two_waiters_share_job_and_resume_after_producer_stops(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, termination_state: str
 ) -> None:
     import hashlib
     import json
@@ -741,11 +742,19 @@ def test_two_waiters_share_job_and_resume_after_producer_stops(
     monkeypatch.setattr("shutil.disk_usage", fake_disk_usage)
     first_submitted = threading.Event()
     second_submitted = threading.Event()
+    release_checked = threading.Event()
+    allow_release = threading.Event()
     producer: list[subprocess.Popen[bytes]] = []
     jobs: dict[str, str] = {}
     submissions: list[str] = []
     errors: list[BaseException] = []
     results: list[Path] = []
+
+    def fake_release(_root: Path, _task: str, _name: str) -> bool:
+        release_checked.set()
+        return allow_release.is_set()
+
+    monkeypatch.setattr(shared, "release_abandoned_clone", fake_release)
 
     def fake_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
         if command[0] == "git":
@@ -767,8 +776,9 @@ def test_two_waiters_share_job_and_resume_after_producer_stops(
         if "status" in command:
             name = command[command.index("--name") + 1]
             if producer and producer[0].poll() is not None and name == submissions[0]:
-                jobs[name] = "stopped"
-            return subprocess.CompletedProcess(command, 0, json.dumps({"state": jobs[name]}), "")
+                jobs[name] = termination_state
+            response = {"state": jobs[name], "exit_code": -9 if jobs[name] == "failed" else -15}
+            return subprocess.CompletedProcess(command, 0, json.dumps(response), "")
         raise AssertionError("unexpected subprocess")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -789,6 +799,9 @@ def test_two_waiters_share_job_and_resume_after_producer_stops(
         assert len(submissions) == 1
         producer[0].terminate()
         producer[0].wait(timeout=5)
+        assert release_checked.wait(10)
+        assert len(submissions) == 1
+        allow_release.set()
         assert second_submitted.wait(10)
         first.join(timeout=10)
         second.join(timeout=10)
@@ -802,6 +815,71 @@ def test_two_waiters_share_job_and_resume_after_producer_stops(
         first.join(timeout=5)
         if second.ident is not None:
             second.join(timeout=5)
+
+
+def test_abandoned_clone_waits_for_child_and_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    pending = tmp_path / ".task-data/_scratch/shared-ranking-pending"
+    pending.mkdir(parents=True)
+    (pending / "work.child.json").write_text(
+        json.dumps({"pid": 123, "worker_pid": 456}), encoding="utf-8"
+    )
+    def worker_alive(pid: int) -> bool:
+        return pid == 456
+
+    def nobody_alive(_pid: int) -> bool:
+        return False
+
+    monkeypatch.setattr(shared, "_alive", worker_alive)
+    assert not shared.release_abandoned_clone(tmp_path, "task", "work")
+    monkeypatch.setattr(shared, "_alive", nobody_alive)
+    assert shared.release_abandoned_clone(tmp_path, "task", "work")
+
+
+def test_calculation_lock_remains_held_by_child_after_parent_closes_fd(tmp_path: Path) -> None:
+    import fcntl
+    import subprocess
+    import sys
+
+    key = "a" * 64
+    fd = os.open(tmp_path / f".calculation-{key}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    child = subprocess.Popen(
+        [sys.executable, "-B", "-c", "import time; time.sleep(60)"], pass_fds=(fd,)
+    )
+    os.close(fd)
+    try:
+        assert shared.calculation_busy(tmp_path, key)
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+    assert not shared.calculation_busy(tmp_path, key)
+
+
+def test_child_does_not_start_without_parent_handshake(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    driver, source = _fake_launcher_tree(tmp_path)
+    output = tmp_path / ".task-data/_scratch/output.json"
+    output.parent.mkdir(parents=True)
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", shared.snapshot_launcher(), str(tmp_path), "100",
+         str(driver), str(driver), "--db", str(output.parent / "clone.sqlite3"),
+         "--out", str(output)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(source),
+             "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB": str(tmp_path / "cache.db"),
+             "MSA_RANKING_CHILD_HANDSHAKE": "1"},
+    )
+    assert result.returncode != 0
+    assert b"parent did not authorize start" in result.stderr
+    assert not output.exists()
 
 
 def test_changed_runtime_dependency_rejects_snapshot(tmp_path: Path) -> None:

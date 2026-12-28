@@ -670,6 +670,8 @@ def snapshot_launcher() -> str:
             "import hashlib, importlib.util, os, re, shutil, stat, sys",
             "from pathlib import Path",
             "from urllib.parse import unquote, urlsplit",
+            "if os.environ.pop('MSA_RANKING_CHILD_HANDSHAKE', '') == '1':",
+            "    if sys.stdin.buffer.read(1) != b'1': sys.exit('parent did not authorize start')",
             "main = Path(sys.argv.pop(1)); budget = int(sys.argv.pop(1))",
             "p = sys.argv.pop(1); w = sys.argv.pop(1)",
             "root = Path(w).resolve().parents[1]; data = root / 'src/lottolab/strategies/data'",
@@ -877,6 +879,32 @@ def snapshot_launcher() -> str:
     )
 
 
+class CalculationBusy(Exception):
+    """Another guarded process is still calculating this exact request."""
+
+
+def _calculation_lock_fd(shared: Path, key: str) -> int:
+    if shared.is_symlink() or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        raise ValueError("invalid calculation lock")
+    return os.open(
+        shared / f".calculation-{key}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+    )
+
+
+def calculation_busy(shared: Path, key: str) -> bool:
+    import fcntl
+
+    fd = _calculation_lock_fd(shared, key)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
 def calculate_snapshot(
     root: Path,
     lotteries: tuple[str, ...],
@@ -885,14 +913,65 @@ def calculate_snapshot(
     request: dict[str, Any],
     work_name: str,
 ) -> Path:
+    """Keep one request locked even if its parent dies while the child runs."""
+    import fcntl
+    import shutil
+
+    from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
+
+    if not SELECTION_SAFE_ENABLED:
+        raise ValueError("ranking calculation is not yet selection-bound")
+    main_root = canonical_project_root()
+    shared = main_root / ".task-data/_scratch/shared-ranking"
+    if shutil.disk_usage(main_root).free < 3 * 1024**3 or shared.is_symlink():
+        raise OSError("shared directory or disk reserve is unavailable")
+    shared.mkdir(parents=True, exist_ok=True)
+    fd = _calculation_lock_fd(shared, evidence_key(request))
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise CalculationBusy("another guarded calculation is still active") from exc
+        return _calculate_snapshot_locked(root, lotteries, windows, holder, request, work_name, fd)
+    finally:
+        os.close(fd)
+
+
+def _calculate_snapshot_locked(
+    root: Path,
+    lotteries: tuple[str, ...],
+    windows: tuple[str, ...],
+    holder: str,
+    request: dict[str, Any],
+    work_name: str,
+    lock_fd: int,
+) -> Path:
     """Calculate a strict snapshot on a guarded clone and verify both endpoints."""
+    import re
     import shutil
     import subprocess
     import sys
 
+    from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
+
     if not SELECTION_SAFE_ENABLED:
         raise ValueError("ranking calculation is not yet selection-bound")
-    current, database, _, main_root = bounded_inputs(root, lotteries, windows)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", work_name):
+        raise ValueError("invalid worker name")
+    main_root = canonical_project_root()
+    if shutil.disk_usage(main_root).free < 3 * 1024**3:
+        raise OSError("less than 3 GiB of free disk space")
+    pending = main_root / ".task-data/_scratch/shared-ranking-pending"
+    if pending.is_symlink():
+        raise ValueError("pending ranking directory is a symlink")
+    pending.mkdir(parents=True, exist_ok=True)
+    marker = pending / f"{work_name}.child.json"
+    if marker.exists() or marker.is_symlink():
+        raise ValueError("worker process record already exists")
+    _write_control(marker, {"pid": None, "worker_pid": os.getpid()})
+    current, database, _, input_root = bounded_inputs(root, lotteries, windows)
+    if input_root != main_root:
+        raise ValueError("canonical project root changed")
     if current != request:
         raise ValueError("ranking inputs changed before calculation")
     sources = cast(dict[str, str], current["program"])
@@ -915,10 +994,6 @@ def calculate_snapshot(
     if shared.is_symlink():
         raise ValueError("shared ranking directory is a symlink")
     shared.mkdir(parents=True, exist_ok=True)
-    pending = main_root / ".task-data/_scratch/shared-ranking-pending"
-    if pending.is_symlink():
-        raise ValueError("pending ranking directory is a symlink")
-    pending.mkdir(parents=True, exist_ok=True)
     clone = pending / f"{work_name}.sqlite3"
     stage = pending / work_name
     stage.mkdir(exist_ok=False)
@@ -977,7 +1052,23 @@ def calculate_snapshot(
             command += ["--lottery", lottery]
         for window in windows:
             command += ["--window", window]
-        subprocess.run(command, cwd=root, check=True)
+        child_env = {**os.environ, "MSA_RANKING_CHILD_HANDSHAKE": "1"}
+        child = subprocess.Popen(
+            command, cwd=root, stdin=subprocess.PIPE, env=child_env, pass_fds=(lock_fd,)
+        )
+        try:
+            _write_control(marker, {"pid": child.pid, "worker_pid": os.getpid()})
+            if child.stdin is None:
+                raise ValueError("ranking child handshake is unavailable")
+            child.stdin.write(b"1")
+            child.stdin.close()
+            if child.wait() != 0:
+                raise subprocess.CalledProcessError(child.returncode, command)
+        except BaseException:
+            if child.poll() is None:
+                child.terminate()
+                child.wait()
+            raise
         after, _, _, _ = bounded_inputs(root, lotteries, windows)
         after_sources = cast(dict[str, str], after["program"])
         after_observed = observe_sources(root, after_sources)
@@ -1322,14 +1413,30 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def release_abandoned_clone(main_root: Path, task_id: str, name: str) -> None:
-    """Release only this failed worker's guarded clone, if one was created."""
+def release_abandoned_clone(main_root: Path, task_id: str, name: str) -> bool:
+    """Wait for the recorded child, then release only this worker's guarded clone."""
     import subprocess
     import sys
 
-    clone = main_root / ".task-data/_scratch/shared-ranking-pending" / f"{name}.sqlite3"
+    pending = main_root / ".task-data/_scratch/shared-ranking-pending"
+    marker = pending / f"{name}.child.json"
+    if marker.is_symlink():
+        raise ValueError("child process record is a symlink")
+    if marker.exists():
+        record: Any = json.loads(marker.read_bytes())
+        if not isinstance(record, dict):
+            raise ValueError("invalid child process record")
+        for key in ("worker_pid", "pid"):
+            pid: Any = cast(dict[str, Any], record).get(key)
+            if key == "pid" and pid is None:
+                continue
+            if type(pid) is not int or pid <= 0:
+                raise ValueError("invalid child process identifier")
+            if _alive(pid):
+                return False
+    clone = pending / f"{name}.sqlite3"
     if not clone.exists() and not clone.is_symlink():
-        return
+        return True
     command = [
         sys.executable,
         "-B",
@@ -1343,6 +1450,8 @@ def release_abandoned_clone(main_root: Path, task_id: str, name: str) -> None:
     result = subprocess.run(command, cwd=main_root, capture_output=True, text=True, check=False)
     if result.returncode or "KEPT" in result.stdout:
         print(result.stdout, result.stderr, file=sys.stderr)
+        return False
+    return not clone.exists() and not clone.is_symlink()
 
 
 def get_snapshot(
@@ -1416,6 +1525,7 @@ def get_snapshot(
             active = cast(dict[str, Any], active)
             active_task, active_name = active.get("task_id"), active.get("name")
             wait = False
+            interrupted = False
             state: dict[str, Any] | None = None
             if isinstance(active_task, str) and isinstance(active_name, str):
                 state = _job_status(main_root, active_task, active_name)
@@ -1434,14 +1544,21 @@ def get_snapshot(
                             wait = True
                         elif query.returncode != 113:
                             raise ValueError("cannot determine launchd job status")
+                        else:
+                            interrupted = True
+                            wait = not release_abandoned_clone(main_root, active_task, active_name)
                 elif state.get("state") not in {"succeeded", "failed", "stopped", "disappeared"}:
                     wait = True
-                elif state.get("state") in {"stopped", "disappeared"}:
+                elif state.get("state") in {"stopped", "disappeared", "failed"}:
+                    code = state.get("exit_code")
+                    interrupted = state.get("state") != "failed" or (
+                        type(code) is int and (code == 75 or code < 0 or 128 < code <= 192)
+                    )
                     pid = state.get("pid")
-                    if type(pid) is int and pid > 0 and _alive(pid):
+                    if interrupted and type(pid) is int and pid > 0 and _alive(pid):
                         wait = True
-                    else:
-                        release_abandoned_clone(main_root, active_task, active_name)
+                    elif interrupted:
+                        wait = not release_abandoned_clone(main_root, active_task, active_name)
             if not wait:
                 if shutil.disk_usage(main_root).free < 3 * 1024**3 + 2 * 1024**2:
                     raise OSError("less than 3 GiB of free disk space")
@@ -1460,12 +1577,16 @@ def get_snapshot(
                 if hashlib.sha256(blob).hexdigest() != own_hash:
                     raise ValueError("commit the shared ranking tool before submitting work")
                 key = evidence_key(evidence)
+                if calculation_busy(shared, key):
+                    time.sleep(2)
+                    continue
                 if (
                     isinstance(active_task, str)
                     and isinstance(active_name, str)
                     and state is not None
                     and active.get("key") == key
                     and state.get("state") in {"succeeded", "failed"}
+                    and not interrupted
                 ):
                     raise ValueError(
                         "shared calculation did not yield a valid result: "
@@ -1599,6 +1720,9 @@ def main() -> int:
         for line in lines:
             print(line)
         return code
+    except CalculationBusy as exc:
+        print(f"等待既有計算: {exc}", file=sys.stderr)
+        return 75
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"無法判斷: {exc}", file=sys.stderr)
         return 2

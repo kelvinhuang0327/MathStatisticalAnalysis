@@ -212,6 +212,7 @@ def test_check_rejects_mutated_result_and_changed_database(
 def test_program_identity_uses_index_metadata_without_reading_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_index: int
 ) -> None:
+    import re
     import subprocess
 
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -252,8 +253,20 @@ def test_program_identity_uses_index_metadata_without_reading_inputs(
             raise AssertionError("protected file was opened")
         return cast(Any, original_open)(path, *args, **kwargs)
 
+    original_run = subprocess.run
+
+    def cross_volume_index(command: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original_run(command, *args, **kwargs)
+        if command[1:3] != ["ls-files", "--stage"]:
+            return result
+        output = re.sub(rb"(?m)(  dev: )\d+", rb"\g<1>0", result.stdout)
+        return subprocess.CompletedProcess(
+            result.args, result.returncode, stdout=output, stderr=result.stderr
+        )
+
     with monkeypatch.context() as guard:
         guard.setattr(Path, "open", guarded_open)
+        guard.setattr(subprocess, "run", cross_volume_index)
         program = shared.ranking_sources(tmp_path)
         assert shared.committed_program(tmp_path, program)
     old = protected.stat()

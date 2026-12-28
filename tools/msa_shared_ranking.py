@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, cast
 
-# Disabled until every ranking input is proven selection-bound.
+# Enabled after the strict Power Lotto RECENT_50 selection-bound trial passed.
 SELECTION_SAFE_ENABLED = True
 MAX_SHARED_BYTES = 500 * 1024**2
 PROOF_RESERVE_BYTES = 2 * 1024**2
@@ -100,6 +100,7 @@ def ranking_sources(root: Path) -> dict[str, str]:
         rb"  size: (\d+)\tflags: ([0-9a-f]+)\n"
     )
     result: dict[str, str] = {}
+    cross_volume: dict[str, str] = {}
     offset = 0
     while offset < len(output):
         match = pattern.match(output, offset)
@@ -122,15 +123,33 @@ def ranking_sources(root: Path) -> dict[str, str]:
         if (
             st.st_ctime_ns != ctime
             or st.st_mtime_ns != mtime
-            or st.st_dev & 0xFFFFFFFF != int(match.group(9))
             or st.st_ino & 0xFFFFFFFF != int(match.group(10))
             or st.st_size & 0xFFFFFFFF != int(match.group(13))
         ):
             raise ValueError(
                 f"Git index cannot establish unchanged input: {display_input_name(name)}"
             )
+        if st.st_dev & 0xFFFFFFFF != int(match.group(9)):
+            if "\n" in name:
+                raise ValueError("newline in a cross-volume ranking input path")
+            cross_volume[name] = oid.decode("ascii")
         result[name] = oid.decode("ascii")
         offset = match.end()
+    if cross_volume:
+        verified = subprocess.run(
+            ["git", "hash-object", "--stdin-paths"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            input=("\n".join(cross_volume) + "\n").encode("utf-8"),
+        ).stdout.splitlines()
+        if len(verified) != len(cross_volume):
+            raise ValueError("Git could not verify all cross-volume ranking inputs")
+        for (name, expected), actual in zip(cross_volume.items(), verified, strict=True):
+            if actual.decode("ascii") != expected:
+                raise ValueError(
+                    f"Git index cannot establish unchanged input: {display_input_name(name)}"
+                )
     if set(result) != selected:
         raise ValueError("some ranking inputs are not tracked by Git")
     hashed = {source_path_key(name): oid for name, oid in result.items()}

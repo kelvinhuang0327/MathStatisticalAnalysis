@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   fetchOfficialRanking,
   CANONICAL_TICKET_COUNTS,
@@ -21,6 +21,12 @@ import {
   withinGroupOnlyWarningRows,
   type LuckLine,
 } from './rankingComparison'
+import {
+  buildSameTicketAliasIndex,
+  sameTicketRowIdentity,
+  type SameTicketAliasEvidence,
+  type SameTicketAliasMember,
+} from './sameTicketAliases'
 
 const LOTTERY_VALUES: LotteryType[] = ['BIG_LOTTO', 'POWER_LOTTO', 'DAILY_539']
 const WINDOW_VALUES: RankingWindow[] = ['FULL', 'RECENT_750', 'RECENT_300', 'RECENT_50']
@@ -31,10 +37,19 @@ const windowSize = ref<RankingWindow>(WINDOW_VALUES.includes(params.get('window'
 const initialTicketFilter = params.get('tickets') ?? 'ALL'
 const ticketFilter = ref(initialTicketFilter === 'ALL' || /^[1-9]\d*$/.test(initialTicketFilter) ? initialTicketFilter : 'ALL')
 const parameterSourceFilter = ref<'ALL' | 'CONFIRMED_NO_FUTURE'>('ALL')
+const showOnlyNoSourceDifference = ref(false)
 const search = ref('')
 const sortBy = ref<'default' | 'rate' | 'predictive_gain' | 'exact_expectation' | 'evaluated'>('default')
 const showReplacedOriginals = ref(true)
 const showRepresentedRuns = ref(false)
+const rankingPanel = ref<HTMLElement | null>(null)
+const NOT_CHECKED_SOURCE_PARITY: OfficialRankingRow['source_parity'] = {
+  conclusion: 'NOT_CHECKED',
+  compared_periods: null,
+  different_periods: null,
+  repaired_strategy_id: null,
+  repaired_strategy_enabled: null,
+}
 const rows = ref<OfficialRankingRow[]>([])
 const runDiagnostics = ref<OfficialRankingRunDiagnostic[]>([])
 const familyVerdict = ref<OfficialRankingFamilyVerdict | null>(null)
@@ -163,13 +178,41 @@ watch(lottery, async (selectedLottery) => {
 const ticketCounts = computed(() => [...new Set([...CANONICAL_TICKET_COUNTS, ...rows.value.flatMap(row => row.ticket_count === null ? [] : [row.ticket_count])])].sort((a, b) => a - b))
 const replacedOriginalCount = computed(() => rows.value.filter(row => row.structural_variant_id).length)
 const representedRunCount = computed(() => rows.value.filter(row => row.represented_by_run_id).length)
+function sourceParityOf(row: OfficialRankingRow): OfficialRankingRow['source_parity'] {
+  return row.source_parity ?? NOT_CHECKED_SOURCE_PARITY
+}
 // Ticket count, then the larger comparison groups, then the server's order inside each group.
 const matchedRows = computed(() => rows.value.filter(row =>
   (ticketFilter.value === 'ALL' || String(row.ticket_count) === ticketFilter.value)
   && (parameterSourceFilter.value === 'ALL' || row.parameter_lookahead_status === 'CONFIRMED_NO_FUTURE')
+  && (!showOnlyNoSourceDifference.value || sourceParityOf(row).conclusion !== 'DIFFERENT')
   && (showReplacedOriginals.value || !row.structural_variant_id)
   && (showRepresentedRuns.value || !row.represented_by_run_id)
   && `${row.strategy_name} ${row.strategy_id}`.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())))
+const sameTicketAliasIndex = computed(() => buildSameTicketAliasIndex(rows.value, {
+  lottery: lottery.value,
+  window: windowSize.value,
+}))
+const visibleSameTicketGroups = computed(() => {
+  const visibleIdentities = new Set(matchedRows.value.map(sameTicketRowIdentity))
+  const groups = new Map<string, {
+    members: SameTicketAliasMember[]
+    hiddenCount: number
+  }>()
+  for (const row of matchedRows.value) {
+    const identity = sameTicketRowIdentity(row)
+    const evidence = sameTicketAliasIndex.value.get(identity)
+    if (evidence?.kind !== 'verified' || groups.has(evidence.groupKey)) continue
+    const members = evidence.members.filter((member) => visibleIdentities.has(member.identity))
+    groups.set(evidence.groupKey, {
+      members,
+      hiddenCount: evidence.members.length - members.length,
+    })
+  }
+  return groups
+})
+const expandedSameTicketGroups = ref<Set<string>>(new Set())
+watch([lottery, windowSize], () => { expandedSameTicketGroups.value = new Set() })
 const defaultSortedRows = computed(() => matchedRows.value.slice().sort((a, b) =>
   (a.ticket_count ?? Number.MAX_SAFE_INTEGER) - (b.ticket_count ?? Number.MAX_SAFE_INTEGER)
   || Number(!a.comparison_group_id) - Number(!b.comparison_group_id)
@@ -221,13 +264,72 @@ function rankingCellText(row: OfficialRankingRow): string {
   return row.rank === null || row.rank === undefined ? '未排名' : '無比較資料'
 }
 function replayHistoryHref(row: OfficialRankingRow): string {
+  const parity = sourceParityOf(row)
   return buildReplayHistoryHref(window.location.href, {
     lotteryType: lottery.value,
     strategyId: row.strategy_id,
     strategyVersion: row.strategy_version,
     runId: row.run_id,
+    sourceParity: {
+      conclusion: parity.conclusion,
+      comparedPeriods: parity.compared_periods,
+      differentPeriods: parity.different_periods,
+      repairedStrategyId: parity.repaired_strategy_id,
+      repairedStrategyEnabled: parity.repaired_strategy_enabled,
+    },
   })
 }
+function sourceParityText(row: OfficialRankingRow): string {
+  const parity = sourceParityOf(row)
+  const periods = parity.compared_periods === null ? '' : `（比較 ${parity.compared_periods} 期）`
+  switch (parity.conclusion) {
+    case 'DIFFERENT':
+      return `和原始程式不同票：${parity.different_periods ?? '未知'} 期${periods}`
+    case 'SAME':
+      return `原始程式出票相同：0 期不同${periods}`
+    case 'TIE_ONLY':
+      return `只有平手處理不同${periods}`
+    case 'UNSEEDED':
+      return `原始程式未固定隨機種子${periods}`
+    case 'UNRESOLVED':
+      return `原始程式對票尚未定論${periods}`
+    case 'NOT_CHECKED':
+      return '尚未核對'
+    case 'UNAVAILABLE':
+      return '無法取得核對結果'
+  }
+}
+function hasRepairedRankingRow(strategyId: string): boolean {
+  return rows.value.some(row => row.strategy_id === strategyId)
+}
+async function jumpToRepairedStrategy(strategyId: string): Promise<void> {
+  ticketFilter.value = 'ALL'
+  parameterSourceFilter.value = 'ALL'
+  search.value = ''
+  sortBy.value = 'default'
+  showOnlyNoSourceDifference.value = false
+  showReplacedOriginals.value = true
+  showRepresentedRuns.value = true
+  await nextTick()
+  const row = Array.from(rankingPanel.value?.querySelectorAll<HTMLElement>('[data-ranking-row]') ?? [])
+    .find((candidate) => candidate.dataset.strategyId === strategyId)
+  row?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  row?.focus({ preventScroll: true })
+}
+const sourceParitySummary = computed(() => {
+  const identities = new Map<string, OfficialRankingRow['source_parity']['conclusion']>()
+  for (const row of rows.value) {
+    const key = `${row.strategy_id}\u0000${row.strategy_version}`
+    if (!identities.has(key)) identities.set(key, sourceParityOf(row).conclusion)
+  }
+  const conclusions = [...identities.values()]
+  return {
+    total: identities.size,
+    different: conclusions.filter((conclusion) => conclusion === 'DIFFERENT').length,
+    unchecked: conclusions.filter((conclusion) => conclusion === 'NOT_CHECKED').length,
+    unavailable: conclusions.filter((conclusion) => conclusion === 'UNAVAILABLE').length,
+  }
+})
 function comparisonNoteText(row: OfficialRankingRow): string {
   switch (row.comparison_note) {
     case 'SINGLE_ROW_GROUP': return '組內只有一列'
@@ -237,6 +339,59 @@ function comparisonNoteText(row: OfficialRankingRow): string {
     case 'TICKET_EVIDENCE_UNVERIFIED': return '票面依據無法確認，未併組'
     default: return ''
   }
+}
+function sameTicketEvidence(row: OfficialRankingRow): SameTicketAliasEvidence {
+  return sameTicketAliasIndex.value.get(sameTicketRowIdentity(row)) ?? { kind: 'none' }
+}
+function sameTicketGroup(row: OfficialRankingRow): {
+  members: SameTicketAliasMember[]
+  hiddenCount: number
+} | null {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' ? visibleSameTicketGroups.value.get(evidence.groupKey) ?? null : null
+}
+function sameTicketGroupSize(row: OfficialRankingRow): number {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' ? evidence.members.length : 0
+}
+function sameTicketCompanions(row: OfficialRankingRow): SameTicketAliasMember[] {
+  const identity = sameTicketRowIdentity(row)
+  return (sameTicketGroup(row)?.members ?? []).filter((member) => member.identity !== identity)
+}
+function isSameTicketGroupLeader(row: OfficialRankingRow): boolean {
+  return sameTicketGroup(row)?.members[0]?.identity === sameTicketRowIdentity(row)
+}
+function sameTicketGroupDomId(row: OfficialRankingRow): string {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' ? `same-ticket-group-${encodeURIComponent(evidence.groupKey)}` : ''
+}
+function isSameTicketGroupExpanded(row: OfficialRankingRow): boolean {
+  const evidence = sameTicketEvidence(row)
+  return evidence.kind === 'verified' && expandedSameTicketGroups.value.has(evidence.groupKey)
+}
+function toggleSameTicketGroup(row: OfficialRankingRow): void {
+  const evidence = sameTicketEvidence(row)
+  if (evidence.kind !== 'verified') return
+  const next = new Set(expandedSameTicketGroups.value)
+  if (next.has(evidence.groupKey)) next.delete(evidence.groupKey)
+  else next.add(evidence.groupKey)
+  expandedSameTicketGroups.value = next
+}
+function sameTicketGroupSummary(row: OfficialRankingRow): string {
+  const evidence = sameTicketEvidence(row)
+  if (evidence.kind !== 'verified') return ''
+  const strategies = new Set(evidence.members.map((member) => member.row.strategy_id)).size
+  const replayRows = evidence.members.length - strategies
+  return `查看同票組（${evidence.members.length} 列；${strategies} 個策略；${replayRows} 列為同策略回放）`
+}
+function sameTicketMemberLabel(member: SameTicketAliasMember): string {
+  return `${member.row.strategy_name} (${member.row.strategy_id})；策略版本 ${member.row.strategy_version}；執行版本 ${member.row.execution_version}；資料 ${member.row.dataset_identity}；Run ${member.row.run_id}`
+}
+function sameTicketCompanionLabel(member: SameTicketAliasMember): string {
+  if (member.replay) {
+    return `同策略另一回放：策略版本 ${member.row.strategy_version}；執行版本 ${member.row.execution_version}；資料 ${member.row.dataset_identity}；Run ${member.row.run_id}`
+  }
+  return `與 ${member.row.strategy_name} (${member.row.strategy_id}) 同票`
 }
 const rowsWithoutExact = computed(() => visibleRows.value.filter(row => row.evaluated > 0 && (row.exact_expectation ?? null) === null).length)
 const groupOnlyWarningRows = computed(() => withinGroupOnlyWarningRows(rows.value))
@@ -299,7 +454,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
 </script>
 
 <template>
-  <section data-testid="official-ranking-panel">
+  <section ref="rankingPanel" data-testid="official-ranking-panel">
     <h2>正式庫排行</h2>
     <p>基準：合法票券均勻獨立有放回，按期平均；差值僅描述歷史。差值 = 結構增益 + 預測增益；結構增益是這組票的精確期望命中率減隨機選票的期望命中率（基準），預測增益是實際成功率減這組票自己的精確期望。</p>
     <p data-testid="ranking-rank-scope-note" role="note">名次只在同一比較組內有效：同彩種、同窗口、同注數、同一批評估期（扣除熱身）且每期開獎依據一致的列排在一起，不分 Run。組內先比成功率，再比結構增益，最後比策略代號；組內只有一列時顯示「無法比較」。組內 Holm 只在該組內校正歷史回測的 p 值，不代表策略有效；整頁判定看下方全頁 Holm 結果。</p>
@@ -316,10 +471,12 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <label>窗口 <select v-model="windowSize" data-testid="official-window"><option value="FULL">全期</option><option value="RECENT_750">近750期</option><option value="RECENT_300">近300期</option><option value="RECENT_50">近50期</option></select></label>
     <label>注數 <select v-model="ticketFilter"><option value="ALL">全部</option><option v-for="count in ticketCounts" :key="count" :value="String(count)">{{ count }}</option></select></label>
     <label>參數稽核 <select v-model="parameterSourceFilter" data-testid="parameter-source-filter"><option value="ALL">全部</option><option value="CONFIRMED_NO_FUTURE">只看確認沒用到未來資料</option></select></label>
+    <label><input v-model="showOnlyNoSourceDifference" type="checkbox" data-testid="show-only-no-source-difference"> 只看未發現不同的策略</label>
     <label>搜尋 <input v-model="search" data-testid="ranking-search" type="search" placeholder="策略名稱或識別碼"></label>
     <label>排序 <select v-model="sortBy" data-testid="ranking-sort"><option value="default">預設</option><option value="rate">成功率</option><option value="predictive_gain">預測增益</option><option value="exact_expectation">精確期望成功率（建議）</option><option value="evaluated">可評估期數</option></select></label>
     <button type="button" data-testid="ranking-refresh" @click="refreshRanking">重新整理</button>
     <small v-if="loadedAt" data-testid="ranking-loaded-at">取得時間：{{ loadedAt }}</small>
+    <p v-if="!loading && !error" data-testid="source-parity-summary" role="status">此排行有 {{ sourceParitySummary.total }} 個策略版本：{{ sourceParitySummary.different }} 個和原始程式不同票；{{ sourceParitySummary.unchecked }} 個尚未核對。<template v-if="sourceParitySummary.unavailable">無法取得核對結果（{{ sourceParitySummary.unavailable }} 個）。</template></p>
     <label v-if="replacedOriginalCount"><input v-model="showReplacedOriginals" type="checkbox" data-testid="show-replaced-originals"> 也顯示有結構版的原版（{{ replacedOriginalCount }} 列）</label>
     <label v-if="representedRunCount"><input v-model="showRepresentedRuns" type="checkbox" data-testid="show-represented-runs"> 顯示已由較長紀錄代表的 {{ representedRunCount }} 列</label>
     <p v-if="exclusionWarning" data-testid="ranking-exclusion-warning" role="status">排除紀錄沒有存到，排行不受影響（{{ exclusionWarning }}）</p>
@@ -329,7 +486,46 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <p v-if="!loading && !error && rowsWithoutExact" data-testid="gain-fallback" role="note">{{ rowsWithoutExact }} 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。</p>
     <p v-if="loading">載入中…<template v-if="elapsedSeconds >= 5"> 已等 {{ elapsedSeconds }} 秒；第一次計算可能需要數分鐘。</template></p><p v-else-if="error" role="alert">{{ error }}</p>
     <div v-else class="table-wrap"><table><thead><tr><th :style="rankingScopeCellStyle">同組排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>精確期望</th><th>改用最佳排法</th><th>結構增益</th><th>預測增益</th><th>預測增益 95% 區間</th><th>p 值 / 組內 Holm 校正</th><th>收縮後預測增益</th><th>最小可偵測增益</th><th>未知原因</th></tr></thead><tbody>
-      <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])"><tr><td data-testid="ranking-cell" :style="rankingScopeCellStyle"><strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br><small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small><br v-if="comparisonNoteText(row)"><small v-if="comparisonNoteText(row)" data-testid="comparison-note">{{ comparisonNoteText(row) }}</small><br v-if="groupOnlyWarningRows.has(row)"><small v-if="groupOnlyWarningRows.has(row)" data-testid="within-group-only-warning">只通過組內校正，全彩種未通過</small></td><td><a :href="replayHistoryHref(row)">{{ row.strategy_name }} ({{ row.strategy_id }})</a> <span v-if="row.same_tickets_as" data-testid="same-tickets">與 {{ row.same_tickets_as }} 同票</span> <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong> <strong v-if="!row.registered">未登記</strong> <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br><small data-testid="parameter-source-text">{{ row.parameter_source_text }}</small><br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span><br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span></td><td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td><td>{{ row.run_id }}<br v-if="row.represented_by_run_id"><span v-if="row.represented_by_run_id" data-testid="represented-by-run">由 Run {{ row.represented_by_run_id }} 代表</span><br v-if="row.run_outcome_conflict"><strong v-if="row.run_outcome_conflict" data-testid="run-outcome-conflict">重疊期成敗不一致</strong><br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td><td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td><td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td data-testid="layout-upgrade">{{ layoutUpgradeText(row) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td><td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td></tr><tr v-if="sortBy === 'default' && isLastVisibleComparisonRow(row, index)" class="luck-line-row" data-testid="luck-line-row"><td colspan="25" data-testid="luck-line">{{ luckLineText(row.comparison_group_id) }}</td></tr></template>
+      <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])">
+        <tr data-ranking-row :data-strategy-id="row.strategy_id" :data-strategy-version="row.strategy_version" tabindex="-1">
+          <td data-testid="ranking-cell" :style="rankingScopeCellStyle">
+            <strong data-testid="comparison-rank">{{ rankingCellText(row) }}</strong><br>
+            <small data-testid="comparison-gains">結構 {{ delta(row.structural_gain) }}／預測 {{ delta(row.predictive_gain) }}</small>
+            <template v-if="comparisonNoteText(row)"><br><small data-testid="comparison-note">{{ comparisonNoteText(row) }}</small></template>
+            <template v-if="groupOnlyWarningRows.has(row)"><br><small data-testid="within-group-only-warning">只通過組內校正，全彩種未通過</small></template>
+          </td>
+          <td>
+            <a :href="replayHistoryHref(row)">{{ row.strategy_name }} ({{ row.strategy_id }})</a>
+            <template v-if="sameTicketEvidence(row).kind === 'unverified'"><span data-testid="same-ticket-unverified">同票資料無法核對</span></template> <template v-else-if="sameTicketGroupSize(row) === 2"><span v-for="member in sameTicketCompanions(row)" :key="member.identity" data-testid="same-tickets">{{ sameTicketCompanionLabel(member) }}</span><span v-if="sameTicketGroup(row)?.hiddenCount" data-testid="same-ticket-hidden-count">{{ sameTicketGroup(row)?.hiddenCount }} 列同票同伴被目前篩選隱藏</span></template> <template v-else-if="sameTicketGroupSize(row) >= 3 && isSameTicketGroupLeader(row)"><button type="button" data-testid="same-ticket-group-toggle" :aria-expanded="isSameTicketGroupExpanded(row)" :aria-controls="sameTicketGroupDomId(row)" @click="toggleSameTicketGroup(row)">{{ sameTicketGroupSummary(row) }}</button><ul v-if="isSameTicketGroupExpanded(row)" :id="sameTicketGroupDomId(row)" data-testid="same-ticket-group-members"><li v-for="member in sameTicketGroup(row)?.members ?? []" :key="member.identity" data-testid="same-ticket-group-member">{{ sameTicketMemberLabel(member) }}<strong v-if="member.replay" data-testid="same-ticket-replay">（同策略另一回放）</strong></li></ul><span v-if="sameTicketGroup(row)?.hiddenCount" data-testid="same-ticket-hidden-count">{{ sameTicketGroup(row)?.hiddenCount }} 列同票同伴被目前篩選隱藏</span></template>
+            <strong v-if="isShortHistory(row)" data-testid="short-history-mark">歷史較短：{{ row.evaluated }}／{{ fullWindowMax }} 期</strong>
+            <strong v-if="!row.registered">未登記</strong>
+            <strong v-if="row.merged_into" data-testid="merged-alias">別名，已合併到 {{ row.merged_into }}</strong><br>
+            <strong v-if="sourceParityOf(row).conclusion === 'DIFFERENT'" data-testid="source-parity-different">{{ sourceParityText(row) }}</strong>
+            <small v-else data-testid="source-parity-status">{{ sourceParityText(row) }}</small>
+            <template v-if="sourceParityOf(row).repaired_strategy_id">
+              <br>
+              <button
+                v-if="sourceParityOf(row).repaired_strategy_enabled && hasRepairedRankingRow(sourceParityOf(row).repaired_strategy_id!)"
+                type="button"
+                data-testid="source-parity-repair-link"
+                @click="jumpToRepairedStrategy(sourceParityOf(row).repaired_strategy_id!)"
+              >修正版已啟用，移至 {{ sourceParityOf(row).repaired_strategy_id }}</button>
+              <small v-else-if="sourceParityOf(row).repaired_strategy_enabled">修正版已啟用：{{ sourceParityOf(row).repaired_strategy_id }}（此窗口沒有排行列）</small>
+              <small v-else-if="sourceParityOf(row).repaired_strategy_enabled === false">修正版尚未啟用：{{ sourceParityOf(row).repaired_strategy_id }}</small>
+              <small v-else>修正版啟用狀態無法取得：{{ sourceParityOf(row).repaired_strategy_id }}</small>
+            </template>
+            <br><small data-testid="parameter-source-text">{{ row.parameter_source_text }}</small>
+            <br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span>
+            <br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span>
+          </td>
+          <td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td>
+          <td>{{ row.run_id }}<br v-if="row.represented_by_run_id"><span v-if="row.represented_by_run_id" data-testid="represented-by-run">由 Run {{ row.represented_by_run_id }} 代表</span><br v-if="row.run_outcome_conflict"><strong v-if="row.run_outcome_conflict" data-testid="run-outcome-conflict">重疊期成敗不一致</strong><br>{{ row.scope_status }}<br>缺開獎證據 {{ row.missing_target_evidence }} 期；號碼衝突 {{ row.conflicting_target_evidence }} 期<br>{{ row.start_date }}–{{ row.end_date }}<template v-if="(row.warmup_excluded_count ?? 0) > 0"><br><span data-testid="warmup-excluded-count">排除熱身 {{ row.warmup_excluded_count }} 期</span></template></td>
+          <td>{{ row.evaluated === 0 ? 'UNKNOWN' : row.successes }}</td><td>{{ row.evaluated }}</td><td>{{ row.missing }}</td><td>{{ row.unknown }}</td><td>{{ row.failed_count ?? 0 }}</td><td>{{ row.not_eligible_count ?? 0 }}</td>
+          <td>{{ percent(row.rate) }}</td><td>{{ percent(row.baseline) }}</td><td>{{ delta(row.delta) }}</td><td>{{ percent(row.exact_expectation) }}</td><td data-testid="layout-upgrade">{{ layoutUpgradeText(row) }}</td><td>{{ delta(row.structural_gain) }}</td><td>{{ delta(row.predictive_gain) }}</td><td>{{ gainInterval(row) }}</td>
+          <td>{{ pValue(row.predictive_gain_p_value) }} / {{ pValue(row.comparison_p_holm) }}</td><td>{{ delta(row.predictive_gain_shrunk ?? null) }}<br v-if="row.zero_predictive_gain"><strong v-if="row.zero_predictive_gain" data-testid="zero-gain">零增益</strong></td><td>{{ delta(row.minimum_detectable_gain ?? null) }}</td><td>{{ row.unknown_reason ?? '—' }}</td>
+        </tr>
+        <tr v-if="sortBy === 'default' && isLastVisibleComparisonRow(row, index)" class="luck-line-row" data-testid="luck-line-row"><td colspan="25" data-testid="luck-line">{{ luckLineText(row.comparison_group_id) }}</td></tr>
+      </template>
     </tbody></table><p v-if="!visibleRows.length">沒有結果。</p></div>
   </section>
 </template>

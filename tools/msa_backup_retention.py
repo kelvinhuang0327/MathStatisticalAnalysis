@@ -6,9 +6,10 @@ blocks alive, so this tool keeps the newest ``--keep`` clone(s) and lists the re
 
 The default run only previews. ``--execute`` needs an interactive terminal and a lowercase
 ``y``; deleted files cannot be recovered. Recorded candidates must be APFS clones with
-matching backup names. Unlisted timed replay backups additionally require an older SQLite
-header than each retained backup, no sidecars or open handles, and no active merge lock or
-lease. Everything else is listed with the reason it is kept.
+matching backup names. Unlisted timed replay backups require an older SQLite change counter,
+or the same counter and page count plus an identical full-file SHA-256. They also require no
+sidecars or open handles and no active merge lock or lease. Everything else is listed with the
+reason it is kept.
 """
 
 # ruff: noqa: RUF001
@@ -23,10 +24,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
@@ -36,7 +39,9 @@ from typing import Literal, Protocol, TextIO, cast
 
 if __package__:
     from .msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -51,7 +56,9 @@ if __package__:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_delete import (
+        CANONICAL_REPO,
         CONFIRMATION_TIMEOUT_SECONDS,
+        NEAR_ZERO_RECLAIM_BYTES,
         _is_interactive,  # pyright: ignore[reportPrivateUsage]
         _read_confirmation,  # pyright: ignore[reportPrivateUsage]
     )
@@ -213,18 +220,21 @@ class Runtime:
     free_bytes: Callable[[Path], int]
     now: Callable[[], datetime]
     lock_check: Callable[[Path], str | None] | None = None
+    backups_override: Path | None = None
+    changelog_override: Path | None = None
+    log_override: Path | None = None
 
     @property
     def backups_dir(self) -> Path:
-        return self.root / BACKUPS_RELATIVE_PATH
+        return self.backups_override or self.root / BACKUPS_RELATIVE_PATH
 
     @property
     def changelog_path(self) -> Path:
-        return self.root / CHANGELOG_RELATIVE_PATH
+        return self.changelog_override or self.root / CHANGELOG_RELATIVE_PATH
 
     @property
     def log_path(self) -> Path:
-        return self.root / LOG_RELATIVE_PATH
+        return self.log_override or self.root / LOG_RELATIVE_PATH
 
 
 @dataclass(frozen=True)
@@ -243,6 +253,9 @@ class Row:
     ctime_ns: int | None = None
     change_counter: int | None = None
     page_count: int | None = None
+    content_sha256: str | None = None
+    retained_path: Path | None = None
+    retained_sha256: str | None = None
 
     def as_log(self) -> dict[str, object]:
         return {
@@ -260,6 +273,9 @@ class Row:
             "ctime_ns": self.ctime_ns,
             "change_counter": self.change_counter,
             "page_count": self.page_count,
+            "content_sha256": self.content_sha256,
+            "retained_path": str(self.retained_path) if self.retained_path is not None else None,
+            "retained_sha256": self.retained_sha256,
         }
 
 
@@ -292,6 +308,9 @@ class Plan:
             int | None,
             int | None,
             int | None,
+            str | None,
+            str | None,
+            str | None,
         ],
         ...,
     ]:
@@ -308,6 +327,9 @@ class Plan:
                 row.ctime_ns,
                 row.change_counter,
                 row.page_count,
+                row.content_sha256,
+                str(row.retained_path) if row.retained_path is not None else None,
+                row.retained_sha256,
             )
             for row in self.rows
             if row.action != "SKIP"
@@ -385,9 +407,9 @@ def _read_changelog(path: Path) -> tuple[list[_ChangelogBackup], int]:
         kind = kind_value if isinstance(kind_value, str) else None
         time_value = record.get("time_utc")
         parsed = _parse_time(time_value)
-        if kind == "apfs_clone" and parsed is None:
+        if kind in {"apfs_clone", "atomic_exchange"} and parsed is None:
             raise RetentionError(
-                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 apfs_clone，但 time_utc 缺少或"
+                f"MERGE_CHANGELOG.jsonl 第 {line_number} 行是 {kind}，但 time_utc 缺少或"
                 "無法解析；無法判斷哪一份最新，整批停止。"
             )
         entry = _ChangelogBackup(
@@ -470,6 +492,15 @@ def _lstat(path: Path) -> os.stat_result | None:
         return None
 
 
+def _sha256_file(path: Path) -> str:
+    """Hash a file without loading a full backup into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _classify_changelog_entry(entry: _ChangelogBackup, runtime: Runtime) -> tuple[Row, bool]:
     """Return the row and whether it is an eligible candidate (before ranking)."""
     path = Path(entry.path)
@@ -488,11 +519,11 @@ def _classify_changelog_entry(entry: _ChangelogBackup, runtime: Runtime) -> tupl
     name_reason = _name_skip_reason(path.name)
     if name_reason is not None:
         return _row(path, "SKIP", name_reason, runtime, info=info, entry=entry), False
-    if entry.kind != "apfs_clone":
+    if entry.kind not in {"apfs_clone", "atomic_exchange"}:
         reason = (
             "changelog 標示 full_copy 備份，不處理"
             if entry.kind == "full_copy"
-            else f"changelog 的 backup_kind={entry.kind!r}，不是 apfs_clone，不處理"
+            else f"changelog 的 backup_kind={entry.kind!r}，不是受支援的備份類型，不處理"
         )
         return _row(path, "SKIP", reason, runtime, info=info, entry=entry), False
     if not _name_is_backup_shaped(path.name):
@@ -567,21 +598,21 @@ def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
     if not retained:
         return skip("沒有可比較的 changelog 保留備份")
     try:
-        retained_stamps: list[datetime] = []
-        retained_counters: list[int] = []
+        retained_headers: list[tuple[Row, datetime, int, int]] = []
         for row in retained:
             kept_match = _ORPHAN_NAME.fullmatch(row.path.name)
             if kept_match is None:
                 return skip("保留備份檔名不是可比較的時間格式")
             kept_stamp = datetime.strptime(kept_match.group(1), "%Y%m%dT%H%M%SZ")
-            retained_stamps.append(kept_stamp.replace(tzinfo=UTC))
-            retained_counters.append(_sqlite_header_version(row.path)[0])
-        if stamp >= min(retained_stamps):
+            kept_counter, kept_pages, _ = _sqlite_header_version(row.path)
+            retained_headers.append((row, kept_stamp.replace(tzinfo=UTC), kept_counter, kept_pages))
+        if stamp >= min(item[1] for item in retained_headers):
             return skip("檔名時間不早於保留備份")
         counter, pages, _ = _sqlite_header_version(path)
     except (OSError, ValueError) as exc:
         return skip(f"無法讀取有效 SQLite 檔頭或保留備份時間（{exc}）")
-    if counter >= min(retained_counters):
+    minimum_retained_counter = min(item[2] for item in retained_headers)
+    if counter > minimum_retained_counter:
         return skip("檔頭變更計數不小於保留備份")
     for suffix in ("-wal", "-journal", "-shm"):
         if os.path.lexists(str(path) + suffix):
@@ -592,8 +623,54 @@ def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
     lock_reason = (runtime.lock_check or _merge_lock_reason)(runtime.root)
     if lock_reason is not None:
         return skip(lock_reason)
-    row = _row(path, "DELETE", "中斷的 merge 留下的未登記備份", runtime, info=info)
-    return replace(row, change_counter=counter, page_count=pages)
+
+    content_sha256: str | None = None
+    retained_path: Path | None = None
+    retained_sha256: str | None = None
+    if counter == minimum_retained_counter:
+        same_header = [
+            row
+            for row, _, kept_counter, kept_pages in retained_headers
+            if kept_counter == counter and kept_pages == pages
+        ]
+        if not same_header:
+            return skip("檔頭變更計數不小於保留備份且頁數不同")
+        candidate_identity = _FileIdentity.from_stat(info)
+        try:
+            if not _identity_is_unchanged(path, candidate_identity):
+                return skip("計算 SHA-256 前檔案身分已改變")
+            candidate_sha256 = _sha256_file(path)
+            if not _identity_is_unchanged(path, candidate_identity):
+                return skip("計算 SHA-256 時檔案身分已改變")
+            for kept_row in same_header:
+                kept_info = kept_row.path.lstat()
+                if not _row_identity_is_unchanged(kept_info, kept_row):
+                    return skip("計算 SHA-256 前保留備份身分已改變")
+                kept_sha256 = _sha256_file(kept_row.path)
+                if not _row_identity_is_unchanged(kept_row.path.lstat(), kept_row):
+                    return skip("計算 SHA-256 時保留備份身分已改變")
+                if candidate_sha256 == kept_sha256:
+                    content_sha256 = candidate_sha256
+                    retained_path = kept_row.path
+                    retained_sha256 = kept_sha256
+                    break
+        except OSError as exc:
+            return skip(f"無法計算完整 SHA-256（{exc}）")
+        if content_sha256 is None:
+            return skip("檔頭變更計數和頁數相同，但完整 SHA-256 不同")
+
+    reason = "中斷的 merge 留下的未登記備份"
+    if content_sha256 is not None:
+        reason = f"內容和保留備份完全相同；SHA-256 {content_sha256}"
+    row = _row(path, "DELETE", reason, runtime, info=info)
+    return replace(
+        row,
+        change_counter=counter,
+        page_count=pages,
+        content_sha256=content_sha256,
+        retained_path=retained_path,
+        retained_sha256=retained_sha256,
+    )
 
 
 def build_plan(runtime: Runtime, keep: int) -> Plan:
@@ -695,7 +772,7 @@ def print_plan(plan: Plan, output: TextIO) -> None:
     output.write(f"備份資料夾：{plan.backups_dir}\n")
     output.write(
         f"MERGE_CHANGELOG.jsonl 共 {plan.changelog_rows} 筆；"
-        f"只留最新 {plan.keep} 份 apfs_clone 備份\n"
+        f"只留最新 {plan.keep} 份 apfs_clone／atomic_exchange 備份\n"
     )
     for row in plan.rows:
         if row.change_counter is not None:
@@ -720,6 +797,12 @@ def print_plan(plan: Plan, output: TextIO) -> None:
         "（私有大小只是估計：幾份 clone 彼此共用的區塊，要全部刪掉才會釋放。）\n"
         "（clone 的建立時間沿用原檔，不是備份時間；排序只看 changelog 時間。）\n"
     )
+    if known <= NEAR_ZERO_RECLAIM_BYTES and unknown == 0 and plan.deletions:
+        output.write(
+            "備份私有大小合計接近 0；複本共用區塊可能要和其他舊複本整組刪除才會釋出，請執行：\n"
+            f"cd {CANONICAL_REPO} && {CANONICAL_REPO}/.venv/bin/python -B "
+            "tools/msa_clone_group_reclaim.py\n"
+        )
 
 
 def _append_log(path: Path, record: dict[str, object]) -> None:
@@ -732,15 +815,19 @@ def _append_log(path: Path, record: dict[str, object]) -> None:
         os.fsync(stream.fileno())
 
 
-def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
-    """Parse complete NUL-delimited ``-F0pfn`` output without printing it."""
+def _parse_lsof_names(stdout: str) -> tuple[tuple[int, str | None, str], ...] | None:
+    """Parse complete ``-F0pcfn`` rows, including lsof's single separator LF."""
     if not stdout:
         return ()
-    if not stdout.endswith("\0") or "\r" in stdout:
+    if "\r" in stdout:
         return None
-    fields = stdout[:-1].split("\0")
-    names: list[str] = []
-    have_pid = False
+    normalized = stdout.replace("\0\n", "\0")
+    if not normalized.endswith("\0") or "\n" in normalized:
+        return None
+    fields = normalized[:-1].split("\0")
+    rows: list[tuple[int, str | None, str]] = []
+    pid: int | None = None
+    command: str | None = None
     have_fd = False
     have_name = False
     for field in fields:
@@ -748,30 +835,49 @@ def _parse_lsof_names(stdout: str) -> tuple[str, ...] | None:
             return None
         key, value = field[0], field[1:]
         if key == "p":
-            if have_fd and not have_name:
+            if pid is not None and (not have_fd or not have_name):
                 return None
             if not value.isascii() or not value.isdecimal() or int(value) < 1:
                 return None
-            have_pid = True
+            pid = int(value)
+            command = None
             have_fd = False
             have_name = False
+        elif key == "c":
+            if pid is None or command is not None or have_fd or not value:
+                return None
+            if any(unicodedata.category(character) == "Cc" for character in value):
+                return None
+            command = value
         elif key == "f":
-            if not have_pid or not value or (have_fd and not have_name):
+            if pid is None or not value or (have_fd and not have_name):
                 return None
             have_fd = True
             have_name = False
         elif key == "n":
-            if not have_fd or not value or not value.startswith("/"):
+            if pid is None or not have_fd or have_name or not value or not value.startswith("/"):
                 return None
-            if any(ord(character) < 32 for character in value):
+            if any(unicodedata.category(character) == "Cc" for character in value):
                 return None
-            names.append(value)
+            rows.append((pid, command, value))
             have_name = True
         else:
             return None
-    if have_fd and not have_name:
+    if pid is not None and (not have_fd or not have_name):
         return None
-    return tuple(names)
+    return tuple(rows)
+
+
+def _format_lsof_open_reason(records: Sequence[tuple[int, str | None, str]]) -> str:
+    processes: dict[int, str | None] = {}
+    for pid, command, _name in records:
+        if pid not in processes or (processes[pid] is None and command is not None):
+            processes[pid] = command
+    labels = [
+        f"PID {pid}（{command}）" if command is not None else f"PID {pid}"
+        for pid, command in sorted(processes.items())
+    ]
+    return f"lsof 顯示目標檔案仍被開啟：{'、'.join(labels)}；等它結束後重跑，不處理"
 
 
 # macOS lsof 4.91 prints the entire -v banner on stderr. Match the full reply,
@@ -941,6 +1047,41 @@ def _row_identity_is_unchanged(info: os.stat_result, row: Row) -> bool:
     )
 
 
+def _readonly_sqlite_open_reason(row: Row) -> str | None:
+    """Confirm a retained backup still has its previewed identity and opens read-only."""
+    try:
+        if not _row_identity_is_unchanged(row.path.lstat(), row):
+            return "保留備份不存在或身分已改變"
+    except OSError:
+        return "保留備份不存在或身分已改變"
+
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(f"{row.path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+        connection.execute("PRAGMA schema_version").fetchone()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return f"保留備份無法唯讀開啟（{exc}）"
+    finally:
+        if connection is not None:
+            connection.close()
+
+    try:
+        if not _row_identity_is_unchanged(row.path.lstat(), row):
+            return "唯讀開啟期間保留備份身分已改變"
+    except OSError:
+        return "唯讀開啟後保留備份已不存在"
+    return None
+
+
+def _retained_readonly_reason(plan: Plan, deletion: Row) -> str | None:
+    if deletion.retained_path is None:
+        return None
+    retained = next((row for row in plan.kept if row.path == deletion.retained_path), None)
+    if retained is None:
+        return "找不到對應的保留備份"
+    return _readonly_sqlite_open_reason(retained)
+
+
 def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = None) -> str | None:
     """Return None only for a positively covered no-open observation.
 
@@ -978,7 +1119,7 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
     if version_result.returncode != 0 or version is None or version_result.args != version_argv:
         return "lsof 工具版本或版本輸出不完整，無法核實占用狀態，不處理"
 
-    argv = [lsof, "-nP", "-F0pfn", "--", str(target)]
+    argv = [lsof, "-nP", "-F0pcfn", "--", str(target)]
     try:
         result = subprocess.run(
             argv,
@@ -1000,7 +1141,7 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
         return "lsof 輸出格式無效或遭截斷，完整性 UNKNOWN，不處理"
 
     if names:
-        for raw_name in names:
+        for _pid, _command, raw_name in names:
             try:
                 alias_info = Path(raw_name).stat()
             except OSError:
@@ -1009,7 +1150,7 @@ def _lsof_open_reason(path: Path, *, coverage_probe: LsofCoverageProbe | None = 
                 return "lsof 列出的檔案身分與目標不同，無法核實，不處理"
         if not _identity_is_unchanged(path, identity):
             return "目標在 lsof 查詢期間被替換或變更，不處理"
-        return "lsof 顯示目標檔案仍被開啟，不處理"
+        return _format_lsof_open_reason(names)
 
     if result.returncode not in {0, 1}:
         return f"lsof 結束碼 {result.returncode}，無法確認檔案沒有被開啟，不處理"
@@ -1073,27 +1214,37 @@ def _execute(
     keep: int,
     input_stream: TextIO,
     output: TextIO,
+    *,
+    approval: Callable[[Plan], bool] | None = None,
 ) -> int:
-    if not _is_interactive(input_stream):
+    if approval is None and not _is_interactive(input_stream):
         output.write("--execute 拒絕：stdin 不是互動終端，無法確認。\n")
         return 1
     plan = build_plan(runtime, keep)
     print_plan(plan, output)
+    if approval is not None and not approval(plan):
+        output.write("佇列核准的備份清單已改變；沒有刪除任何檔案。\n")
+        _log_result(runtime, "APPROVED_PLAN_REJECTED", plan, "no file deleted")
+        return 1
     if not plan.deletions:
         output.write("沒有可刪的備份；沒有變更任何檔案。\n")
         return 0
 
-    output.write("刪除後無法復原。\n請輸入小寫 y 確認執行：")
-    output.flush()
-    confirmation = _read_confirmation(input_stream)
-    if confirmation is None:
-        output.write(f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；沒有刪除任何檔案。\n")
-        _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
-        return 1
-    if confirmation.strip() != "y":
-        output.write("未輸入小寫 y；沒有刪除任何檔案。\n")
-        _log_result(runtime, "CONFIRMATION_DECLINED", plan, "no file deleted")
-        return 1
+    if approval is None:
+        output.write("刪除後無法復原。\n請輸入小寫 y 確認執行：")
+        output.flush()
+        confirmation = _read_confirmation(input_stream)
+        if confirmation is None:
+            output.write(
+                f"\n確認逾時（{CONFIRMATION_TIMEOUT_SECONDS} 秒未回應）；"
+                "沒有刪除任何檔案。\n"
+            )
+            _log_result(runtime, "CONFIRMATION_TIMED_OUT", plan, "no file deleted")
+            return 1
+        if confirmation.strip() != "y":
+            output.write("未輸入小寫 y；沒有刪除任何檔案。\n")
+            _log_result(runtime, "CONFIRMATION_DECLINED", plan, "no file deleted")
+            return 1
 
     # The preview may have sat on screen for a while: re-check freshness and rebuild the list.
     freshness_status = runtime.freshness(args)
@@ -1108,6 +1259,16 @@ def _execute(
         )
         _log_result(runtime, "PLAN_CHANGED", plan, "no file deleted")
         return 1
+
+    for row in current.deletions:
+        retained_reason = _retained_readonly_reason(current, row)
+        if retained_reason is not None:
+            output.write(
+                f"保留備份狀態不安全（{row.retained_path}：{retained_reason}）；"
+                "整批取消，沒有刪除任何檔案。\n"
+            )
+            _log_result(runtime, "PLAN_CHANGED", plan, "no file deleted")
+            return 1
 
     free_before = runtime.free_bytes(runtime.backups_dir)
     _log_result(
@@ -1132,6 +1293,9 @@ def _execute(
             info = row.path.lstat()
             if not _row_identity_is_unchanged(info, row):
                 raise OSError("占用檢查期間檔案身分或內容狀態改變")
+            retained_reason = _retained_readonly_reason(current, row)
+            if retained_reason is not None:
+                raise OSError(f"刪除前保留備份狀態不安全：{retained_reason}")
             os.unlink(row.path)
         except OSError as exc:
             failure = f"{row.path}: {exc}"
@@ -1140,6 +1304,11 @@ def _execute(
         deleted.append(str(row.path))
         _log_result(runtime, "FILE_DELETED", current, "unlinked", **row.as_log())
         output.write(f"已刪除 {row.path}\n")
+        retained_reason = _retained_readonly_reason(current, row)
+        if retained_reason is not None:
+            failure = f"{row.retained_path}: 刪除後保留備份狀態不安全：{retained_reason}"
+            _log_result(runtime, "FILE_FAILED", current, failure, path=str(row.retained_path))
+            break
 
     free_after = runtime.free_bytes(runtime.backups_dir)
     try:
@@ -1172,6 +1341,7 @@ def main(
     runtime: Runtime | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
+    approval: Callable[[Plan], bool] | None = None,
 ) -> int:
     action_args = list(sys.argv[1:] if argv is None else argv)
     output = stdout or sys.stdout
@@ -1205,7 +1375,14 @@ def main(
         if freshness_status != 0:
             return freshness_status
         if parsed.execute:
-            return _execute(action_args, active, parsed.keep, input_stream, output)
+            return _execute(
+                action_args,
+                active,
+                parsed.keep,
+                input_stream,
+                output,
+                approval=approval,
+            )
         plan = build_plan(active, parsed.keep)
     except (RetentionError, OSError, ValueError) as exc:
         errors = sys.stderr if parsed.json else output
@@ -1218,6 +1395,16 @@ def main(
     print_plan(plan, output)
     output.write("要刪除請加 --execute，由 Owner 在終端機輸入 y 確認。\n")
     return 0
+
+
+def execute_approved_cleanup(
+    approval: Callable[[Plan], bool],
+    *,
+    runtime: Runtime | None = None,
+    stdout: TextIO | None = None,
+) -> int:
+    """Execute the official retention workflow after a caller's bound approval."""
+    return main(["--execute"], runtime=runtime, stdout=stdout, approval=approval)
 
 
 if __name__ == "__main__":

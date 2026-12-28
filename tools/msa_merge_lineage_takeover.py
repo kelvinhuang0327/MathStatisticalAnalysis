@@ -31,11 +31,12 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.infrastructure.persistence.replay_backfill_lineage import (
@@ -63,6 +64,115 @@ DECISION_BASIS_TAKEOVER = (
 _DRAWS_PER_YEAR_SPAN = 1_000_000  # draw number = year * 1,000,000 + sequence
 
 
+class _LotteryDrawCache(Protocol):
+    def draws_for(self, lottery_type: str, selection_end: int) -> tuple[int, ...]: ...
+
+
+def _scan_lottery_draws(
+    chains: sqlite3.Connection,
+    lottery_type: str,
+    selection_end: int,
+) -> tuple[int, ...]:
+    """Return sorted unique integer draw ids held for one lottery up to selection_end."""
+    return tuple(
+        sorted(
+            {
+                number
+                for (draw_id,) in chains.execute(
+                    "SELECT DISTINCT target_draw_id FROM replay_backfill_cells "
+                    "WHERE lottery_type=? AND target_draw_id<>'' "
+                    "AND target_draw_id NOT GLOB '*[^0-9]*' "
+                    "AND CAST(target_draw_id AS INTEGER)<=?",
+                    (lottery_type, selection_end),
+                )
+                if isinstance(draw_id, str)
+                and draw_id.isascii()
+                and draw_id.isdigit()
+                and (number := int(draw_id)) <= selection_end
+            }
+        )
+    )
+
+
+class _MemoryLotteryDrawCache:
+    """Single-call in-memory draw cache for read-only ``plan_stage_takeover``."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self._draws: dict[str, tuple[int, tuple[int, ...]]] = {}
+
+    def draws_for(self, lottery_type: str, selection_end: int) -> tuple[int, ...]:
+        cached = self._draws.get(lottery_type)
+        if cached is not None and cached[0] >= selection_end:
+            return cached[1][:bisect_right(cached[1], selection_end)]
+        draws = _scan_lottery_draws(self._connection, lottery_type, selection_end)
+        self._draws[lottery_type] = (selection_end, draws)
+        return draws
+
+
+class _TempLotteryDrawCache:
+    """Per-transaction draw cache stored in SQLite temp storage.
+
+    Triggers on ``main.replay_backfill_cells`` clear the cache on any insert, update,
+    or delete. Each instance gets private temp names, so another transaction cannot
+    reuse rows even when it uses the same SQLite connection.
+    """
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self._table = f"_msa_takeover_lottery_draws_{uuid.uuid4().hex}"
+        connection.execute(
+            f"CREATE TEMP TABLE {self._table} ("
+            "lottery_type TEXT PRIMARY KEY,"
+            "data_version INTEGER NOT NULL,"
+            "selection_end INTEGER NOT NULL,"
+            "draws_json TEXT NOT NULL)"
+        )
+        # SQLite trigger bodies require unqualified DML targets. A TEMP
+        # trigger resolves this connection's private temp table first.
+        for action in ("INSERT", "UPDATE", "DELETE"):
+            connection.execute(
+                f"CREATE TEMP TRIGGER {self._table}_{action.lower()} "
+                f"AFTER {action} ON main.replay_backfill_cells "
+                f"BEGIN DELETE FROM {self._table}; END"
+            )
+        self._data_version = int(
+            connection.execute("PRAGMA main.data_version").fetchone()[0]
+        )
+
+    def draws_for(self, lottery_type: str, selection_end: int) -> tuple[int, ...]:
+        row = self._connection.execute(
+            f"SELECT data_version,selection_end,draws_json "
+            f"FROM temp.{self._table} WHERE lottery_type=?",
+            (lottery_type,),
+        ).fetchone()
+        if (
+            row is not None
+            and int(row[0]) == self._data_version
+            and int(row[1]) >= selection_end
+        ):
+            parsed: object = json.loads(str(row[2]))
+            if isinstance(parsed, list):
+                return tuple(
+                    number for item in cast(list[object], parsed)
+                    if isinstance(number := item, int) and number <= selection_end
+                )
+        draws = _scan_lottery_draws(self._connection, lottery_type, selection_end)
+        self._connection.execute(
+            f"INSERT OR REPLACE INTO temp.{self._table}"
+            "(lottery_type,data_version,selection_end,draws_json) VALUES(?,?,?,?)",
+            (lottery_type, self._data_version, selection_end, json.dumps(draws)),
+        )
+        return draws
+
+
+def transaction_draw_cache(connection: sqlite3.Connection) -> _LotteryDrawCache:
+    """Create a draw cache whose lifetime belongs to one active transaction."""
+    if not connection.in_transaction:
+        raise ValueError("draw caches require an active write transaction")
+    return _TempLotteryDrawCache(connection)
+
+
 @dataclass(frozen=True)
 class TakeoverCohort:
     cohort_key: ExecutionCohortKey
@@ -83,6 +193,8 @@ class TakeoverPlan:
     last_target: str
     target_count: int
     cohorts: tuple[TakeoverCohort, ...]
+    lottery_type: str = ""
+    selection_end: int = 0
 
     @property
     def held_versions(self) -> tuple[tuple[str, str, str, str], ...]:
@@ -210,7 +322,12 @@ def _load_run(connection: sqlite3.Connection, run_id: str) -> _Run:
     )
 
 
-def _target_gaps(chains: sqlite3.Connection, run: _Run) -> list[str]:
+def _target_gaps(
+    chains: sqlite3.Connection,
+    run: _Run,
+    *,
+    draw_cache: _LotteryDrawCache | None = None,
+) -> list[str]:
     """Name holes in the run's targets; reads draw identities only."""
     numbers = [int(item) for item in run.targets]
     problems: list[str] = []
@@ -228,20 +345,14 @@ def _target_gaps(chains: sqlite3.Connection, run: _Run) -> list[str]:
     if jumps:
         problems.append(f"target draws are not consecutive: {', '.join(jumps[:3])}")
     named = set(numbers)
-    absent = sorted(
-        number
-        for (draw_id,) in chains.execute(
-            "SELECT DISTINCT target_draw_id FROM replay_backfill_cells WHERE lottery_type=? "
-            "AND target_draw_id<>'' AND target_draw_id NOT GLOB '*[^0-9]*' "
-            "AND CAST(target_draw_id AS INTEGER) BETWEEN ? AND ?",
-            (run.lottery_type, numbers[0], numbers[-1]),
-        )
-        if isinstance(draw_id, str)
-        and draw_id.isascii()
-        and draw_id.isdigit()
-        and numbers[0] <= (number := int(draw_id)) <= numbers[-1]
-        and number not in named
+    lottery_draws = (
+        draw_cache.draws_for(run.lottery_type, run.selection_end)
+        if draw_cache is not None
+        else _scan_lottery_draws(chains, run.lottery_type, run.selection_end)
     )
+    start = bisect_left(lottery_draws, numbers[0])
+    stop = bisect_right(lottery_draws, numbers[-1])
+    absent = [number for number in lottery_draws[start:stop] if number not in named]
     if absent:
         problems.append(
             f"{len(absent)} draws the database holds inside the span are not targets, "
@@ -411,21 +522,17 @@ def _check_cohort(
     )
 
 
-def plan_run_takeover(
+def _plan_run_takeover(
     run_database: sqlite3.Connection,
     chains: sqlite3.Connection,
     evidence_directory: Path,
     *,
     run_id: str,
+    draw_cache: _LotteryDrawCache,
 ) -> TakeoverPlan:
-    """Plan the take-over, or raise ``ValueError`` naming every strategy that fails.
-
-    ``run_database`` holds the run and ``chains`` the decisions; before a merge
-    they are the stage and the target, and inside the merge the same connection.
-    """
     verify_execution_lineage_schema(chains)
     run = _load_run(run_database, run_id)
-    problems = _target_gaps(chains, run)
+    problems = _target_gaps(chains, run, draw_cache=draw_cache)
     cohorts: list[TakeoverCohort] = []
     for key in run.cohorts:
         checked = _check_cohort(run_database, chains, run, key)
@@ -440,13 +547,36 @@ def plan_run_takeover(
     return TakeoverPlan(
         run_id=run_id,
         execution_version=run.execution_version,
+        lottery_type=run.lottery_type,
         manifest_bytes=manifest_bytes,
         source_path=evidence_directory / f"run-manifest-{run_digest}.json",
         source_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+        selection_end=run.selection_end,
         first_target=run.targets[0],
         last_target=run.targets[-1],
         target_count=len(run.targets),
         cohorts=tuple(cohorts),
+    )
+
+
+def plan_run_takeover(
+    run_database: sqlite3.Connection,
+    chains: sqlite3.Connection,
+    evidence_directory: Path,
+    *,
+    run_id: str,
+) -> TakeoverPlan:
+    """Plan the take-over, or raise ``ValueError`` naming every strategy that fails.
+
+    ``run_database`` holds the run and ``chains`` the decisions; before a merge
+    they are the stage and the target, and inside the merge the same connection.
+    """
+    return _plan_run_takeover(
+        run_database,
+        chains,
+        evidence_directory,
+        run_id=run_id,
+        draw_cache=_MemoryLotteryDrawCache(chains),
     )
 
 
@@ -500,12 +630,22 @@ def plan_stage_takeover(
             f"{duplicate[0]}|{duplicate[1]}|{duplicate[2]}"
         )
 
+    loaded_runs = tuple(_load_run(run_database, run_id) for run_id in run_ids)
+    draw_cache = _MemoryLotteryDrawCache(chains)
+    selection_ends: dict[str, int] = {}
+    for run in loaded_runs:
+        selection_ends[run.lottery_type] = max(
+            selection_ends.get(run.lottery_type, run.selection_end), run.selection_end
+        )
+    for lottery_type, selection_end in selection_ends.items():
+        draw_cache.draws_for(lottery_type, selection_end)
     plans = tuple(
-        plan_run_takeover(
+        _plan_run_takeover(
             run_database,
             chains,
             evidence_directory,
             run_id=run_id,
+            draw_cache=draw_cache,
         )
         for run_id in run_ids
     )
@@ -521,11 +661,18 @@ def record_run_takeover(
     *,
     run_id: str,
     decision_actor: str = "msa_merge",
+    draw_cache: _LotteryDrawCache | None = None,
 ) -> TakeoverPlan:
     """Append one SUPERSEDE edge per cohort in the caller's transaction and read it back."""
     if not connection.in_transaction:
         raise ValueError("cohort decisions require an active write transaction")
-    plan = plan_run_takeover(connection, connection, evidence_directory, run_id=run_id)
+    plan = _plan_run_takeover(
+        connection,
+        connection,
+        evidence_directory,
+        run_id=run_id,
+        draw_cache=draw_cache or _TempLotteryDrawCache(connection),
+    )
     _prepare_evidence_directory(evidence_directory)
     _materialize(
         ChainLink(

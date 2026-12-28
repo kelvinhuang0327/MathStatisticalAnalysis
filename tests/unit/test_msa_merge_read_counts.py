@@ -379,7 +379,7 @@ def test_k5_import_queue_path(
             open_check=lambda _path: None,
             freshness=lambda _args: 0,
             free_bytes=lambda _path: 100 * 1024**3,
-            now=lambda: datetime.now(UTC),
+            now=lambda: datetime(2100, 1, 1, tzinfo=UTC),
             lock_check=lambda _root: None,
             backups_override=_backups_dir(target),
             changelog_override=_changelog_path(target),

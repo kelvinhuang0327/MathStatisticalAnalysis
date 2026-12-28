@@ -556,7 +556,7 @@ def test_formal_cell_count_cache_serializes_concurrent_readers(tmp_path: Path) -
             else None
         )
         try:
-                return progress.read_bounded_cell_counts(
+            return progress.read_bounded_cell_counts(
                 local, (1, 2, 3, 4), selection, {"run": "BIG_LOTTO"}, tmp_path / "cache"
             )
         finally:
@@ -580,7 +580,9 @@ def test_formal_cell_count_cache_serializes_concurrent_readers(tmp_path: Path) -
         "GROUP BY rc.run_id",
         ("BIG_LOTTO", 1),
     ).fetchall()
-    assert any("COVERING INDEX replay_backfill_filter" in str(row) for row in plan)
+    plan_text = " ".join(str(row) for row in plan)
+    assert "replay_backfill_filter" in plan_text
+    assert "SEARCH c USING INTEGER PRIMARY KEY" not in plan_text
 
 
 def test_formal_cell_count_cache_recomputes_for_new_database_version(tmp_path: Path) -> None:

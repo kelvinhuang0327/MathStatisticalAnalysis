@@ -301,6 +301,32 @@ def test_full_rank_inspection_reports_missing_periods(tmp_path: Path) -> None:
     assert draws[1] in result.draw_ids
 
 
+def test_full_rank_inspection_rejects_a_changed_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "stage.sqlite3"
+    _create_stage(database)
+    draws = _draw_ids(200, 1)
+    with sqlite3.connect(database) as connection:
+        _add_run(
+            connection, run_id="one", lottery="BIG_LOTTO", strategy_id="one",
+            draw_ids=draws, statuses={draws[0]: "COMPLETE"},
+        )
+    original = preview.preview_database
+
+    def mutate_after_preview(path: Path, *, full_only: bool = False) -> dict[str, Any]:
+        result = original(path, full_only=full_only)
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "UPDATE replay_backfill_strategy_inventory SET display_name='changed'"
+            )
+        return result
+
+    monkeypatch.setattr(preview, "preview_database", mutate_after_preview)
+    with pytest.raises(ValueError, match="stage changed"):
+        msa_stage_full_rank.inspect_stage(database)
+
+
 def test_multiple_execution_versions_are_undetermined(tmp_path: Path) -> None:
     database = tmp_path / "versions.sqlite3"
     _create_stage(database)

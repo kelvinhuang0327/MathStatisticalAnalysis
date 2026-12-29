@@ -28,6 +28,10 @@ class StageRank:
 def inspect_stage(source: Path) -> tuple[StageRank, ...]:
     """Use the official stage preview as authority; retain shared loss diagnostics."""
     source = source.resolve(strict=True)
+    before = source.stat()
+    identity = (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
+    )
     if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("stage has SQLite sidecars")
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
@@ -98,4 +102,11 @@ def inspect_stage(source: Path) -> tuple[StageRank, ...]:
             StageRank(key, ranked, len(targets_by_key[key]), tuple(sorted(set(reasons))),
                       tuple(sorted(set(draws))))
         )
+    after = source.stat()
+    if identity != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+    ):
+        raise ValueError("stage changed during ranking inspection")
+    if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("stage acquired SQLite sidecars during ranking inspection")
     return tuple(output)

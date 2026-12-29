@@ -192,6 +192,8 @@ def collect_claims() -> list[dict[str, Any]]:
     root = SCRATCH / "planner-claims"
     if not root.is_dir():
         raise FileNotFoundError(root)
+    from tools import msa_topic_claim
+
     for path in sorted(root.glob("*.json")):
         record = load_object(path)
         events: Any = record.get("events")
@@ -202,7 +204,17 @@ def collect_claims() -> list[dict[str, Any]]:
                 raise ValueError(f"{path}: invalid event")
             event = cast(dict[str, Any], event_value)
             if event.get("action") == "claim" and parsed_time(event.get("time")) >= cutoff:
-                result.append(event)
+                status, full_code, pr = msa_topic_claim.topic_run_status(
+                    SCRATCH, event, SCRATCH
+                )
+                result.append(
+                    {
+                        **event,
+                        "run_status": status,
+                        "execution_code": full_code,
+                        "pr": pr,
+                    }
+                )
     return sorted(result, key=lambda row: str(row["time"]), reverse=True)
 
 

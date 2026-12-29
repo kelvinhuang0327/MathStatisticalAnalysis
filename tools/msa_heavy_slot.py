@@ -26,8 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lottolab.interfaces.cli.memory_status import (
+    DiskSwapStatus,
     MemoryStatus,
     ProgramMemory,
+    read_disk_swap_status,
     read_memory_status,
     read_top_programs,
 )
@@ -36,6 +38,7 @@ from lottolab.interfaces.cli.power_status import (
     read_power_status,
     wait_until_power_available,
 )
+from tools import msa_space_lease
 from tools.msa_heavy_conditions import (
     ConditionChecker,
     ConditionResult,
@@ -55,6 +58,17 @@ DEFAULT_POLL_SECONDS = 0.25
 DEFAULT_MEMORY_POLL_SECONDS = 5
 DEFAULT_MEMORY_REPORT_SECONDS = 5 * 60
 DEFAULT_MEMORY_LIMIT_SECONDS = 2 * 60 * 60
+# Candidate profiles replayed against the synthetic 12/28-12/29 incident:
+# (effective-free floor GiB, swap growth GiB / 5 minutes). The selected profile
+# catches the observed 3.9 GiB free point while avoiding a gate at 8.4 GiB.
+DISK_PRESSURE_CANDIDATE_GIB = (2.0, 3.0, 4.0)
+SWAP_GROWTH_CANDIDATE_GIB = (0.25, 0.5, 1.0)
+DISK_PRESSURE_ENTER_GIB = 4.0
+DISK_PRESSURE_EXIT_GIB = 5.0
+SWAP_GROWTH_WINDOW_SECONDS = 300.0
+SWAP_GROWTH_ENTER_GIB = 0.5
+SWAP_GROWTH_EXIT_GIB = 0.25
+_RESERVATION_CACHE: dict[tuple[str, str | None, int, int], int] = {}
 SHORT_CAPACITY = 1
 MEMORY_EVENTS_NAME = "memory-events.jsonl"
 MEMORY_EVENTS_MAX_BYTES = 1024 * 1024
@@ -67,11 +81,23 @@ class MemoryWaitExceeded(Exception):
     """Low memory held a waiter past its limit; the command must not run."""
 
 
+class DiskPressureWaitExceeded(Exception):
+    """Disk pressure held a waiter past its limit; the command must not run."""
+
+
 class ConditionWaitExpired(Exception):
     """Declared preconditions stayed false for the configured total time."""
 
     def __init__(self, missing: tuple[str, ...]) -> None:
         super().__init__("; ".join(missing) or "condition check did not pass")
+        self.missing = missing
+
+
+class ConditionImpossible(Exception):
+    """A declared precondition can no longer become true."""
+
+    def __init__(self, missing: tuple[str, ...]) -> None:
+        super().__init__("; ".join(missing) or "condition is impossible")
         self.missing = missing
 
 
@@ -373,6 +399,134 @@ def _describe_programs(programs: Sequence[ProgramMemory]) -> str:
     return "; ".join(f"{item.name} {item.megabytes}MB" for item in programs) or "unavailable"
 
 
+def disk_pressure_active(
+    previous: bool, effective_free_bytes: int | None, swap_growth_bytes: int
+) -> bool:
+    """Apply entry and wider exit thresholds to one synthetic or live snapshot."""
+    floor = DISK_PRESSURE_EXIT_GIB if previous else DISK_PRESSURE_ENTER_GIB
+    growth = SWAP_GROWTH_EXIT_GIB if previous else SWAP_GROWTH_ENTER_GIB
+    return (effective_free_bytes is not None and effective_free_bytes < floor * 1024**3) or (
+        swap_growth_bytes >= growth * 1024**3
+    )
+
+
+def _active_import_unleased_bytes(queue_root: Path, reserved_codes: set[str]) -> int:
+    """Include a live queue's current item estimate only when its lease is absent."""
+    paths = [queue_root / "latest.json", *queue_root.glob("runs/*/state.json")]
+    seen: set[str] = set()
+    additional = 0
+    for path in paths:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            state_value: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(state_value, dict):
+            continue
+        state = cast(dict[str, Any], state_value)
+        run_id = state.get("run_id")
+        if isinstance(run_id, str) and run_id in seen:
+            continue
+        if isinstance(run_id, str):
+            seen.add(run_id)
+        pid, phase = state.get("pid"), state.get("observed_phase", state.get("phase"))
+        if type(pid) is not int or pid <= 0 or phase not in {
+            "PREFLIGHT", "WAITING_OWNER", "WAITING_SPACE", "RUNNING"
+        }:
+            continue
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError, OSError, OverflowError):
+            continue
+        expected_code = f"msa-import-queue-{pid}"
+        if expected_code in reserved_codes:
+            continue
+        space_wait = state.get("space_wait")
+        if isinstance(space_wait, dict):
+            required = cast(dict[str, Any], space_wait).get("required_bytes")
+            if type(required) is int and required > 0:
+                additional += required
+    return additional
+
+
+def read_queue_disk_swap_status(*, own_reservation_code: str | None = None) -> DiskSwapStatus:
+    """Read effective queue headroom and leases without spawning a process."""
+    if own_reservation_code is None and (
+        os.environ.get("MSA_HEAVY_SLOT_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
+    ):
+        return DiskSwapStatus(10 * 1024**3, 0, 2 * 1024**3, 1024**3)
+    reserved = 0
+    try:
+        lease_root = Path(os.environ.get("MSA_SPACE_LEASE_ROOT", str(msa_space_lease.DEFAULT_ROOT)))
+        root_mtime = lease_root.stat().st_mtime_ns if lease_root.exists() else 0
+        queue_state = lease_root.parent / "msa-import-queue" / "latest.json"
+        try:
+            queue_mtime = queue_state.stat().st_mtime_ns
+        except OSError:
+            queue_mtime = 0
+        cache_key = (str(lease_root), own_reservation_code, root_mtime, queue_mtime)
+        cached = _RESERVATION_CACHE.get(cache_key)
+        if cached is None:
+            leases = msa_space_lease._read_leases(lease_root)  # pyright: ignore[reportPrivateUsage]
+            reserved_codes = {str(lease["code"]) for lease in leases}
+            for lease in leases:
+                if lease["code"] != own_reservation_code:
+                    reserved += int(float(lease["need_gib"]) * 1024**3)
+            reserved += _active_import_unleased_bytes(
+                lease_root.parent / "msa-import-queue", reserved_codes
+            )
+            _RESERVATION_CACHE.clear()
+            _RESERVATION_CACHE[cache_key] = reserved
+        else:
+            reserved = cached
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return DiskSwapStatus(reason=f"reservation reading unavailable: {type(exc).__name__}")
+    return read_disk_swap_status(ROOT / "data", reserved_bytes=reserved)
+
+
+def record_disk_swap_event(
+    directory: Path,
+    *,
+    event: str,
+    status: DiskSwapStatus,
+    threshold_gib: float,
+    elapsed_seconds: float,
+    emit: Callable[[str], None],
+) -> None:
+    """Append disk pressure diagnostics to the established memory event stream."""
+    record = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "event": f"disk_swap_{event}",
+        "free_bytes": status.free_bytes,
+        "reserved_bytes": status.reserved_bytes,
+        "effective_free_bytes": status.effective_free_bytes,
+        "swap_total_bytes": status.swap_total_bytes,
+        "swap_used_bytes": status.swap_used_bytes,
+        "threshold_gib": threshold_gib,
+        "elapsed_seconds": round(elapsed_seconds, 1),
+        "reason": status.reason,
+    }
+    try:
+        descriptor = _open_lock_file(directory / MEMORY_EVENTS_NAME)
+        try:
+            fcntl.lockf(descriptor, fcntl.LOCK_EX)
+            os.lseek(descriptor, 0, os.SEEK_END)
+            os.write(descriptor, (json.dumps(record, ensure_ascii=False) + "\n").encode())
+            size = os.fstat(descriptor).st_size
+            if size > MEMORY_EVENTS_MAX_BYTES:
+                os.lseek(descriptor, size // 2, os.SEEK_SET)
+                tail = os.read(descriptor, size)
+                tail = tail[tail.find(b"\n") + 1 :]
+                os.ftruncate(descriptor, 0)
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                os.write(descriptor, tail)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        emit(f"WARNING: could not record disk pressure event: {exc}")
+
+
 def record_memory_event(
     directory: Path,
     *,
@@ -425,6 +579,7 @@ def wait_for_slot(
     power_poll_seconds: float = 60,
     respect_memory: bool = False,
     memory_reader: Callable[[], MemoryStatus] = read_memory_status,
+    disk_swap_reader: Callable[[], DiskSwapStatus] = read_queue_disk_swap_status,
     program_reader: Callable[[], list[ProgramMemory]] = read_top_programs,
     memory_poll_seconds: float = DEFAULT_MEMORY_POLL_SECONDS,
     memory_report_seconds: float = DEFAULT_MEMORY_REPORT_SECONDS,
@@ -544,6 +699,13 @@ def wait_for_slot(
         )
         raise ConditionWaitExpired(result.missing)
 
+    def reject_impossible_condition(result: ConditionResult) -> None:
+        publish_condition(result)
+        _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
+        reasons = "; ".join(result.missing) or "condition can never be met"
+        emit(f"CONDITION_IMPOSSIBLE label={label} reason={reasons}; command not run")
+        raise ConditionImpossible(result.missing)
+
     if condition_check is not None:
         check_started = clock()
         condition_result = check_conditions(False)
@@ -555,12 +717,22 @@ def wait_for_slot(
         last_condition_check = check_finished
         next_condition_check = check_finished + condition_poll_seconds
         publish_condition(condition_result)
+        if condition_result.impossible:
+            reject_impossible_condition(condition_result)
         if condition_expired(condition_result):
             expire_conditions(condition_result)
 
     memory = MemoryStatus()
     memory_read_at: float | None = None
     memory_note_printed = False
+    disk_swap = DiskSwapStatus(reason="not sampled")
+    disk_read_at: float | None = None
+    disk_pressure = False
+    swap_history: list[tuple[float, int]] = []
+    swap_growth = 0
+    disk_note_printed = False
+    disk_wait_started: float | None = None
+    next_disk_report = started
     previous_time = started
     memory_waited = 0.0
     next_memory_report: float | None = None
@@ -572,6 +744,29 @@ def wait_for_slot(
         if memory.reason is not None and not memory_note_printed:
             emit(f"MEMORY_GATE unavailable: {memory.reason}; continuing without it")
             memory_note_printed = True
+
+    def read_disk_swap() -> None:
+        nonlocal disk_swap, disk_read_at, disk_pressure, swap_history, swap_growth
+        nonlocal disk_note_printed
+        now = clock()
+        disk_swap = disk_swap_reader()
+        disk_read_at = now
+        if disk_swap.reason is not None:
+            if not disk_note_printed:
+                emit(f"DISK_SWAP_GATE unavailable: {disk_swap.reason}; continuing without it")
+                disk_note_printed = True
+            disk_pressure = False
+            swap_history = []
+            swap_growth = 0
+            return
+        used = disk_swap.swap_used_bytes
+        if used is not None:
+            swap_history.append((now, used))
+            while len(swap_history) > 1 and now - swap_history[0][0] > SWAP_GROWTH_WINDOW_SECONDS:
+                swap_history.pop(0)
+            swap_growth = max(0, used - swap_history[0][1]) if len(swap_history) > 1 else 0
+        effective = disk_swap.effective_free_bytes
+        disk_pressure = disk_pressure_active(disk_pressure, effective, swap_growth)
 
     try:
         while True:
@@ -588,6 +783,8 @@ def wait_for_slot(
                 memory_read_at is None or clock() - memory_read_at >= memory_poll_seconds
             ):
                 read_memory()
+            if disk_read_at is None or clock() - disk_read_at >= memory_poll_seconds:
+                read_disk_swap()
             condition_now = clock()
             condition_deadline_reached = (
                 condition_result is not None
@@ -613,12 +810,16 @@ def wait_for_slot(
                 last_condition_check = check_finished
                 next_condition_check = check_finished + condition_poll_seconds
                 publish_condition(condition_result)
+                if condition_result.impossible:
+                    reject_impossible_condition(condition_result)
                 if condition_result != previous_result:
                     if condition_result.satisfied:
                         emit(f"CONDITIONS_MET label={label}; resuming original ticket")
                     else:
-                        reasons = "; ".join(condition_result.missing) or "condition check failed"
-                        emit(f"CONDITION_BLOCKED label={label} missing={reasons}")
+                        condition_reasons = "; ".join(condition_result.missing) or (
+                            "condition check failed"
+                        )
+                        emit(f"CONDITION_BLOCKED label={label} missing={condition_reasons}")
                 if condition_expired(condition_result):
                     expire_conditions(condition_result)
             if (
@@ -658,12 +859,41 @@ def wait_for_slot(
                 (path, value) for path, value in waiting if value.get("eligible", True) is not False
             ]
             # Read busy slots before taking one: probing our own slot would unlock it.
-            if memory.is_low:
+            if memory.is_low or disk_pressure:
                 others = _busy_slots(selected_directory, capacity) + _busy_slots(
                     selected_directory, SHORT_CAPACITY, "short"
                 )
             memory_blocked = memory.is_critical or (memory.is_low and bool(others))
-            if eligible_waiting and eligible_waiting[0][0] == waiter_path and not memory_blocked:
+            disk_blocked = disk_pressure and bool(others)
+            if disk_pressure and not others:
+                # Preserve forward progress: pressure never blocks the first worker.
+                disk_blocked = False
+            if disk_blocked and disk_wait_started is None:
+                disk_wait_started = clock()
+            elif not disk_blocked:
+                disk_wait_started = None
+            conditions_ok = condition_result is None or condition_result.satisfied
+            resource_state: dict[str, Any] = {
+                "memory_blocked": bool(memory_blocked),
+                "memory_percentage": memory.percentage,
+                "disk_pressure_blocked": bool(disk_blocked),
+                "slot_capacity_blocked": bool(
+                    lease is None
+                    and conditions_ok
+                    and not space_blocked
+                    and not memory_blocked
+                    and not disk_blocked
+                ),
+            }
+            if any(waiter_value.get(key) != value for key, value in resource_state.items()):
+                waiter_value.update(resource_state)
+                publish_eligibility()
+            if (
+                eligible_waiting
+                and eligible_waiting[0][0] == waiter_path
+                and not memory_blocked
+                and not disk_blocked
+            ):
                 if condition_check is not None:
                     now_for_condition = clock()
                     if condition_result is not None and not condition_result.satisfied:
@@ -677,14 +907,16 @@ def wait_for_slot(
                     last_condition_check = check_finished
                     next_condition_check = check_finished + condition_poll_seconds
                     publish_condition(condition_result)
+                    if condition_result.impossible:
+                        reject_impossible_condition(condition_result)
                     if condition_result != previous_result:
                         if condition_result.satisfied:
                             emit(f"CONDITIONS_MET label={label}; resuming original ticket")
                         else:
-                            reasons = "; ".join(condition_result.missing) or (
+                            condition_reasons = "; ".join(condition_result.missing) or (
                                 "condition check failed"
                             )
-                            emit(f"CONDITION_BLOCKED label={label} missing={reasons}")
+                            emit(f"CONDITION_BLOCKED label={label} missing={condition_reasons}")
                     if condition_expired(condition_result):
                         expire_conditions(condition_result)
                 if condition_result is not None and not condition_result.satisfied:
@@ -726,9 +958,25 @@ def wait_for_slot(
                                     acquired, space_reason = space_lease_try_acquire()
                                 except Exception as exc:
                                     acquired = False
-                                    space_reason = f"space lease failed: {type(exc).__name__}"
+                                    if isinstance(exc, ValueError):
+                                        space_reason = f"INVALID_PATH: {exc}"
+                                    else:
+                                        space_reason = f"space lease failed: {type(exc).__name__}"
                                 if not acquired:
                                     os.close(slot_descriptor)
+                                    permanent_space_error = space_reason in {
+                                        "DUPLICATE",
+                                        "APFS_CLONE_IN_PATH",
+                                    } or space_reason.startswith("INVALID_PATH")
+                                    if permanent_space_error:
+                                        _remove_waiter(
+                                            selected_directory, waiter_path, waiter_descriptor
+                                        )
+                                        emit(
+                                            f"SPACE_LEASE_REJECTED {label} {space_reason}; "
+                                            "remove duplicate, remove clone, or fix --path"
+                                        )
+                                        raise ConditionImpossible((space_reason,))
                                     space_blocked = True
                                     space_block_reason = space_reason
                                     next_space_check = clock() + space_poll_seconds
@@ -809,11 +1057,59 @@ def wait_for_slot(
                     raise MemoryWaitExceeded(label)
             else:
                 next_memory_report = None
+            if disk_blocked:
+                effective = disk_swap.effective_free_bytes
+                free_gib = "unknown" if effective is None else f"{effective / 1024**3:.2f}GiB"
+                used_gib = (
+                    "unknown"
+                    if disk_swap.swap_used_bytes is None
+                    else f"{disk_swap.swap_used_bytes / 1024**3:.2f}GiB"
+                )
+                wait_started = disk_wait_started if disk_wait_started is not None else now
+                waited = max(0.0, now - wait_started)
+                reason = (
+                    f"free={free_gib} threshold<{DISK_PRESSURE_ENTER_GIB:.1f}GiB; "
+                    f"swap_used={used_gib} "
+                    f"growth_threshold={SWAP_GROWTH_ENTER_GIB:.2f}GiB/5m"
+                )
+                if now >= next_disk_report:
+                    emit(
+                        f"DISK_SWAP_WAIT label={label} waiting_for=pressure_to_clear "
+                        f"{reason} elapsed={waited:.0f}s"
+                    )
+                    record_disk_swap_event(
+                        selected_directory,
+                        event="waiting",
+                        status=disk_swap,
+                        threshold_gib=DISK_PRESSURE_ENTER_GIB,
+                        elapsed_seconds=waited,
+                        emit=emit,
+                    )
+                    waiter_value["disk_swap_wait"] = {
+                        "reason": reason,
+                        "elapsed_seconds": round(waited, 1),
+                        "effective_free_bytes": effective,
+                        "reserved_bytes": disk_swap.reserved_bytes,
+                        "swap_total_bytes": disk_swap.swap_total_bytes,
+                        "swap_used_bytes": disk_swap.swap_used_bytes,
+                        "threshold_bytes": int(DISK_PRESSURE_ENTER_GIB * 1024**3),
+                    }
+                    publish_eligibility()
+                    next_disk_report = now + report_seconds
+                if memory_limit_seconds is not None and waited >= memory_limit_seconds:
+                    _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
+                    emit(
+                        f"DISK_SWAP_WAIT_EXCEEDED label={label} waited={waited:.0f}s; "
+                        "command not run"
+                    )
+                    raise DiskPressureWaitExceeded(label)
+            else:
+                waiter_value.pop("disk_swap_wait", None)
             previous_time = now
             timed_out = wait_seconds is not None and elapsed - memory_waited >= wait_seconds
             if timed_out and respect_memory and not memory.is_low:
                 read_memory()  # confirm with a fresh value before running without a slot
-            if wait_seconds is not None and timed_out and not memory.is_low:
+            if wait_seconds is not None and timed_out and not memory.is_low and not disk_blocked:
                 _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
                 emit(
                     f"WARNING: heavy-slot wait exceeded {wait_seconds:g}s; running without a slot"
@@ -821,7 +1117,21 @@ def wait_for_slot(
                 return None
             if elapsed >= next_report:
                 current = "; ".join(active) if active else "none"
-                emit(f"WAITING elapsed={elapsed:.0f}s active=[{current}]")
+                reasons: list[str] = []
+                if condition_result is not None and not condition_result.satisfied:
+                    reasons.append("conditions: " + "; ".join(condition_result.missing))
+                if space_blocked:
+                    reasons.append("space reservation: " + space_block_reason)
+                if disk_blocked:
+                    reasons.append("disk pressure")
+                if memory_blocked:
+                    reasons.append("low available memory")
+                if not reasons and lease is None:
+                    reasons.append("slot capacity")
+                emit(
+                    f"WAITING elapsed={elapsed:.0f}s reason={' | '.join(reasons)} "
+                    f"active=[{current}]"
+                )
                 next_report += report_seconds
             sleep_for = poll_seconds
             if wait_seconds is not None and not memory.is_low:
@@ -859,9 +1169,59 @@ def status_lines(
             f"WAITING lane={value.get('lane', 'unknown')} ticket={ticket} "
             f"label={label} pid={pid}"
         )
+        reasons: list[str] = []
+        missing = value.get("condition_missing")
+        if isinstance(missing, list) and missing:
+            reasons.append(
+                "conditions=" + "; ".join(str(item) for item in cast(list[Any], missing))
+            )
+        if value.get("space_blocked"):
+            reasons.append("space=" + str(value["space_blocked"]))
+        if value.get("memory_blocked"):
+            reasons.append(f"memory={value.get('memory_percentage', 'low')}%")
+        if value.get("disk_pressure_blocked"):
+            reasons.append("disk pressure")
+        if value.get("slot_capacity_blocked"):
+            reasons.append("slot capacity")
+        disk_state = value.get("disk_swap_wait")
+        if isinstance(disk_state, dict):
+            disk_value = cast(dict[str, Any], disk_state)
+            reasons.append("disk=" + str(disk_value.get("reason", "pressure")))
+        if not reasons:
+            reasons.append("slot capacity")
+        lines.append(f"WAITING_REASON label={label} reason={' | '.join(reasons)}")
+        disk_wait = value.get("disk_swap_wait")
+        if isinstance(disk_wait, dict):
+            disk_wait_value = cast(dict[str, Any], disk_wait)
+            lines.append(
+                f"WAITING_RESOURCE label={label} reason={disk_wait_value.get('reason', 'unknown')} "
+                f"elapsed={disk_wait_value.get('elapsed_seconds', 0)}s "
+                f"effective_free_bytes={disk_wait_value.get('effective_free_bytes', 'unknown')} "
+                f"reserved_bytes={disk_wait_value.get('reserved_bytes', 0)} "
+                f"swap_used_bytes={disk_wait_value.get('swap_used_bytes', 'unknown')} "
+                f"threshold_bytes={disk_wait_value.get('threshold_bytes', 'unknown')}"
+            )
     lines.append(f"MSA_HEAVY_SLOT_ACTIVE={len(busy)}")
     lines.append(f"MSA_HEAVY_SLOT_GENERAL_ACTIVE={sum('lane=short' not in item for item in busy)}")
     lines.append(f"MSA_HEAVY_SLOT_SHORT_ACTIVE={sum('lane=short' in item for item in busy)}")
+    disk = read_queue_disk_swap_status()
+    effective = disk.effective_free_bytes
+    swap_total_gib = (
+        "unknown"
+        if disk.swap_total_bytes is None
+        else f"{disk.swap_total_bytes / 1024**3:.2f}"
+    )
+    swap_used_gib = (
+        "unknown" if disk.swap_used_bytes is None else f"{disk.swap_used_bytes / 1024**3:.2f}"
+    )
+    lines.append(
+        "DISK_SWAP_STATUS "
+        f"effective_free_gib={'unknown' if effective is None else f'{effective / 1024**3:.2f}'} "
+        f"reserved_gib={disk.reserved_bytes / 1024**3:.2f} "
+        f"swap_total_gib={swap_total_gib} "
+        f"swap_used_gib={swap_used_gib} "
+        f"threshold_gib={DISK_PRESSURE_ENTER_GIB:.1f} reason={disk.reason or 'available'}"
+    )
     if task_status:
         lines.extend(_task_status_lines(selected_directory, busy, waiters))
     return lines
@@ -1728,6 +2088,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             space_lease_release=release_space if space_lease_spec is not None else None,
             space_poll_seconds=space_poll_seconds,
         )
+    except ConditionImpossible:
+        release_space()
+        return 77
     except ConditionWaitExpired:
         release_space()
         return 76

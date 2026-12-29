@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager, nullcontext
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -213,7 +214,7 @@ def test_reclaim_hint_runs_after_lease_and_writer_lock_release(
             assert write
             yield object()
 
-    class Tty:
+    class Tty(StringIO):
         def isatty(self) -> bool:
             return True
 
@@ -339,7 +340,7 @@ def test_no_write_path_does_not_call_reclaim_hint(
 def test_failed_write_path_does_not_call_reclaim_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Tty:
+    class Tty(StringIO):
         def isatty(self) -> bool:
             return True
 

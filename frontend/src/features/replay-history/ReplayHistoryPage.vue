@@ -111,9 +111,11 @@ const replaySourceParityText = computed(() => {
           ? `原始程式未固定隨機種子${periods}`
           : parity.conclusion === 'UNRESOLVED'
             ? `原始程式對票尚未定論${periods}`
-            : parity.conclusion === 'UNAVAILABLE'
-              ? '無法取得核對結果'
-              : '尚未核對'
+            : parity.conclusion === 'NO_ORIGINAL'
+              ? '沒有原始程式（專案研究策略）'
+              : parity.conclusion === 'UNAVAILABLE'
+                ? '無法取得核對結果'
+                : '尚未核對'
   const repaired = parity.repairedStrategyId === null
     ? ''
     : parity.repairedStrategyEnabled === true

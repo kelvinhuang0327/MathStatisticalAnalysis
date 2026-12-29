@@ -72,7 +72,11 @@ def test_layout_bindings_preserve_parent_contracts() -> None:
         (
             "legacy_biglotto__auto_optimizer_alpha__7eaa9572e384__source_order_v1_layout",
             "v1+source_order_v1",
-        )
+        ),
+        (
+            "legacy_biglotto__backtest_apriori__2abb53765703__source_parity_v1_layout",
+            "v1.0+layout_v1",
+        ),
     }
     assert {
         (sid, b.strategy.strategy_version) for sid, b in by_id.items() if sid.endswith("_layout")

@@ -175,6 +175,12 @@ def test_replay_strategy_inventory_api_lists_separate_states_and_full_backfill_i
             for strategy_id, parent in ledger_parents.items()
         }
     )
+    expected_layout_counts[
+        (
+            "legacy_biglotto__backtest_apriori__2abb53765703__source_parity_v1_layout",
+            "v1.0+layout_v1",
+        )
+    ] = 13
     assert actual_layout_counts == expected_layout_counts
     expected_identities = regen.load_inventory_identity_snapshot(
         Path(__file__).resolve().parents[2]

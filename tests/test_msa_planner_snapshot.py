@@ -96,6 +96,8 @@ def test_task_scan_keeps_active_and_recent_done_skips_old_done_owner(
 ) -> None:
     tool = load_tool()
     monkeypatch.setattr(tool, "SCRATCH", tmp_path)
+    monkeypatch.setattr(tool, "datetime", FixedDateTime)
+    now = FixedDateTime(2026, 1, 1, tzinfo=UTC)
     root = tmp_path / "run-guard-20261228"
     active = root / "active-task"
     recent = root / "recent-task"
@@ -104,10 +106,9 @@ def test_task_scan_keeps_active_and_recent_done_skips_old_done_owner(
     for directory in (active, recent, old, released):
         directory.mkdir(parents=True)
     active.joinpath("owner.json").write_text(
-        json.dumps({"code": "active-task", "created_at": datetime.now(UTC).isoformat()}),
+        json.dumps({"code": "active-task", "created_at": now.isoformat()}),
         encoding="utf-8",
     )
-    now = datetime.now(UTC)
     recent.joinpath("DONE").write_text(
         json.dumps({"code": "recent-task", "finished_at": now.isoformat()}),
         encoding="utf-8",
@@ -123,7 +124,7 @@ def test_task_scan_keeps_active_and_recent_done_skips_old_done_owner(
     cross_date_active = cross_date_root / "cross-date-active"
     cross_date_active.mkdir(parents=True)
     cross_date_active.joinpath("owner.json").write_text(
-        json.dumps({"code": "cross-date-active", "created_at": datetime.now(UTC).isoformat()}),
+        json.dumps({"code": "cross-date-active", "created_at": now.isoformat()}),
         encoding="utf-8",
     )
 
@@ -142,12 +143,14 @@ def test_task_scan_limit_is_unknown_not_an_incomplete_empty_list(
     tool = load_tool()
     monkeypatch.setattr(tool, "SCRATCH", tmp_path)
     monkeypatch.setattr(tool, "TASK_MAX_DIRECTORIES", 1)
+    monkeypatch.setattr(tool, "datetime", FixedDateTime)
+    now = FixedDateTime(2026, 1, 1, tzinfo=UTC)
     root = tmp_path / "run-guard-20261228"
     for name in ("one", "two"):
         directory = root / name
         directory.mkdir(parents=True)
         directory.joinpath("owner.json").write_text(
-            json.dumps({"code": name, "created_at": datetime.now(UTC).isoformat()}),
+            json.dumps({"code": name, "created_at": now.isoformat()}),
             encoding="utf-8",
         )
 

@@ -1373,6 +1373,10 @@ def test_owner_status_wrapper_preserves_successful_import_output_and_data(
     initial_manifest = case.manifest.read_bytes()
     assert run_interactive(monkeypatch, case, "y", "--execute") == 0
     baseline_output = capsys.readouterr().out
+    baseline_database_bytes = case.target.read_bytes()
+    baseline_changelog_bytes = (
+        case.database_dir / "MERGE_CHANGELOG.jsonl"
+    ).read_bytes()
     baseline_tables = table_snapshot(case.target)
     baseline_change = json.loads(
         (case.database_dir / "MERGE_CHANGELOG.jsonl").read_text(encoding="utf-8").splitlines()[0]
@@ -1397,6 +1401,10 @@ def test_owner_status_wrapper_preserves_successful_import_output_and_data(
     assert run_wrapped() == 0
     wrapped_output = capsys.readouterr().out
     wrapped_tables = table_snapshot(case.target)
+    wrapped_database_bytes = case.target.read_bytes()
+    wrapped_changelog_bytes = (
+        case.database_dir / "MERGE_CHANGELOG.jsonl"
+    ).read_bytes()
     wrapped_change = json.loads(
         (case.database_dir / "MERGE_CHANGELOG.jsonl")
         .read_text(encoding="utf-8")
@@ -1404,6 +1412,8 @@ def test_owner_status_wrapper_preserves_successful_import_output_and_data(
     )
 
     assert wrapped_output == baseline_output
+    assert wrapped_database_bytes == baseline_database_bytes
+    assert wrapped_changelog_bytes == baseline_changelog_bytes
     assert wrapped_tables == baseline_tables
     for key in ("recorded_at", "completed_at", "created_at", "run_uuid"):
         baseline_change.pop(key, None)

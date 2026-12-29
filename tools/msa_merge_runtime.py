@@ -8,9 +8,11 @@ import io
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -292,6 +294,23 @@ def _remind_until_input(
         send_macos_notification(message)
 
 
+def _discard_input_typed_before_prompt() -> None:
+    """Drop keys typed before the prompt; only an answer to the visible prompt counts.
+
+    A terminal that cannot be cleared raises, so an unseen answer never approves a write.
+    """
+    if not sys.stdin.isatty():
+        return
+    try:
+        descriptor = sys.stdin.fileno()
+    except io.UnsupportedOperation:
+        return
+    answered_early = bool(select.select([descriptor], [], [], 0)[0])
+    termios.tcflush(descriptor, termios.TCIFLUSH)
+    if answered_early:
+        print("提示出現前輸入的內容已忽略, 請看完上方內容後重新輸入。", flush=True)
+
+
 def confirm_owner_write(
     prompt: str,
     *,
@@ -325,6 +344,7 @@ def confirm_owner_write(
         except Exception:
             reminder_worker = None
     try:
+        _discard_input_typed_before_prompt()
         response = input(prompt)
     finally:
         reminders_stopped.set()

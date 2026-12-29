@@ -303,6 +303,8 @@ function sourceParityText(row: OfficialRankingRow): string {
       return `原始程式未固定隨機種子${periods}`
     case 'UNRESOLVED':
       return `原始程式對票尚未定論${periods}`
+    case 'NO_ORIGINAL':
+      return '沒有原始程式（專案研究策略）'
     case 'NOT_CHECKED':
       return '尚未核對'
     case 'UNAVAILABLE':
@@ -336,6 +338,7 @@ const sourceParitySummary = computed(() => {
   return {
     total: identities.size,
     different: conclusions.filter((conclusion) => conclusion === 'DIFFERENT').length,
+    noOriginal: conclusions.filter((conclusion) => conclusion === 'NO_ORIGINAL').length,
     unchecked: conclusions.filter((conclusion) => conclusion === 'NOT_CHECKED').length,
     unavailable: conclusions.filter((conclusion) => conclusion === 'UNAVAILABLE').length,
   }
@@ -487,7 +490,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <label>排序 <select v-model="sortBy" data-testid="ranking-sort"><option value="default">預設</option><option value="rate">成功率</option><option value="predictive_gain">預測增益</option><option value="exact_expectation">精確期望成功率（建議）</option><option value="evaluated">可評估期數</option></select></label>
     <button type="button" data-testid="ranking-refresh" @click="refreshRanking">重新整理</button>
     <small v-if="loadedAt" data-testid="ranking-loaded-at">取得時間：{{ loadedAt }}</small>
-    <p v-if="!loading && !error" data-testid="source-parity-summary" role="status">此排行有 {{ sourceParitySummary.total }} 個策略版本：{{ sourceParitySummary.different }} 個和原始程式不同票；{{ sourceParitySummary.unchecked }} 個尚未核對。<template v-if="sourceParitySummary.unavailable">無法取得核對結果（{{ sourceParitySummary.unavailable }} 個）。</template></p>
+    <p v-if="!loading && !error" data-testid="source-parity-summary" role="status">此排行有 {{ sourceParitySummary.total }} 個策略版本：{{ sourceParitySummary.different }} 個和原始程式不同票；{{ sourceParitySummary.unchecked }} 個尚未核對。<template v-if="sourceParitySummary.noOriginal">{{ sourceParitySummary.noOriginal }} 個沒有原始程式。</template><template v-if="sourceParitySummary.unavailable">無法取得核對結果（{{ sourceParitySummary.unavailable }} 個）。</template></p>
     <label v-if="replacedOriginalCount"><input v-model="showReplacedOriginals" type="checkbox" data-testid="show-replaced-originals"> 也顯示有結構版的原版（{{ replacedOriginalCount }} 列）</label>
     <label v-if="representedRunCount"><input v-model="showRepresentedRuns" type="checkbox" data-testid="show-represented-runs"> 顯示已由較長紀錄代表的 {{ representedRunCount }} 列</label>
     <p v-if="exclusionWarning" data-testid="ranking-exclusion-warning" role="status">排除紀錄沒有存到，排行不受影響（{{ exclusionWarning }}）</p>

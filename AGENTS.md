@@ -79,7 +79,7 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
-   多份來源可用 `tools/msa_import_queue.py run --source <暫存 DB> --source <暫存 DB> ...` 列出清單，由 Owner 在終端機輸入一次 `y` 核准清單上的各份匯入及列出的舊備份清除。每份仍分別預覽、備份、寫入與驗證；成功後呼叫 `tools/msa_backup_retention.py` 清除舊備份，始終只保留最新備份。
+   多份來源可用 `tools/msa_import_queue.py run --source <暫存 DB> --source <暫存 DB> ...` 列出清單，由 Owner 在終端機輸入一次 `y` 核准清單上的各份匯入及列出的舊備份清除。每份仍分別預覽、備份、寫入、逐列核對、核對列數、檢查新增列外鍵與記錄前後 SHA-256；整庫的 `PRAGMA foreign_key_check` 與 `PRAGMA integrity_check` 改為整批最後執行一次。整批檢查通過前，任何一份都不標示「完成」（狀態為「已寫入，待整批檢查」），並多保留一份整批開始前的備份、所有來源暫存庫與 `MERGE_PENDING.json`。整批檢查通過後才標示完成、刪除來源檔並呼叫 `tools/msa_backup_retention.py` 清除舊備份，只保留最新一份備份；未通過則把正式庫還原為整批開始前的內容（SHA-256 相同）且保留所有來源檔。若中斷後處於「待整批檢查」，任何新匯入一律拒絕並印出唯一的 `tools/msa_import_queue.py complete-batch-check` 補檢查指令。單檔匯入與 `tools/msa_merge.py --source` 不變。
    使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。

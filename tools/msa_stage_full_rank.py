@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """Inspect staged full-window ranking without opening the official database."""
 
 from __future__ import annotations
@@ -65,12 +66,12 @@ def inspect_stage(source: Path) -> tuple[StageRank, ...]:
     ordered = sorted(keys)
     losses: dict[Key, list[gate.RankLoss]] = {}
     for start in range(0, len(ordered), 200):
-        for loss in gate._stage_losses(  # pyright: ignore[reportPrivateUsage]
+        for loss in gate._stage_losses(
             source, set(ordered[start : start + 200]), include_no_evaluation=True
         ):
             key = (loss.lottery_type, loss.strategy_id, loss.strategy_version)
             losses.setdefault(key, []).append(loss)
-    result = preview.preview_database(source)
+    result = preview.preview_database(source, full_only=True)
     standings: dict[Key, tuple[bool | None, list[str], list[str]]] = {}
     for lottery in result["lotteries"]:
         for strategy in lottery["strategies"]:

@@ -290,6 +290,11 @@ def test_full_rank_inspection_reports_missing_periods(tmp_path: Path) -> None:
                                      draws[2]: "COMPLETE", draws[3]: "COMPLETE"},
         )
     (result,) = msa_stage_full_rank.inspect_stage(database)
+    complete = preview.preview_database(database)
+    full_only = preview.preview_database(database, full_only=True)
+    assert full_only["lotteries"][0]["strategies"][0]["windows"]["FULL"] == (
+        complete["lotteries"][0]["strategies"][0]["windows"]["FULL"]
+    )
     assert result.ranked is False
     assert result.total_periods == 4
     assert "MISSING" in result.reasons

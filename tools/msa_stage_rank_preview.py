@@ -180,7 +180,9 @@ def _row_gaps(
     return gaps
 
 
-def _gap_summary(rows: list[dict[str, Any]], cells: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _gap_summary(
+    rows: list[dict[str, Any]], cells: list[dict[str, Any]], *, limit: int | None = 5
+) -> list[dict[str, Any]]:
     by_kind_position: dict[tuple[str, str], dict[str, None]] = defaultdict(dict)
     undetermined_counts: dict[tuple[str, str], int] = defaultdict(int)
     for row in rows:
@@ -202,7 +204,7 @@ def _gap_summary(rows: list[dict[str, Any]], cells: list[dict[str, Any]]) -> lis
             "type": kind,
             "position": position,
             "count": len(draw_ids) + undetermined_counts[(kind, position)],
-            "draw_ids": list(draw_ids)[:5],
+            "draw_ids": list(draw_ids)[:limit],
         }
         for (kind, position) in sorted(set(by_kind_position) | set(undetermined_counts))
         for draw_ids in (by_kind_position[(kind, position)],)
@@ -237,7 +239,11 @@ def preview_database_with_expectation(
     *,
     include_recount_reference: bool = False,
     stage_details: dict[CohortKey, dict[str, Any]] | None = None,
+    full_only: bool = False,
 ) -> dict[str, Any]:
+    if full_only and stage_details is not None:
+        raise ValueError("stage_details requires all preview windows")
+    windows = ("FULL",) if full_only else WINDOWS
     with _fixed_geometry(fixed_expectation):
         store = SQLiteBackfillStore(
             database,
@@ -251,7 +257,7 @@ def preview_database_with_expectation(
             window_cells: dict[str, list[dict[str, Any]]] = {}
             strategy_keys: set[StrategyKey] = set()
             targets, full_cells = _read_official_data(store, lottery)
-            for window in WINDOWS:
+            for window in windows:
                 selected_targets, selected_cells = _window_input(window, targets, full_cells)
                 rows = ranking.aggregate_ranking(
                     lottery, window, selected_targets, iter(selected_cells), {}
@@ -289,7 +295,7 @@ def preview_database_with_expectation(
             for strategy_id, strategy_version in sorted(strategy_keys):
                 multiple_versions = len(execution_versions[(strategy_id, strategy_version)]) > 1
                 window_summaries: dict[str, dict[str, Any]] = {}
-                for window in WINDOWS:
+                for window in windows:
                     strategy_rows = [
                         row
                         for row in window_rows[window]
@@ -313,7 +319,7 @@ def preview_database_with_expectation(
                         else strategy_rows
                     )
                     gaps: list[dict[str, Any]] = _gap_summary(
-                        gap_rows, window_cells[window]
+                        gap_rows, window_cells[window], limit=None if full_only else 5
                     ) if reason is None else []
                     if reason is not None:
                         gaps = [{"type": reason, "position": "unknown", "count": 0, "draw_ids": []}]
@@ -341,12 +347,13 @@ def preview_database_with_expectation(
 
 
 def preview_database(
-    database: Path, *, include_recount_reference: bool = False
+    database: Path, *, include_recount_reference: bool = False, full_only: bool = False
 ) -> dict[str, Any]:
     return preview_database_with_expectation(
         database,
         _DEFAULT_FIXED_EXPECTATION,
         include_recount_reference=include_recount_reference,
+        full_only=full_only,
     )
 
 

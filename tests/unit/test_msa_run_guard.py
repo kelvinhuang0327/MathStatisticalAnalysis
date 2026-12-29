@@ -1616,9 +1616,7 @@ def test_output_root_is_not_claimed_by_check_only(isolate_guard_root: Path, tmp_
     assert not output_root.exists()
 
 
-@pytest.mark.parametrize(
-    "iteration", range(int(os.environ.get("MSA_K8_RACE_ITERATIONS", "200")))
-)
+@pytest.mark.parametrize("iteration", range(200))
 def test_output_root_claim_has_atomic_concurrent_winner(
     iteration: int,
     isolate_guard_root: Path, tmp_path: Path
@@ -1650,6 +1648,7 @@ def test_output_root_claim_has_atomic_concurrent_winner(
 
     assert sorted(result.returncode for result in results) == [0, 3]
     loser = next(result for result in results if result.returncode == 3)
+    assert "LIVE_KEY_CONFLICT=UNKNOWN" not in loser.stdout
     assert "output-root-" in loser.stdout
     assert (
         sum((isolate_guard_root / code / "owner.json").is_file() for code in ("race-a", "race-b"))
@@ -1664,6 +1663,25 @@ def test_output_root_claim_has_atomic_concurrent_winner(
         assert not (isolate_guard_root / "branch-codex__race-b").exists()
         assert not (isolate_guard_root / "goal-second-unrelated-target").exists()
     assert not output_root.exists()
+
+
+def test_guard_scan_waits_for_publication_before_caching_ctime(
+    isolate_guard_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = isolate_guard_root / "publishing"
+    directory.mkdir(parents=True)
+    temporary = directory / ".owner.json-test.tmp"
+    temporary.write_text('{"code":"publishing"}', encoding="utf-8")
+    (directory / "owner.json").hardlink_to(temporary)
+
+    def finish_publication(_seconds: float) -> None:
+        temporary.unlink()
+
+    monkeypatch.setattr(run_guard_module.time, "sleep", finish_publication)
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+    assert scan.owner_paths() == ([directory], None)
+    assert not temporary.exists()
+    assert scan.refresh_owner_paths() == ([directory], None)
 
 
 def test_guard_scan_retries_transient_incomplete_owner_json(

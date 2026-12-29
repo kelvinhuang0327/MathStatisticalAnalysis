@@ -678,40 +678,32 @@ class _GuardScan:
     def _read_owner(self, path: Path) -> dict[str, object] | None:
         owner_path = path / "owner.json"
         if owner_path not in self._owners:
-            loaded: object | None = None
-            read_error: OSError | UnicodeDecodeError | json.JSONDecodeError | None = None
             for attempt in range(OWNER_READ_ATTEMPTS):
                 try:
-                    loaded = json.loads(owner_path.read_text(encoding="utf-8"))
+                    loaded: object = json.loads(owner_path.read_text(encoding="utf-8"))
+                    metadata = owner_path.stat(follow_symlinks=False)
+                    # link() publishes a complete file, but unlinking its temporary
+                    # name changes ctime. Never cache that intermediate signature.
+                    if metadata.st_nlink > 1:
+                        raise OSError("owner metadata still has multiple links")
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    read_error = exc
                     if attempt + 1 < OWNER_READ_ATTEMPTS:
                         time.sleep(OWNER_READ_RETRY_DELAY_SECONDS)
-                else:
-                    read_error = None
-                    break
-            if read_error is not None:
-                self._owners[owner_path] = None
-                self._owner_errors[owner_path] = str(read_error)
-            else:
-                if isinstance(loaded, dict):
-                    self._owners[owner_path] = cast(dict[str, object], loaded)
-                    self._owner_errors[owner_path] = None
-                else:
-                    self._owners[owner_path] = None
-                    self._owner_errors[owner_path] = "owner metadata is not an object"
-            if self._owner_errors[owner_path] is None:
-                try:
-                    metadata = owner_path.stat(follow_symlinks=False)
-                except OSError as exc:
+                        continue
                     self._owners[owner_path] = None
                     self._owner_errors[owner_path] = str(exc)
+                    break
+                if not isinstance(loaded, dict):
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = "owner metadata is not an object"
+                elif not stat.S_ISREG(metadata.st_mode):
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = "owner metadata is not a regular file"
                 else:
-                    if not stat.S_ISREG(metadata.st_mode):
-                        self._owners[owner_path] = None
-                        self._owner_errors[owner_path] = "owner metadata is not a regular file"
-                    else:
-                        self._owner_signatures[owner_path] = self._file_signature(metadata)
+                    self._owners[owner_path] = cast(dict[str, object], loaded)
+                    self._owner_errors[owner_path] = None
+                    self._owner_signatures[owner_path] = self._file_signature(metadata)
+                break
         return self._owners[owner_path]
 
     @staticmethod

@@ -22,6 +22,28 @@ _SWAP_LINE = re.compile(
 )
 
 
+class _XswUsage(ctypes.Structure):
+    """Darwin ``struct xsw_usage`` returned by ``vm.swapusage``."""
+
+    _fields_ = [
+        ("total", ctypes.c_uint64),
+        ("available", ctypes.c_uint64),
+        ("used", ctypes.c_uint64),
+        ("page_size", ctypes.c_uint32),
+        ("encrypted", ctypes.c_uint32),
+    ]
+
+
+def parse_swapusage_bytes(value: bytes) -> tuple[int, int]:
+    expected = ctypes.sizeof(_XswUsage)
+    if len(value) != expected:
+        raise ValueError(f"invalid vm.swapusage size: expected {expected}, got {len(value)}")
+    usage = _XswUsage.from_buffer_copy(value)
+    if usage.total < 0 or usage.used < 0 or usage.used > usage.total:
+        raise ValueError("invalid vm.swapusage values")
+    return int(usage.total), int(usage.used)
+
+
 @dataclass(frozen=True)
 class MemoryStatus:
     """Available memory as a percentage of physical memory.
@@ -79,15 +101,16 @@ def _read_swapusage() -> tuple[int, int]:
     """Read swap usage in-process; does not spawn ``sysctl`` on queue polls."""
 
     libc = ctypes.CDLL(None, use_errno=True)
-    buffer = ctypes.create_string_buffer(256)
+    buffer = ctypes.create_string_buffer(ctypes.sizeof(_XswUsage))
     size = ctypes.c_size_t(len(buffer))
     result = libc.sysctlbyname(b"vm.swapusage", buffer, ctypes.byref(size), None, 0)
     if result != 0:
         raise OSError(ctypes.get_errno(), "sysctlbyname vm.swapusage failed")
-    parsed = parse_swapusage(buffer.value.decode("ascii", errors="strict"))
-    if parsed is None:
-        raise ValueError("invalid vm.swapusage reading")
-    return parsed
+    if size.value != ctypes.sizeof(_XswUsage):
+        raise ValueError(
+            f"invalid vm.swapusage size: expected {ctypes.sizeof(_XswUsage)}, got {size.value}"
+        )
+    return parse_swapusage_bytes(buffer.raw[: size.value])
 
 
 def read_disk_swap_status(

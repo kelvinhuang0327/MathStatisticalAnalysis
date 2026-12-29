@@ -342,7 +342,6 @@ def test_same_name_runs_once(launchd: Launchd, tmp_path: Path) -> None:
         (_python("pass"), "succeeded", 0, 0),
         (_python("raise SystemExit(7)"), "failed", 7, 7),
         (_python("import os, signal; os.kill(os.getpid(), signal.SIGKILL)"), "failed", -9, 137),
-        (["msa-no-such-executable"], "failed", 127, 127),
     ],
 )
 def test_reports_how_the_command_ended(
@@ -354,6 +353,15 @@ def test_reports_how_the_command_ended(
     assert (record["state"], record["exit_code"]) == (state, code)
     assert record["started_at"] and record["ended_at"]
     _until(lambda: launchd.loaded() == [])
+
+
+def test_rejects_missing_executable_before_creating_a_job_record(launchd: Launchd) -> None:
+    result = launchd.call(
+        *launchd.submit_args("missing-executable", "msa-no-such-executable")
+    )
+    assert result.returncode == 2
+    assert "first word is not an executable" in result.stderr
+    assert not launchd.record("missing-executable").exists()
 
 
 @pytest.mark.parametrize("item_removed", [True, False])
@@ -720,6 +728,41 @@ def test_reboot_resume_runs_a_claimed_resumable_job_once(
     assert after["state"] == "succeeded"
     assert after["started_at"] == record["started_at"]
     assert after["reboot_resume_pending"] is False
+
+
+def test_stop_ends_the_running_command_and_its_descendants(
+    launchd: Launchd, tmp_path: Path
+) -> None:
+    pids_path = tmp_path / "pids"
+    tree = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)'])\n"
+        "with open(sys.argv[1] + '.tmp', 'w') as output:\n"
+        "    output.write(f'{os.getpid()} {child.pid}')\n"
+        "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+        "time.sleep(60)\n"
+    )
+    # --max-minutes takes the supervised path that every production command takes.
+    launchd.submit("tree", *_python(tree, str(pids_path)), extra=("--max-minutes", "1"))
+    _until(pids_path.exists)
+    pids = [int(value) for value in pids_path.read_text(encoding="utf-8").split()]
+
+    def running(pid: int) -> bool:
+        state = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state="], capture_output=True, text=True, check=False
+        ).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    try:
+        assert all(running(pid) for pid in pids)
+        result = launchd.call("stop", "--task-id", TASK, "--name", "tree")
+        assert result.returncode == 0, result.stderr
+        assert not any(running(pid) for pid in pids)  # already gone when stop returns
+        assert launchd.status("tree")["state"] == "stopped"
+    finally:
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_stop_is_limited_to_its_own_job_and_live_pid(launchd: Launchd, tmp_path: Path) -> None:

@@ -475,6 +475,11 @@ def _output_root_claim(value: str, scratch_root: Path) -> tuple[str, str, tuple[
 
 def _conversation_id() -> str | None:
     """Return one supported conversation identifier, without persisting other environment."""
+    antigravity_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get(
+        "GEMINI_SESSION_ID"
+    )
+    if antigravity_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", antigravity_id):
+        return f"antigravity:{antigravity_id}"
     codex_id = os.environ.get("CODEX_THREAD_ID")
     if codex_id:
         return f"codex:{codex_id}"

@@ -51,6 +51,7 @@ from tools.msa_merge_runtime import (
 from tools.msa_merge_safety import GIB, clone_space_requirement
 from tools.msa_merge_space import (
     _NO_SLOT_LIMIT,
+    MARGIN_BYTES,
     SpaceEstimate,
     _lease_need_gib,
     _run_lease_command,
@@ -163,9 +164,27 @@ def _queue_lease_paths(items: Sequence[Item], target: Path) -> list[Path]:
     return paths
 
 
-def _early_batch_estimate(sources: Sequence[Path], target: Path) -> SpaceEstimate:
-    """Conservatively estimate the entire queue using only source files and counts."""
-    del target  # Preflight must not inspect the formal database, even for its size.
+def _batch_space_estimate(estimates: Sequence[SpaceEstimate]) -> SpaceEstimate:
+    """Estimate the batch peak with retained pages and one transient journal."""
+    if not estimates:
+        raise ValueError("an import queue must contain at least one source")
+    required = max(
+        sum(item.growth_bytes + item.rewrite_bytes for item in estimates)
+        + max(item.journal_bytes for item in estimates)
+        + MARGIN_BYTES,
+        max(item.required_bytes for item in estimates),
+    )
+    return SpaceEstimate(
+        stage_bytes=sum(item.stage_bytes for item in estimates),
+        cells=sum(item.cells for item in estimates),
+        tickets=sum(item.tickets for item in estimates),
+        floor_bytes=required,
+        growth_bytes=0,
+        rewrite_bytes=0,
+    )
+
+
+def _early_source_estimates(sources: Sequence[Path]) -> list[SpaceEstimate]:
     estimates: list[SpaceEstimate] = []
     for source in sources:
         stage_bytes = source.stat().st_size
@@ -180,15 +199,30 @@ def _early_batch_estimate(sources: Sequence[Path], target: Path) -> SpaceEstimat
         )
     if not estimates:
         raise ValueError("an import queue must contain at least one source")
-    return estimate_space(
-        sum(item.stage_bytes for item in estimates),
-        sum(item.cells for item in estimates),
-        sum(item.tickets for item in estimates),
-        # The downstream per-item gate accounts for retained backups and each
-        # item's write peak. Summing those peaks makes this early gate an upper bound.
-        floor_bytes=sum(item.required_bytes for item in estimates),
-        target_bytes=None,
-    )
+    return estimates
+
+
+def _early_batch_estimate(sources: Sequence[Path], target: Path) -> SpaceEstimate:
+    """Conservatively estimate the entire queue using only source files and counts."""
+    del target  # Preflight must not inspect the formal database, even for its size.
+    return _batch_space_estimate(_early_source_estimates(sources))
+
+
+def _batch_fit_suggestion(
+    sources: Sequence[Path], estimates: Sequence[SpaceEstimate], available_bytes: int
+) -> list[Path]:
+    """Return the largest small-first prefix that fits the same batch model."""
+    selected: list[Path] = []
+    selected_estimates: list[SpaceEstimate] = []
+    for source, estimate in sorted(
+        zip(sources, estimates, strict=True),
+        key=lambda pair: (pair[1].required_bytes, str(pair[0])),
+    ):
+        trial = [*selected_estimates, estimate]
+        if _batch_space_estimate(trial).required_bytes <= available_bytes:
+            selected.append(source)
+            selected_estimates.append(estimate)
+    return selected
 
 
 def _start_preflight_watch(
@@ -697,12 +731,7 @@ def _plan(
         item.initial_backup_unknown = initial_backup_unknown
         item.expected_target_identity = target_identity
     if space_lease is not None and items:
-        exact = estimate_space(
-            sum(item.estimate.stage_bytes for item in items),
-            sum(item.estimate.cells for item in items),
-            sum(item.estimate.tickets for item in items),
-            floor_bytes=sum(item.estimate.required_bytes for item in items),
-        )
+        exact = _batch_space_estimate([item.estimate for item in items])
         print(
             "EXACT_SPACE_ESTIMATE "
             f"sources={len(items)} cells={exact.cells} tickets={exact.tickets} "
@@ -2284,7 +2313,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _check_source_paths(args.source)
                 early_estimate = _early_batch_estimate(args.source, target)
-                early_paths = [target.parent, Path(f"{target}-journal")]
+                early_paths = _queue_lease_paths([], target)
                 print(
                     "EARLY_SPACE_ESTIMATE "
                     f"sources={len(args.source)} cells={early_estimate.cells} "
@@ -2298,6 +2327,35 @@ def main(argv: list[str] | None = None) -> int:
                     run_state["reason"] = "insufficient space before full database check"
                     _write_run_state(run_state)
                     print(lease_output, file=sys.stderr)
+                    try:
+                        free = shutil.disk_usage(target.parent).free
+                        reserved, _ = reserved_by_others(
+                            lease_root(merge.canonical_project_root()), free
+                        )
+                        available = max(0, free - reserved)
+                        short = max(0, early_estimate.required_bytes - available)
+                        estimates = _early_source_estimates(args.source)
+                        suggestion = _batch_fit_suggestion(args.source, estimates, available)
+                        print(
+                            f"整批空間不足 - 還差 {short} bytes "
+                            f"({short / GIB:.3f} GiB; "
+                            f"需求 {early_estimate.required_bytes / GIB:.3f} GiB, "
+                            f"可用 {available / GIB:.3f} GiB).",
+                            file=sys.stderr,
+                        )
+                        if suggestion:
+                            print(
+                                "建議先匯入以下來源, 再分批處理其餘來源:\n  "
+                                + "\n  ".join(str(path) for path in suggestion),
+                                file=sys.stderr,
+                            )
+                        else:
+                            print(
+                                "目前沒有任何來源組合可先匯入; 請等可用空間增加後重試。",
+                                file=sys.stderr,
+                            )
+                    except (OSError, ValueError) as exc:
+                        print(f"空間不足明細無法計算: {exc}", file=sys.stderr)
                     return 1
             watcher: tuple[threading.Event, threading.Thread] | None = None
             if early_estimate is not None:

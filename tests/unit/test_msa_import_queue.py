@@ -17,6 +17,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -472,7 +473,94 @@ def test_early_batch_estimate_covers_exact_per_item_estimates(
 ) -> None:
     target, sources, items = _prepare(tmp_path, monkeypatch)
     early = queue._early_batch_estimate(sources, target)
-    assert early.required_bytes >= sum(item.estimate.required_bytes for item in items)
+    expected = queue._batch_space_estimate([item.estimate for item in items])
+    assert early.required_bytes == expected.required_bytes
+    assert early.required_bytes >= max(item.estimate.required_bytes for item in items)
+    assert early.required_bytes < sum(item.estimate.required_bytes for item in items)
+
+
+@pytest.mark.parametrize("tight_space", [False, True])
+def test_main_early_lease_uses_only_a_real_allowed_journal_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tight_space: bool,
+) -> None:
+    target_parent = tmp_path / "lease-root"
+    target_parent.mkdir()
+    target = target_parent / "clone.sqlite3"
+    sources = _sources(tmp_path)
+    reached_plan: list[bool] = []
+
+    monkeypatch.setattr(msa_space_lease, "_ALLOWED_PATH_ROOTS", (target_parent,))
+    def test_lease_root(_root: Path) -> Path:
+        return tmp_path / "leases"
+
+    def test_prevent_sleep(_pid: int) -> bool:
+        return True
+
+    def test_clone_target(path: Path, _root: Path) -> Path:
+        return path
+
+    def test_resolve_stage_source(path: Path) -> Path:
+        return path
+
+    def test_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(queue, "lease_root", test_lease_root)
+    monkeypatch.setattr(queue, "_state_path", lambda: tmp_path / "queue-state" / "latest.json")
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_formal_freshness", lambda: 0)
+    monkeypatch.setattr(queue, "prevent_idle_sleep", test_prevent_sleep)
+    monkeypatch.setattr(queue, "send_macos_notification", test_notification)
+    monkeypatch.setattr(merge, "_validated_clone_target", test_clone_target)
+    monkeypatch.setattr(merge, "_resolve_stage_source", test_resolve_stage_source)
+
+    estimates = queue._early_source_estimates(sources[:2])
+    batch_required = queue._batch_space_estimate(estimates).required_bytes
+    single_required = max(item.required_bytes for item in estimates)
+    assert batch_required > single_required
+    available = single_required + (batch_required - single_required) // 2
+    if tight_space:
+        def limited_available() -> int:
+            return available
+
+        def limited_disk(_path: object) -> SimpleNamespace:
+            return SimpleNamespace(free=available, total=available * 2, used=available)
+
+        monkeypatch.setattr(msa_space_lease, "_read_available_bytes", limited_available)
+        monkeypatch.setattr(queue.shutil, "disk_usage", limited_disk)
+
+    def stop_after_lease(
+        _sources: list[Path],
+        _target: Path,
+        *,
+        clone_target: Path | None,
+        space_lease: queue._QueueSpaceLease | None,
+    ) -> tuple[list[queue.Item], list[str]]:
+        del clone_target
+        reached_plan.append(space_lease is not None and space_lease.held)
+        assert space_lease is not None
+        assert space_lease.paths == (Path(f"{target}-journal").resolve(),)
+        assert msa_space_lease.validate_lease_path(str(space_lease.paths[0]))
+        with pytest.raises(ValueError, match="path must be beneath"):
+            msa_space_lease.validate_lease_path(str(target.parent))
+        return [], ["stop after validating early lease paths"]
+
+    monkeypatch.setattr(queue, "_plan", stop_after_lease)
+    arguments = ["run", "--clone-target", str(target)]
+    for source in sources[:2]:
+        arguments.extend(("--source", str(source)))
+    assert queue.main(arguments) == 1
+    if tight_space:
+        assert reached_plan == []
+        output = capsys.readouterr().err
+        assert f"還差 {batch_required - available} bytes" in output
+        assert "建議先匯入以下來源" in output
+        assert all(str(path) in output for path in queue._batch_fit_suggestion(
+            sources[:2], estimates, available
+        ))
+    else:
+        assert reached_plan == [True]
 
 
 def test_run_refuses_tight_space_before_full_target_integrity_check(

@@ -22,6 +22,7 @@ import pytest
 import tools.msa_merge as merge_module
 import tools.msa_merge_runtime as msa_merge_runtime
 from tests.msa_tool_version_support import stub_official_tool_version
+from tests.support.terminal_answers import type_answer_when_prompted
 from tools import msa_merge_space, msa_space_lease
 
 from lottolab.application.holdout.promotion import DrawReadMode
@@ -495,7 +496,7 @@ def _run_interactive_import(
     monkeypatch: pytest.MonkeyPatch, target: Path, source: Path
 ) -> int:
     terminal_master, terminal_slave = pty.openpty()
-    os.write(terminal_master, b"y\n")
+    type_answer_when_prompted(monkeypatch, terminal_master, b"y\n")
     with os.fdopen(terminal_slave, "r", encoding="utf-8") as terminal:
         try:
             with monkeypatch.context() as patch:
@@ -1181,7 +1182,7 @@ def test_execute_uses_one_confirmation_backup_and_changelog_for_import_and_activ
     monkeypatch.setattr(merge_module, "_acquire_writer_lock", count_lock)
     terminal_master, terminal_slave = pty.openpty()
     terminal_input = os.fdopen(terminal_slave, "r", encoding="utf-8")
-    os.write(terminal_master, b"y\n")
+    type_answer_when_prompted(monkeypatch, terminal_master, b"y\n")
     monkeypatch.setattr("sys.stdin", terminal_input)
     try:
         assert merge_module.main(

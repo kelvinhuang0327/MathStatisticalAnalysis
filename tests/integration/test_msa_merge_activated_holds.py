@@ -520,7 +520,8 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
     assert json.loads(merged.group(1)) == log["counts"]["added_rows"]
     assert json.loads(merged.group(2)) == log["counts"]["skipped_rows"]
     # Every line below is the merge output that origin/main printed before this check,
-    # plus the measured-space estimate, the space lease and the kept-space note.
+    # plus the measured-space estimate, the space lease, the kept-space note and the
+    # whole-database read summary.
     estimate_line = re.search(r"^Space estimate: .+$", output, re.MULTILINE)
     assert estimate_line is not None
     estimate_line = estimate_line.group(0)
@@ -530,6 +531,8 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
     kept_line = re.search(r"^Space kept after import: .+$", output, re.MULTILINE)
     assert kept_line is not None
     kept_line = kept_line.group(0)
+    reads = re.search(r"^Whole-DB read summary: .+\n(?:  \[.+\n)+", output, re.MULTILINE)
+    assert reads is not None
     assert output == (
         f"ACQUIRED msa-merge-import-{os.getpid()} need_gib={need_gib}\n"
         f"Target: {world.target}\nStage: {stage}\n"
@@ -547,6 +550,7 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
         f"added: {merged.group(1)}; skipped identical: {merged.group(2)}"
         f"; overlap: {log['overlap_summary']}\n"
         f"{kept_line}\n"
+        f"{reads.group(0)}"
         "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）\n"  # noqa: RUF001
         f"RELEASED msa-merge-import-{os.getpid()}\n"
     )

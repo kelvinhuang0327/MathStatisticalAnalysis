@@ -2143,6 +2143,9 @@ def test_cleanup_age_uses_twenty_and_thirty_six_hour_boundaries() -> None:
     )
     cleanup = {"observed_at": (now - timedelta(hours=37)).isoformat()}
     assert ledger.cleanup_is_expired(cleanup, now)
+    future = {"observed_at": (now + timedelta(seconds=1)).isoformat()}
+    assert ledger.cleanup_refresh_due(future, now)
+    assert ledger.cleanup_is_expired(future, now)
 
 
 def test_cleanup_freshness_label_distinguishes_refresh_and_expiry_boundaries() -> None:
@@ -2164,6 +2167,24 @@ def test_cleanup_freshness_label_distinguishes_refresh_and_expiry_boundaries() -
     assert "最近刷新失敗" in label
     assert "盤點部分完成" in label
     assert "待刷新" in label
+    assert "時間無效" in ledger.cleanup_freshness_label(observed(-1), now, refresh_failed=False)
+
+
+def test_next_scheduled_update_uses_weekday_weekend_and_cross_midnight_cadence() -> None:
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 28, 8, 30, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 28, 9, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 26, 10, 0, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 26, 11, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 26, 17, 30, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 26, 18, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 27, 23, 0, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 28, 2, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(datetime(2026, 12, 28, 8, 30)) is None
+    assert "無法判定" in ledger.schedule_notice(datetime(2026, 12, 28, 8, 30))
 
 
 def test_space_alerts_latch_once_and_clear_at_twelve_gib() -> None:
@@ -2464,6 +2485,66 @@ def test_auto_refreshes_cleanup_after_twenty_hours_and_then_reuses_snapshot(
     assert calls == [now]
     run(now + timedelta(minutes=1))
     assert calls == [now]
+
+
+def test_auto_refresh_validates_using_elapsed_refresh_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = tmp_path / "_scratch"
+    scratch.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ledger_dir = scratch / "ledger"
+    ledger_dir.mkdir()
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    old_cleanup: ledger.JsonObject = {
+        "observed_at": (now - timedelta(hours=21)).isoformat(),
+        "groups": {},
+    }
+    (ledger_dir / "state.json").write_text(json.dumps({"cleanup": old_cleanup}), encoding="utf-8")
+    observed_validation_times: list[datetime] = []
+    monotonic_ticks = iter((100.0, 200.0, 205.0, 210.0))
+
+    class FakeTime:
+        @staticmethod
+        def monotonic() -> float:
+            return next(monotonic_ticks)
+
+    monkeypatch.setattr(ledger, "time", FakeTime)
+
+    def capture_inventory(
+        _cleanup: object, _repo: Path, _scratch: Path, validation_now: datetime
+    ) -> tuple[
+        list[ledger.JsonObject], str, dict[str, ledger.JsonObject], dict[str, int], int | None
+    ]:
+        observed_validation_times.append(validation_now)
+        statuses: dict[str, ledger.JsonObject] = {
+            name: {"status": "disabled", "reason": "synthetic"} for name in ledger.LIST_CATEGORIES
+        }
+        return [], "", statuses, {}, None
+
+    monkeypatch.setattr(ledger, "_load_plan_inventory", capture_inventory)
+
+    def refresh(at: datetime) -> dict[str, object]:
+        return {
+            "observed_at": (at + timedelta(seconds=4)).isoformat(),
+            "plan_path": str(tmp_path / "plan"),
+            "groups": {},
+        }
+
+    ledger.update_page(
+        repo_root=repo,
+        scratch_root=scratch,
+        ledger_dir=ledger_dir,
+        now=now,
+        pr_fetcher=lambda _repo: ([], None),
+        free_bytes_reader=lambda _path: 20 * ledger.GIB,
+        cleanup_refresh=refresh,
+        auto=True,
+        boot_time_reader=lambda: now - timedelta(minutes=10),
+    )
+
+    assert observed_validation_times == [now + timedelta(seconds=5)]
 
 
 def test_failed_cleanup_refresh_hides_previously_valid_cleanable_preview(

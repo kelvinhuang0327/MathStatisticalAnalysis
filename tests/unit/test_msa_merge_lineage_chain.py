@@ -834,7 +834,11 @@ def test_install_lineage_schema_then_chain_mode_preview_succeeds(
         return None
 
     monkeypatch.setattr(merge_module, "prevent_idle_sleep", keep_awake)
+    # The CLI alias and confirm_owner_write's runtime global are separate references.
     monkeypatch.setattr(merge_module, "send_macos_notification", ignore_notification)
+    monkeypatch.setattr(
+        merge_module.msa_merge_runtime, "send_macos_notification", ignore_notification
+    )
 
     def approve_input(_prompt: object = "") -> str:
         return "y"

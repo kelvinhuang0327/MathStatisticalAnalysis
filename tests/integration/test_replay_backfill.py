@@ -47,6 +47,9 @@ from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_VERSION,
     SQLiteBackfillStore,
 )
+from lottolab.infrastructure.persistence.replay_history_selection_end import (
+    ReplayHistoryPageStore,
+)
 from lottolab.infrastructure.persistence.repositories import SQLiteDrawDataRepository
 from lottolab.interfaces.api.replay_backfill import create_app, create_replay_backfill_router
 from lottolab.interfaces.cli import replay_backfill as replay_backfill_cli
@@ -616,11 +619,63 @@ def test_complete_hit_positions_survive_store_and_http_projection(tmp_path: Path
     assert client.get(root + "/runs/missing").status_code == 404
     run_list = client.get(root + "/runs", params={"lottery_type": "BIG_LOTTO"})
     assert run_list.status_code == 200
-    assert {source["source_kind"] for source in run_list.json()["items"][0]["sources"]} == {
-        "OFFICIAL_HISTORICAL",
-        "CAUSAL_HISTORY",
-    }
+    run_summary = run_list.json()["items"][0]
+    assert run_summary["source_count"] == 2
+    assert run_summary["main_source"]["source_kind"] == "OFFICIAL_HISTORICAL"
+    assert "sources" not in run_summary
     assert client.get(root + "/results", params={"limit": 201}).status_code == 422
+
+
+def test_runs_api_pages_compact_source_summaries(tmp_path: Path) -> None:
+    engine, _, store = worker(
+        tmp_path, store=SQLiteBackfillStore(_test_database_path(tmp_path, "run-pages.sqlite3"))
+    )
+    run_ids = {str(engine.execute(BackfillSelection(latest=1))["run_id"])}
+    run_ids.update({"synthetic-run-1", "synthetic-run-2"})
+    with sqlite3.connect(store.database) as connection:
+        for index, run_id in enumerate(sorted(run_ids)):
+            if not run_id.startswith("synthetic-"):
+                continue
+            manifest = json.dumps(
+                {"run_id": run_id, "lottery_type": "BIG_LOTTO", "status": "COMPLETED"}
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells,created_at) "
+                    "VALUES(?,?,1,?)",
+                (run_id, manifest, f"2026-01-0{index + 1}T00:00:00+00:00"),
+            )
+            connection.execute(
+                "INSERT INTO replay_backfill_sources "
+                "(run_id,source_identity,source_kind,source_locator,source_hash,artifact_only) "
+                "VALUES(?,?,?,?,?,0)",
+                (run_id, f"source-{index}", "OFFICIAL_HISTORICAL", "fixture", "hash"),
+            )
+    app = FastAPI()
+    app.include_router(
+        create_replay_backfill_router(ReplayHistoryPageStore(store.database, read_only=True))
+    )
+    client = cast(httpx.Client, TestClient(app))
+    path = "/api/v1/replay-backfill/runs"
+    first = client.get(path, params={"limit": 1})
+    assert first.status_code == 200
+    first_payload = first.json()
+    assert first_payload["total_count"] == 3
+    assert first_payload["next_cursor"] is not None
+    summaries = list(first_payload["items"])
+    cursor = first_payload["next_cursor"]
+    while cursor is not None:
+        next_page = client.get(path, params={"limit": 1, "cursor": cursor})
+        assert next_page.status_code == 200
+        next_payload = next_page.json()
+        summaries.extend(next_payload["items"])
+        cursor = next_payload["next_cursor"]
+    assert {item["run_id"] for item in summaries} == run_ids
+    assert all(
+        item["source_count"] == 1
+        for item in summaries
+        if item["run_id"].startswith("synthetic-")
+    )
+    assert all("sources" not in item for item in summaries)
 
 
 def test_invalid_causal_history_count_rolls_back_cell_and_source_rows(tmp_path: Path) -> None:

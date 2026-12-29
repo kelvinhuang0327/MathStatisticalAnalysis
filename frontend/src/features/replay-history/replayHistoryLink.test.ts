@@ -78,6 +78,31 @@ describe('replay history deep links', () => {
     expect(readReplayHistoryLink(search)).toMatchObject({ kind: 'invalid' })
   })
 
+  it('preserves NO_ORIGINAL source parity markers', () => {
+    const href = buildReplayHistoryHref('https://lotto.test/#/ranking-matrix', {
+      lotteryType: 'BIG_LOTTO',
+      strategyId: 'research-native',
+      strategyVersion: 'v1',
+      runId: 'run-9',
+      sourceParity: {
+        conclusion: 'NO_ORIGINAL',
+        comparedPeriods: 0,
+        differentPeriods: null,
+        repairedStrategyId: null,
+        repairedStrategyEnabled: null,
+      },
+    })
+
+    expect(readReplayHistoryLink(new URL(href, 'https://lotto.test').search)).toMatchObject({
+      kind: 'exact',
+      sourceParity: {
+        conclusion: 'NO_ORIGINAL',
+        comparedPeriods: 0,
+        differentPeriods: null,
+      },
+    })
+  })
+
   it('returns the default state when no replay parameters are present', () => {
     expect(readReplayHistoryLink('?lottery=POWER_LOTTO&window=FULL&tickets=20')).toEqual({ kind: 'none' })
   })

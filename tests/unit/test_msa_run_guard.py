@@ -92,6 +92,125 @@ def _load_guard_module() -> Any:
 
 
 @pytest.mark.parametrize(
+    ("reason", "next_step", "expected"),
+    [
+        ("正式庫匯入中斷，等匯入恢復", "完成 K1", True),  # noqa: RUF001
+        ("K1 等待匯入完成", "匯入後再驗收", True),
+        ("暫存匯入檔格式錯誤", "Owner 選擇是否修復", False),
+        ("空間不足", "等 Owner 接上電源", False),
+        ("測試失敗", "修好測試再驗收", False),
+        ("等待正式庫狀態確認", "先查匯入狀態", True),
+    ],
+)
+def test_waiting_for_import_requires_a_dependent_next_step(
+    reason: str, next_step: str, expected: bool
+) -> None:
+    module = _load_guard_module()
+    assert module._waiting_for_import(reason, next_step) is expected
+
+
+def test_import_wait_limit_is_scoped_to_the_same_reason(
+    tmp_path: Path,
+) -> None:
+    module = _load_guard_module()
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=TAIPEI)
+    task = tmp_path / "task"
+    task.mkdir()
+    first = module._import_wait_started(task, now, "reason A")
+    same = module._import_wait_started(task, now + timedelta(hours=7), "reason A")
+    changed = module._import_wait_started(task, now + timedelta(hours=7), "reason B")
+    assert first == same
+    assert changed == now + timedelta(hours=7)
+
+
+def test_import_wait_exception_only_applies_to_owner_stop_or_real_rule_conflict() -> None:
+    module = _load_guard_module()
+    assert module._owner_import_exception(
+        "Owner confirms the Draft and Ready 狀態規則衝突", "Owner chooses PR state"
+    )
+    assert module._owner_import_exception(
+        "formal import failed; Owner must choose recovery", "Owner decides rollback"
+    )
+    assert not module._owner_import_exception(
+        "Owner must resolve interrupted import", "Owner chooses recovery or rollback"
+    )
+
+
+def test_finish_from_stdin_blocks_readable_import_wait_and_allows_rule_conflict(
+    tmp_path: Path,
+) -> None:
+    repo = _launcher_repository(tmp_path / "stdin-formal-state")
+    (repo / "tools" / "msa_formal_read_state.py").write_text(
+        'print("STATE=READ_FORMAL")\nprint("EVIDENCE=synthetic fixture")\n',
+        encoding="utf-8",
+    )
+    claimed = _run_guard_from_stdin(
+        repo,
+        "stdin-import-wait",
+        "--goal",
+        "stdin import wait test",
+    )
+    assert claimed.returncode == 0, claimed.stderr
+    blocked = _run_guard_from_stdin(
+        repo,
+        "--finish",
+        "stdin-import-wait",
+        "--result",
+        "1",
+        "--outcome",
+        "BLOCKED",
+        "--reason",
+        "匯入中斷，等匯入恢復後完成 K1",  # noqa: RUF001
+        "--next",
+        "完成 K1",
+    )
+    assert blocked.returncode == 4
+    assert "STATE=READ_FORMAL" in blocked.stdout
+    assert not list((repo / ".task-data" / "_scratch").glob("run-guard-*/stdin-import-wait/DONE"))
+
+    allowed = _run_guard_from_stdin(
+        repo,
+        "--finish",
+        "stdin-import-wait",
+        "--result",
+        "1",
+        "--outcome",
+        "BLOCKED",
+        "--reason",
+        "Owner confirms the Ready 狀態與 Draft 規則衝突",
+        "--next",
+        "Owner chooses the PR state",
+        "--next-by",
+        "owner",
+    )
+    assert allowed.returncode == 0, allowed.stderr
+
+    stopped_claim = _run_guard_from_stdin(
+        repo,
+        "stdin-import-owner-stop",
+        "--goal",
+        "stdin import owner stop test",
+    )
+    assert stopped_claim.returncode == 0, stopped_claim.stderr
+    stopped = _run_guard_from_stdin(
+        repo,
+        "--finish",
+        "stdin-import-owner-stop",
+        "--result",
+        "1",
+        "--outcome",
+        "BLOCKED",
+        "--reason",
+        "Owner asked me to stop while waiting for import",
+        "--next",
+        "Owner requested stop",
+        "--next-by",
+        "owner",
+    )
+    assert stopped.returncode == 0, stopped.stderr
+
+
+@pytest.mark.parametrize(
     ("scenario", "expected"),
     [
         ("valid", "wake"),

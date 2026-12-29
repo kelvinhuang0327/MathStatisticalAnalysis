@@ -6961,7 +6961,7 @@
       "evidence_path": ".task-data/_scratch/lde4-biglotto-65-ticket-best-layout-20261229/acceptance.md",
       "lottery_type": "BIG_LOTTO",
       "reason": "LDE4 固定幾何排法；沒有對應的獨立原始程式對票來源。",
-      "strategy_id": "legacy_biglotto__exhaustive_nbet_benchmark__7e19a8676bfd__best_layout_lde4",
+      "strategy_id": "legacy_biglotto__exhaustive_nbet_benchmark__7e19a8676bfd_layout",
       "strategy_version": "LDE4_K65_FIXED_LAYOUT_V1"
     }
   ],

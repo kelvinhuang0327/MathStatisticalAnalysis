@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
+from lottolab.application.biglotto_structural_variants import structural_strategy_id
 from lottolab.application.strategy_descriptors import StrategyDescriptor
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import CausalDrawRow, PortfolioBetAdapter
@@ -95,7 +96,7 @@ class _Lde4K65Adapter(PortfolioBetAdapter):
 
 _FIXED_ID = "research_biglotto_fixed_best_known_layout_k65_lde4"
 _PARENT_ID = "legacy_biglotto__exhaustive_nbet_benchmark__7e19a8676bfd"
-_VARIANT_ID = f"{_PARENT_ID}__best_layout_lde4"
+_VARIANT_ID = structural_strategy_id(_PARENT_ID)
 _VERSION = "LDE4_K65_FIXED_LAYOUT_V1"
 
 DESCRIPTORS = (

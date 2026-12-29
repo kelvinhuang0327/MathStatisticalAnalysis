@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import stat
 import sys
 import unicodedata
@@ -753,6 +752,13 @@ def _recent_draft_directories(draft_root: Path) -> tuple[Path, ...]:
     return tuple(sorted(draft_root.glob("next-round-20*"), reverse=True)[:2])
 
 
+# A run-guard code is one ASCII word; the function definition, options such as
+# --finish, and Chinese prose after msa_start are not codes.
+_START_COMMAND = re.compile(
+    r"""(?<![\w-])msa_start\s+["']?(?P<code>[A-Za-z0-9][A-Za-z0-9_-]*)(?![^\s"'`])"""
+)
+
+
 def _draft_code(path: Path | None) -> str | None:
     if path is None:
         return None
@@ -760,18 +766,23 @@ def _draft_code(path: Path | None) -> str | None:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    # Treat draft text strictly as data. Only parse the first msa_start line.
+    # Treat draft text strictly as data. Drafts explain in prose how to run
+    # msa_start before they show the command, so a line that starts with the
+    # command wins over a complete command quoted inside a sentence.
+    quoted: str | None = None
     for line in text.splitlines():
         if "msa_start" not in line or "--check-only" in line:
             continue
-        try:
-            words = shlex.split(line.strip().strip("`").strip())
-        except ValueError:
-            continue
-        for index, word in enumerate(words[:-1]):
-            if word == "msa_start":
-                return words[index + 1]
-    return None
+        command = line.strip().strip("`").strip()
+        if (match := _START_COMMAND.match(command)) is not None:
+            return match.group("code")
+        if (
+            quoted is None
+            and "--goal" in command
+            and (match := _START_COMMAND.search(command)) is not None
+        ):
+            quoted = match.group("code")
+    return quoted
 
 
 def topic_run_status(

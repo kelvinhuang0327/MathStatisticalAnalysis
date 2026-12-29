@@ -47,6 +47,9 @@ def _import_repo(tmp_path: Path) -> tuple[Path, Path]:
         "tools/msa_main_freshness.py": "VALUE = 1\n",
         "config/holdout_boundaries.json": "{}\n",
         "config/strategy_source_parity.json": "{}\n",
+        "config/strategy_parameter_sources.json": "{}\n",
+        "src/lottolab/strategies/data/__init__.py": "",
+        "src/lottolab/strategies/data/biglotto_full_strategy_catalog_v1.json": "{}\n",
     }
     for name, content in files.items():
         path = primary / name

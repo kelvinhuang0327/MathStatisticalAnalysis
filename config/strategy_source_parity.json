@@ -4510,6 +4510,26 @@
       "strategy_version": "CWMC_POOL_V2+layout_v1"
     },
     {
+      "compared_periods": 0,
+      "conclusion": "NO_ORIGINAL",
+      "different_periods": null,
+      "evidence_path": ".task-data/_scratch/lde4-biglotto-65-ticket-best-layout-20261229/acceptance.md",
+      "lottery_type": "BIG_LOTTO",
+      "reason": "LDE4 固定幾何排法；沒有對應的獨立原始程式對票來源。",
+      "strategy_id": "legacy_biglotto__exhaustive_nbet_benchmark__7e19a8676bfd__best_layout_lde4",
+      "strategy_version": "LDE4_K65_FIXED_LAYOUT_V1"
+    },
+    {
+      "compared_periods": 0,
+      "conclusion": "NO_ORIGINAL",
+      "different_periods": null,
+      "evidence_path": ".task-data/_scratch/lde4-biglotto-65-ticket-best-layout-20261229/acceptance.md",
+      "lottery_type": "BIG_LOTTO",
+      "reason": "LDE4 固定幾何排法；沒有對應的獨立原始程式對票來源。",
+      "strategy_id": "research_biglotto_fixed_best_known_layout_k65_lde4",
+      "strategy_version": "LDE4_K65_FIXED_LAYOUT_V1"
+    },
+    {
       "compared_periods": 20,
       "conclusion": "SAME",
       "different_periods": 0,
@@ -6943,26 +6963,6 @@
       "repaired_strategy_id": null,
       "strategy_id": "zonal_entropy_2bet_layout",
       "strategy_version": "v0.1-p638-wave1+layout_v1"
-    },
-    {
-      "compared_periods": 0,
-      "conclusion": "NO_ORIGINAL",
-      "different_periods": null,
-      "evidence_path": ".task-data/_scratch/lde4-biglotto-65-ticket-best-layout-20261229/acceptance.md",
-      "lottery_type": "BIG_LOTTO",
-      "reason": "LDE4 固定幾何排法；沒有對應的獨立原始程式對票來源。",
-      "strategy_id": "research_biglotto_fixed_best_known_layout_k65_lde4",
-      "strategy_version": "LDE4_K65_FIXED_LAYOUT_V1"
-    },
-    {
-      "compared_periods": 0,
-      "conclusion": "NO_ORIGINAL",
-      "different_periods": null,
-      "evidence_path": ".task-data/_scratch/lde4-biglotto-65-ticket-best-layout-20261229/acceptance.md",
-      "lottery_type": "BIG_LOTTO",
-      "reason": "LDE4 固定幾何排法；沒有對應的獨立原始程式對票來源。",
-      "strategy_id": "legacy_biglotto__exhaustive_nbet_benchmark__7e19a8676bfd_layout",
-      "strategy_version": "LDE4_K65_FIXED_LAYOUT_V1"
     }
   ],
   "schema_version": 1

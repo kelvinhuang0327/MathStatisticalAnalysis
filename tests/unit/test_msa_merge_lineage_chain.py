@@ -8,7 +8,6 @@ import sqlite3
 import statistics
 import tempfile
 import time
-import traceback
 from collections.abc import Callable, Sequence
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -827,25 +826,17 @@ def test_install_lineage_schema_then_chain_mode_preview_succeeds(
         merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
     )
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(
+        merge_module.msa_merge_runtime, "_discard_input_typed_before_prompt", lambda: None
+    )
 
     def approve_input(_prompt: object = "") -> str:
         return "y"
 
     monkeypatch.setattr("builtins.input", approve_input)
 
-    original_install = merge_module._install_lineage_schema
-    install_errors: list[str] = []
-
-    def traced_install(*, check_only: bool, clone_target: Path | None = None) -> int:
-        try:
-            return original_install(check_only=check_only, clone_target=clone_target)
-        except Exception:
-            install_errors.append(traceback.format_exc())
-            raise
-
-    monkeypatch.setattr(merge_module, "_install_lineage_schema", traced_install)
     installed = merge_module.main(["--install-lineage-schema", "--clone-target", str(target)])
-    assert installed == 0, "".join(install_errors)
+    assert installed == 0
     assert "Lineage schema installed" in capsys.readouterr().out
 
     preview = merge_module.main(

@@ -827,6 +827,15 @@ def test_install_lineage_schema_then_chain_mode_preview_succeeds(
     )
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
 
+    def keep_awake(_pid: int) -> bool:
+        return True
+
+    def ignore_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(merge_module, "prevent_idle_sleep", keep_awake)
+    monkeypatch.setattr(merge_module, "send_macos_notification", ignore_notification)
+
     def approve_input(_prompt: object = "") -> str:
         return "y"
 

@@ -41,13 +41,13 @@ from typing import Any, Literal, NamedTuple, cast
 
 from fastapi.routing import APIRoute
 
-from tools import msa_merge_runtime
-
 if __package__:
     from .msa_main_freshness import check_main_freshness, check_official_tool_version
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
+
+from tools import msa_merge_runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 

@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import sqlite3
 import ssl
 import subprocess
@@ -1315,6 +1316,229 @@ def run_official_sync(
     return count
 
 
+def database_latest_by_game(database_path: Path) -> dict[str, tuple[str, str]]:
+    """Return each game's latest stored period and date using numeric period order."""
+
+    with sqlite3.connect(f"file:{database_path.resolve()}?mode=ro", uri=True) as connection:
+        rows = connection.execute(
+            "SELECT lottery_type, draw_number, draw_date FROM draws "
+            "WHERE lottery_type IN (?, ?, ?)",
+            GAMES,
+        ).fetchall()
+    latest: dict[str, tuple[str, str]] = {}
+    for game in GAMES:
+        periods = [
+            (int(str(number)), str(number), str(draw_date))
+            for kind, number, draw_date in rows
+            if kind == game
+        ]
+        if periods:
+            _, number, draw_date = max(periods)
+            latest[game] = (number, draw_date)
+    return latest
+
+
+def owner_sync_precheck(project_root: Path, target: Path) -> str | None:
+    """Reject active imports, unfinished batch checks, or an already writable target."""
+
+    try:
+        queue = import_queue_status(project_root)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return f"無法確認正式回測庫匯入狀態: {exc}; 同步未開始。"
+    active = queue.get("active_runs")
+    uncertain = queue.get("uncertain_runs")
+    if active or uncertain:
+        return "正式回測庫匯入正在執行或狀態不明; 同步未開始。"
+    recovery = queue.get("batch_recovery")
+    recovery_data = cast(dict[str, object], recovery) if isinstance(recovery, dict) else {}
+    if recovery_data.get("blocks_import") is True:
+        marker = str(recovery_data.get("marker", "MERGE_PENDING.json"))
+        return f"存在待整批檢查標記 {marker}; 同步未開始。"
+
+    registry_path = target.parent / "database-locations.json"
+    try:
+        document: dict[str, object] = json.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return f"無法安全讀取寫入權限登記: {exc}; 同步未開始。"
+    writable = document.get("writable_databases")
+    if not isinstance(writable, list):
+        return "寫入權限登記格式無效; 同步未開始。"
+    writable_values = cast(list[object], writable)
+    if any(not isinstance(item, str) for item in writable_values):
+        return "寫入權限登記格式無效; 同步未開始。"
+    if target.name in writable_values:
+        return f"{target.name} 原本已開啟寫入權限, 可能有人正在使用; 同步未開始。"
+    expected_target = project_root / "data" / "databases" / "lottolab.db"
+    if target.absolute() != expected_target.absolute() or target.is_symlink():
+        return "目標不是正式專案資料庫; 同步未開始。"
+    return None
+
+
+def import_queue_status(project_root: Path) -> dict[str, Any]:
+    """Read official import queue status without importing its heavy merge module."""
+
+    queue_tool = project_root / "tools" / "msa_import_queue.py"
+    completed = subprocess.run(
+        [sys.executable, "-B", str(queue_tool), "status"],
+        cwd=project_root,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=30,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "msa_import_queue.py status returned "
+            f"{completed.returncode}: {completed.stderr.strip()}"
+        )
+    value: object = json.loads(completed.stdout)
+    if not isinstance(value, dict):
+        raise ValueError("import queue status is not an object")
+    return cast(dict[str, Any], value)
+
+
+def _registered_writable_state(target: Path) -> bool | None:
+    """Read whether the canonical database is registered writable, or return unknown."""
+
+    try:
+        value: object = json.loads(
+            (target.parent / "database-locations.json").read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    document = cast(dict[str, object], value)
+    writable = document.get("writable_databases")
+    if not isinstance(writable, list):
+        return None
+    names = cast(list[object], writable)
+    if any(not isinstance(name, str) for name in names):
+        return None
+    return target.name in names
+
+
+def owner_sync(project_root: Path, target: Path) -> int:
+    """Preview, preserve three separate confirmations, and always offer to close writes."""
+
+    reason = owner_sync_precheck(project_root, target)
+    if reason is not None:
+        print(f"ERROR: {reason}", file=sys.stderr)
+        return 1
+
+    before = database_latest_by_game(target)
+    preview_source, preview_sha256 = _official_sync_plan(
+        target,
+        as_of=datetime.now(ZoneInfo("Asia/Taipei")).date(),
+        fixture=None,
+    )
+    _report_official_sync(target, preview_source)
+    print(
+        f"AS OF: {datetime.now(ZoneInfo('Asia/Taipei')).date().isoformat()}  "
+        f"batch SHA-256: {preview_sha256}"
+    )
+    print("PREVIEW only; no database was written")
+    if not preview_source:
+        print("沒有新開獎; 未開啟寫入權限, 未變更登記或紀錄。")
+        return 0
+
+    command_base = [
+        sys.executable,
+        "-c",
+        "from lottolab.interfaces.cli.main import app; app()",
+    ]
+    add_command = [*command_base, "db-registry", "add-writable", target.name]
+    remove_command = [*command_base, "db-registry", "remove-writable", target.name]
+    sync_command = [sys.executable, str(Path(__file__).resolve()), "--official", "--execute"]
+    permission_attempted = False
+    result = 1
+    try:
+        print("第一個 y: 確認開啟正式資料庫寫入權限。")
+        permission_attempted = True
+        added = subprocess.run(add_command, cwd=project_root, check=False)
+        if added.returncode != 0:
+            print("開啟權限未完成; 資料庫維持唯讀。")
+            return added.returncode
+        print("第二個 y: 確認正式開獎資料同步寫入。")
+        synced = subprocess.run(sync_command, cwd=project_root, check=False)
+        result = synced.returncode
+    except KeyboardInterrupt:
+        print("收到 Ctrl-C; 將進入關閉寫入權限步驟。", file=sys.stderr)
+        result = 130
+    except BaseException as exc:
+        print(f"同步流程出錯: {exc}", file=sys.stderr)
+        result = 1
+    finally:
+        writable_state = _registered_writable_state(target) if permission_attempted else False
+        if writable_state is not False:
+            print("第三個 y: 確認關閉正式資料庫寫入權限。")
+            try:
+                removed = subprocess.run(remove_command, cwd=project_root, check=False)
+                if removed.returncode != 0 or _registered_writable_state(target) is not False:
+                    print(
+                        "ERROR: 寫入權限未能確認關閉。請直接貼上: "
+                        + shlex.join(remove_command),
+                        file=sys.stderr,
+                    )
+                    result = result or removed.returncode or 1
+                elif result == 0:
+                    after = database_latest_by_game(target)
+                    for game in GAMES:
+                        old = before.get(game, ("未知", "未知"))[0]
+                        new = after.get(game, ("未知", "未知"))[0]
+                        print(f"{game}: {old} → {new}")
+                    print("結算前瞻預測: tools/msa_weekly_cycle.py --read-only-local-preview")
+            except BaseException as exc:
+                print(
+                    f"ERROR: 關閉寫入權限步驟出錯: {exc}。請直接貼上: "
+                    + shlex.join(remove_command),
+                    file=sys.stderr,
+                )
+                result = result or 1
+    return result
+
+
+def _owner_status(project_root: Path, target: Path) -> int:
+    """Print read-only local latest periods, dates, official increments, and registry state."""
+
+    try:
+        latest = database_latest_by_game(target)
+        source, _ = plan_official_sync(
+            target,
+            as_of=datetime.now(ZoneInfo("Asia/Taipei")).date(),
+            transport=None,
+        )
+        registry_path = target.parent / "database-locations.json"
+        registry_document: object = json.loads(registry_path.read_text(encoding="utf-8"))
+        if not isinstance(registry_document, dict):
+            raise ValueError("database registry is not an object")
+        registry_data = cast(dict[str, object], registry_document)
+        writable = registry_data.get("writable_databases")
+        if not isinstance(writable, list):
+            raise ValueError("writable_databases is not a list")
+        writable_names = cast(list[object], writable)
+    except BaseException as exc:
+        reason = unreachable_reason(exc)
+        if reason == "TLS_VERIFICATION":
+            cause = "官網憑證驗證失敗"
+        elif reason == "NETWORK":
+            cause = "網路連線失敗"
+        elif isinstance(exc, (ValueError, UnicodeDecodeError)):
+            cause = "官網格式或資料驗證改變"
+        else:
+            cause = "資料庫或本機讀取失敗"
+        print(f"ERROR: {cause}: {exc}", file=sys.stderr)
+        print("受限環境常見網路或憑證失敗; 本次沒有寫入。", file=sys.stderr)
+        return 1
+    print("唯讀狀態; 未修改資料庫、登記或變更紀錄。")
+    for game in GAMES:
+        number, draw_date = latest.get(game, ("無資料", "無資料"))
+        count = sum(1 for kind, _ in source if kind == game)
+        print(f"{game}: 最新期號={number} 開獎日={draw_date} 官網可補={count} 期")
+        print(f"正式資料庫寫入權限={'開' if target.name in writable_names else '關'}")
+    return 0
+
+
 def main() -> int:
     version_status = check_official_tool_version("msa_sync_draws", tool_path=Path(__file__))
     if version_status:
@@ -1369,7 +1593,27 @@ def main() -> int:
         action="store_true",
         help="fetch and validate official Taiwan Lottery results, then preview missing periods",
     )
+    parser.add_argument(
+        "--owner-sync",
+        action="store_true",
+        help="preview, then confirm permission, official sync, and permission closure",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="read-only local latest periods, official increments, and write permission",
+    )
     args = parser.parse_args()
+    if args.owner_sync and args.status:
+        parser.error("--owner-sync and --status are separate commands")
+    if args.owner_sync or args.status:
+        if args.official or args.execute or args.database is not None or args.as_of is not None:
+            parser.error("--owner-sync and --status do not combine with --official options")
+        if args.fixture_dir is not None or args.offline_fixture_dir is not None:
+            parser.error("--owner-sync and --status require the live official provider")
+        project = _project_root()
+        target = project / "data" / "databases" / "lottolab.db"
+        return _owner_status(project, target) if args.status else owner_sync(project, target)
     if args.official and (
         args.sync_scheduler
         or args.source is not None

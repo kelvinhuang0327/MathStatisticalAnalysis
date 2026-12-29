@@ -1932,6 +1932,7 @@ def _run(
         written_items: list[dict[str, Any]] = []
         batch_before_sha256: str | None = None
         batch_marker_created = False
+        stopped_between_items = False
         batch_backup_path = items[0].backup_path if items else None
         try:
             _write_run_state(state)
@@ -2106,6 +2107,7 @@ def _run(
                     _write_run_state(state)
                     if index + 1 < len(items):
                         if clone_target is None and (code := _formal_freshness()):
+                            stopped_between_items = True
                             raise ValueError(
                                 "匯入或備份相依檔在批次執行期間更新; "
                                 f"已停止下一份來源 (freshness exit {code})"
@@ -2149,7 +2151,9 @@ def _run(
                             clone_target,
                             state=state,
                             lock_held=True,
-                            partial_failure=True,
+                            # A code-change stop between items leaves only whole,
+                            # committed items, so keep them and check the batch.
+                            partial_failure=not stopped_between_items,
                         )
                     except BaseException as final_exc:
                         state["reason"] = (

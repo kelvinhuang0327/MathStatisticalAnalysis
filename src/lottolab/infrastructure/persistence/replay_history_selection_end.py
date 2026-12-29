@@ -40,6 +40,146 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
             period=period,
         )
 
+    def latest_run_id(self, lottery_type: str) -> str | None:
+        """Find the newest history run without decoding every persisted manifest."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT run_id FROM replay_backfill_runs "
+                "WHERE json_extract(manifest_json, '$.lottery_type')=? "
+                "AND json_type(manifest_json, '$.reference_projection') IS NULL "
+                "ORDER BY created_at DESC,run_id LIMIT 1",
+                (lottery_type,),
+            ).fetchone()
+        return None if row is None else str(row[0])
+
+    def run_listing_index(self, lottery_type: str | None) -> list[tuple[str, str]]:
+        """Return the small stable identity snapshot used to validate list cursors."""
+        where = ""
+        parameters: tuple[object, ...] = ()
+        if lottery_type is not None:
+            where = "WHERE json_extract(manifest_json, '$.lottery_type')=? "
+            parameters = (lottery_type,)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT run_id,created_at FROM replay_backfill_runs "
+                + where
+                + "ORDER BY created_at DESC,run_id",
+                parameters,
+            ).fetchall()
+        return [(str(run_id), str(created_at)) for run_id, created_at in rows]
+
+    def run_listing_page(
+        self, lottery_type: str | None, *, offset: int, limit: int
+    ) -> list[JsonObject]:
+        """Load manifests and compact source summaries only for the requested page."""
+        where = ""
+        parameters: tuple[object, ...] = ()
+        if lottery_type is not None:
+            where = "WHERE json_extract(manifest_json, '$.lottery_type')=? "
+            parameters = (lottery_type,)
+        with self._connect() as connection:
+            run_rows = connection.execute(
+                "SELECT run_id,manifest_json,expected_cells,created_at "
+                "FROM replay_backfill_runs "
+                + where
+                + "ORDER BY created_at DESC,run_id LIMIT ? OFFSET ?",
+                (*parameters, limit, offset),
+            ).fetchall()
+            run_ids = [str(row[0]) for row in run_rows]
+            source_counts: dict[str, tuple[int, int]] = {}
+            main_sources: dict[str, tuple[object, ...]] = {}
+            if run_ids:
+                placeholders = ",".join("?" for _ in run_ids)
+                count_rows = connection.execute(
+                    "SELECT run_id,COUNT(*),SUM(CASE WHEN source_kind='CAUSAL_HISTORY' "
+                    "THEN 1 ELSE 0 END) FROM replay_backfill_sources WHERE run_id IN ("
+                    + placeholders
+                    + ") GROUP BY run_id",
+                    run_ids,
+                ).fetchall()
+                source_counts = {
+                    str(run_id): (int(count), int(causal_count or 0))
+                    for run_id, count, causal_count in count_rows
+                }
+                for run_id in run_ids:
+                    count, causal_count = source_counts.get(run_id, (0, 0))
+                    if count == 0 or (count > 1 and causal_count == 0):
+                        continue
+                    source_filter = "" if count == 1 else " AND source_kind!='CAUSAL_HISTORY'"
+                    source_row = connection.execute(
+                        "SELECT source_identity,source_kind,source_locator,source_hash,"
+                        "artifact_only "
+                        "FROM replay_backfill_sources WHERE run_id=?"
+                        + source_filter
+                        + " ORDER BY source_identity LIMIT 1",
+                        (run_id,),
+                    ).fetchone()
+                    if source_row is not None:
+                        main_sources[run_id] = tuple(source_row)
+
+        items: list[JsonObject] = []
+        for run_id, manifest_json, expected_cells, created_at in run_rows:
+            manifest_value: object = json.loads(manifest_json)
+            if not isinstance(manifest_value, dict):
+                raise ValueError("run manifest is invalid")
+            manifest = cast(dict[str, object], manifest_value)
+            if manifest.get("run_id") not in (None, run_id):
+                raise ValueError("run manifest identity does not match stored run")
+            source_count, causal_count = source_counts.get(str(run_id), (0, 0))
+            chosen = main_sources.get(str(run_id))
+            main_source: JsonObject | None = None
+            if chosen is not None:
+                main_source = {
+                    "source_identity": chosen[0],
+                    "source_kind": chosen[1],
+                    "source_locator": chosen[2],
+                    "source_hash": chosen[3],
+                    "artifact_only": bool(chosen[4]),
+                }
+            status = manifest.get("status", manifest.get("run_status"))
+            status_counts = manifest.get("status_counts")
+            raw_target_count = manifest.get("target_draw_count")
+            items.append(
+                {
+                    "run_id": run_id,
+                    "lottery_type": manifest.get("lottery_type"),
+                    "created_at": created_at,
+                    "execution_version": manifest.get("execution_version"),
+                    "dataset_identity": manifest.get("dataset_identity"),
+                    "source_identity": (
+                        main_source.get("source_identity")
+                        if main_source is not None
+                        else manifest.get("source_identity")
+                    ),
+                    "source_kind": (
+                        main_source.get("source_kind")
+                        if main_source is not None
+                        else manifest.get("source_kind")
+                    ),
+                    "source_locator": (
+                        main_source.get("source_locator")
+                        if main_source is not None
+                        else manifest.get("source_locator")
+                    ),
+                    "source_hash": (
+                        main_source.get("source_hash")
+                        if main_source is not None
+                        else manifest.get("source_hash")
+                    ),
+                    "source_count": source_count,
+                    "main_source": main_source,
+                    "target_draw_count": (
+                        raw_target_count
+                        if type(raw_target_count) is int and raw_target_count >= 0
+                        else None
+                    ),
+                    "expected_cell_count": expected_cells,
+                    "status": status if isinstance(status, str) and status.strip() else "UNKNOWN",
+                    "status_counts": status_counts if isinstance(status_counts, dict) else None,
+                }
+            )
+        return items
+
     def selection_scope(self, lottery_type: str, run_id: str | None) -> tuple[int, int]:
         """Return the configured end and number of run targets hidden after it."""
         bound = selection_upper_bound(lottery_type)

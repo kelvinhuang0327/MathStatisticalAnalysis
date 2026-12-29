@@ -226,6 +226,28 @@ describe('explicit read-only ranking preview', () => {
     }
   })
 
+  it('accepts NO_ORIGINAL source parity entries for native research strategies', async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValue(
+      response(payload({
+        items: [row({
+          source_parity: {
+            conclusion: 'NO_ORIGINAL',
+            compared_periods: 0,
+            different_periods: null,
+            repaired_strategy_id: null,
+            repaired_strategy_enabled: null,
+          },
+        })],
+      })),
+    )
+    const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, request)
+    expect(result.items[0]?.source_parity).toMatchObject({
+      conclusion: 'NO_ORIGINAL',
+      compared_periods: 0,
+      different_periods: null,
+    })
+  })
+
   it('accepts nullable family verdict and rejects malformed verdict or exclusion payloads', async () => {
     for (const family_verdict of [null, undefined]) {
       const request = vi.fn<typeof fetch>().mockResolvedValue(response(payload({ family_verdict })))

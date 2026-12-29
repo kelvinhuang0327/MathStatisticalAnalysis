@@ -404,8 +404,24 @@ def test_list_open_includes_draft_path_and_missing_draft_is_safe(tmp_path: Path)
     drafts.mkdir()
     path = drafts / "OPEN1.md"
     path.write_text("No command here.\n", encoding="utf-8")
-    opened = run(root, "--draft-root", str(tmp_path), "list", "--open")
+    opened = run(
+        root,
+        "--draft-root",
+        str(tmp_path),
+        "--run-guard-root",
+        str(tmp_path),
+        "list",
+        "--open",
+    )
     assert "OPEN1" in opened.stdout and str(path) in opened.stdout
     path.unlink()
-    missing = run(root, "--draft-root", str(tmp_path), "list", "--open")
+    missing = run(
+        root,
+        "--draft-root",
+        str(tmp_path),
+        "--run-guard-root",
+        str(tmp_path),
+        "list",
+        "--open",
+    )
     assert "OPEN1" in missing.stdout and "draft_path=none" in missing.stdout

@@ -252,6 +252,181 @@ def test_collect_only_stats_formal_database_and_never_opens_it(
     )
 
 
+def _write_complete_guard_fixture(root: Path, marker: dict[str, object] | None = None) -> Path:
+    source = root / "stage.sqlite3"
+    source.write_bytes(b"stage metadata only")
+    merge_dir = root / ".task-data/_scratch/msa_merge_status"
+    merge_dir.mkdir(parents=True)
+    (merge_dir / "latest.json").write_text(
+        json.dumps(_status(stage="已中斷")), encoding="utf-8"
+    )
+    (merge_dir / "history.jsonl").write_text("", encoding="utf-8")
+    queue_dir = root / ".task-data/_scratch/msa-import-queue"
+    (queue_dir / "runs").mkdir(parents=True)
+    (queue_dir / "latest.json").write_text(
+        json.dumps({"phase": "FINISHED"}), encoding="utf-8"
+    )
+    databases = root / "data/databases"
+    (databases / "locks").mkdir(parents=True)
+    (databases / "MERGE_CHANGELOG.jsonl").write_text("", encoding="utf-8")
+    (databases / "replay-backfill.sqlite3").write_bytes(b"metadata only")
+    if marker is not None:
+        (databases / "replay-backfill.sqlite3.batch-integrity.json").write_text(
+            json.dumps(marker), encoding="utf-8"
+        )
+    return source
+
+
+def _absent_process_identity(
+    pid: int, source_path: Path, expected_started_at: str | None
+) -> str:
+    del pid, source_path, expected_started_at
+    return "ABSENT"
+
+
+@pytest.mark.parametrize(
+    "marker_value",
+    [
+        {},
+        {"written_items": "not-a-list"},
+        {"written_items": None},
+    ],
+    ids=["missing-written-items", "wrong-written-items-type", "null-written-items"],
+)
+def test_malformed_batch_marker_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    marker_value: dict[str, object],
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root, marker_value)
+    monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    metadata = cast(dict[str, object], report["formal_write_metadata"])
+    assert metadata["batch_marker_written_items"] is None
+    assert metadata["batch_marker_written_items_valid"] is False
+    assert report["global_read_guard"] == "UNKNOWN"
+
+
+def test_valid_batch_marker_uses_written_item_count_for_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root, {"written_items": [{}]})
+    monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    metadata = cast(dict[str, object], report["formal_write_metadata"])
+    assert metadata["batch_marker_written_items"] == 1
+    assert metadata["batch_marker_written_items_valid"] is True
+    assert report["global_read_guard"] == "WAIT"
+
+
+def test_empty_valid_batch_marker_requires_independent_state_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root, {"written_items": []})
+    monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    metadata = cast(dict[str, object], report["formal_write_metadata"])
+    assert metadata["batch_marker_written_items"] == 0
+    assert metadata["batch_marker_written_items_valid"] is True
+    assert report["global_read_guard"] == "REQUIRES_INDEPENDENT_FORMAL_READ_STATE_CHECK"
+
+
+@pytest.mark.parametrize(
+    "missing_input",
+    [
+        "merge-latest",
+        "merge-latest-malformed",
+        "merge-history",
+        "queue-latest",
+        "queue-latest-malformed",
+        "runs-directory",
+        "run-state",
+        "run-state-malformed",
+        "lease-directory",
+        "changelog",
+        "changelog-malformed",
+        "formal-target",
+    ],
+)
+def test_missing_guard_inputs_are_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_input: str,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root)
+    scratch = root / ".task-data/_scratch"
+    merge_dir = scratch / "msa_merge_status"
+    queue_dir = scratch / "msa-import-queue"
+    databases = root / "data/databases"
+    if missing_input == "merge-latest":
+        (merge_dir / "latest.json").unlink()
+    elif missing_input == "merge-latest-malformed":
+        (merge_dir / "latest.json").write_text("{bad", encoding="utf-8")
+    elif missing_input == "merge-history":
+        (merge_dir / "history.jsonl").unlink()
+    elif missing_input == "queue-latest":
+        (queue_dir / "latest.json").unlink()
+    elif missing_input == "queue-latest-malformed":
+        (queue_dir / "latest.json").write_text("[]", encoding="utf-8")
+    elif missing_input == "runs-directory":
+        (queue_dir / "runs").rmdir()
+    elif missing_input == "run-state":
+        (queue_dir / "runs/run-1").mkdir()
+    elif missing_input == "run-state-malformed":
+        run_dir = queue_dir / "runs/run-1"
+        run_dir.mkdir()
+        (run_dir / "state.json").write_text("{bad", encoding="utf-8")
+    elif missing_input == "lease-directory":
+        (databases / "locks").rmdir()
+    elif missing_input == "changelog":
+        (databases / "MERGE_CHANGELOG.jsonl").unlink()
+    elif missing_input == "changelog-malformed":
+        (databases / "MERGE_CHANGELOG.jsonl").write_text("[]\n", encoding="utf-8")
+    else:
+        (databases / "replay-backfill.sqlite3").unlink()
+    monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    assert report["global_read_guard"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("directory", ["runs", "leases"])
+def test_symlink_guard_directories_are_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root)
+    if directory == "runs":
+        guarded = root / ".task-data/_scratch/msa-import-queue/runs"
+    else:
+        guarded = root / "data/databases/locks"
+    replacement = root / "replacement"
+    replacement.mkdir()
+    guarded.rmdir()
+    guarded.symlink_to(replacement, target_is_directory=True)
+    monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    assert report["global_read_guard"] == "UNKNOWN"
+
+
 def test_exact_source_and_time_are_required() -> None:
     wrong_source = _status(source_path="/scratch/other.sqlite3")
     wrong_time = _status(entered_at="2026-12-29T11:32:00+00:00")

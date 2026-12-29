@@ -344,32 +344,61 @@ def classify(
 
 def collect(root: Path, pid: int, source: Path, started_at: str | None,
             verification_path: Path | None) -> dict[str, Any]:
+    guard_input_issues: list[str] = []
     scratch = root / ".task-data" / "_scratch"
     merge_status = scratch / "msa_merge_status"
     queue_status = scratch / "msa-import-queue"
     latest_merge = read_metadata(merge_status / "latest.json")
+    if (
+        latest_merge is None
+        or not isinstance(latest_merge.get("pid"), int)
+        or not isinstance(latest_merge.get("source_path"), str)
+        or not isinstance(latest_merge.get("entered_at"), str)
+        or not isinstance(latest_merge.get("stage"), str)
+    ):
+        guard_input_issues.append("merge status latest metadata missing or unreadable")
     history_path = merge_status / "history.jsonl"
     merge_records: list[dict[str, Any]] = []
     if latest_merge is not None:
         merge_records.append(latest_merge)
     history, history_error = read_jsonl_tail(history_path)
     merge_records.extend(history)
+    if history_error is not None:
+        guard_input_issues.append("merge status history missing or contains invalid records")
     queue_records: list[dict[str, Any]] = []
     latest_queue = read_metadata(queue_status / "latest.json")
+    if latest_queue is None or not isinstance(latest_queue.get("phase"), str):
+        guard_input_issues.append("queue latest metadata missing or unreadable")
     if latest_queue is not None:
         latest_queue["observed_phase"] = observe_queue_phase(latest_queue)
         queue_records.append(latest_queue)
     runs_directory = queue_status / "runs"
-    if runs_directory.is_dir() and not runs_directory.is_symlink():
-        for run_dir in runs_directory.iterdir():
-            if not run_dir.is_dir() or run_dir.is_symlink():
-                continue
-            row = read_metadata(run_dir / "state.json")
-            if row is not None:
+    try:
+        runs_directory.lstat()
+        if runs_directory.is_symlink() or not runs_directory.is_dir():
+            guard_input_issues.append("queue runs directory is a symlink or not a directory")
+        else:
+            try:
+                run_entries = list(runs_directory.iterdir())
+            except OSError:
+                run_entries = []
+                guard_input_issues.append("queue runs directory is not readable")
+            for run_dir in run_entries:
+                if not run_dir.is_dir() or run_dir.is_symlink():
+                    guard_input_issues.append("queue runs directory contains a non-directory entry")
+                    continue
+                row = read_metadata(run_dir / "state.json")
+                if row is None:
+                    guard_input_issues.append("queue run state missing or unreadable")
+                    continue
                 row["observed_phase"] = observe_queue_phase(row)
                 queue_records.append(row)
+    except OSError:
+        guard_input_issues.append("queue runs directory missing or unreadable")
     changelog_path = root / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
     changelog, changelog_error = read_jsonl_tail(changelog_path)
+    if changelog_error is not None:
+        guard_input_issues.append("merge changelog missing or contains invalid records")
     verification = read_metadata(verification_path) if verification_path else None
     proc = process_identity(pid, source, started_at)
     report = classify(
@@ -392,8 +421,11 @@ def collect(root: Path, pid: int, source: Path, started_at: str | None,
             "inode": stat.st_ino,
             "is_symlink": target.is_symlink(),
         }
+        if target.is_symlink() or not target.is_file():
+            guard_input_issues.append("formal target is a symlink or not a regular file")
     except OSError as exc:
         report["formal_target_stat"] = {"error": type(exc).__name__}
+        guard_input_issues.append("formal target metadata unavailable")
     report["diagnostic"] = {
         "merge_status_latest_available": latest_merge is not None,
         "merge_history_rows_read": len(history),
@@ -415,38 +447,69 @@ def collect(root: Path, pid: int, source: Path, started_at: str | None,
         }
     except OSError as exc:
         source_stat = {"error": type(exc).__name__}
+        guard_input_issues.append("source metadata unavailable")
     report["source_stat"] = source_stat
+    if source.is_symlink():
+        guard_input_issues.append("source is a symlink")
 
     sidecars: list[str] = []
     for suffix in ("-journal", "-wal", "-shm"):
         candidate = Path(f"{target}{suffix}")
-        if candidate.exists() or candidate.is_symlink():
+        try:
+            candidate.lstat()
             sidecars.append(suffix)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            guard_input_issues.append(f"formal target sidecar {suffix} metadata unavailable")
     lease_directory = root / "data" / "databases" / "locks"
     leases: list[dict[str, Any]] = []
-    if lease_directory.is_dir() and not lease_directory.is_symlink():
-        for path in lease_directory.glob("*.lease.json"):
-            metadata = read_metadata(path)
-            leases.append(
-                {
-                    "name": path.name,
-                    "readable": metadata is not None,
-                    "task_id": metadata.get("task_id") if metadata else None,
-                    "creator_pid": metadata.get("creator_pid") if metadata else None,
-                }
-            )
+    try:
+        lease_directory.lstat()
+        if lease_directory.is_symlink() or not lease_directory.is_dir():
+            guard_input_issues.append("lease directory is a symlink or not a directory")
+        else:
+            try:
+                lease_paths = list(lease_directory.glob("*.lease.json"))
+            except OSError:
+                lease_paths = []
+                guard_input_issues.append("lease directory is not readable")
+            for path in lease_paths:
+                metadata = read_metadata(path)
+                leases.append(
+                    {
+                        "name": path.name,
+                        "readable": metadata is not None,
+                        "task_id": metadata.get("task_id") if metadata else None,
+                        "creator_pid": metadata.get("creator_pid") if metadata else None,
+                    }
+                )
+                if metadata is None:
+                    guard_input_issues.append("lease metadata missing or unreadable")
+    except OSError:
+        guard_input_issues.append("lease directory missing or unreadable")
     marker_path = root / "data" / "databases" / "replay-backfill.sqlite3.batch-integrity.json"
     marker = read_metadata(marker_path)
-    marker_present = marker_path.exists() or marker_path.is_symlink()
+    try:
+        marker_path.lstat()
+        marker_present = True
+    except FileNotFoundError:
+        marker_present = False
+    except OSError:
+        marker_present = False
+        guard_input_issues.append("batch integrity marker metadata unavailable")
     marker_written: int | None = None
     if marker is not None and isinstance(marker.get("written_items"), list):
         marker_written = len(cast(list[object], marker["written_items"]))
+    if marker_present and marker_written is None:
+        guard_input_issues.append("batch integrity marker missing written_items list")
     report["formal_write_metadata"] = {
         "sidecars": sidecars,
         "leases": leases,
         "batch_marker_present": marker_present,
         "batch_marker_readable": marker is not None if marker_present else None,
         "batch_marker_written_items": marker_written,
+        "batch_marker_written_items_valid": marker_written is not None if marker_present else None,
     }
     if latest_merge is not None:
         latest_pid = latest_merge.get("pid")
@@ -510,6 +573,10 @@ def collect(root: Path, pid: int, source: Path, started_at: str | None,
         if uncertain_queue
         else "REQUIRES_INDEPENDENT_FORMAL_READ_STATE_CHECK"
     )
+    if report["global_read_guard"] != "WAIT" and guard_input_issues:
+        report["global_read_guard"] = "UNKNOWN"
+    diagnostics = cast(dict[str, Any], report["diagnostic"])
+    diagnostics["global_read_guard_input_issues"] = list(dict.fromkeys(guard_input_issues))
     return report
 
 

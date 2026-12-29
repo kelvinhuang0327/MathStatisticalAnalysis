@@ -103,10 +103,10 @@ def test_list_reports_run_guard_state(tmp_path: Path) -> None:
     claim_topic(root, "ONE", "A distinct topic")
     guard = add_execution(tmp_path, "ONE", "A distinct topic")
     listed = list_topics(root, tmp_path)
-    assert "run=registered" in listed.stdout
+    assert "run=進行中" in listed.stdout
     (guard / "DONE").write_text(json.dumps({"code": "ONE", "outcome": "COMPLETED"}))
     finished = list_topics(root, tmp_path)
-    assert "run=finished" in finished.stdout
+    assert "run=已完成" in finished.stdout
 
 
 def test_list_matches_uppercase_exact_code_case_insensitively(tmp_path: Path) -> None:
@@ -116,7 +116,7 @@ def test_list_matches_uppercase_exact_code_case_insensitively(tmp_path: Path) ->
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=finished" in listed.stdout
+    assert "run=已完成" in listed.stdout
 
 
 def test_list_reconciles_one_dated_full_code_with_same_goal(tmp_path: Path) -> None:
@@ -131,7 +131,7 @@ def test_list_reconciles_one_dated_full_code_with_same_goal(tmp_path: Path) -> N
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=finished" in listed.stdout
+    assert "run=已完成" in listed.stdout
 
 
 def test_list_does_not_match_wtp40_as_wtp4(tmp_path: Path) -> None:
@@ -146,7 +146,7 @@ def test_list_does_not_match_wtp40_as_wtp4(tmp_path: Path) -> None:
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=not-registered" in listed.stdout
+    assert "run=沒登記" in listed.stdout
 
 
 def test_list_requires_same_goal_for_dated_code_reconciliation(tmp_path: Path) -> None:
@@ -162,7 +162,7 @@ def test_list_requires_same_goal_for_dated_code_reconciliation(tmp_path: Path) -
     listed = list_topics(root, tmp_path)
 
     assert "run=unknown" in listed.stdout
-    assert "run=finished" not in listed.stdout
+    assert "run=已完成" not in listed.stdout
 
 
 def test_list_marks_multiple_dated_candidates_ambiguous(tmp_path: Path) -> None:
@@ -194,8 +194,8 @@ def test_list_prefers_exact_code_over_a_dated_alias(tmp_path: Path) -> None:
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=registered" in listed.stdout
-    assert "run=finished" not in listed.stdout
+    assert "run=進行中" in listed.stdout
+    assert "run=已完成" not in listed.stdout
 
 
 def test_partial_done_marker_is_not_full_success(tmp_path: Path) -> None:
@@ -205,8 +205,8 @@ def test_partial_done_marker_is_not_full_success(tmp_path: Path) -> None:
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=partial" in listed.stdout
-    assert "run=finished" not in listed.stdout
+    assert "run=部分完成" in listed.stdout
+    assert "run=已完成" not in listed.stdout
 
 
 def test_corrupt_or_missing_owner_and_done_data_is_unknown(tmp_path: Path) -> None:
@@ -243,7 +243,7 @@ def test_list_normalizes_goal_case_spaces_underscores_and_hyphens_like_guard(
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=finished" in listed.stdout
+    assert "run=已完成" in listed.stdout
 
 
 def test_list_marks_conflicting_canonical_and_raw_goal_unknown(tmp_path: Path) -> None:
@@ -261,7 +261,7 @@ def test_list_marks_conflicting_canonical_and_raw_goal_unknown(tmp_path: Path) -
     listed = list_topics(root, tmp_path)
 
     assert "run=unknown" in listed.stdout
-    assert "run=finished" not in listed.stdout
+    assert "run=已完成" not in listed.stdout
 
 
 def test_list_dated_alias_uses_canonical_goal_and_rejects_invalid_date(tmp_path: Path) -> None:
@@ -276,7 +276,7 @@ def test_list_dated_alias_uses_canonical_goal_and_rejects_invalid_date(tmp_path:
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=finished" in listed.stdout
+    assert "run=已完成" in listed.stdout
 
     other_root = tmp_path / "other"
     claim_topic(other_root, "TCC3", "Normalize Raw_goal fields")
@@ -288,7 +288,7 @@ def test_list_dated_alias_uses_canonical_goal_and_rejects_invalid_date(tmp_path:
     )
     invalid = list_topics(other_root, other_root)
 
-    assert "run=not-registered" in invalid.stdout
+    assert "run=沒登記" in invalid.stdout
 
 
 def test_list_dated_near_match_is_not_reconciled(tmp_path: Path) -> None:
@@ -303,7 +303,7 @@ def test_list_dated_near_match_is_not_reconciled(tmp_path: Path) -> None:
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=not-registered" in listed.stdout
+    assert "run=沒登記" in listed.stdout
 
 
 def test_list_reports_blocked_outcome_without_promoting_to_finished(tmp_path: Path) -> None:
@@ -313,8 +313,122 @@ def test_list_reports_blocked_outcome_without_promoting_to_finished(tmp_path: Pa
 
     listed = list_topics(root, tmp_path)
 
-    assert "run=blocked" in listed.stdout
-    assert "run=finished" not in listed.stdout
+    assert "run=卡住" in listed.stdout
+    assert "run=已完成" not in listed.stdout
+
+
+def test_slug_aliases_are_resolved_without_prefix_collision(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    claim_topic(root, "FWD1-C2", "a differently worded continuation")
+    add_execution(
+        tmp_path,
+        "fwd1-forecast-due-in-progress-report-c2",
+        "canonical task",
+        outcome="COMPLETED",
+    )
+    draft_dir = tmp_path / "next-round-20261228"
+    draft_dir.mkdir()
+    (draft_dir / "FWD1-C2.txt").write_text(
+        "msa_start fwd1-forecast-due-in-progress-report-c2 --goal canonical-task\n",
+        encoding="utf-8",
+    )
+    listed = run(
+        root, "--draft-root", str(tmp_path), "--run-guard-root", str(tmp_path), "list"
+    )
+    assert "run=已完成 [fwd1-forecast-due-in-progress-report-c2]" in listed.stdout
+
+    other_root = tmp_path / "claims-other"
+    claim_topic(other_root, "FWD1", "refresh exact topic identity", "P2")
+    other_guard = tmp_path / "other-guard"
+    add_execution(
+        other_guard, "FWD10-other-task", "refresh exact topic identity", outcome="COMPLETED"
+    )
+    listed = run(other_root, "--run-guard-root", str(other_guard), "list")
+    assert "run=沒登記" in listed.stdout
+
+
+def test_draft_code_is_read_as_data_and_open_lists_only_unregistered(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    claim_topic(root, "SPL3", "planning topic")
+    draft_root = tmp_path / "next-round-20261228"
+    draft_root.mkdir()
+    draft = draft_root / "SPL3.txt"
+    draft.write_text(
+        "Do not run this: msa_start spl1-large-unions-as-small-queue-c3 --goal different-goal\n",
+        encoding="utf-8",
+    )
+    add_execution(
+        tmp_path, "spl1-large-unions-as-small-queue-c3", "canonical goal", outcome="PARTIAL"
+    )
+    listed = run(root, "--draft-root", str(tmp_path), "--run-guard-root", str(tmp_path), "list")
+    assert "run=部分完成 [spl1-large-unions-as-small-queue-c3]" in listed.stdout
+    open_rows = run(
+        root, "--draft-root", str(tmp_path), "--run-guard-root", str(tmp_path), "list", "--open"
+    )
+    assert "SPL3" not in open_rows.stdout
+
+
+def test_irf1_c2b_draft_alias_and_bfc1_exact_alias(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    claim_topic(root, "IRF1-C2B", "claim wording differs", "P1")
+    claim_topic(root, "BFC1", "another claim wording", "P2")
+    drafts = tmp_path / "next-round-20261228"
+    drafts.mkdir()
+    (drafts / "IRF1-C2B.txt").write_text(
+        "msa_start irf1-import-reads-formal-fewer-times-c2 --goal canonical\n", encoding="utf-8"
+    )
+    (drafts / "BFC1.txt").write_text(
+        "msa_start bfc1-formal-cache-fix --goal canonical\n", encoding="utf-8"
+    )
+    add_execution(
+        tmp_path,
+        "irf1-import-reads-formal-fewer-times-c2",
+        "owner wording",
+        outcome="COMPLETED",
+    )
+    add_execution(tmp_path, "bfc1-formal-cache-fix", "owner wording")
+    listed = run(root, "--draft-root", str(tmp_path), "--run-guard-root", str(tmp_path), "list")
+    assert "run=已完成 [irf1-import-reads-formal-fewer-times-c2]" in listed.stdout
+    assert "run=進行中 [bfc1-formal-cache-fix]" in listed.stdout
+
+
+def test_multiple_slug_candidates_are_unknown_with_candidates(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    claim_topic(root, "YTA1", "different claim text")
+    add_execution(tmp_path, "yta1-one-task", "one", outcome="COMPLETED")
+    add_execution(tmp_path, "yta1-another-task", "two")
+    listed = run(root, "--run-guard-root", str(tmp_path), "list")
+    assert "run=unknown [yta1-another-task,yta1-one-task]" in listed.stdout
+
+
+def test_list_open_includes_draft_path_and_missing_draft_is_safe(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    claim_topic(root, "OPEN1", "new distinct topic")
+    drafts = tmp_path / "next-round-20261228"
+    drafts.mkdir()
+    path = drafts / "OPEN1.md"
+    path.write_text("No command here.\n", encoding="utf-8")
+    opened = run(
+        root,
+        "--draft-root",
+        str(tmp_path),
+        "--run-guard-root",
+        str(tmp_path),
+        "list",
+        "--open",
+    )
+    assert "OPEN1" in opened.stdout and str(path) in opened.stdout
+    path.unlink()
+    missing = run(
+        root,
+        "--draft-root",
+        str(tmp_path),
+        "--run-guard-root",
+        str(tmp_path),
+        "list",
+        "--open",
+    )
+    assert "OPEN1" in missing.stdout and "draft_path=none" in missing.stdout
 
 
 def test_hyphenated_and_chinese_goals_are_compared_as_words(tmp_path: Path) -> None:

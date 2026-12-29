@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from typing import Any
 
 import pytest
 from tests.msa_tool_version_support import stub_official_tool_version
+from tests.support.terminal_answers import type_answer_when_prompted
 from tools import msa_merge_safety, msa_merge_space, msa_space_lease
 from tools.msa_repair_delta import (
     READ_SCOPE_TABLES,
@@ -261,8 +263,8 @@ def run_interactive(
 ) -> int:
     master, slave = os.openpty()
     try:
-        os.write(master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--source", str(case.source), *extra])
     finally:
@@ -295,6 +297,7 @@ def test_import_flow_audits_every_repository_file_against_merge_dependencies(
     runner = tmp_path / "audited_merge_flow.py"
     runner.write_text(
         '''from __future__ import annotations
+import builtins
 import json
 import os
 import sqlite3
@@ -352,9 +355,17 @@ msa_merge._resolve_stage_manifest_path = lambda path, _source: Path(path).resolv
 msa_merge.verify_registry = lambda _root: SimpleNamespace(status="OK", registry_sha256="test")
 msa_merge._verify_store_commit = lambda _commit: None
 
+pending_answers = []
+real_input = builtins.input
+
+def answer_after_prompt(prompt=""):
+    os.write(master, pending_answers.pop())
+    return real_input(prompt)
+
+builtins.input = answer_after_prompt
 check_status = msa_merge.main(["--source", str(source), "--check"])
 master, slave = os.openpty()
-os.write(master, b"y\\n")
+pending_answers.append(b"y\\n")
 terminal = os.fdopen(slave, "r", encoding="utf-8")
 old_stdin = sys.stdin
 try:
@@ -371,7 +382,7 @@ with sqlite3.connect(target) as connection:
         "SELECT lottery_type FROM replay_backfill_cells LIMIT 1"
     ).fetchone()[0]
 master, slave = os.openpty()
-os.write(master, b"y\\n")
+pending_answers.append(b"y\\n")
 terminal = os.fdopen(slave, "r", encoding="utf-8")
 try:
     sys.stdin = terminal
@@ -457,8 +468,8 @@ def execute_database(path: Path, statements: Sequence[tuple[str, tuple[object, .
 def run_lineage_install_interactive(monkeypatch: pytest.MonkeyPatch, answer: str) -> int:
     master, slave = os.openpty()
     try:
-        os.write(master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--install-lineage-schema"])
     finally:
@@ -734,8 +745,8 @@ def run_repair_interactive(
 ) -> int:
     master, slave = os.openpty()
     try:
-        os.write(master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--source", str(source)])
     finally:
@@ -1322,6 +1333,102 @@ def test_merge_backup_readback_cleanup_and_log(
         ]
         == 2
     )
+
+
+def test_owner_status_wrapper_preserves_successful_import_output_and_data(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> FixedDateTime:
+            return cls(2026, 12, 28, 12, 0, 0, tzinfo=tz)
+
+    def table_snapshot(database: Path) -> tuple[tuple[str, tuple[tuple[object, ...], ...]], ...]:
+        with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
+            table_names = tuple(
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                )
+            )
+            return tuple(
+                (
+                    name,
+                    tuple(connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid')),
+                )
+                for name in table_names
+            )
+
+    def run_wrapped() -> int:
+        master, slave = os.openpty()
+        try:
+            with (
+                os.fdopen(slave, "r", encoding="utf-8") as terminal,
+                monkeypatch.context() as patch,
+            ):
+                type_answer_when_prompted(patch, master, b"y\n")
+                patch.setattr(sys, "stdin", terminal)
+                return merge.main(["--source", str(case.source), "--execute"])
+        finally:
+            os.close(master)
+
+    def fixed_usage(_path: str | os.PathLike[str]) -> Any:
+        return SimpleNamespace(total=10_000_000_000, used=0, free=10_000_000_000)
+
+    monkeypatch.setattr(merge, "datetime", FixedDateTime)
+    monkeypatch.setattr(merge.uuid, "uuid4", lambda: merge.uuid.UUID(int=1))
+    monkeypatch.setattr(merge.shutil, "disk_usage", fixed_usage)
+    initial_target = case.target.read_bytes()
+    initial_source = case.source.read_bytes()
+    initial_manifest = case.manifest.read_bytes()
+    assert run_interactive(monkeypatch, case, "y", "--execute") == 0
+    baseline_output = capsys.readouterr().out
+    baseline_database_bytes = case.target.read_bytes()
+    baseline_changelog_bytes = (
+        case.database_dir / "MERGE_CHANGELOG.jsonl"
+    ).read_bytes()
+    baseline_tables = table_snapshot(case.target)
+    baseline_change = json.loads(
+        (case.database_dir / "MERGE_CHANGELOG.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+
+    case.target.write_bytes(initial_target)
+    case.source.write_bytes(initial_source)
+    case.manifest.write_bytes(initial_manifest)
+    (case.database_dir / "MERGE_CHANGELOG.jsonl").unlink()
+    shutil.rmtree(case.database_dir / "backups", ignore_errors=True)
+
+    def no_idle_sleep(_pid: int) -> bool:
+        return False
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(merge, "prevent_idle_sleep", no_idle_sleep)
+    monkeypatch.setattr(merge, "send_macos_notification", no_notification)
+    monkeypatch.setattr(merge.msa_merge_runtime, "send_macos_notification", no_notification)
+    monkeypatch.setattr(merge, "_owner_cli_execution", True)
+    assert run_wrapped() == 0
+    wrapped_output = capsys.readouterr().out
+    wrapped_tables = table_snapshot(case.target)
+    wrapped_database_bytes = case.target.read_bytes()
+    wrapped_changelog_bytes = (
+        case.database_dir / "MERGE_CHANGELOG.jsonl"
+    ).read_bytes()
+    wrapped_change = json.loads(
+        (case.database_dir / "MERGE_CHANGELOG.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
+
+    assert wrapped_output == baseline_output
+    assert wrapped_database_bytes == baseline_database_bytes
+    assert wrapped_changelog_bytes == baseline_changelog_bytes
+    assert wrapped_tables == baseline_tables
+    for key in ("recorded_at", "completed_at", "created_at", "run_uuid"):
+        baseline_change.pop(key, None)
+        wrapped_change.pop(key, None)
+    assert wrapped_change == baseline_change
 
 
 def test_occupied_lease_rejected_immediately(

@@ -28,11 +28,25 @@ def _root(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _queue(root: Path, phase: str, pid: int) -> None:
+def _queue(
+    root: Path,
+    phase: str,
+    pid: int,
+    *,
+    items: list[dict[str, str]] | None = None,
+    total_items: int | None = None,
+    run_id: str = "fixture-run",
+) -> None:
     queue = root / ".task-data/_scratch/msa-import-queue"
     queue.mkdir(parents=True)
     (queue / "latest.json").write_text(
-        json.dumps({"phase": phase, "pid": pid}), encoding="utf-8"
+        json.dumps({
+            "phase": phase,
+            "pid": pid,
+            "run_id": run_id,
+            "items": items if items is not None else [],
+            "total_items": total_items if total_items is not None else 0,
+        }), encoding="utf-8"
     )
 
 
@@ -69,10 +83,77 @@ def test_formal_read_state_synthetic_import_cases(tmp_path: Path) -> None:
     assert module.assess(final_check)[0] == "WAIT"
 
     interrupted_without_write = _root(tmp_path / "interrupted-empty")
-    _queue(interrupted_without_write, "RUNNING", 999_999_999)
+    _queue(
+        interrupted_without_write,
+        "RUNNING",
+        999_999_999,
+        items=[{"state": "未開始"}, {"state": "未開始"}],
+        total_items=2,
+    )
     state, evidence, _ = module.assess(interrupted_without_write)
     assert state == "READ_FORMAL"
-    assert any("正式庫沒有被改" in item for item in evidence)
+    assert any("正式庫沒有被改；已寫入 0 份，未開始 2 份" in item for item in evidence)  # noqa: RUF001
+
+    partially_written = _root(tmp_path / "partial-written-check-passed")
+    _queue(
+        partially_written,
+        "FAILED",
+        999_999_999,
+        items=[{"state": "完成"}, {"state": "未開始"}, {"state": "未開始"}],
+        total_items=3,
+    )
+    (partially_written / "data/databases/MERGE_CHANGELOG.jsonl").write_text(
+        json.dumps({
+            "operation": "import_queue_batch_integrity_check",
+            "batch_run_id": "fixture-run",
+            "foreign_key_check": "ok",
+            "integrity_check": "ok",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert module._queue_outcome(
+        partially_written, module._json(
+            partially_written / ".task-data/_scratch/msa-import-queue/latest.json"
+        ) or {}
+    ) == "匯入佇列：已寫入 1 份，未開始 2 份；整批檢查通過"  # noqa: RUF001
+
+    pending = _root(tmp_path / "partial-written-pending")
+    _queue(
+        pending,
+        "FAILED",
+        999_999_999,
+        items=[{"state": "完成"}, {"state": "未開始"}],
+        total_items=2,
+    )
+    _batch(pending, 1)
+    assert module._queue_outcome(
+        pending, module._json(
+            pending / ".task-data/_scratch/msa-import-queue/latest.json"
+        ) or {}
+    ) == "匯入佇列：已寫入 1 份，未開始 1 份；整批檢查待整批檢查"  # noqa: RUF001
+
+    completed = _root(tmp_path / "all-complete")
+    _queue(
+        completed,
+        "COMPLETED",
+        os.getpid(),
+        items=[{"state": "完成"}, {"state": "完成"}],
+        total_items=2,
+    )
+    (completed / "data/databases/MERGE_CHANGELOG.jsonl").write_text(
+        json.dumps({
+            "operation": "import_queue_batch_integrity_check",
+            "batch_run_id": "fixture-run",
+            "foreign_key_check": "ok",
+            "integrity_check": "ok",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert module._queue_outcome(
+        completed, module._json(
+            completed / ".task-data/_scratch/msa-import-queue/latest.json"
+        ) or {}
+    ) == "匯入佇列：全部完成 2/2 份；整批檢查通過"  # noqa: RUF001
 
     interrupted_after_write = _root(tmp_path / "interrupted-written")
     _queue(interrupted_after_write, "INTERRUPTED", 999_999_999)

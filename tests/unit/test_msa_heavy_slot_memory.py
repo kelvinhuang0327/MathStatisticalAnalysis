@@ -428,10 +428,8 @@ def test_swap_growth_can_trigger_pressure_and_own_reservation_is_excluded(
     module = _load_module()
     assert module.disk_pressure_active(False, 8 * 1024**3, int(0.6 * 1024**3))
 
-    from datetime import datetime, timedelta
-
-    active = (datetime.now().astimezone() + timedelta(hours=1)).isoformat()
-    created = (datetime.now().astimezone() - timedelta(minutes=1)).isoformat()
+    active = "2026-12-30T12:00:00+08:00"
+    created = "2026-12-29T11:59:00+08:00"
 
     def fake_leases(_root: Path) -> list[dict[str, object]]:
         return [

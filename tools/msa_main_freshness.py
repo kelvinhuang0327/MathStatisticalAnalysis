@@ -124,6 +124,9 @@ TOOL_VERSION_GIT_TIMEOUT_SECONDS = 0.75
 MERGE_RUNTIME_DATA_PATHS = (
     "config/holdout_boundaries.json",
     "config/strategy_source_parity.json",
+    "config/strategy_parameter_sources.json",
+    "src/lottolab/strategies/data/__init__.py",
+    "src/lottolab/strategies/data/biglotto_full_strategy_catalog_v1.json",
 )
 
 # Repository files each tool reads at run time, besides its imported modules.

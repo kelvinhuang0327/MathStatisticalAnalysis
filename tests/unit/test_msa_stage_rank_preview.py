@@ -215,6 +215,23 @@ def test_complete_stage_reports_rank_for_all_lotteries_and_safe_json(
         for lottery in payload["databases"][0]["lotteries"]
         for strategy in lottery["strategies"]
     )
+    availability = preview.preview_database(database, full_only=True)
+    expected = {
+        (lottery["lottery_type"], strategy["strategy_id"], strategy["strategy_version"]):
+            strategy["windows"]["FULL"]
+        for lottery in payload["databases"][0]["lotteries"]
+        for strategy in lottery["strategies"]
+    }
+    actual = {
+        (lottery["lottery_type"], strategy["strategy_id"], strategy["strategy_version"]):
+            strategy["windows"]["FULL"]
+        for lottery in availability["lotteries"] for strategy in lottery["strategies"]
+    }
+    assert json.loads(json.dumps(list(actual.items()))) == json.loads(
+        json.dumps(list(expected.items()))
+    )
+    with pytest.raises(ValueError, match="recount"):
+        preview.preview_database(database, full_only=True, include_recount_reference=True)
     for forbidden in ("期望", "增益", "命中", "開獎號碼", "票面", "ticket", "winning_numbers"):
         assert forbidden not in output
     assert preview.main([str(database), "--expect-full-ranked", "2"]) == 1

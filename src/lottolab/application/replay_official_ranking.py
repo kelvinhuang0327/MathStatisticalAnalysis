@@ -407,10 +407,10 @@ def _power_lotto_geometry_probability(
     return exact_power_success(tickets)
 
 
-def exact_power_lotto_portfolio_probability(
+def _power_lotto_geometry_key(
     tickets: tuple[tuple[tuple[int, ...], int], ...],
-) -> Fraction:
-    """Return exact Power Lotto success chance, cached by both zone geometries."""
+) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]]:
+    """Validate a Power Lotto portfolio and describe both zone geometries."""
     mains = tuple(main for main, _zone in tickets)
     key = _membership_geometry_key(mains, ticket_size=6, number_pool=38)
     zone_indexes: dict[int, int] = {}
@@ -421,7 +421,15 @@ def exact_power_lotto_portfolio_probability(
         if zone not in zone_indexes:
             zone_indexes[zone] = len(zone_indexes)
         zone_classes.append(zone_indexes[zone])
-    return _power_lotto_geometry_probability(key, tuple(zone_classes))
+    return key, tuple(zone_classes)
+
+
+def exact_power_lotto_portfolio_probability(
+    tickets: tuple[tuple[tuple[int, ...], int], ...],
+) -> Fraction:
+    """Return exact Power Lotto success chance, cached by both zone geometries."""
+    key, zone_classes = _power_lotto_geometry_key(tickets)
+    return _power_lotto_geometry_probability(key, zone_classes)
 
 
 def _is_execution_cohort_key(value: object) -> TypeGuard[tuple[str, str, str]]:
@@ -813,6 +821,7 @@ def _aggregate_ranking_materialized(
     outcomes_by_row: dict[int, dict[str, bool]] | None = None,
     *,
     confirmed_future: frozenset[tuple[str, str, str]] | None = None,
+    availability_only: bool = False,
 ) -> list[JsonObject]:
     """Build run-isolated cohorts from persisted evidence, without modifying it."""
     from lottolab.application.strategy_dispositions import (
@@ -1030,7 +1039,10 @@ def _aggregate_ranking_materialized(
                         won, scoring = _score_big_lotto_period(
                             tickets, winning_main, winning_special[0], target_draw_id=draw_id
                         )
-                        exact_expectation = exact_portfolio_probability(scoring, rule_o=rule_o)
+                        if availability_only:
+                            portfolio_geometry_key(scoring)
+                        else:
+                            exact_expectation = exact_portfolio_probability(scoring, rule_o=rule_o)
                         outcome = won
                     else:
                         outcome = score_period(
@@ -1041,20 +1053,27 @@ def _aggregate_ranking_materialized(
                             ticket_specials=ticket_specials,
                         )
                     if lottery_type == "DAILY_539" and outcome is not None:
-                        exact_expectation = exact_daily_539_portfolio_probability(tickets)
+                        if availability_only:
+                            _membership_geometry_key(tickets, ticket_size=5, number_pool=39)
+                        else:
+                            exact_expectation = exact_daily_539_portfolio_probability(tickets)
                     elif (
                         lottery_type == "POWER_LOTTO"
                         and outcome is not None
                         and ticket_specials is not None
                     ):
-                        exact_expectation = exact_power_lotto_portfolio_probability(
-                            tuple(
-                                (ticket[1], ticket_special)
-                                for ticket, ticket_special in zip(
-                                    saved_tickets, ticket_specials, strict=True
-                                )
+                        power_tickets = tuple(
+                            (ticket[1], ticket_special)
+                            for ticket, ticket_special in zip(
+                                saved_tickets, ticket_specials, strict=True
                             )
                         )
+                        if availability_only:
+                            _power_lotto_geometry_key(power_tickets)
+                        else:
+                            exact_expectation = exact_power_lotto_portfolio_probability(
+                                power_tickets
+                            )
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             pass
         execution_status = cell.get("execution_status")
@@ -1827,6 +1846,7 @@ def aggregate_ranking(
     lineage_resolutions: Iterable[Any] | None = None,
     parameter_sources: Any | None = None,
     parameter_sources_path: Path | None = None,
+    availability_only: bool = False,
 ) -> list[JsonObject]:
     """Aggregate run partitions after applying explicit cohort execution lineage."""
     confirmed_future = _resolve_confirmed_future_keys(
@@ -1892,6 +1912,7 @@ def aggregate_ranking(
                 draw_evidence_by_row,
                 outcomes_by_row,
                 confirmed_future=confirmed_future,
+                availability_only=availability_only,
             )
         )
     annotate_comparison_groups(rows, draw_evidence_by_row, lottery_type=lottery_type, window=window)

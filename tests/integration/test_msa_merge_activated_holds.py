@@ -348,7 +348,8 @@ def test_check_with_the_flag_passes_and_hands_the_flag_to_the_owner(
     stage = _stage(world.root / "stage", "exec-b")
     before = _sha256(world.target)
 
-    assert msa_merge.main(["--source", str(stage), "--check", FLAG]) == 0
+    assert msa_merge.main(["--source", str(stage), "--check", FLAG,
+                           "--allow-zero-rank-strategy", "held"]) == 0
 
     output = capsys.readouterr().out.splitlines()
     assert (
@@ -358,7 +359,9 @@ def test_check_with_the_flag_passes_and_hands_the_flag_to_the_owner(
     assert "WOULD_HOLD BIG_LOTTO|held|v1|exec-b" in output
     prefix = "Owner command (interactive; review it and type y yourself to confirm): "
     command = next(line for line in output if line.startswith(prefix))
-    assert shlex.split(command.removeprefix(prefix))[-3:] == ["--source", str(stage), FLAG]
+    assert shlex.split(command.removeprefix(prefix))[-5:] == [
+        "--source", str(stage), FLAG, "--allow-zero-rank-strategy", "held"
+    ]
     _untouched(world, before)
 
 
@@ -390,7 +393,8 @@ def test_merge_with_the_flag_imports_and_records_the_accepted_holds(
 ) -> None:
     stage = _stage(world.root / "stage", "exec-b")
 
-    assert _merge(monkeypatch, "--source", str(stage), FLAG) == 0
+    assert _merge(monkeypatch, "--source", str(stage), FLAG,
+                  "--allow-zero-rank-strategy", "held") == 0
 
     output = capsys.readouterr().out
     assert "WOULD_HOLD BIG_LOTTO|held|v1|exec-b" in output.splitlines()
@@ -398,6 +402,7 @@ def test_merge_with_the_flag_imports_and_records_the_accepted_holds(
     assert "Merged successfully" in output
     log = json.loads((world.database_dir / "MERGE_CHANGELOG.jsonl").read_text())
     assert log["accepted_activated_holds"] == ["BIG_LOTTO|held|v1|exec-b"]
+    assert log["accepted_zero_rank_strategies"] == ["BIG_LOTTO|held|v1"]
     assert log["counts"]["added_rows"]["replay_backfill_cells"] == 1
     # The flag only removes the refusal; the ranking hold it warned about is real.
     assert _resolution(world.target, HELD) == (
@@ -423,10 +428,12 @@ def test_clone_merge_applies_the_same_refusal_and_flag(
     assert _sha256(clone) == clone_before
     assert sorted(path.name for path in clone.parent.iterdir()) == ["clone.sqlite3"]
 
-    assert _merge(monkeypatch, "--source", str(stage), "--clone-target", str(clone), FLAG) == 0
+    assert _merge(monkeypatch, "--source", str(stage), "--clone-target", str(clone), FLAG,
+                  "--allow-zero-rank-strategy", "held") == 0
     assert "Merged successfully" in capsys.readouterr().out
     log = json.loads((clone.parent / "clone-merge-changelog.jsonl").read_text())
     assert log["accepted_activated_holds"] == ["BIG_LOTTO|held|v1|exec-b"]
+    assert log["accepted_zero_rank_strategies"] == ["BIG_LOTTO|held|v1"]
     assert _resolution(clone, HELD)[1] == "OBSERVED_EXECUTION_OUTSIDE_EXPLICIT_CHAIN"
     assert _sha256(world.target) == formal_before
 
@@ -497,6 +504,9 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
     )
     assert all(line.startswith("PASS ") for line in check[:8])
     assert [line.split(":", 1)[0] for line in check[8:]] == [
+        "PASS full rank",
+        "  BIG_LOTTO|free|v1",
+        *([] if case == "cohorts without decisions" else ["  BIG_LOTTO|held|v1"]),
         "Preflight",
         "Verified stage path",
         "Verified stage SHA-256",
@@ -530,6 +540,12 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
     kept_line = re.search(r"^Space kept after import: .+$", output, re.MULTILINE)
     assert kept_line is not None
     kept_line = kept_line.group(0)
+    rank_count = 1 if case == "cohorts without decisions" else 2
+    rank_lines = (
+        f"會有全期名次 {rank_count}/{rank_count}; 無法判定 0\n"
+        "  BIG_LOTTO|free|v1: 共 3 期; 請與同彩種完整期數比較\n"
+        + ("" if rank_count == 1 else "  BIG_LOTTO|held|v1: 共 3 期; 請與同彩種完整期數比較\n")
+    )
     assert output == (
         f"ACQUIRED msa-merge-import-{os.getpid()} need_gib={need_gib}\n"
         f"Target: {world.target}\nStage: {stage}\n"
@@ -542,6 +558,7 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
         f"{target_size} bytes * 2 = {msa_merge.full_copy_space_requirement(target_size)} bytes\n"
         f"Provenance: {json.dumps(manifest['strategies'], ensure_ascii=False)}\n"
         f"{estimate_line}\n"
+        f"{rank_lines}"
         "Continue? [y/N] "
         f"Merged successfully; backup: {backup.group(1)}; "
         f"added: {merged.group(1)}; skipped identical: {merged.group(2)}"
@@ -550,4 +567,5 @@ def test_stage_without_holds_keeps_check_and_merge_output_unchanged(
         "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）\n"  # noqa: RUF001
         f"RELEASED msa-merge-import-{os.getpid()}\n"
     )
-    assert set(log) == PRE_EXISTING_LOG_KEYS
+    assert set(log) == PRE_EXISTING_LOG_KEYS | {"accepted_zero_rank_strategies"}
+    assert log["accepted_zero_rank_strategies"] == []

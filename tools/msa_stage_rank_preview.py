@@ -242,8 +242,8 @@ def preview_database_with_expectation(
     stage_details: dict[CohortKey, dict[str, Any]] | None = None,
     full_only: bool = False,
 ) -> dict[str, Any]:
-    if full_only and stage_details is not None:
-        raise ValueError("stage_details requires all preview windows")
+    if full_only and (stage_details is not None or include_recount_reference):
+        raise ValueError("detailed or recount output requires all preview windows")
     windows = ("FULL",) if full_only else WINDOWS
     with _fixed_geometry(fixed_expectation):
         store = SQLiteBackfillStore(
@@ -262,7 +262,8 @@ def preview_database_with_expectation(
             for window in windows:
                 selected_targets, selected_cells = _window_input(window, targets, full_cells)
                 rows = ranking.aggregate_ranking(
-                    lottery, window, selected_targets, iter(selected_cells), {}
+                    lottery, window, selected_targets, iter(selected_cells), {},
+                    availability_only=full_only,
                 )
                 window_rows[window] = rows
                 if window == "FULL":

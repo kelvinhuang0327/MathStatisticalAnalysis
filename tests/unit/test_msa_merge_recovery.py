@@ -60,6 +60,8 @@ m._stage_info = lambda *args: (
     m.source_database_hash(source), m._sha256(root / "MERGE_PENDING.json"))
 m._verify_store_commit = lambda _: None
 m._check_target = lambda *args, **kwargs: None
+# This test uses non-database bytes to exercise signal recovery after the write starts.
+m._inspect_source_rank = lambda _: (m.StageRank(("BIG_LOTTO", "test", "v1"), True, 1, (), ()),)
 # The stage here is not a database, so give the space gate fixed counts and disk figures.
 m.estimate_stage = lambda source, target, *, floor_bytes: m.estimate_space(
     source.stat().st_size, 1, 1, floor_bytes=floor_bytes)

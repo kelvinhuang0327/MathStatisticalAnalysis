@@ -1682,8 +1682,10 @@ def test_guard_scan_retries_transient_incomplete_owner_json(
         nonlocal read_count
         if path == owner_path:
             read_count += 1
+            contents = original_read_text(path, *args, **kwargs)
             if read_count == 1:
                 owner_path.write_text(json.dumps(valid_owner), encoding="utf-8")
+            return contents
         return original_read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", finish_owner_write)

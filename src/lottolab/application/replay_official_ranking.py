@@ -791,6 +791,8 @@ def _predictive_gain_reliability(evaluated: list[RankingPeriod]) -> Any | None:
 
 def _saved_numbers(encoded: str) -> tuple[int, ...]:
     """An empty JSON object or string is not an empty ticket zone."""
+    if encoded == "[]":
+        return ()
     values: object = json.loads(encoded)
     if not isinstance(values, list):
         raise ValueError("ticket numbers must be an array")
@@ -1053,9 +1055,9 @@ def _aggregate_ranking_materialized(
                             ticket_specials=ticket_specials,
                         )
                     if lottery_type == "DAILY_539" and outcome is not None:
-                        if availability_only:
-                            _membership_geometry_key(tickets, ticket_size=5, number_pool=39)
-                        else:
+                        # score_period has already validated precisely the same ticket
+                        # constraints required by the geometry helper.
+                        if not availability_only:
                             exact_expectation = exact_daily_539_portfolio_probability(tickets)
                     elif (
                         lottery_type == "POWER_LOTTO"

@@ -246,7 +246,9 @@ def saved_ticket_group_details(
             continue
         try:
             main_values: object = json.loads(cast(str, raw_main_json))
-            special_values: object = json.loads(cast(str, raw_special_json))
+            special_values: object = (
+                [] if raw_special_json == "[]" else json.loads(cast(str, raw_special_json))
+            )
         except (TypeError, ValueError):
             valid = False
             continue
@@ -261,8 +263,9 @@ def saved_ticket_group_details(
         main_numbers = tuple(cast(list[int], main_values))
         special_numbers = tuple(cast(list[int], special_values))
         saved_by_position[raw_position] = (main_numbers, special_numbers)
-        if not _ticket_numbers_match_rule(main_numbers, special_numbers, rule):
-            valid = False
+        # The payload tickets were checked against the rule above. If a saved
+        # ticket differs, the exact mapping comparison below rejects it; if it
+        # matches, it has already passed the same validation.
 
     ticket_positions = sorted(saved_by_position)
     payload_ticket_count = (

@@ -251,6 +251,36 @@ def test_k1_without_matching_changelog_quick_check_still_runs(
     assert counter.post == 3
 
 
+def test_k8_deferred_batch_changelog_does_not_skip_quick_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, source = _setup_formal(tmp_path, monkeypatch)
+    _seed_changelog(
+        target,
+        operation="import_queue_batch_item",
+        integrity_check="deferred",
+        include_stage=False,
+    )
+    counter = _instrument(monkeypatch, target)
+    assert _run_formal(monkeypatch, source, FLAG) == 0
+    assert counter.checks["pre"] == 1
+
+
+def test_k8_successful_batch_integrity_record_reuses_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, source = _setup_formal(tmp_path, monkeypatch)
+    _seed_changelog(
+        target,
+        operation="import_queue_batch_integrity_check",
+        integrity_check="ok",
+        include_stage=False,
+    )
+    counter = _instrument(monkeypatch, target)
+    assert _run_formal(monkeypatch, source, FLAG) == 0
+    assert counter.checks["pre"] == 0
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -448,9 +478,9 @@ def test_k5_import_queue_path(
 
     assert queue._run(items, target, None) == 0
     assert len(per_item_counts) == 2
-    for pre, post in per_item_counts:
-        assert pre <= 1, per_item_counts
-        assert post <= 3, per_item_counts
+    # The first item may reuse the pre-batch proof. Its changelog record marks
+    # integrity as deferred, so the second item must run quick_check again.
+    assert per_item_counts == [(1, 2), (2, 2)]
     with sqlite3.connect(target) as connection:
         assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (2,)
         assert connection.execute(

@@ -1575,17 +1575,25 @@ def _changelog_integrity_evidence(
         or after_sha256 != target_sha256
     ):
         return None
-    # Only merge_and_activate_single_version_cohorts runs post-write PRAGMA integrity_check.
-    if record.get("operation") != "merge_and_activate_single_version_cohorts":
-        return None
-    stage_sha256 = record.get("stage_sha256")
-    if (
-        not isinstance(stage_sha256, str)
-        or re.fullmatch(r"[0-9a-f]{64}", stage_sha256) is None
-    ):
+    operation = record.get("operation")
+    if operation not in {
+        "merge_and_activate_single_version_cohorts",
+        "import_queue_batch_integrity_check",
+    }:
         return None
     explicit_check = record.get("integrity_check", "ok")
     if explicit_check not in ("ok", True):
+        return None
+    if operation == "merge_and_activate_single_version_cohorts":
+        # Legacy records omit integrity_check, but this operation writes its
+        # record only after _verify_target_integrity succeeds.
+        stage_sha256 = record.get("stage_sha256")
+        if (
+            not isinstance(stage_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", stage_sha256) is None
+        ):
+            return None
+    elif explicit_check != "ok":
         return None
     return IntegrityEvidence(
         database_sha256=target_sha256,

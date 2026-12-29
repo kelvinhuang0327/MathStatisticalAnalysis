@@ -328,6 +328,78 @@ def test_legacy_job_record_without_condition_fields_remains_readable(tmp_path: P
     assert read_job_record(path.parent) == legacy
 
 
+def test_job_finished_condition_rejects_failed_terminal_job_and_waits_for_running_job(
+    tmp_path: Path,
+) -> None:
+    jobs_root = tmp_path / "jobs"
+    job_path = jobs_root / "prior" / "batch" / "job.json"
+    job_path.parent.mkdir(parents=True)
+    job_path.write_text(json.dumps({"state": "running"}), encoding="utf-8")
+    checker = conditions.ConditionChecker(
+        {"job_finished": {"task_id": "prior", "name": "batch"}},
+        project_root=tmp_path,
+        jobs_root=jobs_root,
+        cwd=tmp_path,
+        environment=os.environ,
+        task_id="current",
+    )
+    waiting = checker.check()
+    assert not waiting.satisfied and not waiting.impossible
+    job_path.write_text(json.dumps({"state": "failed", "exit_code": 1}), encoding="utf-8")
+    failed = checker.check()
+    assert not failed.satisfied and failed.impossible
+    assert "state=failed" in failed.missing[0]
+    job_path.write_text(json.dumps({"state": "succeeded", "exit_code": 0}), encoding="utf-8")
+    succeeded = checker.check()
+    assert succeeded.satisfied and not succeeded.impossible
+
+
+def test_custom_check_exit_78_marks_condition_impossible(tmp_path: Path) -> None:
+    checker = conditions.ConditionChecker(
+        {"checks": [[sys.executable, "-c", "raise SystemExit(78)"]]},
+        project_root=tmp_path,
+        jobs_root=tmp_path / "jobs",
+        cwd=tmp_path,
+        environment=os.environ,
+        task_id="current",
+    )
+    result = checker.check()
+    assert result.impossible and not result.satisfied
+    assert "declared condition impossible" in result.missing[0]
+
+
+def test_waiter_drops_permanently_blocked_condition_without_waiting(tmp_path: Path) -> None:
+    messages: list[str] = []
+    with pytest.raises(heavy_slot.ConditionImpossible):
+        heavy_slot.wait_for_slot(
+            "impossible",
+            directory=tmp_path / "queue",
+            wait_seconds=None,
+            emit=messages.append,
+            condition_timeout_seconds=0.02,
+            condition_poll_seconds=0.005,
+            condition_check=lambda _force: conditions.ConditionResult(
+                False, ("prior job finished with state=failed",), True
+            ),
+        )
+    assert any("CONDITION_IMPOSSIBLE" in line for line in messages)
+    assert not list((tmp_path / "queue").glob("wait-*.lock"))
+
+
+def test_waiter_rejects_permanent_space_lease_block_without_waiting(tmp_path: Path) -> None:
+    messages: list[str] = []
+    with pytest.raises(heavy_slot.ConditionImpossible):
+        heavy_slot.wait_for_slot(
+            "invalid-path",
+            directory=tmp_path / "queue",
+            wait_seconds=None,
+            emit=messages.append,
+            space_lease_try_acquire=lambda: (False, "APFS_CLONE_IN_PATH"),
+        )
+    assert any("SPACE_LEASE_REJECTED" in line and "APFS_CLONE_IN_PATH" in line for line in messages)
+    assert not list((tmp_path / "queue").glob("wait-*.lock"))
+
+
 def _wait_for_waiter(directory: Path, label: str, *, eligible: bool | None = None) -> Path:
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
@@ -489,11 +561,30 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
             first_release,
             condition_file=condition_file,
         )
-        _wait_for_waiter(queue, "first", eligible=False)
+        first_waiter = _wait_for_waiter(queue, "first", eligible=False)
+        first_state = json.loads(first_waiter.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 1
+        while "slot_capacity_blocked" not in first_state and time.monotonic() < deadline:
+            time.sleep(0.002)
+            first_state = json.loads(first_waiter.read_text(encoding="utf-8"))
+        assert first_state["slot_capacity_blocked"] is False
+        reason_line = next(
+            line
+            for line in heavy_slot.status_lines(directory=queue)
+            if line.startswith("WAITING_REASON label=first ")
+        )
+        assert "conditions=" in reason_line
+        assert "slot capacity" not in reason_line
         second_process = _start_waiting_process(
             queue, "second", second_output, second_release
         )
-        _wait_for_waiter(queue, "second", eligible=True)
+        second_waiter = _wait_for_waiter(queue, "second", eligible=True)
+        second_state = json.loads(second_waiter.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 1
+        while "slot_capacity_blocked" not in second_state and time.monotonic() < deadline:
+            time.sleep(0.002)
+            second_state = json.loads(second_waiter.read_text(encoding="utf-8"))
+        assert second_state["slot_capacity_blocked"] is True
 
         release_one.touch()
         deadline = time.monotonic() + 2

@@ -899,8 +899,74 @@ def test_status_lists_overlapping_preflight_runs_without_replacing_last_result(
     assert {run["run_id"] for run in snapshot["active_runs"]} == {
         first["run_id"], second["run_id"]
     }
+    assert snapshot["fields_scope"] == "current_run"
+    assert snapshot["pid"] == snapshot["current_run"]["pid"]
+    assert snapshot["items"] == snapshot["current_run"]["items"]
     assert snapshot["latest_result"] == previous
     assert state_path.read_bytes() == old_bytes
+
+
+def test_format_status_labels_previous_result_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    previous = {
+        "items": [{"source": "previous.sqlite3", "state": "完成"}],
+        "reason": "old failure",
+        "pid": 111,
+    }
+    queue._write_state(previous)
+    current = queue._new_run_state([tmp_path / "current.sqlite3"])
+    current.update(
+        phase="RUNNING",
+        items=[{"source": "current.sqlite3", "state": "進行中"}],
+        current_item=1,
+    )
+    queue._write_run_state(current)
+
+    snapshot = queue._status_snapshot()
+    rendered = queue.format_queue_status(snapshot)
+    assert snapshot["items"] == current["items"]
+    assert snapshot["reason"] is None
+    assert snapshot["pid"] == current["pid"]
+    assert snapshot["fields_scope"] == "current_run"
+    assert "執行中" in rendered and str(current["pid"]) in rendered
+    assert "上次佇列結果" in rendered and "old failure" in rendered
+
+
+def test_repeated_launch_does_not_replace_pending_batch_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _ = _world(tmp_path, monkeypatch)
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    active = queue._new_run_state([tmp_path / "already-written.sqlite3"])
+    active.update(
+        phase="RUNNING",
+        items=[{"source": "already-written.sqlite3", "state": "待整批檢查"}],
+    )
+    queue._write_run_state(active)
+    queue._write_state(active)
+    saved_latest = state_path.read_bytes()
+    saved_active = queue._run_state_path(active["run_id"]).read_bytes()
+    marker: dict[str, Any] = {
+        "run_id": active["run_id"],
+        "target": str(target),
+        "batch_before_sha256": "0" * 64,
+        "batch_backup_path": str(tmp_path / "batch-backup.sqlite3"),
+        "status": "PENDING_BATCH_CHECK", "written_items": [],
+    }
+    queue._write_batch_marker(target, marker)
+
+    duplicate = queue._new_run_state(
+        [tmp_path / "duplicate-a.sqlite3", tmp_path / "duplicate-b.sqlite3"]
+    )
+    with pytest.raises(ValueError, match="待整批檢查"):
+        queue._run([], target, target, run_state=duplicate)
+
+    assert queue._run_state_path(active["run_id"]).read_bytes() == saved_active
+    assert state_path.read_bytes() == saved_latest
 
 
 def test_status_marks_reused_pid_as_unknown_not_active(

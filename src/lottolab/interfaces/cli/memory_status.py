@@ -16,6 +16,10 @@ CRITICAL_MEMORY_PERCENT = 10
 
 _SYSCTL_NAME = b"kern.memorystatus_level"
 _UNIT_BYTES = {"B": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+_SWAP_LINE = re.compile(
+    r"vm\.swapusage:\s*total\s*=\s*([0-9.]+)([KMG])\s+used\s*=\s*([0-9.]+)([KMG])",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,88 @@ class MemoryStatus:
     @property
     def is_critical(self) -> bool:
         return self.percentage is not None and self.percentage < CRITICAL_MEMORY_PERCENT
+
+
+@dataclass(frozen=True)
+class DiskSwapStatus:
+    """Fail-open snapshot used by the heavy queue's disk pressure gate."""
+
+    free_bytes: int | None = None
+    reserved_bytes: int = 0
+    swap_total_bytes: int | None = None
+    swap_used_bytes: int | None = None
+    reason: str | None = None
+
+    @property
+    def effective_free_bytes(self) -> int | None:
+        if self.free_bytes is None:
+            return None
+        return self.free_bytes - self.reserved_bytes
+
+
+def parse_swapusage(output: str) -> tuple[int, int] | None:
+    """Parse macOS ``sysctl vm.swapusage`` output into total and used bytes."""
+
+    match = _SWAP_LINE.search(output)
+    if match is None:
+        return None
+    try:
+        total = int(float(match[1]) * _UNIT_BYTES[match[2].upper()])
+        used = int(float(match[3]) * _UNIT_BYTES[match[4].upper()])
+    except (KeyError, OverflowError, ValueError):
+        return None
+    if total < 0 or used < 0 or used > total:
+        return None
+    return total, used
+
+
+def _read_swapusage() -> tuple[int, int]:
+    """Read swap usage in-process; does not spawn ``sysctl`` on queue polls."""
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    buffer = ctypes.create_string_buffer(256)
+    size = ctypes.c_size_t(len(buffer))
+    result = libc.sysctlbyname(b"vm.swapusage", buffer, ctypes.byref(size), None, 0)
+    if result != 0:
+        raise OSError(ctypes.get_errno(), "sysctlbyname vm.swapusage failed")
+    parsed = parse_swapusage(buffer.value.decode("ascii", errors="strict"))
+    if parsed is None:
+        raise ValueError("invalid vm.swapusage reading")
+    return parsed
+
+
+def read_disk_swap_status(
+    path: Path,
+    *,
+    reserved_bytes: int = 0,
+    platform: str | None = None,
+    swap_reader: Callable[[], tuple[int, int]] | None = None,
+) -> DiskSwapStatus:
+    """Read disk and swap pressure without starting a process, failing open."""
+
+    selected_platform = sys.platform if platform is None else platform
+    try:
+        disk = os.statvfs(path)
+        free_bytes = disk.f_bavail * disk.f_frsize
+        if free_bytes < 0 or reserved_bytes < 0:
+            raise ValueError("invalid disk or reservation reading")
+    except (OSError, OverflowError, ValueError) as exc:
+        return DiskSwapStatus(reason=f"disk reading unavailable: {type(exc).__name__}")
+    if selected_platform != "darwin" and swap_reader is None:
+        return DiskSwapStatus(
+            free_bytes,
+            reserved_bytes,
+            reason=f"swap unavailable: unsupported platform {selected_platform}",
+        )
+    try:
+        total, used = (swap_reader or _read_swapusage)()
+        if total < 0 or used < 0 or used > total:
+            raise ValueError("invalid swap reading")
+    except (OSError, AttributeError, UnicodeError, ValueError) as exc:
+        return DiskSwapStatus(
+            free_bytes, reserved_bytes, reason=f"swap reading unavailable: {type(exc).__name__}"
+        )
+    return DiskSwapStatus(free_bytes, reserved_bytes, total, used)
 
 
 @dataclass(frozen=True)

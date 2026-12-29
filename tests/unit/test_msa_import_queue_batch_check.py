@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from tests.support.terminal_answers import type_answer_when_prompted
 from tests.unit.test_msa_import_queue import (
     _hash,
     _prepare,
@@ -228,7 +229,7 @@ def test_k1_three_imports_run_one_full_check_and_match_single_imports(
     counts_single = _trace_pragmas(monkeypatch)
     for source in sources:
         master, slave = pty.openpty()
-        os.write(master, b"y\n")
+        type_answer_when_prompted(monkeypatch, master, b"y\n")
         try:
             with os.fdopen(slave, "r", encoding="utf-8") as terminal:
                 monkeypatch.setattr("sys.stdin", terminal)
@@ -763,7 +764,7 @@ def test_k4_single_file_merge_unchanged(
     counts = _trace_pragmas(monkeypatch)
     with _tty_stdin(monkeypatch):
         master, slave = pty.openpty()
-        os.write(master, b"y\n")
+        type_answer_when_prompted(monkeypatch, master, b"y\n")
         try:
             with os.fdopen(slave, "r", encoding="utf-8") as terminal:
                 monkeypatch.setattr("sys.stdin", terminal)
@@ -1112,7 +1113,7 @@ def test_k4_plain_single_source_merge_unchanged(
     target, sources, _ = _prepare(tmp_path, monkeypatch)
     counts = _trace_pragmas(monkeypatch)
     master, slave = pty.openpty()
-    os.write(master, b"y\n")
+    type_answer_when_prompted(monkeypatch, master, b"y\n")
     try:
         with os.fdopen(slave, "r", encoding="utf-8") as terminal:
             monkeypatch.setattr("sys.stdin", terminal)
@@ -1223,7 +1224,7 @@ def test_k5_deferred_per_item_fk_failure_triggers_rollback(
 
 def _import_one(monkeypatch: pytest.MonkeyPatch, source: Path, target: Path) -> None:
     master, slave = pty.openpty()
-    os.write(master, b"y\n")
+    type_answer_when_prompted(monkeypatch, master, b"y\n")
     try:
         with os.fdopen(slave, "r", encoding="utf-8") as terminal:
             monkeypatch.setattr("sys.stdin", terminal)

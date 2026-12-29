@@ -42,6 +42,8 @@ from lottolab.application.replay_official_ranking import (
 )
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.strategy_source_parity import (
+    BLOCKING_CONCLUSIONS,
+    CONCLUSIONS,
     StrategySourceParityError,
     load_strategy_source_parity,
 )
@@ -1425,6 +1427,11 @@ def build_report(
     enabled = (enabled_from_database & executable) - exclusions
     denominator_replacements = replacement_pairs(denominator_identities)
     known_pending: set[Identity] = set()
+    registered_nonblocking_pending: set[Identity] = set()
+    blocked_pending: set[Identity] = set()
+    unregistered_pending: set[Identity] = set()
+    unknown_pending: set[Identity] = set()
+    imported_not_enabled_total: set[Identity] = set()
     files: list[dict[str, object]] = []
     issues: list[dict[str, object]] = []
     unknown_import_runs = unknown_run_ids or set()
@@ -1463,20 +1470,46 @@ def build_report(
         unknown: set[Identity] = all_stage_identities - executable
         excluded: set[Identity] = all_stage_identities & exclusions & executable
         known_pending_for_file = pending_identities & denominator_identities
+        registered_nonblocking_for_file = {
+            identity
+            for identity in known_pending_for_file
+            if source_statuses is not None
+            and (status := source_statuses.get(identity)) in CONCLUSIONS
+            and status not in BLOCKING_CONCLUSIONS
+        }
+        blocked_for_file = {
+            identity
+            for identity in known_pending_for_file
+            if source_statuses is not None
+            and source_statuses.get(identity) in BLOCKING_CONCLUSIONS
+        }
+        unregistered_for_file = {
+            identity
+            for identity in known_pending_for_file
+            if source_statuses is not None and identity not in source_statuses
+        }
+        unknown_for_file = {
+            identity
+            for identity in known_pending_for_file
+            if source_statuses is not None
+            and identity in source_statuses
+            and source_statuses[identity] not in CONCLUSIONS
+        }
         already_enabled: set[Identity] = known_pending_for_file & enabled
         already_pending: set[Identity] = known_pending_for_file & known_pending
         additions: set[Identity] = known_pending_for_file - enabled - known_pending
         known_pending.update(known_pending_for_file)
-        source_counts = {"SAME": 0, "DIFFERENT": 0, "UNRESOLVED": 0, "UNREGISTERED": 0}
+        source_counts = {status: 0 for status in sorted(CONCLUSIONS)}
+        source_counts.update({"UNREGISTERED": 0, "UNKNOWN": 0})
         if source_statuses is not None:
             for identity in all_stage_identities:
                 status = source_statuses.get(identity)
                 if status is None:
                     source_counts["UNREGISTERED"] += 1
-                elif status in source_counts:
+                elif status in CONCLUSIONS:
                     source_counts[status] += 1
                 else:
-                    source_counts["UNRESOLVED"] += 1
+                    source_counts["UNKNOWN"] += 1
         imported_not_enabled = formal_for_stage - enabled
         partially_imported_runs: set[str] = set()
         if partial_run_ids is not None:
@@ -1487,6 +1520,11 @@ def build_report(
         if imported_identities_by_run is not None:
             for run_id in partially_imported_runs:
                 partial_imported.update(imported_identities_by_run.get(run_id, frozenset()))
+        imported_not_enabled_total.update(formal_for_stage - enabled)
+        registered_nonblocking_pending.update(registered_nonblocking_for_file)
+        blocked_pending.update(blocked_for_file)
+        unregistered_pending.update(unregistered_for_file)
+        unknown_pending.update(unknown_for_file)
         files.append(
             {
                 "file": stage.path.name,
@@ -1507,12 +1545,23 @@ def build_report(
                 "partial_import_count": len(partial_imported),
                 "partial_import_not_enabled_count": len(partial_imported - enabled),
                 "source_status_counts": source_counts,
+                "source_registered_nonblocking_count": len(registered_nonblocking_for_file),
+                "source_blocked_count": len(blocked_for_file),
+                "source_unregistered_count": len(unregistered_for_file),
+                "source_unknown_count": len(unknown_for_file),
                 "outside_current_list": sorted(
                     {identity[1] for identity in unknown}
                 ),
                 "cumulative_enabled": len(enabled | known_pending),
                 "cumulative_percent": _pct(
                     len(enabled | known_pending), len(denominator_identities)
+                ),
+                "cumulative_registered_nonblocking": len(
+                    enabled | registered_nonblocking_pending | registered_nonblocking_for_file
+                ),
+                "cumulative_registered_nonblocking_percent": _pct(
+                    len(enabled | registered_nonblocking_pending | registered_nonblocking_for_file),
+                    len(denominator_identities),
                 ),
             }
         )
@@ -1649,6 +1698,28 @@ def build_report(
         ),
         "replacement_pairs": len(denominator_replacements),
     }
+    pending_source_projection = {
+        "status": "UNKNOWN"
+        if source_statuses is None
+        else "KNOWN_SOURCE_CONCLUSIONS_ONLY",
+        "assumed_all_pending": len(known_pending),
+        "registered_nonblocking_pending": len(registered_nonblocking_pending),
+        "source_blocked_pending": len(blocked_pending),
+        "source_unregistered_pending": len(unregistered_pending),
+        "source_unknown_pending": len(unknown_pending),
+        "imported_not_enabled": len(imported_not_enabled_total),
+        "projected_enabled": len(enabled | registered_nonblocking_pending),
+        "projected_percent": _pct(
+            len(enabled | registered_nonblocking_pending), len(denominator_identities)
+        ),
+        "projected_by_lottery": {
+            lottery: sum(
+                identity[0] == lottery
+                for identity in enabled | registered_nonblocking_pending
+            )
+            for lottery in LOTTERY_ORDER
+        },
+    }
     result: dict[str, object] = {
         "schema": "msa-progress/1",
         "strategy_source": {
@@ -1697,6 +1768,7 @@ def build_report(
             for lottery, strategy_id, version in sorted(uncovered)
         ],
         "summary": summary,
+        "pending_source_projection": pending_source_projection,
     }
     return result
 
@@ -1791,13 +1863,50 @@ def render_text(report: Mapping[str, object]) -> str:
             )
         source_counts = cast(dict[str, int], item["source_status_counts"])
         lines.append(
-            f"  原始來源對票：DIFFERENT {source_counts['DIFFERENT']}、"
-            f"UNRESOLVED {source_counts['UNRESOLVED']}、"
-            f"未登記 {source_counts['UNREGISTERED']}、SAME {source_counts['SAME']}。"
+            "  原始來源對票："
+            + "、".join(
+                f"{status} {source_counts[status]}"
+                for status in (
+                    "SAME",
+                    "TIE_ONLY",
+                    "DIFFERENT",
+                    "UNSEEDED",
+                    "UNRESOLVED",
+                    "NO_ORIGINAL",
+                    "UNREGISTERED",
+                    "UNKNOWN",
+                )
+            )
+            + "."
         )
+        if item["status"] == "待匯入":
+            lines.append(
+                f"  來源已登記且不阻擋的待匯入 {item['source_registered_nonblocking_count']} 組；"
+                f"來源阻擋 {item['source_blocked_count']} 組、未登記 "
+                f"{item['source_unregistered_count']} 組、狀態未知 "
+                f"{item['source_unknown_count']} 組。"
+            )
         outside = cast(list[str], item["outside_current_list"])
         if outside:
             lines.append(f"  清單外策略：{', '.join(outside)}")
+    projection = cast(dict[str, object], report["pending_source_projection"])
+    if projection["status"] == "UNKNOWN":
+        lines.append("待匯入來源投影：UNKNOWN，來源登記尚未載入。")
+    else:
+        lines.append(
+            "待匯入來源投影："
+            f"全部假設 {projection['assumed_all_pending']} 組；"
+            f"有明確登記且不阻擋 {projection['registered_nonblocking_pending']} 組；"
+            f"來源阻擋 {projection['source_blocked_pending']} 組；"
+            f"未登記 {projection['source_unregistered_pending']} 組；"
+            f"正式已匯入未啟用 {projection['imported_not_enabled']} 組。"
+        )
+        lines.append(
+            "  只把明確登記且不阻擋的待匯入策略加入投影："
+            f"{projection['projected_enabled']}／{denominator['count']}＝"
+            f"{_pct_text(projection['projected_percent'])}；此為來源狀態情境，"
+            "不代表已啟用或可正式匯入。"
+        )
     for item in cast(list[dict[str, object]], report["issues"]):
         details = cast(list[object], item["issues"])
         lines.append(

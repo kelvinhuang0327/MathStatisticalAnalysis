@@ -227,10 +227,14 @@ def test_pending_file_union_is_order_independent_and_keeps_version_identity(tmp_
     assert [row["already_pending_count"] for row in forward_rows] == [0, 2]
     assert forward_rows == reverse_rows
     assert forward_rows[0]["source_status_counts"] == {
+        "NO_ORIGINAL": 0,
         "SAME": 0,
+        "TIE_ONLY": 0,
         "DIFFERENT": 1,
+        "UNSEEDED": 0,
         "UNRESOLVED": 1,
         "UNREGISTERED": 1,
+        "UNKNOWN": 0,
     }
 
 
@@ -286,11 +290,21 @@ def test_partial_import_and_unknown_or_unregistered_source_stay_visible(tmp_path
     assert row["partial_import_count"] == 1
     assert row["partial_import_run_count"] == 1
     assert row["partial_import_not_enabled_count"] == 1
+    projection = cast(dict[str, object], report["pending_source_projection"])
+    assert projection["assumed_all_pending"] == 0
+    assert projection["registered_nonblocking_pending"] == 0
+    assert projection["source_blocked_pending"] == 0
+    assert projection["source_unregistered_pending"] == 0
+    assert projection["imported_not_enabled"] == 1
     assert row["source_status_counts"] == {
+        "NO_ORIGINAL": 0,
         "SAME": 0,
+        "TIE_ONLY": 0,
         "DIFFERENT": 0,
+        "UNSEEDED": 0,
         "UNRESOLVED": 1,
         "UNREGISTERED": 1,
+        "UNKNOWN": 0,
     }
 
 

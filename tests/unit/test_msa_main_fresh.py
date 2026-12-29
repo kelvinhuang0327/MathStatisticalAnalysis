@@ -96,6 +96,14 @@ def advance_origin(tmp_path: Path, origin: Path, filename: str = "remote.txt") -
     return git("rev-parse", "HEAD", cwd=clone)
 
 
+def add_merge_runtime_data(primary: Path) -> None:
+    (primary / "config" / "strategy_parameter_sources.json").write_text("{}\n", encoding="utf-8")
+    data = primary / "src" / "lottolab" / "strategies" / "data"
+    data.mkdir(parents=True)
+    (data / "__init__.py").write_text("", encoding="utf-8")
+    (data / "biglotto_full_strategy_catalog_v1.json").write_text("{}\n", encoding="utf-8")
+
+
 def init_merge_dependency_repo(tmp_path: Path) -> tuple[Path, Path]:
     primary, origin = init_repo(tmp_path)
     (primary / "tools" / "msa_merge.py").write_text(
@@ -107,12 +115,14 @@ def init_merge_dependency_repo(tmp_path: Path) -> tuple[Path, Path]:
     config.parent.mkdir(parents=True)
     config.write_text('{"schema_version":1,"entries":[]}\n', encoding="utf-8")
     (config.parent / "holdout_boundaries.json").write_text("{}\n", encoding="utf-8")
+    add_merge_runtime_data(primary)
     git(
         "add",
         "tools/msa_merge.py",
         "tools/msa_main_freshness.py",
         "tools/helper.py",
         "config",
+        "src",
         cwd=primary,
     )
     git(
@@ -366,6 +376,7 @@ def test_stale_read_only_source_preflight_runs_and_reports_dependency_status(
     config.parent.mkdir(parents=True)
     config.write_text('{"schema_version":1,"entries":[]}\n', encoding="utf-8")
     (config.parent / "holdout_boundaries.json").write_text("{}\n", encoding="utf-8")
+    add_merge_runtime_data(primary)
     git("add", ".", cwd=primary)
     git(
         "-c",
@@ -405,11 +416,17 @@ def test_stale_main_allows_merge_when_only_unrelated_files_changed(
     captured = capsys.readouterr()
     assert result == 0
     assert "main 落後 1 個提交" in captured.out
-    assert "相依檔 5 個; 沒變" in captured.out
+    assert "相依檔 8 個; 沒變" in captured.out
     assert captured.err == ""
 
 
-@pytest.mark.parametrize("dependency", ["tools/helper.py", "config/strategy_source_parity.json"])
+@pytest.mark.parametrize("dependency", [
+    "tools/helper.py",
+    "config/strategy_source_parity.json",
+    "config/strategy_parameter_sources.json",
+    "src/lottolab/strategies/data/__init__.py",
+    "src/lottolab/strategies/data/biglotto_full_strategy_catalog_v1.json",
+])
 def test_stale_main_still_refuses_when_a_merge_dependency_changed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], dependency: str
 ) -> None:

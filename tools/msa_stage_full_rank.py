@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -257,7 +258,10 @@ def inspect_stage(
             targets_by_key[(lottery, strategy, version)].update(targets_by_run[(run, lottery)])
 
     ordered = sorted(keys)
-    result = preview.preview_database(source, full_only=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending_losses = pool.submit(_shared_losses, source, ordered)
+        result = preview.preview_database(source, full_only=True)
+        losses = pending_losses.result()
     standings: dict[Key, tuple[bool | None, list[str], list[str]]] = {}
     for lottery in result["lotteries"]:
         for strategy in lottery["strategies"]:
@@ -272,9 +276,6 @@ def inspect_stage(
                 [str(gap["type"]) for gap in gaps],
                 [str(draw) for gap in gaps for draw in gap["draw_ids"]],
             )
-    losses = _shared_losses(
-        source, [key for key in ordered if standings.get(key, (None, [], []))[0] is not True]
-    )
     output: list[StageRank] = []
     for key in ordered:
         ranked, reasons, draws = standings.get(key, (None, ["官方預覽無法判定"], []))

@@ -90,6 +90,7 @@ class Item:
     backup_path: Path | None = None
     backup_plan_signature: list[list[object]] | None = None
     initial_backup_paths: tuple[Path, ...] = ()
+    initial_backup_identities: tuple[list[object], ...] = ()
     initial_backup_reclaim_bytes: int = 0
     initial_backup_unknown: int = 0
     retained_backup_signature: list[object] | None = None
@@ -535,6 +536,7 @@ def _plan(
         row for row in backup_plan.rows if row.action in {"KEEP", "DELETE"}
     )
     initial_backup_paths = tuple(row.path for row in initial_backup_rows)
+    initial_backup_identities = tuple(_row_identity(row) for row in initial_backup_rows)
     initial_backup_reclaim = sum(row.private_bytes or 0 for row in initial_backup_rows)
     initial_backup_unknown = sum(row.private_bytes is None for row in initial_backup_rows)
     items = _inventory(sources, target)
@@ -542,6 +544,7 @@ def _plan(
         item.backup_path = _planned_backup_path(target, clone_target)
         item.backup_plan_signature = backup_signature
         item.initial_backup_paths = initial_backup_paths
+        item.initial_backup_identities = initial_backup_identities
         item.initial_backup_reclaim_bytes = initial_backup_reclaim
         item.initial_backup_unknown = initial_backup_unknown
         item.expected_target_identity = target_identity
@@ -1615,11 +1618,8 @@ def _cleanup_older_backups(
     expected_paths = expected_delete | expected_kept
     expected_existing: dict[str, list[object]] = {}
     if index == 0:
-        for signature in item.backup_plan_signature:
-            if len(signature) != 10 or not isinstance(signature[1], str):
-                return 1, "invalid initial backup signature", None
-            path = signature[1]
-            expected_existing[path] = [path, *signature[2:]]
+        for identity in item.initial_backup_identities:
+            expected_existing[str(identity[0])] = identity
     for previous in items[:index]:
         if previous.backup_path is None or previous.retained_backup_signature is None:
             return 1, "missing prior queue backup", None

@@ -949,3 +949,83 @@ def test_k5_deferred_per_item_fk_failure_triggers_rollback(
             batch_run_id=run_id,
         )
     assert _hash(target) == before
+
+
+def _import_one(monkeypatch: pytest.MonkeyPatch, source: Path, target: Path) -> None:
+    master, slave = pty.openpty()
+    os.write(master, b"y\n")
+    try:
+        with os.fdopen(slave, "r", encoding="utf-8") as terminal:
+            monkeypatch.setattr("sys.stdin", terminal)
+            code = merge.main(
+                [
+                    "--source",
+                    str(source),
+                    "--clone-target",
+                    str(target),
+                    "--and-activate-single-version-cohorts",
+                    "--execute",
+                ]
+            )
+    finally:
+        os.close(master)
+    assert code == 0
+
+
+def _prepare_with_old_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int = 1
+) -> tuple[Path, list[Path], list[queue.Item]]:
+    """Leave the backups of earlier imports in place, as every real batch finds them."""
+    target, sources, _ = _prepare(tmp_path, monkeypatch)
+    for source in sources[:count]:
+        _import_one(monkeypatch, source, target)
+    items, errors = queue._plan(sources[count:], target, clone_target=target)
+    assert not errors
+    assert len(items) == 3 - count
+    old_backups = list(items[0].initial_backup_paths)
+    assert len(old_backups) == count
+    return target, old_backups, items
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_batch_finishes_when_earlier_backups_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    target, old_backups, items = _prepare_with_old_backups(tmp_path, monkeypatch, count)
+    assert all(path.exists() for path in old_backups)
+
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 0
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "COMPLETED"
+    assert [entry["state"] for entry in snapshot["items"]] == ["完成"] * len(items)
+    assert not any(path.exists() for path in old_backups)
+    assert not os.path.lexists(merge._batch_integrity_marker(target))
+
+
+@pytest.mark.parametrize("change", ["modified", "extra"])
+def test_changed_backup_set_is_still_refused_and_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    target, (old_backup,), items = _prepare_with_old_backups(tmp_path, monkeypatch)
+    real_cleanup = queue._cleanup_older_backups
+    results: list[tuple[int, str, list[object] | None]] = []
+
+    def change_then_clean(
+        c_items: list[queue.Item], index: int, c_target: Path, c_clone: Path | None
+    ) -> tuple[int, str, list[object] | None]:
+        if change == "modified":
+            info = old_backup.stat()
+            os.utime(old_backup, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        else:
+            c_items[index].initial_backup_paths = ()
+        results.append(real_cleanup(c_items, index, c_target, c_clone))
+        return results[-1]
+
+    monkeypatch.setattr(queue, "_cleanup_older_backups", change_then_clean)
+
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert len(results) == 1
+    assert results[0][0] != 0
+    assert "signature" not in results[0][1]
+    assert old_backup.exists()

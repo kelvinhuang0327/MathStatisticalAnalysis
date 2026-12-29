@@ -803,10 +803,16 @@ def _status_snapshot() -> dict[str, Any]:
     else:
         status = "IDLE"
         current_item, total_items = None, 0
+    # Keep the legacy top-level keys, but bind them to the same run as status.
+    # The last completed/rejected run remains available under latest_result.
+    scoped = current if current is not None else latest
     snapshot: dict[str, Any] = {
-        "items": latest.get("items", []) if latest is not None else [],
-        "reason": latest.get("reason") if latest is not None else latest_error,
-        "pid": latest.get("pid") if latest is not None else None,
+        "items": scoped.get("items", []) if scoped is not None else [],
+        "reason": scoped.get("reason") if scoped is not None else latest_error,
+        "pid": scoped.get("pid") if scoped is not None else None,
+        "fields_scope": "current_run" if current is not None else (
+            "latest_result" if latest is not None else "none"
+        ),
         "status": status,
         "status_label": _phase_label(status),
         "current_item": current_item,
@@ -824,6 +830,45 @@ def _status_snapshot() -> dict[str, Any]:
     if latest_error is not None:
         snapshot["latest_result_error"] = latest_error
     return snapshot
+
+
+def format_queue_status(snapshot: dict[str, Any] | None = None) -> str:
+    """Render the active queue run separately from its previous result."""
+    data = _status_snapshot() if snapshot is None else snapshot
+    current = data.get("current_run")
+    latest = data.get("latest_result")
+    lines: list[str] = []
+    current_run = cast(dict[str, Any], current) if isinstance(current, dict) else None
+    latest_run = cast(dict[str, Any], latest) if isinstance(latest, dict) else None
+    if current_run is not None and current_run.get("observed_phase") in _ACTIVE_PHASES:
+        lines.append(
+            "匯入佇列目前執行中: "
+            f"PID {current_run.get('pid', '未知')}; "
+            f"階段 {_phase_label(current_run.get('observed_phase'))}; "
+            f"進度 {current_run.get('item_progress') or '尚未開始'}。"
+        )
+    elif current_run is not None:
+        lines.append(
+            "匯入佇列目前狀態: "
+            f"PID {current_run.get('pid', '未知')}; "
+            f"階段 {_phase_label(current_run.get('observed_phase'))}; "
+            f"進度 {current_run.get('item_progress') or '尚未開始'}。"
+        )
+    else:
+        lines.append("目前沒有匯入佇列執行中。")
+    lines.append(f"佇列欄位範圍: {data.get('fields_scope', 'none')}.")
+    if (
+        latest_run is not None
+        and latest_run is not current_run
+        and (current_run is None or latest_run.get("run_id") != current_run.get("run_id"))
+    ):
+        lines.append(
+            "上次佇列結果: "
+            f"PID {latest_run.get('pid', '未知')}; "
+            f"階段 {_phase_label(latest_run.get('phase'))}; "
+            f"原因 {latest_run.get('reason') or '無'}。"
+        )
+    return "\n".join(lines)
 
 
 def _write_state(state: dict[str, Any], *, summary: bool = False) -> None:

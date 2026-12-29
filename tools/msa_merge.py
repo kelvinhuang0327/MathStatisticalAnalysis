@@ -5303,6 +5303,8 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         )
     args = parser.parse_args(argv)
     if args.status:
+        from tools import msa_import_queue
+
         print(
             format_merge_status(
                 canonical_project_root()
@@ -5312,6 +5314,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 / "latest.json"
             )
         )
+        print(msa_import_queue.format_queue_status())
         return 0
     named_selection_mode = args.activate_single_version_cohorts or (
         args.chain_multi_version_cohorts and args.terminal_evidence_only

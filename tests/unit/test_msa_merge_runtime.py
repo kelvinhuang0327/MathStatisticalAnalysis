@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import tools.msa_merge as msa_merge
+from tools import msa_import_queue as queue
 from tools import msa_merge_runtime
 
 
@@ -294,6 +295,30 @@ def test_status_cli_is_read_only_and_reports_interrupted(
     assert msa_merge.main(["--status"]) == 0
     assert "階段: 已中斷" in capsys.readouterr().out
     assert path.read_bytes() == before
+
+
+def test_merge_status_includes_active_queue_pid_and_stage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def allow_version(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr(msa_merge, "check_official_tool_version", allow_version)
+    monkeypatch.setattr(msa_merge, "canonical_project_root", lambda: tmp_path)
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    queue._write_state(
+        {"pid": 123, "items": [{"source": "previous.sqlite3"}], "reason": "previous failure"}
+    )
+    run = queue._new_run_state([tmp_path / "one.sqlite3", tmp_path / "two.sqlite3"])
+    run.update(phase="RUNNING", current_item=2, total_items=2, items=[])
+    queue._write_run_state(run)
+
+    assert msa_merge.main(["--status"]) == 0
+    output = capsys.readouterr().out
+    assert "匯入佇列目前執行中" in output
+    assert str(run["pid"]) in output and "執行中" in output and "2/2" in output
+    assert "上次佇列結果" in output and "previous failure" in output
 
 
 def test_execution_failure_is_persisted_with_source_and_bounded_history(

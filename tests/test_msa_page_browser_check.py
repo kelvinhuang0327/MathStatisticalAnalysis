@@ -66,6 +66,19 @@ result_for_route = cast(
 )
 write_outputs = cast(Callable[[Path, tuple[object, ...]], None], subject.__dict__["_write_outputs"])
 redacted_screenshot_html = cast(Callable[[int], str], subject.__dict__["_redacted_screenshot_html"])
+page_load_is_busy = cast(
+    Callable[[int], bool], subject.__dict__["_page_load_is_busy"]
+)
+requires_visible_rows = cast(
+    Callable[[str], bool], subject.__dict__["_requires_visible_rows"]
+)
+snapshot_has_content = cast(
+    Callable[[object], bool], subject.__dict__["_snapshot_has_content"]
+)
+page_row_selector = cast(Callable[[], str], subject.__dict__["_page_row_selector"])
+should_redact_screenshot = cast(
+    Callable[[str, object, bool], bool], subject.__dict__["_should_redact_screenshot"]
+)
 stop_chrome_process = cast(
     Callable[[_OwnedProcessLike], None], subject.__dict__["_stop_chrome_process"]
 )
@@ -147,6 +160,22 @@ def test_classify_page_requires_visible_data_rows() -> None:
 
     assert result == "打不開"
     assert "真實資料列" in reason
+
+
+def test_forward_results_missing_snapshot_prompts_user_for_update_button() -> None:
+    result, reason = classify_page(
+        rows=0,
+        source_not_configured=False,
+        alert_visible=True,
+        console_error=None,
+        request_error=("/api/forward-results/latest", 404),
+        timed_out=False,
+        pending_request=None,
+        user_action_reason="尚無已完成前瞻結果；頁面提供更新指令按鈕",  # noqa: RUF001
+    )
+
+    assert result == "需要使用者按鈕"
+    assert "更新指令按鈕" in reason
 
 
 def test_classify_page_reports_expected_empty_routes_without_calling_them_broken() -> None:
@@ -284,6 +313,50 @@ def test_redacted_screenshot_summary_contains_no_post_cutoff_period() -> None:
     assert "4 筆資料列" in markup
     assert "期號、開獎號碼與命中資料已遮蔽" in markup
     assert "115000012" not in markup
+
+
+def test_page_wait_ignores_pending_non_api_requests() -> None:
+    assert page_load_is_busy(0) is False
+    assert page_load_is_busy(1) is True
+
+
+def test_prediction_pages_wait_for_visible_rows_after_api_completion() -> None:
+    assert requires_visible_rows("b649-current-forecast") is True
+    assert requires_visible_rows("strategy-forecast-research") is True
+    assert requires_visible_rows("data-operations") is False
+
+
+def test_page_wait_does_not_accept_the_blank_document_before_spa_render() -> None:
+    blank = subject.PageSnapshot(0, False, False, True, None, None, False)
+    rendered = subject.PageSnapshot(
+        0, False, False, False, None, None, False, debug_body_text_length=12
+    )
+
+    assert snapshot_has_content(blank) is False
+    assert snapshot_has_content(rendered) is True
+
+
+def test_snapshot_row_selector_covers_tables_and_forecast_tickets() -> None:
+    selector = page_row_selector()
+
+    assert "table tr" in selector
+    assert ".b649-current-forecast__ticket" in selector
+    assert ".data-row" in selector
+
+
+def test_saved_screenshots_are_redacted_when_period_detection_is_incomplete() -> None:
+    snapshot = subject.PageSnapshot(
+        data_rows=0,
+        source_not_configured=False,
+        alert_visible=False,
+        loading_visible=True,
+        max_period=None,
+        max_period_element=None,
+        cutoff_notice_visible=False,
+    )
+
+    assert should_redact_screenshot("b649-current-forecast", snapshot, True) is True
+    assert should_redact_screenshot("data-operations", snapshot, False) is True
 
 
 def test_chrome_cleanup_kills_only_its_child_after_terminate_timeout() -> None:

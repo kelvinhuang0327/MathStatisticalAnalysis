@@ -78,6 +78,8 @@ class PageSnapshot:
     max_period: int | None
     max_period_element: str | None
     cutoff_notice_visible: bool
+    debug_table_rows: int = 0
+    debug_body_text_length: int = 0
 
 
 @dataclass(slots=True)
@@ -287,6 +289,7 @@ def classify_page(
     timed_out: bool,
     pending_request: str | None,
     designed_empty_reason: str | None = None,
+    user_action_reason: str | None = None,
 ) -> tuple[str, str]:
     """Map observed browser state to the requested five outcomes."""
     if timed_out or pending_request is not None:
@@ -297,6 +300,8 @@ def classify_page(
         return "資料來源沒設定", f"頁面明確顯示來源未設定: {request}"
     if console_error is not None:
         return "打不開", f"瀏覽器錯誤: {console_error}"
+    if user_action_reason is not None:
+        return "需要使用者按鈕", user_action_reason
     if request_error is not None:
         path, status = request_error
         return "打不開", f"請求 HTTP {status}: {path}"
@@ -580,6 +585,21 @@ async def _evaluate(cdp: CdpClient, session_id: str, expression: str) -> object:
         {"expression": expression, "returnByValue": True, "awaitPromise": True},
         session_id,
     )
+    exception = _as_mapping(result.get("exceptionDetails"))
+    if exception is not None:
+        exception_text = exception.get("text")
+        exception_value = _as_mapping(exception.get("exception"))
+        description = exception_value.get("description") if exception_value else None
+        safe_description = (
+            re.sub(r"\b\d{3,}\b", "[number]", description)[:160]
+            if isinstance(description, str) else "unknown JavaScript exception"
+        )
+        line = exception.get("lineNumber")
+        column = exception.get("columnNumber")
+        raise RuntimeError(
+            "Chrome page snapshot JavaScript evaluation failed"
+            f" ({exception_text}; {safe_description}; line={line}; column={column})"
+        )
     value = _as_mapping(result.get("result"))
     if value is None:
         return None
@@ -595,9 +615,8 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
       };
       const text = document.body?.innerText ?? '';
       const content = document.querySelector('main') || document.body;
-      const rowElements = [...content.querySelectorAll(
-        'tbody tr, [role="row"], [role="listitem"], [role="gridcell"], li, '
-        '.data-row, .strategy-card, .b649-current-forecast__ticket, [class*="card"]')]
+      const rowElements = [...document.body.querySelectorAll(
+        __ROW_SELECTOR__)]
         .filter((element) => {
           const semanticRow = element.matches('tr, [role="row"]');
           const hasCells = element.querySelector('td, [role="cell"]');
@@ -637,6 +656,8 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
       const cutoffNotice = /大樂透成績只顯示到挑選期終點|挑選期終點之後的成績不顯示/i.test(text);
       return {
         rows: new Set(rowElements).size,
+        debugTableRows: document.querySelectorAll('table tr').length,
+        debugBodyTextLength: text.length,
         missing: new RegExp(
           'not configured|尚未設定|未設定.*(資料來源|資料庫|storage)|' +
           '(資料來源|資料庫).*尚未設定', 'i').test(text),
@@ -646,11 +667,14 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
         cutoffNotice,
       };
     })()"""
+    expression = expression.replace("__ROW_SELECTOR__", json.dumps(_page_row_selector()))
     raw = await _evaluate(cdp, session_id, expression)
     if not isinstance(raw, dict):
         return PageSnapshot(0, False, False, True, None, None, False)
     value = cast(dict[str, object], raw)
     rows = value.get("rows")
+    debug_table_rows = value.get("debugTableRows")
+    debug_body_text_length = value.get("debugBodyTextLength")
     raw_periods = value.get("periods")
     period_observations: list[tuple[int, str]] = []
     if isinstance(raw_periods, list):
@@ -675,7 +699,40 @@ async def _snapshot(cdp: CdpClient, session_id: str) -> PageSnapshot:
             max_period_observation[1] if max_period_observation is not None else None
         ),
         cutoff_notice_visible=value.get("cutoffNotice") is True,
+        debug_table_rows=(
+            int(debug_table_rows) if isinstance(debug_table_rows, (int, float)) else 0
+        ),
+        debug_body_text_length=(
+            int(debug_body_text_length)
+            if isinstance(debug_body_text_length, (int, float)) else 0
+        ),
     )
+
+
+def _page_load_is_busy(pending_api_count: int) -> bool:
+    return pending_api_count > 0
+
+
+def _requires_visible_rows(route: str) -> bool:
+    return route in {"b649-current-forecast", "strategy-forecast-research"}
+
+
+def _snapshot_has_content(snapshot: PageSnapshot) -> bool:
+    return snapshot.debug_body_text_length > 0
+
+
+def _page_row_selector() -> str:
+    return (
+        'table tr, [role="row"], [role="listitem"], [role="gridcell"], li, '
+        '.data-row, .strategy-card, .b649-current-forecast__ticket, [class*="card"]'
+    )
+
+
+def _should_redact_screenshot(route: str, snapshot: PageSnapshot, timed_out: bool) -> bool:
+    # Snapshot detection can miss content while a page is still painting.
+    # Keep persisted screenshots safe even when period extraction is incomplete.
+    del route, snapshot, timed_out
+    return True
 
 
 async def _wait_for_page(
@@ -693,8 +750,10 @@ async def _wait_for_page(
         pending_api = [
             record for record in pending if urlsplit(record.url).path.startswith("/api/")
         ]
-        busy = last_snapshot.loading_visible or bool(pending)
-        if not busy:
+        busy = _page_load_is_busy(len(pending_api))
+        content_ready = _snapshot_has_content(last_snapshot)
+        rows_ready = not _requires_visible_rows(state.route) or last_snapshot.data_rows > 0
+        if not busy and content_ready and rows_ready:
             stable_polls += 1
             if stable_polls >= 6:
                 return last_snapshot, False, None
@@ -706,7 +765,7 @@ async def _wait_for_page(
             pending_request = None
         if (
             (last_snapshot.alert_visible or last_snapshot.source_not_configured)
-            and not pending
+            and not pending_api
             and stable_polls >= 2
         ):
             return last_snapshot, False, None
@@ -844,9 +903,19 @@ def _result_for_route(
         timed_out=timed_out,
         pending_request=pending_request,
         designed_empty_reason=_designed_empty_reason(route, snapshot.cutoff_notice_visible),
+        user_action_reason=(
+            "尚無已完成的前瞻成績；頁面提供複製每週預覽更新指令的按鈕"  # noqa: RUF001
+            if route == "forward-results"
+            and error_pair == ("/api/forward-results/latest", 404)
+            else None
+        ),
     )
     if result == "打不開" and reason == "沒有看見可見的真實資料列":
         reason = _no_visible_rows_reason(route, state)
+        reason += (
+            f"; diagnostics table_rows={snapshot.debug_table_rows}"
+            f" body_text_chars={snapshot.debug_body_text_length}"
+        )
     latest_note = "最新開獎或前瞻頁" if route in LATEST_ROUTES else ""
     over_cutoff = snapshot.max_period is not None and snapshot.max_period > _cutoff(route)
     if over_cutoff:
@@ -966,7 +1035,7 @@ async def _inspect_routes(
                 cdp,
                 session_id,
                 screenshot_path,
-                snapshot.max_period is not None and snapshot.max_period > _cutoff(route),
+                _should_redact_screenshot(route, snapshot, timed_out),
                 snapshot.data_rows,
             )
             result = _result_for_route(

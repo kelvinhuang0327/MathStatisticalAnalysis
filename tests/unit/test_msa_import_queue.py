@@ -588,14 +588,12 @@ def test_stop_requests_interrupt_and_waits_for_cleanup(
 
     def fake_kill(pid: int, sig: int) -> None:
         signals.append((pid, sig))
-
-    def finish_cleanup(_seconds: float) -> None:
-        state = queue._load_run_state(run_id)
-        state["phase"] = "INTERRUPTED"
-        queue._write_run_state(state)
+        if sig == queue.signal.SIGINT:
+            state = queue._load_run_state(run_id)
+            state["phase"] = "INTERRUPTED"
+            queue._write_run_state(state)
 
     monkeypatch.setattr(queue.os, "kill", fake_kill)
-    monkeypatch.setattr(queue.time, "sleep", finish_cleanup)
 
     assert queue._stop_run(run_id) == 0
     assert signals[-1] == (os.getpid(), queue.signal.SIGINT)

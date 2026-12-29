@@ -384,7 +384,7 @@ def test_k3_second_source_interruption_restores_batch_start_and_keeps_sources(
     assert [_hash(item.source) for item in items] == source_hashes
     assert all(item.source.is_file() for item in items)
     output = capsys.readouterr()
-    assert "BATCH_INTERRUPTED: restored entire batch" in output.err
+    assert "BATCH_ABORTED: restored entire batch" in output.err
     snapshot = queue._status_snapshot()
     assert snapshot["status"] == "INTERRUPTED"
     assert [item["state"] for item in snapshot["items"]] == ["已還原", "已還原", "未開始"]

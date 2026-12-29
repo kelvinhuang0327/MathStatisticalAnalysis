@@ -296,7 +296,11 @@ def test_k2_batch_check_catches_fault_and_rolls_back_entire_batch(
     ]
     assert len(rollbacks) == 1
     assert rollbacks[0]["after_sha256"] == before_sha
-    assert rollbacks[0]["integrity_check"] == "failed"
+    if fault == "fk_violation":
+        assert rollbacks[0]["integrity_check"] == "failed"
+    else:
+        assert rollbacks[0]["integrity_check"] == "not_run_after_failure"
+        assert rollbacks[0]["reason"] == "queue item failure; restored entire batch"
 
 
 @pytest.mark.parametrize("crash_point", ["between_items", "during_final_check"])
@@ -462,25 +466,16 @@ with contextlib.ExitStack() as stack:
         _inject_orphan_fk(target)
 
     rc = queue.main(["complete-batch-check", "--clone-target", str(target)])
-    if recovery_outcome == "pass":
-        assert rc == 0
-        assert not os.path.lexists(marker)
-        snapshot = queue._status_snapshot()
-        expected_done = target_stop_count
-        done_items = [x for x in snapshot["items"] if x["state"] == "完成"]
-        assert len(done_items) == expected_done
-        if crash_point == "during_final_check":
-            # Only the newest backup remains after passing.
-            backups = list(target.parent.glob(f"{target.name}.*.sqlite3"))
-            assert len(backups) == 1
-    else:
-        assert rc == 1
-        assert not os.path.lexists(marker)
-        assert _hash(target) == before_sha
-        for src, expected in source_hashes.items():
-            assert src.is_file() and _hash(src) == expected
-        snapshot = queue._status_snapshot()
-        assert all(x["state"] != "完成" for x in snapshot["items"])
+    # An interrupted batch always restores its pre-batch snapshot, even when
+    # SQLite and foreign-key checks would pass after recovery.
+    assert rc == 1
+    assert not os.path.lexists(marker)
+    assert _hash(target) == before_sha
+    for src, expected in source_hashes.items():
+        assert src.is_file() and _hash(src) == expected
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "FAILED"
+    assert all(x["state"] != "完成" for x in snapshot["items"])
 
     # After recovery, normal recovery check passes again.
     merge._check_recovery_needed(target)

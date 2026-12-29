@@ -1220,6 +1220,12 @@ def _finalize_pending_batch(
                 _remove_batch_marker(target)
                 return 0
             if partial_failure:
+                rollback_cause = (
+                    "interruption"
+                    if effective_state is not None
+                    and effective_state.get("phase") == "INTERRUPTED"
+                    else "failure"
+                )
                 if (
                     batch_backup_path.is_symlink()
                     or not batch_backup_path.is_file()
@@ -1242,9 +1248,9 @@ def _finalize_pending_batch(
                         "before_sha256": interrupted_sha256,
                         "after_sha256": batch_before_sha256,
                         "restored_from_backup": str(batch_backup_path),
-                        "integrity_check": "not_run_after_interruption",
-                        "foreign_key_check": "not_run_after_interruption",
-                        "reason": "queue item interrupted; restored entire batch",
+                        "integrity_check": f"not_run_after_{rollback_cause}",
+                        "foreign_key_check": f"not_run_after_{rollback_cause}",
+                        "reason": f"queue item {rollback_cause}; restored entire batch",
                         "batch_run_id": run_id,
                         "written_sources": [
                             str(entry.get("source", "")) for entry in written_items
@@ -1268,14 +1274,15 @@ def _finalize_pending_batch(
                         effective_state["phase"] = "FAILED"
                     if not effective_state.get("reason"):
                         effective_state["reason"] = (
-                            "queue item interrupted; entire batch restored to pre-batch SHA-256"
+                            f"queue item {rollback_cause}; entire batch restored to "
+                            "pre-batch SHA-256"
                         )
                     _write_run_state(effective_state)
                     _write_state(effective_state)
                     _write_state(effective_state, summary=True)
                 _remove_batch_marker(target)
                 print(
-                    f"BATCH_INTERRUPTED: restored entire batch to {batch_before_sha256}; "
+                    f"BATCH_ABORTED: restored entire batch to {batch_before_sha256}; "
                     "all source files retained",
                     file=sys.stderr,
                 )

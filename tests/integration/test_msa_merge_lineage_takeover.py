@@ -413,7 +413,10 @@ def test_import_queue_mixes_plain_and_lineage_takeover_sources(
         del workload_bytes, preserve_failed, require_clone, integrity_evidence
         original_sha256 = _sha256(target_path)
         shutil.copyfile(target_path, backup_path)
-        return cast(Any, SimpleNamespace(original_sha256=original_sha256, kind="apfs_clone"))
+        return cast(Any, SimpleNamespace(original_sha256=original_sha256, kind="atomic_exchange"))
+
+    def fake_private_size(path: Path) -> int:
+        return path.stat().st_size
 
     monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
     monkeypatch.setattr(msa_import_queue, "_visible_terminal", lambda: True)
@@ -428,6 +431,11 @@ def test_import_queue_mixes_plain_and_lineage_takeover_sources(
     )
     monkeypatch.setattr(
         msa_import_queue.backup_retention, "check_main_freshness", no_check
+    )
+    monkeypatch.setattr(
+        msa_import_queue.backup_retention,
+        "private_size_for_path",
+        fake_private_size,
     )
     monkeypatch.setattr(msa_import_queue, "_write_state", no_state_write)
     monkeypatch.setattr(msa_import_queue, "_write_run_state", no_state_write)

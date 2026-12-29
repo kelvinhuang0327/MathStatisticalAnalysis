@@ -16,6 +16,26 @@ from typing import Any, cast
 MAX_JSON_BYTES = 2_000_000
 MAX_CHANGELOG_BYTES = 1_000_000
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MERGE_STAGES = frozenset({"預覽中", "等 y", "寫入中", "完成", "失敗"})
+QUEUE_PHASES = frozenset(
+    {
+        "PREFLIGHT",
+        "WAITING_OWNER",
+        "WAITING_SPACE",
+        "RUNNING",
+        "COMPLETED",
+        "REJECTED",
+        "FAILED",
+        "PREFLIGHT_FAILED",
+        "TERMINAL_MISMATCH",
+        "LOCK_CONFLICT",
+        "INTERRUPTED",
+        "PID_REUSED",
+        "UNKNOWN",
+        "IDLE",
+        "LAST_RESULT",
+    }
+)
 
 
 def read_metadata(path: Path) -> dict[str, Any] | None:
@@ -130,7 +150,7 @@ def observe_queue_phase(row: dict[str, Any]) -> str:
     """Mirror the queue's PID-start-token check using process metadata only."""
     phase = row.get("phase")
     if phase not in {"PREFLIGHT", "RUNNING", "WAITING_SPACE", "WAITING_OWNER"}:
-        return phase if isinstance(phase, str) else "UNKNOWN"
+        return phase if isinstance(phase, str) and phase in QUEUE_PHASES else "UNKNOWN"
     pid = row.get("pid")
     pid_start = row.get("pid_start")
     if not isinstance(pid, int) or pid <= 0 or not isinstance(pid_start, str):
@@ -352,9 +372,12 @@ def collect(root: Path, pid: int, source: Path, started_at: str | None,
     if (
         latest_merge is None
         or not isinstance(latest_merge.get("pid"), int)
+        or isinstance(latest_merge.get("pid"), bool)
+        or cast(int, latest_merge.get("pid", 0)) <= 0
         or not isinstance(latest_merge.get("source_path"), str)
         or not isinstance(latest_merge.get("entered_at"), str)
-        or not isinstance(latest_merge.get("stage"), str)
+        or parse_time(latest_merge.get("entered_at")) is None
+        or latest_merge.get("stage") not in MERGE_STAGES
     ):
         guard_input_issues.append("merge status latest metadata missing or unreadable")
     history_path = merge_status / "history.jsonl"
@@ -367,7 +390,11 @@ def collect(root: Path, pid: int, source: Path, started_at: str | None,
         guard_input_issues.append("merge status history missing or contains invalid records")
     queue_records: list[dict[str, Any]] = []
     latest_queue = read_metadata(queue_status / "latest.json")
-    if latest_queue is None or not isinstance(latest_queue.get("phase"), str):
+    if (
+        latest_queue is None
+        or not isinstance(latest_queue.get("phase"), str)
+        or latest_queue.get("phase") not in QUEUE_PHASES
+    ):
         guard_input_issues.append("queue latest metadata missing or unreadable")
     if latest_queue is not None:
         latest_queue["observed_phase"] = observe_queue_phase(latest_queue)

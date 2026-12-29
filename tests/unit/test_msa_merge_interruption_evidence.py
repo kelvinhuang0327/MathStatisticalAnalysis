@@ -258,13 +258,13 @@ def _write_complete_guard_fixture(root: Path, marker: dict[str, object] | None =
     merge_dir = root / ".task-data/_scratch/msa_merge_status"
     merge_dir.mkdir(parents=True)
     (merge_dir / "latest.json").write_text(
-        json.dumps(_status(stage="已中斷")), encoding="utf-8"
+        json.dumps(_status(stage="完成", result="success", exit_code=0)), encoding="utf-8"
     )
     (merge_dir / "history.jsonl").write_text("", encoding="utf-8")
     queue_dir = root / ".task-data/_scratch/msa-import-queue"
     (queue_dir / "runs").mkdir(parents=True)
     (queue_dir / "latest.json").write_text(
-        json.dumps({"phase": "FINISHED"}), encoding="utf-8"
+        json.dumps({"phase": "COMPLETED"}), encoding="utf-8"
     )
     databases = root / "data/databases"
     (databases / "locks").mkdir(parents=True)
@@ -348,12 +348,15 @@ def test_empty_valid_batch_marker_requires_independent_state_check(
     [
         "merge-latest",
         "merge-latest-malformed",
+        "merge-latest-schema",
         "merge-history",
         "queue-latest",
         "queue-latest-malformed",
+        "queue-latest-phase",
         "runs-directory",
         "run-state",
         "run-state-malformed",
+        "run-state-phase",
         "lease-directory",
         "changelog",
         "changelog-malformed",
@@ -376,12 +379,20 @@ def test_missing_guard_inputs_are_unknown(
         (merge_dir / "latest.json").unlink()
     elif missing_input == "merge-latest-malformed":
         (merge_dir / "latest.json").write_text("{bad", encoding="utf-8")
+    elif missing_input == "merge-latest-schema":
+        (merge_dir / "latest.json").write_text(
+            json.dumps(_status(stage="unrecognized")), encoding="utf-8"
+        )
     elif missing_input == "merge-history":
         (merge_dir / "history.jsonl").unlink()
     elif missing_input == "queue-latest":
         (queue_dir / "latest.json").unlink()
     elif missing_input == "queue-latest-malformed":
         (queue_dir / "latest.json").write_text("[]", encoding="utf-8")
+    elif missing_input == "queue-latest-phase":
+        (queue_dir / "latest.json").write_text(
+            json.dumps({"phase": "unrecognized"}), encoding="utf-8"
+        )
     elif missing_input == "runs-directory":
         (queue_dir / "runs").rmdir()
     elif missing_input == "run-state":
@@ -390,6 +401,13 @@ def test_missing_guard_inputs_are_unknown(
         run_dir = queue_dir / "runs/run-1"
         run_dir.mkdir()
         (run_dir / "state.json").write_text("{bad", encoding="utf-8")
+    elif missing_input == "run-state-phase":
+        run_dir = queue_dir / "runs/0123456789abcdef0123456789abcdef"
+        run_dir.mkdir()
+        (run_dir / "state.json").write_text(
+            json.dumps({"run_id": run_dir.name, "phase": "unrecognized"}),
+            encoding="utf-8",
+        )
     elif missing_input == "lease-directory":
         (databases / "locks").rmdir()
     elif missing_input == "changelog":

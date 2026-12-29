@@ -41,6 +41,70 @@ def _alive(pid: object) -> bool | None:
         return None
 
 
+def _queue_outcome(root: Path, queue_data: dict[str, Any]) -> str | None:
+    """Describe completed queue writes without changing read eligibility."""
+    items = queue_data.get("items")
+    total = queue_data.get("total_items")
+    if not isinstance(items, list):
+        return None
+    valid_items: list[dict[str, Any]] = [
+        cast(dict[str, Any], item)
+        for item in cast(list[object], items)
+        if isinstance(item, dict)
+    ]
+    written = sum(1 for item in valid_items if item.get("state") == "完成")
+    not_started = sum(1 for item in valid_items if item.get("state") == "未開始")
+    if isinstance(total, int) and total > len(valid_items):
+        not_started += total - len(valid_items)
+    marker = root / "data/databases/replay-backfill.sqlite3.batch-integrity.json"
+    if marker.exists() or marker.is_symlink():
+        marker_data = _json(marker)
+        marker_items = marker_data.get("written_items") if marker_data else None
+        if isinstance(marker_items, list) and marker_items:
+            integrity = "待整批檢查"
+        elif isinstance(marker_items, list):
+            integrity = "待整批檢查（尚無寫入）"  # noqa: RUF001
+        else:
+            integrity = "狀態無法判斷"
+    else:
+        integrity = "未執行"
+        run_id = queue_data.get("run_id")
+        if isinstance(run_id, str):
+            changelog = root / "data/databases/MERGE_CHANGELOG.jsonl"
+            try:
+                with changelog.open("rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    end = stream.tell()
+                    stream.seek(max(0, end - 1_000_000))
+                    records: list[dict[str, Any]] = []
+                    for line in stream.read().splitlines():
+                        if not line:
+                            continue
+                        record: object = json.loads(line)
+                        if isinstance(record, dict):
+                            records.append(cast(dict[str, Any], record))
+            except (OSError, ValueError, UnicodeError):
+                records = []
+            passed = any(
+                record.get("operation") == "import_queue_batch_integrity_check"
+                and record.get("batch_run_id") == run_id
+                and record.get("foreign_key_check") == "ok"
+                and record.get("integrity_check") == "ok"
+                for record in records
+            )
+            if passed:
+                integrity = "通過"
+    phase = queue_data.get("phase")
+    if written == 0:
+        return (
+            f"匯入佇列：正式庫沒有被改；已寫入 0 份，未開始 {not_started} 份；"  # noqa: RUF001
+            f"整批檢查{integrity}"
+        )
+    if phase == "COMPLETED" and written == total and integrity == "通過":
+        return f"匯入佇列：全部完成 {written}/{total} 份；整批檢查通過"  # noqa: RUF001
+    return f"匯入佇列：已寫入 {written} 份，未開始 {not_started} 份；整批檢查{integrity}"  # noqa: RUF001
+
+
 def assess(root: Path = ROOT) -> tuple[str, list[str], str | None]:
     database = root / "data/databases/replay-backfill.sqlite3"
     lock_directory = root / "data/databases/locks"
@@ -157,9 +221,11 @@ def assess(root: Path = ROOT) -> tuple[str, list[str], str | None]:
         return "UNKNOWN", [*evidence, f"last changelog unavailable: {exc}"], None
 
     if queue_phase in {"INTERRUPTED", "FAILED"}:
-        evidence.append(
-            "上次匯入中斷或失敗；正式庫沒有被改（沒有活動租約，正式庫身分可讀）"  # noqa: RUF001
-        )
+        outcome = _queue_outcome(root, queue_data or {})
+        if outcome is not None:
+            evidence.append(outcome)
+        else:
+            evidence.append("上次匯入中斷或失敗；佇列未記錄寫入項目")  # noqa: RUF001
     return "READ_FORMAL", evidence, None
 
 

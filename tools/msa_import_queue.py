@@ -407,6 +407,22 @@ def _bounded_source(source: Path) -> set[tuple[str, str, str]]:
         }
 
 
+def _formal_freshness() -> int:
+    """Refuse an outdated checkout when main changed code that this queue runs.
+
+    The queue's dependencies include msa_merge and the backup cleanup. During the
+    writes only the cleanup checks again, against its own code, so an unrelated
+    merge to main cannot split an approved batch.
+    """
+    return merge.check_main_freshness(
+        "msa_import_queue", ["--execute"]
+    ) or backup_retention.check_main_freshness(
+        backup_retention.TOOL_NAME,
+        ["--execute"],
+        repo_path=merge.canonical_project_root(),
+    )
+
+
 def _check_source_paths(sources: list[Path]) -> None:
     """Refuse mistyped sources before the target check, which takes minutes."""
     problems: list[str] = []
@@ -1748,6 +1764,17 @@ def _run(
                 _write_run_state(run_state)
                 _print_lock_conflict(conflict, [item.source for item in items])
                 return 1
+        if clone_target is None and (code := _formal_freshness()):
+            run_state["phase"] = "PREFLIGHT_FAILED"
+            run_state["reason"] = (
+                "確認期間匯入或備份相依檔已更新, 沒有寫入任何資料; "
+                "請更新主 checkout 後重跑 (檔案清單見上方 freshness 檢查)"
+            )
+            _write_run_state(run_state)
+            print(run_state["reason"], file=sys.stderr)
+            if owns_lock:
+                os.close(lock_fd)
+            return code
         state = run_state
         try:
             with merge._acquire_writer_lock(target):
@@ -1929,6 +1956,11 @@ def _run(
                     expected_target_identity = _target_identity(target)
                     _write_run_state(state)
                     if index + 1 < len(items):
+                        if clone_target is None and (code := _formal_freshness()):
+                            raise ValueError(
+                                "匯入或備份相依檔在批次執行期間更新; "
+                                f"已停止下一份來源 (freshness exit {code})"
+                            )
                         remaining_items = items[index + 1 :]
                         max_remaining = max(
                             remaining_items, key=lambda entry: entry.estimate.required_bytes
@@ -2159,14 +2191,9 @@ def main(argv: list[str] | None = None) -> int:
                     ["--execute"],
                     tool_path=Path(backup_retention.__file__),
                 )
-                freshness = merge.check_main_freshness("msa_merge", ["--execute"])
-                retention_freshness = backup_retention.check_main_freshness(
-                    backup_retention.TOOL_NAME,
-                    ["--execute"],
-                    repo_path=merge.canonical_project_root(),
-                )
-                if version or retention_version or freshness or retention_freshness:
-                    return version or retention_version or freshness or retention_freshness
+                freshness = _formal_freshness()
+                if version or retention_version or freshness:
+                    return version or retention_version or freshness
             target = (
                 merge._registered_backfill_database()
                 if args.clone_target is None
@@ -2222,14 +2249,9 @@ def main(argv: list[str] | None = None) -> int:
                     ["--execute"],
                     tool_path=Path(backup_retention.__file__),
                 )
-                freshness = merge.check_main_freshness("msa_merge", ["--execute"])
-                retention_freshness = backup_retention.check_main_freshness(
-                    backup_retention.TOOL_NAME,
-                    ["--execute"],
-                    repo_path=merge.canonical_project_root(),
-                )
-                if version or retention_version or freshness or retention_freshness:
-                    code = version or retention_version or freshness or retention_freshness
+                freshness = _formal_freshness()
+                if version or retention_version or freshness:
+                    code = version or retention_version or freshness
                     if run_state is not None:
                         run_state["phase"] = "PREFLIGHT_FAILED"
                         run_state["reason"] = f"official freshness check returned {code}"

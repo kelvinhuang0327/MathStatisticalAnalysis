@@ -57,6 +57,7 @@ result_for_route = cast(
     Callable[..., _PageResultLike], subject.__dict__["_result_for_route"]
 )
 write_outputs = cast(Callable[[Path, tuple[object, ...]], None], subject.__dict__["_write_outputs"])
+redacted_screenshot_html = cast(Callable[[int], str], subject.__dict__["_redacted_screenshot_html"])
 
 
 class _RequestRecordLike(Protocol):
@@ -264,6 +265,14 @@ def test_page_output_redacts_period_and_content_after_the_cutoff(tmp_path: Path)
     output = (tmp_path / "pages.csv").read_text(encoding="utf-8-sig")
     assert "115000012" not in output
     assert "期號與內容已遮蔽" in output
+
+
+def test_redacted_screenshot_summary_contains_no_post_cutoff_period() -> None:
+    markup = redacted_screenshot_html(4)
+
+    assert "4 筆資料列" in markup
+    assert "期號、開獎號碼與命中資料已遮蔽" in markup
+    assert "115000012" not in markup
 
 
 def test_official_local_start_uses_default_b649_scheduler_health_path(tmp_path: Path) -> None:

@@ -730,9 +730,9 @@ async def _screenshot(
         await _evaluate(
             cdp,
             session_id,
-            "(() => { document.body.innerHTML = "
-            f"'<main><p>已檢查 {row_count} 筆資料列. "
-            "超過挑選期終點的期號、開獎號碼與命中資料已遮蔽。</p></main>'; })()",
+            "(() => { document.body.innerHTML = '"
+            + _redacted_screenshot_html(row_count)
+            + "'; })()",
         )
     response = await cdp.command(
         "Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True}, session_id
@@ -741,6 +741,13 @@ async def _screenshot(
     if not isinstance(encoded, str):
         raise RuntimeError("Chrome did not return screenshot bytes")
     destination.write_bytes(base64.b64decode(encoded))
+
+
+def _redacted_screenshot_html(row_count: int) -> str:
+    return (
+        f"<main><p>已檢查 {row_count} 筆資料列. "
+        "超過挑選期終點的期號、開獎號碼與命中資料已遮蔽。</p></main>"
+    )
 
 
 def _cutoff(route: str) -> int:

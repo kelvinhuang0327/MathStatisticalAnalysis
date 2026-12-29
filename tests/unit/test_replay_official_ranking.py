@@ -64,6 +64,16 @@ def test_saved_ticket_validation_keeps_exact_and_fallback_paths_equal(
     assert details == {"ticket_count": 1, "ticket_positions": positions, "valid": valid}
 
 
+def test_saved_ticket_validation_rejects_oversized_payload_integer_without_formatting_it() -> None:
+    payload: JsonObject = {
+        "predicted_tickets": [{"ticket_position": 1, "main_numbers": [1, 2, 3, 4, 10**5000]}]
+    }
+    details = saved_ticket_group_details(
+        payload, [(1, "[1, 2, 3, 4, 5]", "[]")], lottery_type="DAILY_539"
+    )
+    assert details == {"ticket_count": 1, "ticket_positions": [1], "valid": False}
+
+
 def test_big_lotto_seventh_prize_and_no_prize():
     draw = (1, 2, 3, 4, 5, 6)
     assert score_period("BIG_LOTTO", ((1, 2, 7, 8, 9, 10),), draw, 7) is True

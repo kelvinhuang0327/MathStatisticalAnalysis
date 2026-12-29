@@ -246,7 +246,10 @@ def saved_ticket_group_details(
             continue
         payload_ticket = payload_by_position.get(raw_position)
         if (
-            payload_ticket is not None
+            valid
+            and payload_ticket is not None
+            and type(raw_main_json) is str
+            and type(raw_special_json) is str
             and raw_main_json == str(list(payload_ticket[0]))
             and raw_special_json == str(list(payload_ticket[1]))
         ):

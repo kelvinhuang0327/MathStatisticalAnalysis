@@ -139,6 +139,20 @@ def test_rank_credit_prefers_ranked_then_less_incomplete_source(tmp_path: Path) 
     assert forecast["count"] is None
     assert forecast["pending_ranked_count"] == 1
     assert "預計有全期名次 UNKNOWN/2" in progress.render_text(report)
+    bounded = progress.build_report(
+        main_commit="a" * 40, executable={key_a, key_b}, exclusions=set(),
+        exclusion_entry_count=0, enabled_from_database=set(), imported_run_ids=set(),
+        stage_summaries=[first, second], rank_owners=owners, rank_assessments=assessments,
+        ranking_snapshot={
+            "window": "FULL", "main_commit": "a" * 40, "lineage_verified": True,
+            "read_mode": "EXPERIMENT_SELECTION_BOUNDED", "ui_comparable": False,
+            "selection_bounded_ranked_identities": [list(key_b)],
+        },
+    )
+    bounded_forecast = cast(dict[str, object], bounded["full_rank_forecast"])
+    assert bounded_forecast["count"] is None
+    assert bounded_forecast["selection_bounded_count"] == 2
+    assert "挑選期內參考估計 2/2；與 UI 全期排行可能不同" in progress.render_text(bounded)  # noqa: RUF001
 
 
 def test_small_report_preserves_enabled_method_and_lottery_counts() -> None:

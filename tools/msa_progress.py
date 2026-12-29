@@ -1569,6 +1569,7 @@ def build_report(
     uncovered = denominator_identities - enabled - known_pending
     ranked: dict[str, object] | None = None
     formal_ranked_ids: set[Identity] | None = None
+    selection_ranked_ids: set[Identity] | None = None
     selection_bounded_preview: dict[str, object] | None = None
     snapshot_status = "沒有目前有效的排行快照；只顯示已啟用進度。"
     snapshot_source: dict[str, object] | None = None
@@ -1643,6 +1644,7 @@ def build_report(
                     (cast(str, parts[0]), cast(str, parts[1]), cast(str, parts[2]))
                 )
             preview_ids &= denominator_identities
+            selection_ranked_ids = preview_ids
             selection_bounded_preview = {
                 "status": "UNKNOWN：安全挑選期預覽尚未證明等同 UI FULL。",
                 "count": len(preview_ids),
@@ -1741,6 +1743,11 @@ def build_report(
         )
         result["full_rank_forecast"] = {
             "count": forecast_count,
+            "selection_bounded_count": (
+                len((selection_ranked_ids | new_ranked) & denominator_identities)
+                if selection_ranked_ids is not None and not unknown_ranks and not rank_errors
+                else None
+            ),
             "denominator": len(denominator_identities),
             "pending_ranked_count": len(new_ranked),
             "pending_unknown_count": len(unknown_ranks),
@@ -1887,6 +1894,12 @@ def render_text(report: Mapping[str, object]) -> str:
             f"待匯入已確認 {value['pending_ranked_count']}、"
             f"無法判定 {value['pending_unknown_count']}。"
         )
+        selection_count = value.get("selection_bounded_count")
+        if type(selection_count) is int:
+            lines.append(
+                f"挑選期內參考估計 {selection_count}/{value['denominator']}；"
+                "與 UI 全期排行可能不同。"
+            )
     lines.append(
         f"PGC1：進度 {summary['enabled']}／{summary['denominator']}＝"
         f"{_pct_text(summary['percent'])}（每個方法算一次 "

@@ -2662,6 +2662,7 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         print(f"AMENDED_PREVIOUS_DONE={previous_marker}")
     owner = _read_owner(path)
     output_root = _output_path_for_owner(owner, scratch_root) or path
+    _release_finished_task_clones(scratch_root, identifier)
     scan_warning: str | None = None
     try:
         large_files = _scan_large_files(
@@ -2723,6 +2724,50 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
     _print_free_space(free_bytes_at_finish, warn_low_space=scan_warning is None)
     _print_free_space_delta(_read_owner(path).get("free_bytes_at_start"), free_bytes_at_finish)
     return 0
+
+
+def _release_finished_task_clones(scratch_root: Path, identifier: str) -> None:
+    """Attempt release of only clone records owned by this completed task."""
+    candidates: list[tuple[Path, str]] = []
+    try:
+        for current, directories, files in os.walk(scratch_root, followlinks=False):
+            current_path = Path(current)
+            directories[:] = [
+                name for name in directories if not (current_path / name).is_symlink()
+            ]
+            for name in files:
+                if not name.endswith(".holder.json"):
+                    continue
+                sidecar = current_path / name
+                try:
+                    record: object = json.loads(sidecar.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError):
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and cast(dict[str, object], record).get("holder") == identifier
+                ):
+                    candidates.append((Path(str(sidecar)[: -len(".holder.json")]), identifier))
+    except OSError as exc:
+        print(f"CLONE_RELEASE_SCAN_FAILED={exc}")
+        return
+    print(f"OWNED_CLONES_PENDING={len(candidates)}")
+    for clone, holder in candidates:
+        command = (
+            f".venv/bin/python -B tools/msa_scratch_clone_guard.py release --clone "
+            f"{shlex.quote(str(clone))} --holder {shlex.quote(holder)}"
+        )
+        print(f"CLONE_RELEASE_COMMAND=cd -P {shlex.quote(str(REPOSITORY_ROOT))} && {command}")
+        try:
+            if __package__:
+                from . import msa_scratch_clone_guard
+            else:
+                import msa_scratch_clone_guard  # type: ignore[no-redef]
+            result = msa_scratch_clone_guard._release_cli(clone, holder, keep=False)  # pyright: ignore[reportPrivateUsage]
+            print(f"CLONE_RELEASE_RESULT={clone} exit={result}")
+        except Exception as exc:
+            detail = " ".join(str(exc).split()) or type(exc).__name__
+            print(f"CLONE_RELEASE_FAILED={clone}: {detail}")
 
 
 def _run_inner(args: _GuardArguments) -> int:

@@ -17,6 +17,8 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
+from tools import msa_run_guard as run_guard_module
+from tools import msa_scratch_clone_guard
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "msa_run_guard.py"
@@ -3996,3 +3998,33 @@ def test_deleted_file_idle_threshold_boundary(
     )
 
     assert (result is not None) is blocked
+
+
+def test_finish_clone_release_is_owner_scoped_and_failure_is_nonfatal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    own = scratch / "owned.sqlite3"
+    other = scratch / "other.sqlite3"
+    own_sidecar = Path(f"{own}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    other_sidecar = Path(f"{other}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    own_sidecar.write_text(json.dumps({"holder": "finished-task"}), encoding="utf-8")
+    other_sidecar.write_text(json.dumps({"holder": "another-task"}), encoding="utf-8")
+    attempted: list[tuple[Path, str]] = []
+
+    def failed(clone: Path, holder: str, *, keep: bool) -> int:
+        assert keep is False
+        attempted.append((clone, holder))
+        return 2
+
+    monkeypatch.setattr(msa_scratch_clone_guard, "_release_cli", failed)
+    run_guard_module._release_finished_task_clones(  # pyright: ignore[reportPrivateUsage]
+        scratch, "finished-task"
+    )
+    output = capsys.readouterr().out
+    assert attempted == [(own, "finished-task")]
+    assert "OWNED_CLONES_PENDING=1" in output
+    assert "CLONE_RELEASE_RESULT=" in output and "exit=2" in output

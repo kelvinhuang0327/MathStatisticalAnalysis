@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,20 +70,82 @@ def notification_text(strategy_count: int, cell_count: int) -> str:
     return f"{strategy_count} 策略; {cell_count} 格; 請回終端機輸入 y."
 
 
+def _failure_reason(text: str) -> str:
+    normalized = " ".join(text.split())
+    if not normalized:
+        return "原因不明，看原文"  # noqa: RUF001
+    for marker in ("insufficient space", "msa_merge:"):
+        position = normalized.casefold().find(marker)
+        if position >= 0:
+            return normalized[position : position + 500]
+    return normalized[-500:]
+
+
+def _failure_next_step(reason: str) -> str:
+    lowered = reason.casefold()
+    if "空間" in reason or "insufficient space" in lowered or "not enough space" in lowered:
+        return "空間不足，釋出空間後用同一條指令重試"  # noqa: RUF001
+    if "freshness" in lowered or ("main" in lowered and ("behind" in lowered or "落後" in reason)):
+        return "main 落後，先更新主 checkout"  # noqa: RUF001
+    if "ctrl-c" in lowered or "keyboardinterrupt" in lowered or "中斷" in reason:
+        return "確認匯入是否留下異動，再檢查正式庫狀態後重試"  # noqa: RUF001
+    if "another import is running" in lowered or "another import is already running" in lowered:
+        return "正式庫已被另一次匯入改動或占用，確認完成後再重試"  # noqa: RUF001
+    if "changed after" in lowered or "changed since" in lowered or "已改動" in reason:
+        return "正式庫已被另一次匯入改動，確認目前狀態後再重試"  # noqa: RUF001
+    if (
+        "owner 未輸入" in lowered
+        or "owner declined" in lowered
+        or "not input" in lowered
+        or "confirmation" in lowered
+    ):
+        return "Owner 未確認寫入；檢查預覽後重新執行並輸入小寫 y"  # noqa: RUF001
+    if "hash" in lowered or "雜湊" in reason:
+        return "來源或清單雜湊不符，重新產生並驗證暫存來源"  # noqa: RUF001
+    return "原因不明，看原文"  # noqa: RUF001
+
+
+def failure_next_step(reason: str) -> str:
+    """Expose the shared short next-step classification to the queue status view."""
+    return _failure_next_step(reason)
+
+
+class StderrRecorder(io.TextIOBase):
+    """Forward stderr unchanged while retaining text for a failed run record."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self.stream = stream
+        self.parts: list[str] = []
+
+    def write(self, value: str) -> int:
+        self.parts.append(value)
+        return self.stream.write(value)
+
+    def flush(self) -> None:
+        self.stream.flush()
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
 class MergeExecutionStatus:
     """Atomically expose the active stage of one interactive merge execution."""
 
-    def __init__(self, path: Path, source_filename: str) -> None:
+    def __init__(self, path: Path, source_filename: str, source_path: str | None = None) -> None:
         self.path = path
         self.source_filename = source_filename
+        self.source_path = source_path or source_filename
         self.pid = os.getpid()
         self.confirmation_rejected = False
+        self.status_write_failed = False
         self.last_notification_message = notification_text(0, 0)
 
     def update(self, stage: str) -> None:
         payload = {
             "pid": self.pid,
             "source_filename": self.source_filename,
+            "source_path": self.source_path,
             "stage": stage,
             "entered_at": datetime.now(UTC).isoformat(),
         }
@@ -104,7 +168,84 @@ class MergeExecutionStatus:
         try:
             self.update(stage)
         except Exception as exc:
-            print(f"msa_merge: could not update status: {exc}", file=sys.stderr, flush=True)
+            if not self.status_write_failed:
+                print(f"msa_merge: could not update status: {exc}", file=sys.stderr, flush=True)
+            self.status_write_failed = True
+
+    def finish(self, result: int, reason_text: str = "") -> None:
+        """Persist a terminal result and a bounded append-only execution history."""
+        ended_at = datetime.now(UTC).isoformat()
+        failed = result != 0
+        reason = _failure_reason(reason_text) if failed else ""
+        payload: dict[str, object] = {
+            "pid": self.pid,
+            "source_filename": self.source_filename,
+            "source_path": self.source_path,
+            "stage": "失敗" if failed else "完成",
+            "entered_at": ended_at,
+            "ended_at": ended_at,
+            "exit_code": result,
+            "result": "failed" if failed else "success",
+        }
+        if failed:
+            payload["reason"] = reason
+            payload["next_step"] = _failure_next_step(reason)
+            required = re.search(r"required\s+(\d+)\s+bytes", reason, re.IGNORECASE)
+            available = re.search(r"available\s+(\d+)\s+bytes", reason, re.IGNORECASE)
+            if required is not None:
+                payload["required_bytes"] = int(required.group(1))
+            if available is not None:
+                payload["available_bytes"] = int(available.group(1))
+            if required is not None and available is not None:
+                payload["short_bytes"] = max(0, int(required.group(1)) - int(available.group(1)))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        history_path = self.path.parent / "history.jsonl"
+        history_lock_path = self.path.parent / "history.lock"
+        with history_lock_path.open("a+b") as lock_stream:
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+            active_owner = False
+            try:
+                decoded = json.loads(self.path.read_text(encoding="utf-8"))
+                current = cast(dict[str, object], decoded) if isinstance(decoded, dict) else {}
+                owner_pid = current.get("pid")
+                active_owner = bool(
+                    isinstance(owner_pid, int)
+                    and owner_pid != self.pid
+                    and current.get("stage") in {"預覽中", "等 y", "寫入中"}
+                    and _process_is_alive(owner_pid)
+                )
+            except (FileNotFoundError, OSError, json.JSONDecodeError):
+                pass
+            if not active_owner:
+                self.update_payload(payload)
+            existing: list[str] = []
+            with suppress(FileNotFoundError):
+                existing = history_path.read_text(encoding="utf-8").splitlines()
+            record = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            temporary = history_path.with_name(f".{history_path.name}.{self.pid}.tmp")
+            try:
+                temporary.write_text("\n".join((*existing[-199:], record)) + "\n", encoding="utf-8")
+                os.replace(temporary, history_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+
+    def update_payload(self, payload: dict[str, object]) -> None:
+        """Atomically replace latest status with a terminal payload."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def activate(self) -> Callable[[], None]:
         global _active_execution_status
@@ -222,6 +363,7 @@ def format_merge_status(path: Path) -> str:
     status_data = cast(dict[str, object], data)
     pid = status_data.get("pid")
     source_filename = status_data.get("source_filename", "未知")
+    source_path = status_data.get("source_path")
     stage = status_data.get("stage", "未知")
     entered_at = status_data.get("entered_at", "未知")
     if not isinstance(pid, int):
@@ -233,10 +375,35 @@ def format_merge_status(path: Path) -> str:
     stage_label = stage if isinstance(stage, str) else "未知"
     entered_label = entered_at if isinstance(entered_at, str) else "未知"
     process_label = "執行中" if alive else "已結束"
-    return (
+    lines = [
         f"PID: {pid}\n來源檔名: {source_label}\n階段: {stage_label}\n"
         f"進入時間: {entered_label}\n程序: {process_label}"
-    )
+    ]
+    if isinstance(source_path, str):
+        lines.append(f"來源路徑: {source_path}")
+    if not alive and stage_label == "已中斷":
+        lines.append("原因：程序已消失，沒有留下原因")  # noqa: RUF001
+        lines.append("下一步：檢查匯入前狀態，再重新執行原指令")  # noqa: RUF001
+    elif isinstance(status_data.get("reason"), str):
+        lines.append(f"原因：{status_data['reason']}")  # noqa: RUF001
+        next_step = status_data.get("next_step")
+        if isinstance(next_step, str):
+            lines.append(f"下一步：{next_step}")  # noqa: RUF001
+        for key, label in (
+            ("required_bytes", "需要位元組"),
+            ("available_bytes", "可用位元組"),
+            ("short_bytes", "差額位元組"),
+        ):
+            value = status_data.get(key)
+            if isinstance(value, int):
+                lines.append(f"{label}: {value}")
+        ended_at = status_data.get("ended_at")
+        if isinstance(ended_at, str):
+            lines.append(f"結束時間: {ended_at}")
+        exit_code = status_data.get("exit_code")
+        if isinstance(exit_code, int):
+            lines.append(f"退出碼: {exit_code}")
+    return "\n".join(lines)
 
 
 def available_memory_bytes() -> int:

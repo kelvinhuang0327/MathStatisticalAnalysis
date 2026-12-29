@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -20,7 +21,7 @@ import threading
 import time
 import uuid
 from collections.abc import Sequence
-from contextlib import closing, suppress
+from contextlib import closing, redirect_stderr, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,8 +41,10 @@ from tools.msa_merge_lineage_decisions import (
     _selection_manifest_filter,
 )
 from tools.msa_merge_runtime import (
+    StderrRecorder,
     _process_is_alive,
     confirm_owner_write,
+    failure_next_step,
     prevent_idle_sleep,
     send_macos_notification,
 )
@@ -402,6 +405,22 @@ def _bounded_source(source: Path) -> set[tuple[str, str, str]]:
                 "FROM replay_backfill_strategy_inventory"
             )
         }
+
+
+def _formal_freshness() -> int:
+    """Refuse an outdated checkout when main changed code that this queue runs.
+
+    The queue's dependencies include msa_merge and the backup cleanup. During the
+    writes only the cleanup checks again, against its own code, so an unrelated
+    merge to main cannot split an approved batch.
+    """
+    return merge.check_main_freshness(
+        "msa_import_queue", ["--execute"]
+    ) or backup_retention.check_main_freshness(
+        backup_retention.TOOL_NAME,
+        ["--execute"],
+        repo_path=merge.canonical_project_root(),
+    )
 
 
 def _check_source_paths(sources: list[Path]) -> None:
@@ -1013,10 +1032,16 @@ def _status_snapshot() -> dict[str, Any]:
     else:
         status = "IDLE"
         current_item, total_items = None, 0
+    # Keep the legacy top-level keys, but bind them to the same run as status.
+    # The last completed/rejected run remains available under latest_result.
+    scoped = current if current is not None else latest
     snapshot: dict[str, Any] = {
-        "items": latest.get("items", []) if latest is not None else [],
-        "reason": latest.get("reason") if latest is not None else latest_error,
-        "pid": latest.get("pid") if latest is not None else None,
+        "items": scoped.get("items", []) if scoped is not None else [],
+        "reason": scoped.get("reason") if scoped is not None else latest_error,
+        "pid": scoped.get("pid") if scoped is not None else None,
+        "fields_scope": "current_run" if current is not None else (
+            "latest_result" if latest is not None else "none"
+        ),
         "status": status,
         "status_label": _phase_label(status),
         "current_item": current_item,
@@ -1028,9 +1053,120 @@ def _status_snapshot() -> dict[str, Any]:
         "recent_runs": runs[:10],
         "latest_result": latest,
     }
+    reason = snapshot.get("reason")
+    if isinstance(reason, str) and reason:
+        snapshot["next_step"] = failure_next_step(reason)
+    try:
+        target = merge._registered_backfill_database()
+    except (OSError, RuntimeError, ValueError):
+        target = None
+    marker = merge._batch_integrity_marker(target) if target is not None else None
+    if target is not None and marker is not None and os.path.lexists(marker):
+        recovery: dict[str, Any] = {
+            "marker": str(marker),
+            "written": None,
+            "blocks_import": True,
+            "command": merge._batch_check_recovery_command(target),
+        }
+        try:
+            data = _read_batch_marker(target)
+            written = bool(data["written_items"])
+            recovery["written"] = written
+            recovery["reason"] = (
+                "已有寫入，需先完成整批檢查" if written else  # noqa: RUF001
+                "零寫入，待下次 run 核對正式庫 SHA-256 後自動解除"  # noqa: RUF001
+            )
+            if not written:
+                sidecars = any(
+                    Path(f"{target}{suffix}").exists()
+                    for suffix in ("-wal", "-shm", "-journal")
+                )
+                prior_state = _load_or_init_run_state(str(data["run_id"]), None)
+                prior_alive = False
+                if prior_state is not None:
+                    pid = prior_state.get("pid")
+                    pid_start = prior_state.get("pid_start")
+                    if isinstance(pid, int) and pid > 0:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            prior_alive = True
+                        else:
+                            token = _process_start_token(pid)
+                            prior_alive = (
+                                not isinstance(pid_start, str)
+                                or token is None
+                                or token == pid_start
+                            )
+                same_hash = merge._sha256(target) == data["batch_before_sha256"]
+                recovery["blocks_import"] = sidecars or prior_alive or not same_hash
+                recovery["hash_matches"] = same_hash
+                recovery["sqlite_sidecars"] = sidecars
+                recovery["original_process_alive"] = prior_alive
+                if not recovery["blocks_import"]:
+                    sources = data.get("planned_sources")
+                    if isinstance(sources, list) and all(
+                        isinstance(source, str) for source in cast(list[object], sources)
+                    ):
+                        run_command = [
+                            str(merge.canonical_project_root() / ".venv/bin/python"),
+                            "-B",
+                            "tools/msa_import_queue.py",
+                            "run",
+                        ]
+                        for source in cast(list[str], sources):
+                            run_command.extend(["--source", source])
+                        recovery["command"] = (
+                            f"cd {shlex.quote(str(merge.canonical_project_root()))} && "
+                            f"{shlex.join(run_command)}"
+                        )
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            recovery["reason"] = f"標記損壞或無法解析：{type(exc).__name__}"  # noqa: RUF001
+        snapshot["batch_recovery"] = recovery
     if latest_error is not None:
         snapshot["latest_result_error"] = latest_error
     return snapshot
+
+
+def format_queue_status(snapshot: dict[str, Any] | None = None) -> str:
+    """Render the active queue run separately from its previous result."""
+    data = _status_snapshot() if snapshot is None else snapshot
+    current = data.get("current_run")
+    latest = data.get("latest_result")
+    lines: list[str] = []
+    current_run = cast(dict[str, Any], current) if isinstance(current, dict) else None
+    latest_run = cast(dict[str, Any], latest) if isinstance(latest, dict) else None
+    if current_run is not None and current_run.get("observed_phase") in _ACTIVE_PHASES:
+        lines.append(
+            "匯入佇列目前執行中: "
+            f"PID {current_run.get('pid', '未知')}; "
+            f"階段 {_phase_label(current_run.get('observed_phase'))}; "
+            f"進度 {current_run.get('item_progress') or '尚未開始'}。"
+        )
+    elif current_run is not None:
+        lines.append(
+            "匯入佇列目前狀態: "
+            f"PID {current_run.get('pid', '未知')}; "
+            f"階段 {_phase_label(current_run.get('observed_phase'))}; "
+            f"進度 {current_run.get('item_progress') or '尚未開始'}。"
+        )
+    else:
+        lines.append("目前沒有匯入佇列執行中。")
+    lines.append(f"佇列欄位範圍: {data.get('fields_scope', 'none')}.")
+    if (
+        latest_run is not None
+        and latest_run is not current_run
+        and (current_run is None or latest_run.get("run_id") != current_run.get("run_id"))
+    ):
+        lines.append(
+            "上次佇列結果: "
+            f"PID {latest_run.get('pid', '未知')}; "
+            f"階段 {_phase_label(latest_run.get('phase'))}; "
+            f"原因 {latest_run.get('reason') or '無'}。"
+        )
+    return "\n".join(lines)
 
 
 def _write_state(state: dict[str, Any], *, summary: bool = False) -> None:
@@ -1268,6 +1404,48 @@ def _remove_batch_marker(target: Path) -> None:
         _sync_dir_best_effort(marker.parent)
 
 
+def _recover_zero_write_batch_marker(target: Path) -> bool:
+    """Remove a provably untouched batch marker while both write locks are held."""
+    marker = merge._batch_integrity_marker(target)
+    if not os.path.lexists(marker):
+        return False
+    data = _read_batch_marker(target)
+    if data["written_items"]:
+        raise merge.PendingBatchIntegrityCheckError(
+            "待整批檢查標記已有寫入，拒絕新匯入；請先執行 complete-batch-check"  # noqa: RUF001
+        )
+    if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise merge.PendingBatchIntegrityCheckError(
+            "零寫入標記仍有 SQLite 附屬檔，拒絕新匯入；請先執行 --recover-check"  # noqa: RUF001
+        )
+    prior_state = _load_or_init_run_state(str(data["run_id"]), None)
+    if prior_state is not None:
+        pid = prior_state.get("pid")
+        pid_start = prior_state.get("pid_start")
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                raise merge.PendingBatchIntegrityCheckError(
+                    "原匯入程序仍可能存活，拒絕自動解除待整批檢查標記"  # noqa: RUF001
+                ) from None
+            else:
+                token = _process_start_token(pid)
+                if not isinstance(pid_start, str) or token is None or token == pid_start:
+                    raise merge.PendingBatchIntegrityCheckError(
+                        "原匯入程序仍在執行，拒絕自動解除待整批檢查標記"  # noqa: RUF001
+                    )
+    if merge._sha256(target) != data["batch_before_sha256"]:
+        raise merge.PendingBatchIntegrityCheckError(
+            "零寫入標記的正式庫 SHA-256 已改變，拒絕自動解除；請人工檢查"  # noqa: RUF001
+        )
+    _remove_batch_marker(target)
+    print("已核對零寫入且正式庫 SHA-256 未變；解除殘留標記並繼續匯入。", flush=True)  # noqa: RUF001
+    return True
+
+
 def _cleanup_evidence_files(written_items: list[dict[str, Any]]) -> None:
     for entry in reversed(written_items):
         evidence_list = entry.get("created_evidence_files")
@@ -1498,6 +1676,18 @@ def _finalize_pending_batch(
             os.close(lock_fd)
 
 
+def _refuse_unrecoverable_batch_marker(target: Path) -> None:
+    """Refuse before any run state is written, so the pending run's record survives.
+
+    An untouched zero-write marker is left for the locked recovery step.
+    """
+    if not os.path.lexists(merge._batch_integrity_marker(target)):
+        return
+    data = _read_batch_marker(target)
+    if data["written_items"] or merge._sha256(target) != data["batch_before_sha256"]:
+        merge._check_batch_integrity_pending(target)
+
+
 def _run(
     items: list[Item],
     target: Path,
@@ -1509,7 +1699,7 @@ def _run(
     space_wait_poll_seconds: float = SPACE_WAIT_POLL_SECONDS,
     queue_lock_fd: int | None = None,
 ) -> int:
-    merge._check_batch_integrity_pending(target)
+    _refuse_unrecoverable_batch_marker(target)
     if run_state is None:
         run_state = _new_run_state([item.source for item in items])
     run_state["items"] = [
@@ -1574,7 +1764,30 @@ def _run(
                 _write_run_state(run_state)
                 _print_lock_conflict(conflict, [item.source for item in items])
                 return 1
+        if clone_target is None and (code := _formal_freshness()):
+            run_state["phase"] = "PREFLIGHT_FAILED"
+            run_state["reason"] = (
+                "確認期間匯入或備份相依檔已更新, 沒有寫入任何資料; "
+                "請更新主 checkout 後重跑 (檔案清單見上方 freshness 檢查)"
+            )
+            _write_run_state(run_state)
+            print(run_state["reason"], file=sys.stderr)
+            if owns_lock:
+                os.close(lock_fd)
+            return code
         state = run_state
+        try:
+            with merge._acquire_writer_lock(target):
+                _recover_zero_write_batch_marker(target)
+                merge._check_batch_integrity_pending(target)
+        except BaseException as exc:
+            state["phase"] = "FAILED"
+            state["reason"] = f"{type(exc).__name__}: {exc}"
+            _write_run_state(state)
+            _write_state(state)
+            print(state["reason"], file=sys.stderr)
+            os.close(lock_fd)
+            return 1
         state["phase"] = "RUNNING"
         state["reason"] = None
         result = 1
@@ -1641,21 +1854,26 @@ def _run(
                     # Hand off space reservation to msa_merge so queue and merge
                     # leases never double-count the same import.
                     active_lease.release()
-                    code = merge._merge_and_activate_single_version_cohorts(
-                        item.source,
-                        execute=True,
-                        clone_target=clone_target,
-                        allow_identical_overlap=False,
-                        accept_activated_holds=False,
-                        confirmation=confirm,
-                        backup_path=item.backup_path,
-                        defer_full_integrity_check=True,
-                        defer_source_cleanup=True,
-                        batch_run_id=str(state["run_id"]),
-                        batch_record_observer=observed_batch_record.append,
-                    )
+                    error_output = StderrRecorder(sys.stderr)
+                    with redirect_stderr(error_output):
+                        code = merge._merge_and_activate_single_version_cohorts(
+                            item.source,
+                            execute=True,
+                            clone_target=clone_target,
+                            allow_identical_overlap=False,
+                            accept_activated_holds=False,
+                            confirmation=confirm,
+                            backup_path=item.backup_path,
+                            defer_full_integrity_check=True,
+                            defer_source_cleanup=True,
+                            batch_run_id=str(state["run_id"]),
+                            batch_record_observer=observed_batch_record.append,
+                        )
                     if code:
-                        raise ValueError(f"import failed for {item.source} (exit {code})")
+                        detail = error_output.text.strip()
+                        raise ValueError(
+                            detail or f"import failed for {item.source} (exit {code})"
+                        )
                     item_record: dict[str, Any] = (
                         observed_batch_record[-1]
                         if observed_batch_record
@@ -1738,6 +1956,11 @@ def _run(
                     expected_target_identity = _target_identity(target)
                     _write_run_state(state)
                     if index + 1 < len(items):
+                        if clone_target is None and (code := _formal_freshness()):
+                            raise ValueError(
+                                "匯入或備份相依檔在批次執行期間更新; "
+                                f"已停止下一份來源 (freshness exit {code})"
+                            )
                         remaining_items = items[index + 1 :]
                         max_remaining = max(
                             remaining_items, key=lambda entry: entry.estimate.required_bytes
@@ -1968,14 +2191,9 @@ def main(argv: list[str] | None = None) -> int:
                     ["--execute"],
                     tool_path=Path(backup_retention.__file__),
                 )
-                freshness = merge.check_main_freshness("msa_merge", ["--execute"])
-                retention_freshness = backup_retention.check_main_freshness(
-                    backup_retention.TOOL_NAME,
-                    ["--execute"],
-                    repo_path=merge.canonical_project_root(),
-                )
-                if version or retention_version or freshness or retention_freshness:
-                    return version or retention_version or freshness or retention_freshness
+                freshness = _formal_freshness()
+                if version or retention_version or freshness:
+                    return version or retention_version or freshness
             target = (
                 merge._registered_backfill_database()
                 if args.clone_target is None
@@ -2031,14 +2249,9 @@ def main(argv: list[str] | None = None) -> int:
                     ["--execute"],
                     tool_path=Path(backup_retention.__file__),
                 )
-                freshness = merge.check_main_freshness("msa_merge", ["--execute"])
-                retention_freshness = backup_retention.check_main_freshness(
-                    backup_retention.TOOL_NAME,
-                    ["--execute"],
-                    repo_path=merge.canonical_project_root(),
-                )
-                if version or retention_version or freshness or retention_freshness:
-                    code = version or retention_version or freshness or retention_freshness
+                freshness = _formal_freshness()
+                if version or retention_version or freshness:
+                    code = version or retention_version or freshness
                     if run_state is not None:
                         run_state["phase"] = "PREFLIGHT_FAILED"
                         run_state["reason"] = f"official freshness check returned {code}"

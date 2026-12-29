@@ -190,6 +190,50 @@ def test_pwl1_power_13_have_one_final_source_disposition_each() -> None:
     assert layout.inherited_from_strategy_id == "power_biglotto_two_bet_final_2bet"
 
 
+def test_spr2_daily539_and_power_lotto_entries_are_valid_and_consistent() -> None:
+    registry = load_strategy_source_parity()
+    expected_539 = {
+        "acb_single_539": "SAME",
+        "markov_1bet_539": "TIE_ONLY",
+        "daily539_markov_cold": "TIE_ONLY",
+        "daily539_f4cold_5bet": "SAME",
+        "t539_biglotto_mwsc_3bet": "DIFFERENT",
+        "t539_biglotto_core_satellite_12bet": "DIFFERENT",
+        "t539_biglotto_high_prize_trend_7bet": "DIFFERENT",
+        "t539_biglotto_must_hit_top6_1bet": "UNRESOLVED",
+        "t539_biglotto_attention_replay_1bet": "UNRESOLVED",
+    }
+    expected_power = {
+        "cold_complement_2bet": "SAME",
+        "fourier30_markov30_2bet": "SAME",
+        "zonal_entropy_2bet": "SAME",
+        "power_c01_recency_decay_1bet": "SAME",
+        "power_c07_borda_ensemble_1bet": "SAME",
+        "power_apriori_ext_4bet__warmup_successor_v1": "SAME",
+        "power_momentum_2bet": "DIFFERENT",
+        "power_lead_lag_2bet": "DIFFERENT",
+        "lag_reversion_2bet": "DIFFERENT",
+        "power_apriori_2bet": "DIFFERENT",
+        "power_fourier_rhythm_2bet": "DIFFERENT",
+        "power_orthogonal_5bet": "DIFFERENT",
+        "power_biglotto_mwsc_3bet": "DIFFERENT",
+        "power_biglotto_diversified_ensemble_v6_3bet": "UNRESOLVED",
+    }
+    by_ls = {(e.lottery_type, e.strategy_id): e for e in registry.entries.values()}
+    for sid, conclusion in expected_539.items():
+        entry = by_ls[("DAILY_539", sid)]
+        assert entry.conclusion == conclusion
+    for sid, conclusion in expected_power.items():
+        entry = by_ls[("POWER_LOTTO", sid)]
+        assert entry.conclusion == conclusion
+    for entry in registry.entries.values():
+        if entry.inherited_from_strategy_id is not None:
+            parent = by_ls[(entry.lottery_type, entry.inherited_from_strategy_id)]
+            assert entry.conclusion == parent.conclusion
+
+
+
+
 def test_no_original_entry_and_layout_inheritance(tmp_path: Path) -> None:
     path = tmp_path / "strategy_source_parity.json"
     _write_registry(

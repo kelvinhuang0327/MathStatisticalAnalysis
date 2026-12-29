@@ -256,6 +256,7 @@ def preview_database_with_expectation(
         for lottery in LOTTERIES:
             window_rows: dict[str, list[dict[str, Any]]] = {}
             window_cells: dict[str, list[dict[str, Any]]] = {}
+            strategy_cells: dict[str, dict[StrategyKey, list[dict[str, Any]]]] = {}
             strategy_keys: set[StrategyKey] = set()
             targets, full_cells = _read_official_data(store, lottery)
             for window in windows:
@@ -270,6 +271,12 @@ def preview_database_with_expectation(
                         for row in rows
                     )
                 window_cells[window] = selected_cells
+                grouped: dict[StrategyKey, list[dict[str, Any]]] = defaultdict(list)
+                for cell in selected_cells:
+                    cell_id = cell.get("strategy_id")
+                    if isinstance(cell_id, str):
+                        grouped[(cell_id, str(cell.get("strategy_version") or ""))].append(cell)
+                strategy_cells[window] = grouped
                 strategy_keys.update(
                     (str(row["strategy_id"]), str(row.get("strategy_version") or ""))
                     for row in rows
@@ -320,7 +327,8 @@ def preview_database_with_expectation(
                         else strategy_rows
                     )
                     gaps: list[dict[str, Any]] = _gap_summary(
-                        gap_rows, window_cells[window], limit=None if full_only else 5
+                        gap_rows, strategy_cells[window].get((strategy_id, strategy_version), []),
+                        limit=None if full_only else 5,
                     ) if reason is None else []
                     if reason is not None:
                         gaps = [{"type": reason, "position": "unknown", "count": 0, "draw_ids": []}]

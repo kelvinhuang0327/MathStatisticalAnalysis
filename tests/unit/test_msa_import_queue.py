@@ -302,17 +302,20 @@ def test_queue_requires_names_before_approving_zero_rank_file(
 
 
 def test_queue_passes_zero_rank_approval_and_preserves_merge_failure_detail(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     target, _sources, items = _prepare(tmp_path, monkeypatch)
     items[0].accepted_zero_rank_strategies = ("DAILY_539|atomic0-strategy|v1",)
     observed: list[tuple[str, ...]] = []
+    failure_detail = "stage zero rank rejected\nsource import failed with exit 17"
 
     def fail_merge(
         *_args: object, allow_zero_rank_strategies: tuple[str, ...], **_kwargs: object
     ) -> int:
         observed.append(allow_zero_rank_strategies)
-        print("stage zero rank rejected", file=sys.stderr)
+        print(failure_detail, file=sys.stderr)
         return 1
 
     def approve(_prompt: str, *, notification_message: str) -> str:
@@ -324,7 +327,8 @@ def test_queue_passes_zero_rank_approval_and_preserves_merge_failure_detail(
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
 
     assert observed == [("DAILY_539|atomic0-strategy|v1",)]
-    assert "stage zero rank rejected" in str(queue._status_snapshot()["reason"])
+    assert queue._status_snapshot()["reason"] == f"ValueError: {failure_detail}"
+    assert failure_detail in capsys.readouterr().err
     assert not os.path.lexists(merge._batch_integrity_marker(target))
 
 

@@ -656,7 +656,11 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
                         seen_strategy_ids.add(raw_strategy_id)
                         strategy_ids.append(raw_strategy_id)
                 if valid_inventory and strategy_ids:
-                    if len(strategy_ids) <= 200:
+                    cursor_parameter_count = 15 if after is not None else 0
+                    remaining_strategy_parameters = (
+                        999 - len(params) - cursor_parameter_count - 1
+                    )
+                    if len(strategy_ids) <= remaining_strategy_parameters:
                         strategy_placeholders = ",".join("?" for _ in strategy_ids)
                         clauses.append(f"c.strategy_id IN ({strategy_placeholders})")
                         params.extend(strategy_ids)

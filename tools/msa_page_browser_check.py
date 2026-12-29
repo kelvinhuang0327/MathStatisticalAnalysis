@@ -1010,13 +1010,23 @@ async def _inspect_routes(
             with suppress(Exception):
                 await cdp.command("Browser.close", timeout=2)
             await cdp.close()
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+        _stop_chrome_process(process)
+
+
+def _stop_chrome_process(process: subprocess.Popen[bytes]) -> None:
+    """Stop only the Chrome child started by this checker, with a clear failure."""
+
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("owned Chrome process did not exit after SIGKILL") from error
 
 
 def _write_outputs(output_dir: Path, results: tuple[PageResult, ...]) -> None:

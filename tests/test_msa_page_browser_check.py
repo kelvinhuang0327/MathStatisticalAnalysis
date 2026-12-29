@@ -1,5 +1,6 @@
 import importlib.util
 import re
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +20,13 @@ class _PageResultLike(Protocol):
     max_period: int | None
     max_period_element: str | None
     note: str
+
+
+class _OwnedProcessLike(Protocol):
+    def poll(self) -> int | None: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+    def wait(self, timeout: float | None = None) -> int: ...
 
 
 app_routes = cast(Callable[[Path], tuple[str, ...]], subject.__dict__["app_routes"])
@@ -58,6 +66,9 @@ result_for_route = cast(
 )
 write_outputs = cast(Callable[[Path, tuple[object, ...]], None], subject.__dict__["_write_outputs"])
 redacted_screenshot_html = cast(Callable[[int], str], subject.__dict__["_redacted_screenshot_html"])
+stop_chrome_process = cast(
+    Callable[[_OwnedProcessLike], None], subject.__dict__["_stop_chrome_process"]
+)
 
 
 class _RequestRecordLike(Protocol):
@@ -273,6 +284,40 @@ def test_redacted_screenshot_summary_contains_no_post_cutoff_period() -> None:
     assert "4 筆資料列" in markup
     assert "期號、開獎號碼與命中資料已遮蔽" in markup
     assert "115000012" not in markup
+
+
+def test_chrome_cleanup_kills_only_its_child_after_terminate_timeout() -> None:
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.events: list[str] = []
+            self.waits = 0
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.events.append("terminate")
+
+        def kill(self) -> None:
+            self.events.append("kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits += 1
+            if self.waits == 1:
+                raise subprocess.TimeoutExpired(
+                    "owned-chrome", timeout if timeout is not None else 0.0
+                )
+            self.returncode = -9
+            self.events.append("reaped")
+            return self.returncode
+
+    process = FakeProcess()
+
+    stop_chrome_process(process)
+
+    assert process.events == ["terminate", "kill", "reaped"]
+    assert process.waits == 2
 
 
 def test_official_local_start_uses_default_b649_scheduler_health_path(tmp_path: Path) -> None:

@@ -202,6 +202,43 @@ def _shared_losses(source: Path, ordered: list[Key]) -> dict[Key, list[gate.Rank
     return losses
 
 
+def _visibly_incomplete_keys(connection: sqlite3.Connection, keys: set[Key]) -> set[Key]:
+    """Choose the cheapest indexed scan without changing the status predicate."""
+    statuses = [
+        row[0] for row in connection.execute(
+            "SELECT DISTINCT execution_status FROM replay_backfill_cells"
+        )
+        if row[0] is not None and row[0] not in ("COMPLETE", "NOT_ELIGIBLE")
+    ]
+    if not statuses:
+        return set()
+    count = sum(
+        int(connection.execute(
+            "SELECT COUNT(*) FROM replay_backfill_cells WHERE execution_status=?", (status,)
+        ).fetchone()[0])
+        for status in statuses
+    )
+    if count <= len(keys) * 10:
+        result: set[Key] = set()
+        for status in statuses:
+            result.update(
+                (str(lottery), str(strategy), str(version))
+                for lottery, strategy, version in connection.execute(
+                    "SELECT DISTINCT lottery_type,strategy_id,strategy_version "
+                    "FROM replay_backfill_cells WHERE execution_status=?", (status,)
+                )
+            )
+        return result & keys
+    return {
+        key for key in keys if connection.execute(
+            "SELECT 1 FROM replay_backfill_cells WHERE lottery_type=? "
+            "AND strategy_id=? AND strategy_version=? "
+            "AND execution_status NOT IN ('COMPLETE','NOT_ELIGIBLE') LIMIT 1",
+            key,
+        ).fetchone() is not None
+    }
+
+
 def inspect_stage(
     source: Path, *, cache_directory: Path | None = None, _session_revision: str | None = None
 ) -> tuple[StageRank, ...]:
@@ -233,7 +270,6 @@ def inspect_stage(
         ]
         keys = {(lottery, strategy, version) for _, lottery, strategy, version in inventories}
         targets_by_run: dict[tuple[str, str], set[str]] = defaultdict(set)
-        visibly_incomplete: set[Key] = set()
         for lottery in {key[0] for key in keys}:
             bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
             if bound is None:
@@ -246,16 +282,6 @@ def inspect_stage(
             ).fetchone()
             if outside is not None:
                 raise ValueError(f"stage exceeds selection boundary: {lottery}")
-            # The strategy index permits each lookup to stop at its first
-            # non-complete cell, avoiding a full-table DISTINCT scan.
-            visibly_incomplete.update(
-                key for key in keys if key[0] == lottery and connection.execute(
-                    "SELECT 1 FROM replay_backfill_cells WHERE lottery_type=? "
-                    "AND strategy_id=? AND strategy_version=? "
-                    "AND execution_status NOT IN ('COMPLETE','NOT_ELIGIBLE') LIMIT 1",
-                    key,
-                ).fetchone() is not None
-            )
             for run_id, draw_id in connection.execute(
                 "SELECT run_id,target_draw_id FROM replay_backfill_targets "
                 "WHERE lottery_type=? AND target_draw_id<>'' "
@@ -264,6 +290,7 @@ def inspect_stage(
                 (lottery, bound),
             ):
                 targets_by_run[(str(run_id), lottery)].add(str(draw_id))
+        visibly_incomplete = _visibly_incomplete_keys(connection, keys)
         targets_by_key: dict[Key, set[str]] = defaultdict(set)
         for run, lottery, strategy, version in inventories:
             targets_by_key[(lottery, strategy, version)].update(targets_by_run[(run, lottery)])

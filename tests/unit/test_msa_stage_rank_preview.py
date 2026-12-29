@@ -33,6 +33,30 @@ LOTTERY_DATA: dict[str, tuple[list[int], list[int], list[int], int | None]] = {
 }
 
 
+def test_incomplete_status_lookup_handles_sparse_dense_and_other_versions() -> None:
+    a = ("BIG_LOTTO", "a", "v1")
+    b = ("BIG_LOTTO", "b", "v1")
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE replay_backfill_cells "
+            "(lottery_type TEXT, strategy_id TEXT, strategy_version TEXT, execution_status TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO replay_backfill_cells VALUES (?,?,?,?)",
+            [(*a, "COMPLETE"), (*b, "NOT_ELIGIBLE"), (*a, None)],
+        )
+        assert msa_stage_full_rank._visibly_incomplete_keys(connection, {a, b}) == set()  # pyright: ignore[reportPrivateUsage]
+        connection.executemany(
+            "INSERT INTO replay_backfill_cells VALUES (?,?,?,?)",
+            [(*a, "TYPED_CLOSURE"), ("BIG_LOTTO", "b", "v2", "FAILED")],
+        )
+        assert msa_stage_full_rank._visibly_incomplete_keys(connection, {a, b}) == {a}  # pyright: ignore[reportPrivateUsage]
+        connection.executemany(
+            "INSERT INTO replay_backfill_cells VALUES (?,?,?,?)", [(*b, "FAILED")] * 21
+        )
+        assert msa_stage_full_rank._visibly_incomplete_keys(connection, {a, b}) == {a, b}  # pyright: ignore[reportPrivateUsage]
+
+
 def _create_stage(path: Path) -> None:
     with sqlite3.connect(path) as connection:
         connection.executescript(SCHEMA_SQL)

@@ -170,6 +170,7 @@ class OfficialRankingSourceParity(BaseModel):
         "DIFFERENT",
         "UNSEEDED",
         "UNRESOLVED",
+        "NO_ORIGINAL",
         "NOT_CHECKED",
         "UNAVAILABLE",
     ]

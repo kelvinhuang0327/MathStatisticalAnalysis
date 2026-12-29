@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import sqlite3
 import subprocess
@@ -54,6 +55,30 @@ def test_active_formal_lease_skips_process_scan(tmp_path: Path, monkeypatch: Any
     )
 
     assert warm._active_import(tmp_path) is True
+
+
+def test_second_warm_process_skips_when_shared_lock_is_held(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    cache_dir = tmp_path / ".task-data" / "_scratch" / "official-ranking-result-cache"
+    cache_dir.mkdir(parents=True)
+    with (cache_dir / ".warm.lock").open("a", encoding="utf-8") as held_lock:
+        fcntl.flock(held_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(warm, "project_database_environment", lambda _: {})
+
+        def app_must_not_start() -> FastAPI:
+            raise AssertionError("a concurrent warm must not start another app")
+
+        assert (
+            warm._warm_pages(
+                tmp_path,
+                app_factory=app_must_not_start,
+                active_import=lambda _: False,
+                available_bytes=lambda _: 4 * 1024**3,
+                preflight=lambda *_: True,
+            )
+            == 0
+        )
 
 
 def test_warm_pages_uses_local_app_and_injected_project_database_environment(

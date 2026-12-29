@@ -1265,7 +1265,7 @@ def create_replay_backfill_router(
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 
-    @router.get("/official-ranking/previous")
+    @router.get("/official-ranking/previous", include_in_schema=False)
     def official_ranking_previous(
         lottery_type: LotteryType,
         window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"] = "FULL",
@@ -1314,7 +1314,7 @@ def create_replay_backfill_router(
         except Exception:
             return {"available": False}
 
-    @router.get("/official-ranking/status")
+    @router.get("/official-ranking/status", include_in_schema=False)
     def official_ranking_status(
         lottery_type: LotteryType,
         window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"] = "FULL",

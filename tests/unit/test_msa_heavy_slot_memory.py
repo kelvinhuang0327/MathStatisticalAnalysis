@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import struct
 import subprocess
 import sys
 import time
@@ -191,6 +192,15 @@ def test_swap_reader_parses_values_and_fails_open_on_corrupt_values(tmp_path: Pa
         tmp_path, platform="darwin", swap_reader=failed_swap_reading
     )
     assert failed.reason and failed.effective_free_bytes is not None
+
+
+def test_swapusage_binary_struct_parser_uses_real_xsw_layout() -> None:
+    raw = struct.pack("@QQQII", 10 * 1024**3, 3 * 1024**3, 7 * 1024**3, 4096, 1)
+    parser_name = "parse_swapusage_bytes"
+    parser = cast(Callable[[bytes], tuple[int, int]], getattr(memory_status, parser_name))
+    assert parser(raw) == (10 * 1024**3, 7 * 1024**3)
+    with pytest.raises(ValueError, match="size"):
+        parser(raw[:-1])
 
 
 def test_low_memory_with_idle_queue_grants_one_and_records_it(tmp_path: Path) -> None:
@@ -418,10 +428,27 @@ def test_swap_growth_can_trigger_pressure_and_own_reservation_is_excluded(
     module = _load_module()
     assert module.disk_pressure_active(False, 8 * 1024**3, int(0.6 * 1024**3))
 
+    active = "2026-12-30T12:00:00+08:00"
+    created = "2026-12-29T11:59:00+08:00"
+
     def fake_leases(_root: Path) -> list[dict[str, object]]:
         return [
-            {"code": "own", "need_gib": 3.0},
-            {"code": "batch-import", "need_gib": 2.25},
+            {
+                "code": "own", "need_gib": 3.0, "pid": os.getpid(),
+                "created_at": created, "expires_at": active,
+            },
+            {
+                "code": "batch-import", "need_gib": 2.25, "pid": os.getpid(),
+                "created_at": created, "expires_at": active,
+            },
+        ]
+
+    def fake_states(
+        leases: list[dict[str, object]], _now: object, _root: Path
+    ) -> list[tuple[object, object]]:
+        return [
+            (leases[0], module.msa_space_lease.LeaseParticipation(True, "PID_ALIVE", "ACTIVE")),
+            (leases[1], module.msa_space_lease.LeaseParticipation(True, "PID_ALIVE", "ACTIVE")),
         ]
 
     monkeypatch.setattr(
@@ -429,6 +456,7 @@ def test_swap_growth_can_trigger_pressure_and_own_reservation_is_excluded(
         "_read_leases",
         cast(Callable[[Path], list[dict[str, object]]], fake_leases),
     )
+    monkeypatch.setattr(module.msa_space_lease, "_lease_states", fake_states)
     seen: list[int] = []
 
     def fake_disk_reader(_path: Path, *, reserved_bytes: int) -> DiskSwapStatus:
@@ -442,6 +470,65 @@ def test_swap_growth_can_trigger_pressure_and_own_reservation_is_excluded(
     result = module.read_queue_disk_swap_status(own_reservation_code="own")
     assert result.reserved_bytes == 2_415_919_104
     assert seen == [2_415_919_104]
+
+
+def test_reservation_snapshot_drops_expired_and_gone_leases_without_mtime_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_module()
+    lease_root = tmp_path / "leases"
+    lease_root.mkdir()
+    monkeypatch.setenv("MSA_SPACE_LEASE_ROOT", str(lease_root))
+    created = "2026-12-29T10:00:00+08:00"
+    expires = "2026-12-30T10:00:00+08:00"
+    leases: list[dict[str, object]] = [
+        {"code": "mine", "need_gib": 3.0, "pid": 1, "created_at": created, "expires_at": expires},
+        {"code": "live", "need_gib": 2.0, "pid": 2, "created_at": created, "expires_at": expires},
+        {
+            "code": "expired", "need_gib": 50.0, "pid": 3,
+            "created_at": created, "expires_at": expires,
+        },
+        {"code": "gone", "need_gib": 10.0, "pid": 4, "created_at": created, "expires_at": expires},
+    ]
+    phases = ["before-expiry", "after-expiry"]
+
+    def fake_states(
+        current: list[dict[str, object]], _now: object, _root: Path
+    ) -> list[tuple[object, object]]:
+        phase = phases.pop(0)
+        counted = {"mine", "live"} if phase == "before-expiry" else {"mine"}
+        return [
+            (
+                lease,
+                module.msa_space_lease.LeaseParticipation(
+                    lease["code"] in counted,
+                    "PID_ALIVE" if lease["code"] in counted else "EXPIRED_OR_GONE",
+                    "ACTIVE" if lease["code"] in counted else "IGNORED",
+                ),
+            )
+            for lease in current
+        ]
+
+    def fake_leases(_root: Path) -> list[dict[str, object]]:
+        return leases
+
+    def fake_disk_reader(_path: Path, *, reserved_bytes: int) -> DiskSwapStatus:
+        return DiskSwapStatus(20 * 1024**3, reserved_bytes, 8, 4)
+
+    monkeypatch.setattr(
+        module.msa_space_lease, "_read_leases", cast(Any, fake_leases)
+    )
+    monkeypatch.setattr(module.msa_space_lease, "_lease_states", fake_states)
+    monkeypatch.setattr(module, "read_disk_swap_status", fake_disk_reader)
+    root_mtime = lease_root.stat().st_mtime_ns
+
+    before = module.read_queue_disk_swap_status(own_reservation_code="mine")
+    after = module.read_queue_disk_swap_status(own_reservation_code="mine")
+
+    assert lease_root.stat().st_mtime_ns == root_mtime
+    assert before.reserved_bytes == 2 * 1024**3
+    assert after.reserved_bytes == 0
+    assert before.reason is after.reason is None
 
 
 def test_active_import_state_is_only_added_when_its_lease_is_missing(tmp_path: Path) -> None:

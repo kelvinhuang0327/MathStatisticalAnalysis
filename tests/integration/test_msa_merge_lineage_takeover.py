@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tests.msa_tool_version_support import stub_official_tool_version
@@ -401,6 +401,20 @@ def test_import_queue_mixes_plain_and_lineage_takeover_sources(
         del notification_message
         return "y"
 
+    def test_backup(
+        target_path: Path,
+        backup_path: Path,
+        *,
+        workload_bytes: int = 0,
+        preserve_failed: bool = False,
+        require_clone: bool = False,
+        integrity_evidence: object | None = None,
+    ) -> Any:
+        del workload_bytes, preserve_failed, require_clone, integrity_evidence
+        original_sha256 = _sha256(target_path)
+        shutil.copyfile(target_path, backup_path)
+        return cast(Any, SimpleNamespace(original_sha256=original_sha256, kind="apfs_clone"))
+
     monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
     monkeypatch.setattr(msa_import_queue, "_visible_terminal", lambda: True)
     monkeypatch.setattr(msa_import_queue, "_low_battery", connected_power)
@@ -418,6 +432,7 @@ def test_import_queue_mixes_plain_and_lineage_takeover_sources(
     monkeypatch.setattr(msa_import_queue, "_write_state", no_state_write)
     monkeypatch.setattr(msa_import_queue, "_write_run_state", no_state_write)
     monkeypatch.setattr(msa_import_queue.merge, "_validated_clone_target", use_clone)
+    monkeypatch.setattr(msa_import_queue.merge, "_backup", test_backup)
 
     ordinary = _stage(world.root / "ordinary", "exec-other", (OTHER,))
     takeover_stage = _stage(world.root / "takeover", "exec-b")

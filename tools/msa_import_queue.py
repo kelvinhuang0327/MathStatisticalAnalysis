@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1193,10 +1194,24 @@ def _finalize_pending_batch(
                 else batch_backup_path
             )
             effective_state = _load_or_init_run_state(run_id, state)
-            if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
-                raise ValueError(
-                    "target has SQLite sidecars; run msa_merge.py --recover-check first"
-                )
+            sidecars = tuple(
+                Path(f"{target}{suffix}") for suffix in ("-wal", "-shm", "-journal")
+            )
+            if any(path.exists() or path.is_symlink() for path in sidecars):
+                if not partial_failure:
+                    raise ValueError(
+                        "target has SQLite sidecars; run msa_merge.py --recover-check first"
+                    )
+                # Opening the target read-write lets SQLite roll back a hot journal left
+                # by an interrupted queue item before the verified pre-batch backup replaces it.
+                with closing(
+                    sqlite3.connect(target.as_uri() + "?mode=rw", uri=True, timeout=30)
+                ) as recovery_connection:
+                    recovery_connection.execute("PRAGMA schema_version").fetchone()
+                if any(path.exists() or path.is_symlink() for path in sidecars):
+                    raise ValueError(
+                        "interrupted target still has SQLite sidecars after hot-journal recovery"
+                    )
             if not written_items:
                 if merge._sha256(target) != batch_before_sha256:
                     raise ValueError(
@@ -1204,6 +1219,67 @@ def _finalize_pending_batch(
                     )
                 _remove_batch_marker(target)
                 return 0
+            if partial_failure:
+                if (
+                    batch_backup_path.is_symlink()
+                    or not batch_backup_path.is_file()
+                    or merge._sha256(batch_backup_path) != batch_before_sha256
+                ):
+                    raise RuntimeError(
+                        f"pre-batch backup {batch_backup_path} missing or SHA-256 mismatch; "
+                        "cannot restore after an interrupted batch"
+                    )
+                interrupted_sha256 = merge._sha256(target)
+                merge._restore(batch_backup_path, target, batch_before_sha256)
+                _cleanup_evidence_files(written_items)
+                merge._append_log(
+                    _batch_changelog_path(target, clone_target),
+                    {
+                        "time_utc": datetime.now(UTC).isoformat(),
+                        "task_id": run_id,
+                        "operation": "import_queue_batch_rollback",
+                        "target": str(target),
+                        "before_sha256": interrupted_sha256,
+                        "after_sha256": batch_before_sha256,
+                        "restored_from_backup": str(batch_backup_path),
+                        "integrity_check": "not_run_after_interruption",
+                        "foreign_key_check": "not_run_after_interruption",
+                        "reason": "queue item interrupted; restored entire batch",
+                        "batch_run_id": run_id,
+                        "written_sources": [
+                            str(entry.get("source", "")) for entry in written_items
+                        ],
+                    },
+                )
+                if effective_state is not None:
+                    written_sources = {
+                        str(entry.get("source", "")) for entry in written_items
+                    }
+                    for item_state in cast(
+                        list[dict[str, Any]], effective_state.get("items", [])
+                    ):
+                        if item_state.get("source") in written_sources or item_state.get(
+                            "state"
+                        ) in {"進行中", "停止", "等空間"}:
+                            item_state["state"] = "已還原"
+                    # Preserve the original failure class (notably KeyboardInterrupt)
+                    # captured by _run before this rollback path was entered.
+                    if effective_state.get("phase") not in {"FAILED", "INTERRUPTED"}:
+                        effective_state["phase"] = "FAILED"
+                    if not effective_state.get("reason"):
+                        effective_state["reason"] = (
+                            "queue item interrupted; entire batch restored to pre-batch SHA-256"
+                        )
+                    _write_run_state(effective_state)
+                    _write_state(effective_state)
+                    _write_state(effective_state, summary=True)
+                _remove_batch_marker(target)
+                print(
+                    f"BATCH_INTERRUPTED: restored entire batch to {batch_before_sha256}; "
+                    "all source files retained",
+                    file=sys.stderr,
+                )
+                return 1
             try:
                 merge._verify_target_integrity(target)
             except BaseException as check_exc:
@@ -1846,7 +1922,25 @@ def main(argv: list[str] | None = None) -> int:
             if not os.path.lexists(merge._batch_integrity_marker(target)):
                 print("沒有待整批檢查的項目。")
                 return 0
-            return _finalize_pending_batch(target, args.clone_target)
+            marker = _read_batch_marker(target)
+            run_id = str(marker["run_id"])
+            run_state = _load_or_init_run_state(run_id, None)
+            observed = next(
+                (state for state in _read_run_states() if state.get("run_id") == run_id),
+                None,
+            )
+            interrupted = (
+                run_state is not None and run_state.get("phase") in {"FAILED", "INTERRUPTED"}
+            ) or (
+                observed is not None
+                and observed.get("observed_phase") in {"INTERRUPTED", "PID_REUSED"}
+            )
+            return _finalize_pending_batch(
+                target,
+                args.clone_target,
+                state=run_state,
+                partial_failure=interrupted,
+            )
         except Exception as exc:
             print(f"msa_import_queue: {exc}", file=sys.stderr)
             return 1

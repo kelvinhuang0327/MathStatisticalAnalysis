@@ -284,6 +284,7 @@ def test_modified_second_source_stops_after_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, _, items = _prepare(tmp_path, monkeypatch)
+    batch_before_hash = _hash(target)
     original = merge._merge_and_activate_single_version_cohorts
     first_hash = ""
     calls = 0
@@ -305,7 +306,7 @@ def test_modified_second_source_stops_after_first(
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", intercept)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
     assert calls == 1
-    assert _hash(target) == first_hash
+    assert _hash(target) == batch_before_hash
     assert _hash(items[2].source) == third_hash
 
 
@@ -313,6 +314,7 @@ def test_write_failure_rolls_back_second_import(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, _, items = _prepare(tmp_path, monkeypatch)
+    batch_before_hash = _hash(target)
     original = decisions.record_single_version_activations
     first_hash = ""
     calls = 0
@@ -337,11 +339,54 @@ def test_write_failure_rolls_back_second_import(
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
     assert calls == 2
-    assert _hash(target) == first_hash
+    assert _hash(target) == batch_before_hash
     assert items[1].backup_path is not None and items[1].backup_path.is_file()
     failed = queue._status_snapshot()["current_run"]
     assert failed["phase"] == "FAILED"
-    assert [item["state"] for item in failed["items"]] == ["完成", "停止", "未開始"]
+    assert [item["state"] for item in failed["items"]] == ["已還原", "已還原", "未開始"]
+
+
+def test_k3_second_source_interruption_restores_batch_start_and_keeps_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, _, items = _prepare(tmp_path, monkeypatch)
+    batch_before_hash = _hash(target)
+    source_hashes = [_hash(item.source) for item in items]
+    original = merge._merge_and_activate_single_version_cohorts
+    calls = 0
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+
+    def approve_yes(
+        _prompt: str,
+        *,
+        notification_message: str,
+        reminder_interval_seconds: float | None = None,
+        reminder_limit: int | None = None,
+    ) -> str:
+        del notification_message, reminder_interval_seconds, reminder_limit
+        return "y"
+
+    monkeypatch.setattr(queue, "confirm_owner_write", approve_yes)
+
+    def interrupt_second(*args: object, **kwargs: object) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt("injected second-source interruption")
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", interrupt_second)
+    with _tty_stdin(monkeypatch):
+        assert queue._run(items, target, target) == 1
+    assert calls == 2
+    assert _hash(target) == batch_before_hash
+    assert [_hash(item.source) for item in items] == source_hashes
+    assert all(item.source.is_file() for item in items)
+    output = capsys.readouterr()
+    assert "BATCH_INTERRUPTED: restored entire batch" in output.err
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "INTERRUPTED"
+    assert [item["state"] for item in snapshot["items"]] == ["已還原", "已還原", "未開始"]
 
 
 @pytest.mark.parametrize("answer", [b"n\n", b"\n"])
@@ -518,6 +563,7 @@ def test_low_battery_between_imports_preserves_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, _, items = _prepare(tmp_path, monkeypatch)
+    batch_before_hash = _hash(target)
     original = merge._merge_and_activate_single_version_cohorts
     first_hash = ""
     calls = 0
@@ -536,13 +582,14 @@ def test_low_battery_between_imports_preserves_first(
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
     assert calls == 1
-    assert _hash(target) == first_hash
+    assert _hash(target) == batch_before_hash
 
 
 def test_space_shortage_between_imports_preserves_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, _, items = _prepare(tmp_path, monkeypatch)
+    batch_before_hash = _hash(target)
     original = merge._merge_and_activate_single_version_cohorts
     remaining_hashes = [_hash(item.source) for item in items[1:]]
     first_hash = ""
@@ -575,7 +622,7 @@ def test_space_shortage_between_imports_preserves_first(
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", capture)
     assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
     assert calls == 1
-    assert _hash(target) == first_hash
+    assert _hash(target) == batch_before_hash
     assert [_hash(item.source) for item in items[1:]] == remaining_hashes
 
 
@@ -996,6 +1043,7 @@ def test_k3_timeout_releases_lease_and_preserves_first_import(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, _, items = _prepare(tmp_path, monkeypatch)
+    batch_before_hash = _hash(target)
     lease_dir = merge_space.lease_root(merge.canonical_project_root())
     free_bytes = 5 * 1024**3
 
@@ -1047,10 +1095,10 @@ def test_k3_timeout_releases_lease_and_preserves_first_import(
         assert queue._run(items, target, target) == 1
     assert calls == 1
     assert sleep_count == 60
-    assert _hash(target) == first_hash
+    assert _hash(target) == batch_before_hash
     snapshot = queue._status_snapshot()
     assert snapshot["status"] == "FAILED"
-    assert [item["state"] for item in snapshot["items"]] == ["完成", "未開始", "未開始"]
+    assert [item["state"] for item in snapshot["items"]] == ["已還原", "未開始", "未開始"]
     assert not (lease_dir / f"msa-import-queue-{os.getpid()}.json").exists()
     _, holders = merge_space.reserved_by_others(lease_dir, free_bytes)
     assert all("msa-import-queue-" not in holder for holder in holders)
@@ -1060,6 +1108,7 @@ def test_k3_ctrl_c_releases_lease_and_preserves_first_import(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target, _, items = _prepare(tmp_path, monkeypatch)
+    batch_before_hash = _hash(target)
     lease_dir = merge_space.lease_root(merge.canonical_project_root())
     free_bytes = 5 * 1024**3
 
@@ -1101,11 +1150,11 @@ def test_k3_ctrl_c_releases_lease_and_preserves_first_import(
     with _tty_stdin(monkeypatch):
         assert queue._run(items, target, target) == 1
     assert calls == 1
-    assert _hash(target) == first_hash
+    assert _hash(target) == batch_before_hash
     snapshot = queue._status_snapshot()
     assert snapshot["status"] == "INTERRUPTED"
     assert snapshot["status_label"] == "中斷"
-    assert [item["state"] for item in snapshot["items"]] == ["完成", "未開始", "未開始"]
+    assert [item["state"] for item in snapshot["items"]] == ["已還原", "未開始", "未開始"]
     assert not (lease_dir / f"msa-import-queue-{os.getpid()}.json").exists()
     _, holders = merge_space.reserved_by_others(lease_dir, free_bytes)
     assert all("msa-import-queue-" not in holder for holder in holders)

@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -38,6 +39,7 @@ def add_execution(
         text = owner_text or json.dumps(
             {
                 "code": code,
+                "created_at": datetime.now(UTC).isoformat(),
                 "goal": normalized_goal,
                 "goal_normalized": normalized_goal,
                 "goal_raw": goal,
@@ -74,9 +76,11 @@ def test_similar_goal_warns_and_release_is_owner_only(tmp_path: Path) -> None:
     root = tmp_path / "claims"
     run(root, "claim", "--claimant", "A", "ONE|P1|Finish exact replay test")
     similar = run(root, "claim", "--claimant", "B", "TWO|P2|Finish exact replay tests")
+    listed = list_topics(root, tmp_path)
     denied = run(root, "release", "--claimant", "B", "ONE")
     released = run(root, "release", "--claimant", "A", "ONE")
     assert similar.returncode == 0 and "WARNING=similar-goal" in similar.stdout
+    assert "overlap=ONE" in listed.stdout
     assert denied.returncode == 2 and "DENIED" in denied.stdout
     assert released.returncode == 0
 
@@ -311,3 +315,198 @@ def test_list_reports_blocked_outcome_without_promoting_to_finished(tmp_path: Pa
 
     assert "run=blocked" in listed.stdout
     assert "run=finished" not in listed.stdout
+
+
+def test_hyphenated_and_chinese_goals_are_compared_as_words(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    first = run(root, "claim", "--claimant", "A", "ONE|P1|same-tool-files-check-repeatedly")
+    # Keep the old three-field positional API and show a warning for a close target.
+    second = run(root, "claim", "--claimant", "B", "TWO|P2|same-tool-files-check-repeated")
+    chinese = run(root, "claim", "--claimant", "C", "THREE|P3|中文認領重複題目檢查")
+    chinese_similar = run(root, "claim", "--claimant", "D", "FOUR|P4|中文認領重複題目確認")
+    assert first.returncode == 0
+    assert second.returncode == 0 and "WARNING=similar-goal" in second.stdout
+    assert chinese.returncode == 0
+    assert chinese_similar.returncode == 0 and "WARNING=similar-goal" in chinese_similar.stdout
+
+
+def test_same_continued_from_is_atomic_and_confirmation_is_recorded(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+
+    def do_claim(code: str) -> subprocess.CompletedProcess[str]:
+        return run(
+            root,
+            "claim",
+            "--claimant",
+            code,
+            "--continues",
+            "PARENT-1",
+            f"{code}|Owner {code}|different task target {code}",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(do_claim, ("A", "B")))
+    assert sorted(result.returncode for result in results) == [0, 4]
+    assert any("BLOCKED_FIELD code=" in result.stdout for result in results)
+    blocked = next(result for result in results if result.returncode == 4)
+    confirmed = run(
+        root,
+        "claim",
+        "--claimant",
+        "C",
+        "--continues",
+        "PARENT-1",
+        "--confirm-distinct",
+        "The goal and deliverable are different",
+        "C|Owner C|different task target C",
+    )
+    assert confirmed.returncode == 0
+    assert (
+        "claimant=" in blocked.stdout
+        and "time=" in blocked.stdout
+        and "draft=" in blocked.stdout
+    )
+    record = next(
+        json.loads(path.read_text()) for path in root.glob("*.json") if "C" in path.read_text()
+    )
+    assert record["events"][-1]["confirm_distinct"] == "The goal and deliverable are different"
+
+
+def test_pr_continuation_fields_and_touch_overlap_from_draft(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    drafts = tmp_path / "drafts"
+    drafts.mkdir()
+    (drafts / "one.md").write_text(
+        "msa_start ABC --continue-of PARENT9 --pr 42 --goal alpha-beta-tool-work\n",
+        encoding="utf-8",
+    )
+    first = run(
+        root,
+        "--draft-root",
+        str(drafts),
+        "claim",
+        "--claimant",
+        "A",
+        "--draft",
+        "one.md",
+        "--touches",
+        "tools/one.py",
+        "A|Owner A|alpha-beta-tool-work",
+    )
+    blocked_pr = run(root, "claim", "--claimant", "B", "--pr", "42", "B|Owner B|different target")
+    blocked_parent = run(
+        root, "claim", "--claimant", "C", "--continues", "PARENT9", "C|Owner C|another target"
+    )
+    assert first.returncode == 0
+    assert blocked_pr.returncode == 4 and "code=A" in blocked_pr.stdout
+    assert blocked_parent.returncode == 4 and "code=A" in blocked_parent.stdout
+    touch = run(
+        root,
+        "claim",
+        "--claimant",
+        "D",
+        "--touches",
+        "tools/one.py",
+        "D|Owner D|unrelated",
+    )
+    assert touch.returncode == 0 and "WARNING=overlap:A" in touch.stdout
+
+
+def test_run_guard_active_done_and_corrupt_registry_claim_behavior(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    guard = tmp_path / "run-guard-20261229"
+    guard.mkdir()
+    add_execution(tmp_path, "ACTIVE", "same tool queue work")
+    blocked = run(
+        root,
+        "--run-guard-root",
+        str(tmp_path),
+        "claim",
+        "--claimant",
+        "B",
+        "--pr",
+        "73",
+        "B|Owner B|new target",
+    )
+    assert blocked.returncode == 0
+
+    (guard / "BROKEN").mkdir()
+    (guard / "BROKEN" / "owner.json").write_text("{", encoding="utf-8")
+    tolerant = run(
+        root,
+        "--run-guard-root",
+        str(tmp_path),
+        "claim",
+        "--claimant",
+        "C",
+        "--continues",
+        "SOME-PARENT",
+        "C|Owner C|a totally separate task",
+    )
+    assert tolerant.returncode == 0 and "WARNING=" in tolerant.stderr
+
+
+def test_closed_predecessor_and_different_goal_same_touch_are_not_blocked(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    guard = tmp_path / "guards"
+    add_execution(guard, "PARENT", "parent task", outcome="COMPLETED")
+    first = run(
+        root,
+        "claim",
+        "--claimant",
+        "A",
+        "--touches",
+        "tools/shared.py",
+        "A|Owner A|fresh target alpha",
+    )
+    second = run(
+        root,
+        "--run-guard-root",
+        str(guard),
+        "claim",
+        "--claimant",
+        "B",
+        "--continues",
+        "PARENT",
+        "--touches",
+        "tools/shared.py",
+        "B|Owner B|fresh unrelated target omega",
+    )
+    assert first.returncode == 0
+    assert second.returncode == 0 and "WARNING=overlap:A" in second.stdout
+
+
+def test_claims_warn_for_same_compound_and_block_explicit_predecessor(tmp_path: Path) -> None:
+    root = tmp_path / "claims"
+    first = run(
+        root,
+        "claim",
+        "--claimant",
+        "A",
+        "A|Owner A|import-queue-finishes-after-main-advances",
+    )
+    same_subject = run(
+        root,
+        "claim",
+        "--claimant",
+        "B",
+        "B|Owner B|import-queue-stops-only-on-code-change",
+    )
+    predecessor = run(
+        root,
+        "claim",
+        "--claimant",
+        "C",
+        "C|接續 PGS2 另一個頁面檢查|separate audit target",
+    )
+    same_predecessor = run(
+        root,
+        "claim",
+        "--claimant",
+        "D",
+        "D|接續 PGS2 全部頁面反向檢查|a different goal string",
+    )
+    assert first.returncode == 0
+    assert same_subject.returncode == 0 and "WARNING=overlap:A" in same_subject.stdout
+    assert predecessor.returncode == 0
+    assert same_predecessor.returncode == 4 and "code=C" in same_predecessor.stdout

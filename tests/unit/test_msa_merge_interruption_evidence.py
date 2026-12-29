@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import IO, Any, cast
+
+import pytest
+from tools import msa_merge_interruption_evidence as evidence
+
+SOURCE = "/scratch/kreg3/stage.sqlite3"
+TARGET = "/formal/replay-backfill.sqlite3"
+START = "2026-12-29T11:31:29.517705+00:00"
+SOURCE_SHA = "a" * 64
+BEFORE_SHA = "b" * 64
+
+
+def _response_runner(
+    responses: list[SimpleNamespace],
+) -> Callable[..., Any]:
+    def run_fake(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return responses.pop(0)
+
+    return run_fake
+
+
+def _status(**updates: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "pid": 38550,
+        "source_path": SOURCE,
+        "entered_at": START,
+        "stage": "寫入中",
+        "run_id": "run-38550",
+        "source_sha256": SOURCE_SHA,
+    }
+    row.update(updates)
+    return row
+
+
+def _changelog(**updates: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "pid": 38550,
+        "source_path": SOURCE,
+        "target": TARGET,
+        "run_id": "run-38550",
+        "source_sha256": SOURCE_SHA,
+        "operation": "import",
+        "before_sha256": BEFORE_SHA,
+        "after_sha256": "c" * 64,
+        "integrity_check": "ok",
+        "foreign_key_check": "ok",
+    }
+    row.update(updates)
+    return row
+
+
+def _verification() -> dict[str, object]:
+    record: dict[str, object] = {
+        "verified_at": "2026-12-29T13:09:36Z",
+        "source_path": TARGET,
+        "sha256": BEFORE_SHA,
+        "quick_check": "ok",
+        "size_bytes": 1234,
+    }
+    normalized = json.loads(json.dumps(record, ensure_ascii=False))
+    record["record_sha256"] = hashlib.sha256(
+        json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return record
+
+
+def _classify(
+    *,
+    merge: list[dict[str, object]] | None = None,
+    queue: list[dict[str, object]] | None = None,
+    changelog: list[dict[str, object]] | None = None,
+    verification: dict[str, object] | None = None,
+    process: str = "ABSENT",
+) -> dict[str, object]:
+    return evidence.classify(
+        pid=38550,
+        source=SOURCE,
+        target=TARGET,
+        started_at=START,
+        merge_records=merge or [],
+        queue_records=queue or [],
+        changelog_records=changelog or [],
+        verification=verification,
+        current_process=process,
+    )
+
+
+def test_same_invocation_requires_terminal_status_and_linked_changelog() -> None:
+    report = _classify(
+        merge=[_status(stage="完成", result="success", exit_code=0)],
+        changelog=[_changelog()],
+    )
+    assert report["classification"] == "COMPLETED_SAME_RUN"
+
+
+def test_interrupted_write_stays_unknown_without_terminal_exit() -> None:
+    report = _classify(
+        merge=[_status()],
+        changelog=[_changelog()],
+    )
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert "same-invocation terminal exit" in cast(list[str], report["missing"])
+
+
+def test_pid_reuse_does_not_link_another_process_to_the_import() -> None:
+    report = _classify(merge=[_status()], process="REUSED")
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert "PID currently belongs to a different process" in cast(list[str], report["evidence"])
+
+
+def test_process_started_before_stage_timestamp_is_same_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_entered_at = "2026-12-29T14:23:15.824949+00:00"
+    responses = [
+        SimpleNamespace(
+            returncode=0,
+            stdout=f"python tools/msa_merge.py --source {SOURCE} --execute",
+        ),
+        SimpleNamespace(returncode=0, stdout="Tue Dec 29 14:15:18 2026"),
+    ]
+    monkeypatch.setattr(evidence.subprocess, "run", _response_runner(responses))
+    assert evidence.process_identity(38550, Path(SOURCE), stage_entered_at) == "MATCHES"
+
+
+def test_process_started_after_stage_timestamp_is_pid_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stage_entered_at = "2026-12-29T14:23:15.824949+00:00"
+    responses = [
+        SimpleNamespace(
+            returncode=0,
+            stdout=f"python tools/msa_merge.py --source {SOURCE} --execute",
+        ),
+        SimpleNamespace(returncode=0, stdout="Tue Dec 29 14:25:18 2026"),
+    ]
+    monkeypatch.setattr(evidence.subprocess, "run", _response_runner(responses))
+    assert evidence.process_identity(38550, Path(SOURCE), stage_entered_at) == "REUSED"
+
+
+def test_queue_pid_start_token_mismatch_is_pid_reused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: dict[str, object] = {
+        "phase": "PREFLIGHT",
+        "pid": 1162,
+        "pid_start": "Mon Dec 28 00:00:00 2026",
+    }
+    monkeypatch.setattr(
+        evidence.subprocess,
+        "run",
+        _response_runner(
+            [SimpleNamespace(returncode=0, stdout="Tue Dec 29 14:15:18 2026")]
+        ),
+    )
+    assert evidence.observe_queue_phase(row) == "PID_REUSED"
+
+
+def test_later_matching_snapshot_does_not_prove_completion_or_rollback() -> None:
+    report = _classify(
+        merge=[_status()],
+        changelog=[{"after_sha256": BEFORE_SHA}],
+        verification=_verification(),
+    )
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    later = report["later_snapshot"]
+    assert isinstance(later, dict)
+    assert later["classification"] == "LATER_SNAPSHOT_MATCHES_PRIOR_CHANGELOG"
+    assert "not linked to its completion or rollback" in later["note"]
+
+
+def test_invalid_verification_self_digest_is_not_accepted() -> None:
+    record = _verification()
+    record["size_bytes"] = 9999
+    report = _classify(merge=[_status()], changelog=[{"after_sha256": BEFORE_SHA}],
+                       verification=record)
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert report["later_snapshot"] is None
+    assert "valid verification-record self-digest" in cast(list[str], report["missing"])
+
+
+def test_rollback_requires_same_invocation_record_and_matching_hashes() -> None:
+    rollback_status = _status(
+        stage="失敗",
+        result="rolled_back",
+        exit_code=1,
+        before_sha256=BEFORE_SHA,
+        after_sha256=BEFORE_SHA,
+    )
+    rollback_record = _changelog(
+        operation="rollback",
+        before_sha256=BEFORE_SHA,
+        after_sha256=BEFORE_SHA,
+    )
+    assert _classify(merge=[rollback_status], changelog=[rollback_record])[
+        "classification"
+    ] == "ROLLED_BACK_SAME_RUN"
+    rollback_record.pop("pid")
+    assert _classify(merge=[rollback_status], changelog=[rollback_record])[
+        "classification"
+    ] == "INTERRUPTED_UNKNOWN"
+
+
+def test_collect_only_stats_formal_database_and_never_opens_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    formal = root / "data/databases/replay-backfill.sqlite3"
+    formal.parent.mkdir(parents=True)
+    formal.write_bytes(b"not a database and must not be opened")
+    merge_dir = root / ".task-data/_scratch/msa_merge_status"
+    merge_dir.mkdir(parents=True)
+    (merge_dir / "latest.json").write_text(
+        json.dumps(_status()), encoding="utf-8"
+    )
+    queue_dir = root / ".task-data/_scratch/msa-import-queue"
+    queue_dir.mkdir(parents=True)
+    (queue_dir / "latest.json").write_text("{}", encoding="utf-8")
+    changelog = root / "data/databases/MERGE_CHANGELOG.jsonl"
+    changelog.write_text("", encoding="utf-8")
+
+    def guarded_open(path: Path, *args: Any, **kwargs: Any) -> IO[Any]:
+        del args
+        if path.suffix in {".sqlite3", ".db"}:
+            raise AssertionError("SQLite file was opened")
+        if kwargs.get("encoding") is not None:
+            return cast(IO[Any], open(path, encoding="utf-8"))
+        return cast(IO[Any], open(path, "rb"))
+
+    def absent_process_identity(
+        pid: int, source_path: Path, started_at: str | None
+    ) -> str:
+        del pid, source_path, started_at
+        return "ABSENT"
+
+    monkeypatch.setattr(evidence, "process_identity", absent_process_identity)
+    monkeypatch.setattr(Path, "open", guarded_open)
+    report = evidence.collect(root, 38550, Path(SOURCE), START, None)
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert report["formal_database_opened"] is False
+    target_stat = cast(dict[str, Any], report["formal_target_stat"])
+    assert target_stat["size_bytes"] == len(
+        b"not a database and must not be opened"
+    )
+
+
+def test_exact_source_and_time_are_required() -> None:
+    wrong_source = _status(source_path="/scratch/other.sqlite3")
+    wrong_time = _status(entered_at="2026-12-29T11:32:00+00:00")
+    assert _classify(merge=[wrong_source], changelog=[_changelog()])[
+        "classification"
+    ] == "INTERRUPTED_UNKNOWN"
+    assert _classify(merge=[wrong_time], changelog=[_changelog()])[
+        "classification"
+    ] == "INTERRUPTED_UNKNOWN"

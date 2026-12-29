@@ -34,6 +34,7 @@ from tools.msa_repair_delta import (
     repin_delta,
     validate_delta_schema,
 )
+from tools.msa_stage_full_rank import StageRank
 
 from lottolab.application.use_cases.replay_backfill import BackfillSelection
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
@@ -1424,6 +1425,33 @@ def test_cli_requires_exactly_one_mode_and_allows_source_preflight(
     ):
         assert check in output
     assert not (case.database_dir / "backups").exists()
+
+
+def test_source_preflight_requires_every_zero_rank_strategy_name(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ranks = (
+        StageRank(("BIG_LOTTO", "one", "v1"), False, 2, ("缺期",), ("1",)),
+        StageRank(("BIG_LOTTO", "two", "v1"), False, 2, ("票數不一致",), ("2",)),
+    )
+    def fake_rank_inspection(_source: Path) -> tuple[StageRank, ...]:
+        return ranks
+
+    monkeypatch.setattr(merge, "_inspect_source_rank", fake_rank_inspection)
+    assert merge.main(["--source", str(case.source), "--check"]) == 1
+    output = capsys.readouterr().out
+    assert "會有全期名次 0/2" in output
+    assert "one" in output and "two" in output
+    assert "缺期" in output and "票數不一致" in output
+    assert merge.main([
+        "--source", str(case.source), "--check", "--allow-zero-rank-strategy", "one"
+    ]) == 1
+    capsys.readouterr()
+    assert merge.main([
+        "--source", str(case.source), "--check", "--allow-zero-rank-strategy", "one",
+        "--allow-zero-rank-strategy", "two",
+    ]) == 0
+    assert "--allow-zero-rank-strategy" in capsys.readouterr().out
 
 
 def test_source_preflight_prints_quoted_owner_command_only_after_all_gates(

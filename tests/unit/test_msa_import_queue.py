@@ -113,11 +113,6 @@ def _sources(tmp_path: Path) -> list[Path]:
                             f'UPDATE "{table}" SET "{name}" = replace("{name}", ?, ?)',
                             ("atomic", f"atomic{index}"),
                         )
-            connection.execute(
-                "INSERT INTO replay_backfill_tickets "
-                "SELECT cell_identity,1,'[1,2,3,4,5]','[]',5,0,NULL "
-                "FROM replay_backfill_cells"
-            )
         with sqlite3.connect(source) as connection:
             manifest = build_stage_merge_manifest(
                 connection, task_id=f"test-{index}", db_path=str(source),
@@ -278,6 +273,31 @@ def test_three_imports_match_single_imports(
         finally:
             os.close(master)
     assert _rows(target) == queued
+
+
+def test_queue_requires_names_before_approving_zero_rank_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, sources, _items = _prepare(tmp_path, monkeypatch)
+    baseline = merge._inspect_source_rank
+
+    def first_is_unranked(source: Path) -> tuple[merge.StageRank, ...]:
+        values = baseline(source)
+        if source == sources[0]:
+            return tuple(merge.StageRank(item.key, False, 1, ("MISSING",), ("115000001",))
+                         for item in values)
+        return values
+
+    monkeypatch.setattr(merge, "_inspect_source_rank", first_is_unranked)
+    _items, errors = queue._plan(sources, target, clone_target=target)
+    assert any("atomic0-strategy" in error for error in errors)
+    assert "會有全期名次 0/1" in capsys.readouterr().out
+    items, errors = queue._plan(
+        sources, target, clone_target=target, allow_zero_rank_strategies=("atomic0-strategy",)
+    )
+    assert errors == []
+    first = next(item for item in items if item.source == sources[0])
+    assert first.accepted_zero_rank_strategies == ("DAILY_539|atomic0-strategy|v1",)
 
 
 def test_modified_second_source_stops_after_first(

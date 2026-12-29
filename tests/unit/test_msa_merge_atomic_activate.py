@@ -174,7 +174,7 @@ def _seed_target_run(
 
 
 def _stage(
-    path: Path, *, strategies: tuple[str, ...] = ("atomic-strategy",)
+    path: Path, *, strategies: tuple[str, ...] = ("atomic-strategy",), with_ticket: bool = True
 ) -> Path:
     path.parent.mkdir(parents=True)
     source_hash = "a" * 64
@@ -190,6 +190,10 @@ def _stage(
         "dataset_identity": dataset_identity,
         "source_hash": source_hash,
         "execution_version": execution_version,
+        "rule": "RULE_N",
+        "rule_boundary_exclusive": "114000001",
+        "scorer_sha256": "a" * 64,
+        "prize_rule_version": "synthetic-v1",
         "target_draw_ids": [target_draw_id],
         "targets": [
             {
@@ -227,8 +231,8 @@ def _stage(
                 lottery_type,
                 target_draw_id,
                 "2026-01-01",
-                "[1,2,3,4,5,6]",
-                "[7]",
+                "[1,2,3,4,5]",
+                "[]",
                 dataset_identity,
             ),
         )
@@ -268,13 +272,26 @@ def _stage(
                     "2026-01-01",
                     "COMPLETE",
                     f"result:{run_id}:{strategy_id}",
-                    json.dumps({"source_history_provenance_status": "VERIFIED"}),
+                    json.dumps({
+                        "source_history_provenance_status": "VERIFIED",
+                        "expected_native_ticket_count": 1,
+                        "predicted_tickets": [{"ticket_position": 1,
+                                               "main_numbers": [1, 2, 3, 4, 5],
+                                               "special_number": None}],
+                        "winning_numbers": {"main_numbers": [1, 2, 3, 4, 5],
+                                            "special_number": None},
+                    }),
                 ),
             )
             connection.execute(
                 "INSERT INTO replay_backfill_run_cells VALUES(?,?)",
                 (run_id, cell_identity),
             )
+            if with_ticket:
+                connection.execute(
+                    "INSERT INTO replay_backfill_tickets VALUES(?,?,?,?,?,?,?)",
+                    (cell_identity, 1, "[1,2,3,4,5]", "[]", 5, 0, None),
+                )
     with sqlite3.connect(path) as connection:
         manifest = build_stage_merge_manifest(
             connection,
@@ -291,7 +308,9 @@ def _stage(
     return path
 
 
-def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+def _world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_ticket: bool = True
+) -> tuple[Path, Path]:
     scratch = tmp_path / ".task-data" / "_scratch" / "atomic"
     scratch.mkdir(parents=True)
     # The lease CLI validates every registered output path. Keep this synthetic
@@ -303,7 +322,7 @@ def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]
     )
     target = scratch / "target.sqlite3"
     _create_database(target, lineage=True)
-    source = _stage(tmp_path / "stage" / "stage.sqlite3")
+    source = _stage(tmp_path / "stage" / "stage.sqlite3", with_ticket=with_ticket)
     formal = tmp_path / "data" / "databases" / "formal.sqlite3"
 
     def freshness(
@@ -570,7 +589,12 @@ def test_flag_requires_source_and_rejects_other_modes(tmp_path: Path) -> None:
 def test_preview_is_read_only_and_shows_import_activation_and_hold_estimates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    target, source = _world(tmp_path, monkeypatch)
+    target, source = _world(tmp_path, monkeypatch, with_ticket=False)
+
+    def rankable_fixture(_source: Path) -> tuple[merge_module.StageRank, ...]:
+        return (merge_module.StageRank(("DAILY_539", "atomic-strategy", "v1"), True, 1, (), ()),)
+
+    monkeypatch.setattr(merge_module, "_inspect_source_rank", rankable_fixture)
     target_before = target.read_bytes()
     files_before = sorted(
         path.relative_to(tmp_path) for path in tmp_path.rglob("*") if path.is_file()

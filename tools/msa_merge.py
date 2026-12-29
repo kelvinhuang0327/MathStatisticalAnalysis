@@ -143,6 +143,13 @@ from tools.msa_merge_runtime import (
     writer_lock,
 )
 from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
+from tools.msa_stage_full_rank import (
+    StageRank,
+    format_rank_report,
+    inspect_stage,
+    rank_approval,
+    require_named_zero_rank_exceptions,
+)
 from tools.msa_takeover_rank_gate import check_takeover_rank_loss
 
 if __package__:
@@ -1103,6 +1110,8 @@ def _source_preflight_hooks(
     allow_identical_overlap: bool = False,
     accept_activated_holds: bool = False,
     take_over_lineage: bool = False,
+    include_full_rank: bool = False,
+    allow_zero_rank_strategies: tuple[str, ...] = (),
 ) -> SourcePreflightHooks:
     return SourcePreflightHooks(
         canonical_root=canonical_project_root,
@@ -1127,6 +1136,8 @@ def _source_preflight_hooks(
         selection_boundary=(
             _verify_takeover_selection_bounds if take_over_lineage else None
         ),
+        full_rank=_inspect_source_rank if include_full_rank else None,
+        allow_zero_rank_strategies=allow_zero_rank_strategies,
     )
 
 
@@ -1136,6 +1147,7 @@ def _run_source_preflight(
     allow_identical_overlap: bool = False,
     accept_activated_holds: bool = False,
     take_over_lineage: bool = False,
+    allow_zero_rank_strategies: tuple[str, ...] = (),
 ) -> int:
     _check_batch_integrity_pending(_registered_backfill_database())
     return run_source_preflight(
@@ -1144,8 +1156,24 @@ def _run_source_preflight(
             allow_identical_overlap=allow_identical_overlap,
             accept_activated_holds=accept_activated_holds,
             take_over_lineage=take_over_lineage,
+            include_full_rank=True,
+            allow_zero_rank_strategies=allow_zero_rank_strategies,
         ),
     )
+
+
+def _inspect_source_rank(source: Path) -> tuple[StageRank, ...]:
+    root = canonical_project_root().resolve()
+    if not source.resolve().is_relative_to(root) or not (root / ".git").exists():
+        return inspect_stage(source)
+    scratch = (root / ".task-data" / "_scratch").resolve()
+    cache = Path(
+        os.environ.get("MSA_FULL_RANK_CACHE_DIR", str(scratch / "msa-stage-full-rank-cache"))
+    )
+    cache = cache.resolve()
+    if not cache.is_relative_to(scratch) or cache == scratch:
+        raise ValueError("full-rank cache must be inside project scratch")
+    return inspect_stage(source, cache_directory=cache)
 
 
 def _is_repair_delta_source(source: Path) -> bool:
@@ -4404,6 +4432,7 @@ def _merge_and_activate_single_version_cohorts(
     preview_observer: Callable[[dict[str, Any]], None] | None = None,
     confirmation: Callable[[dict[str, Any]], bool] | None = None,
     allow_source_mismatch: tuple[str, ...] = (),
+    allow_zero_rank_strategies: tuple[str, ...] = (),
     backup_path: Path | None = None,
     defer_full_integrity_check: bool = False,
     defer_source_cleanup: bool = False,
@@ -4443,6 +4472,7 @@ def _merge_and_activate_single_version_cohorts(
                 preview_observer=preview_observer,
                 confirmation=confirmation,
                 allow_source_mismatch=allow_source_mismatch,
+                allow_zero_rank_strategies=allow_zero_rank_strategies,
                 backup_path=backup_path,
                 promote_preview=promote_preview,
                 cleanup=cleanup,
@@ -4494,6 +4524,7 @@ def _merge_and_activate_single_version_cohorts(
             preview_observer=preview_observer,
             confirmation=confirmation,
             allow_source_mismatch=allow_source_mismatch,
+            allow_zero_rank_strategies=allow_zero_rank_strategies,
             space_code=space_code,
             backup_path=approved_backup,
             preview_path=preview,
@@ -4514,6 +4545,7 @@ def _merge_and_activate_single_version_cohorts_impl(
     preview_observer: Callable[[dict[str, Any]], None] | None = None,
     confirmation: Callable[[dict[str, Any]], bool] | None = None,
     allow_source_mismatch: tuple[str, ...] = (),
+    allow_zero_rank_strategies: tuple[str, ...] = (),
     space_code: str | None = None,
     backup_path: Path | None = None,
     preview_path: Path | None = None,
@@ -4698,6 +4730,10 @@ def _merge_and_activate_single_version_cohorts_impl(
         or backup_path.is_symlink()
     ):
         raise ValueError("approved backup path is outside the target backup directory or exists")
+    ranks = _inspect_source_rank(source)
+    for line in format_rank_report(ranks):
+        print(line)
+    accepted_zero_rank = require_named_zero_rank_exceptions(ranks, allow_zero_rank_strategies)
     approval = json.loads(json.dumps({
         "source": str(source),
         "stage_sha256": stage_hash,
@@ -4706,6 +4742,8 @@ def _merge_and_activate_single_version_cohorts_impl(
         "tickets": estimate.tickets,
         "activation": _activation_plan_identity(predicted_plan)[0],
         "backup_path": str(backup_path) if backup_path is not None else None,
+        "accepted_zero_rank_strategies": accepted_zero_rank,
+        "full_rank": rank_approval(ranks),
     }, sort_keys=True))
     if preview_observer is not None:
         preview_observer(approval)
@@ -4870,6 +4908,7 @@ def _merge_and_activate_single_version_cohorts_impl(
                     "authorization": "interactive terminal confirmation",
                     "source_parity_skipped": source_parity_guard.skipped_keys,
                     "source_parity_allowed": source_parity_guard.allowed_keys,
+                    "accepted_zero_rank_strategies": accepted_zero_rank,
                 }
                 if activated_holds:
                     record["accepted_activated_holds"] = [
@@ -5073,6 +5112,7 @@ def _merge_and_activate_single_version_cohorts_impl(
                 "authorization": "interactive terminal confirmation",
                 "source_parity_skipped": source_parity_guard.skipped_keys,
                 "source_parity_allowed": source_parity_guard.allowed_keys,
+                "accepted_zero_rank_strategies": accepted_zero_rank,
             }
             if defer_full_integrity_check:
                 record["integrity_check"] = "deferred"
@@ -5286,6 +5326,10 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             "repeatable. NAME is a strategy_id or LOTTERY|strategy_id|strategy_version"
         ),
     )
+    parser.add_argument(
+        "--allow-zero-rank-strategy", action="append", default=[], metavar="NAME",
+        help="Repeat for every strategy in a source with zero full-window ranks",
+    )
     strategy_choice = parser.add_mutually_exclusive_group()
     for option, meaning in (("--only-strategy", "only these"), ("--exclude-strategy", "all but")):
         strategy_choice.add_argument(
@@ -5299,6 +5343,8 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             ),
         )
     args = parser.parse_args(argv)
+    if args.allow_zero_rank_strategy and args.source is None:
+        parser.error("--allow-zero-rank-strategy requires --source")
     if args.status:
         print(
             format_merge_status(
@@ -5521,6 +5567,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 allow_identical_overlap=args.allow_identical_overlap,
                 accept_activated_holds=args.accept_activated_holds,
                 take_over_lineage=args.take_over_lineage,
+                allow_zero_rank_strategies=tuple(args.allow_zero_rank_strategy),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -5536,6 +5583,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 accept_activated_holds=args.accept_activated_holds,
                 promote_preview=args.promote_preview,
                 allow_source_mismatch=tuple(args.allow_source_mismatch),
+                allow_zero_rank_strategies=tuple(args.allow_zero_rank_strategy),
             )
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
@@ -5720,11 +5768,6 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                     f"{ACCEPT_ACTIVATED_HOLDS_FLAG}: these {held_cohorts} cohorts will be held "
                     "from the official ranking until their lineage chain covers the new versions"
                 )
-            print(
-                "預覽完成，等你輸入 y；按 y 後會建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
-                file=sys.stderr,
-                flush=True,
-            )
             _announce_pre_confirmation_check()
             _require_import_space(
                 estimate,
@@ -5735,12 +5778,23 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 preview_passed=True,
                 paths=lease_paths,
             )
+            ranks = _inspect_source_rank(source)
+            for line in format_rank_report(ranks):
+                print(line)
+            accepted_zero_rank = require_named_zero_rank_exceptions(
+                ranks, tuple(args.allow_zero_rank_strategy)
+            )
             if (
                 source_database_hash(source) != stage_hash
                 or _sha256(manifest_path) != manifest_hash
                 or _sha256(target) != target_snapshot.sha256
             ):
                 raise ValueError("target, stage or manifest changed while waiting for space")
+            print(
+                "預覽完成，等你輸入 y；按 y 後會建立備份、匯入資料、驗證並寫入異動紀錄。",  # noqa: RUF001
+                file=sys.stderr,
+                flush=True,
+            )
             if confirm_owner_write(
                 "Continue? [y/N] ",
                 notification_message=notification_text(
@@ -5898,6 +5952,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                         "identical_overlap_allowed": args.allow_identical_overlap,
                         "overlap_summary": overlap_summary,
                         "authorization": "interactive terminal confirmation",
+                        "accepted_zero_rank_strategies": accepted_zero_rank,
                     }
                     if takeover is not None:
                         record["lineage_takeover"] = {

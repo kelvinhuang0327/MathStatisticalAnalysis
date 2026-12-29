@@ -20,6 +20,11 @@ from tools.msa_merge_safety import (
     full_copy_space_requirement,
 )
 from tools.msa_merge_space import estimate_stage, lease_root, require_space
+from tools.msa_stage_full_rank import (
+    StageRank,
+    format_rank_report,
+    require_named_zero_rank_exceptions,
+)
 
 ActivatedHold = tuple[str, str, str, str]
 ACCEPT_ACTIVATED_HOLDS_FLAG = "--accept-activated-holds"
@@ -729,6 +734,8 @@ class SourcePreflightHooks:
     takeover: Callable[[Path, Path], list[str]] | None = None
     # Must pass before full run-manifest validation can read any manifest fields.
     selection_boundary: Callable[[Path], None] | None = None
+    full_rank: Callable[[Path], tuple[StageRank, ...]] | None = None
+    allow_zero_rank_strategies: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1075,6 +1082,19 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         finally:
             finish_step("space", step_started)
 
+    rank_lines: list[str] = []
+    if hooks.full_rank is not None and source is not None and schema_ok and selection_boundary_ok:
+        step_started = start_step()
+        try:
+            ranks = hooks.full_rank(source)
+            rank_lines = format_rank_report(ranks)
+            require_named_zero_rank_exceptions(ranks, hooks.allow_zero_rank_strategies)
+            checks.append(_Check("full rank", True, rank_lines[0]))
+        except Exception as exc:
+            checks.append(_Check("full rank", False, str(exc)))
+        finally:
+            finish_step("full rank", step_started)
+
     if source is not None and manifest_path is not None and stage_sha256 and manifest_sha256:
         step_started = start_step()
         try:
@@ -1097,6 +1117,11 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
                 print(line)
         if check.name == "activated cohort holds":
             for line in hold_lines:
+                print(line)
+        if check.name == "full rank":
+            if not check.passed and rank_lines:
+                print(rank_lines[0])
+            for line in rank_lines[1:]:
                 print(line)
     for name, seconds in step_seconds.items():
         print(f"STEP_TIME {name}: {seconds:.3f}s", file=sys.stderr)
@@ -1129,6 +1154,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         owner_argv.append(TAKE_OVER_LINEAGE_FLAG)
     elif hold_lines:
         owner_argv.append(ACCEPT_ACTIVATED_HOLDS_FLAG)
+    for name in hooks.allow_zero_rank_strategies:
+        owner_argv.extend(["--allow-zero-rank-strategy", name])
 
     print(f"Verified stage path: {source}")
     print(f"Verified stage SHA-256: {stage_sha256}")

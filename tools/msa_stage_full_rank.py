@@ -35,13 +35,30 @@ def format_rank_report(results: tuple[StageRank, ...]) -> list[str]:
     ranked = sum(item.ranked is True for item in results)
     unknown = sum(item.ranked is None for item in results)
     lines = [f"會有全期名次 {ranked}/{len(results)}; 無法判定 {unknown}"]
+    maxima: dict[str, int] = {}
+    for item in results:
+        maxima[item.key[0]] = max(maxima.get(item.key[0], 0), item.total_periods)
     for item in results:
         if item.ranked is not True:
             label = "|".join(item.key)
             reason = ", ".join(item.reasons) or "原因不明"
             draws = ", ".join(item.draw_ids) or "無"
             lines.append(f"  {label}: {reason}; 缺期 {draws}; 總期數 {item.total_periods}")
+        maximum = maxima[item.key[0]]
+        if item.total_periods > 0 and (
+            item.total_periods <= 750 or item.total_periods * 4 < maximum * 3
+        ):
+            label = "|".join(item.key)
+            lines.append(f"  {label}: 共 {item.total_periods} 期; 請與同彩種完整期數比較")
     return lines
+
+
+def rank_approval(results: tuple[StageRank, ...]) -> dict[str, int]:
+    return {
+        "ranked": sum(item.ranked is True for item in results),
+        "total": len(results),
+        "unknown": sum(item.ranked is None for item in results),
+    }
 
 
 def require_named_zero_rank_exceptions(

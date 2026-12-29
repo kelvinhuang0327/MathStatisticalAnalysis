@@ -372,6 +372,17 @@ def test_zero_rank_requires_each_strategy_name() -> None:
     assert msa_stage_full_rank.require_named_zero_rank_exceptions(mixed, ()) == ()
 
 
+def test_short_window_is_reported_without_blocking() -> None:
+    ranks = (
+        msa_stage_full_rank.StageRank(("BIG_LOTTO", "short", "v1"), True, 750, (), ()),
+        msa_stage_full_rank.StageRank(("BIG_LOTTO", "long", "v1"), True, 2000, (), ()),
+    )
+    assert any(
+        "short" in line and "750" in line for line in msa_stage_full_rank.format_rank_report(ranks)
+    )
+    assert msa_stage_full_rank.require_named_zero_rank_exceptions(ranks, ()) == ()
+
+
 def test_multiple_execution_versions_are_undetermined(tmp_path: Path) -> None:
     database = tmp_path / "versions.sqlite3"
     _create_stage(database)

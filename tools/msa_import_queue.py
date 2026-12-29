@@ -94,6 +94,9 @@ class Item:
     initial_backup_unknown: int = 0
     retained_backup_signature: list[object] | None = None
     expected_target_identity: dict[str, Any] | None = None
+    full_ranks: tuple[merge.StageRank, ...] = ()
+    accepted_zero_rank_strategies: tuple[str, ...] = ()
+    full_rank_error: str | None = None
 
 
 class _QueueSpaceLease:
@@ -503,6 +506,11 @@ def _table(items: list[Item]) -> None:
         elif index > 0 and index + 1 < len(items):
             print(f"  DELETE_AFTER_NEXT_SUCCESS {item.backup_path}")
         print(f"  stage_sha256={item.stage_sha256} manifest_sha256={item.manifest_sha256}")
+        if item.full_rank_error is not None:
+            print(f"  FULL_RANK_UNAVAILABLE {item.full_rank_error}")
+        else:
+            for line in merge.format_rank_report(item.full_ranks):
+                print(f"  {line}")
         if item.approval is not None:
             print(json.dumps(item.approval, ensure_ascii=False, sort_keys=True))
         else:
@@ -517,6 +525,7 @@ def _plan(
     *,
     clone_target: Path | None = None,
     space_lease: _QueueSpaceLease | None = None,
+    allow_zero_rank_strategies: tuple[str, ...] = (),
 ) -> tuple[list[Item], list[str]]:
     merge._check_batch_integrity_pending(target)
     _check_source_paths(sources)
@@ -565,6 +574,23 @@ def _plan(
         backup_plan=backup_plan,
         own_code=space_lease.code if space_lease is not None and space_lease.held else None,
     )
+    for item in items:
+        try:
+            item.full_ranks = merge._inspect_source_rank(item.source)
+            item.accepted_zero_rank_strategies = merge.require_named_zero_rank_exceptions(
+                item.full_ranks, allow_zero_rank_strategies
+            )
+        except Exception as exc:
+            if item.full_ranks:
+                errors.append(f"{item.source}: {exc}")
+            else:
+                item.full_rank_error = str(exc)
+                errors.append(f"{item.source}: full-rank inspection failed: {exc}")
+        if item.approval is not None:
+            item.approval["accepted_zero_rank_strategies"] = list(
+                item.accepted_zero_rank_strategies
+            )
+            item.approval["full_rank"] = merge.rank_approval(item.full_ranks)
     _table(items)
     for error in errors:
         print(error, file=sys.stderr)
@@ -1436,6 +1462,7 @@ def _run(
                         clone_target=clone_target,
                         allow_identical_overlap=False,
                         accept_activated_holds=False,
+                        allow_zero_rank_strategies=item.accepted_zero_rank_strategies,
                         confirmation=confirm,
                         backup_path=item.backup_path,
                         defer_full_integrity_check=True,
@@ -1726,6 +1753,7 @@ def main(argv: list[str] | None = None) -> int:
         "action", choices=("plan", "run", "status", "complete-batch-check")
     )
     parser.add_argument("--source", action="append", type=Path, default=[])
+    parser.add_argument("--allow-zero-rank-strategy", action="append", default=[], metavar="NAME")
     parser.add_argument("--clone-target", type=Path)
     parser.add_argument(
         "--space-wait-max-minutes", type=float, default=SPACE_WAIT_MAX_MINUTES
@@ -1845,6 +1873,7 @@ def main(argv: list[str] | None = None) -> int:
                 target,
                 clone_target=args.clone_target,
                 space_lease=queue_lease,
+                allow_zero_rank_strategies=tuple(args.allow_zero_rank_strategy),
             )
             if run_state is not None:
                 run_state["items"] = [

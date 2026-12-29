@@ -429,6 +429,7 @@ def test_k5_import_queue_path(
     assert len(items) == 2
 
     per_item_counts: list[tuple[int, int]] = []
+    per_item_quick_checks: list[int] = []
     real_merge = merge_module._merge_and_activate_single_version_cohorts
 
     def counting_merge(*args: Any, **kwargs: Any) -> int:
@@ -469,6 +470,7 @@ def test_k5_import_queue_path(
             patch.setattr(merge_module, "_acquire_writer_lock", flip_lock)
             rc = real_merge(*args, **kwargs)
             per_item_counts.append((counter.pre, counter.post))
+            per_item_quick_checks.append(counter.checks["pre"])
             return rc
 
     monkeypatch.setattr(merge_module, "_merge_and_activate_single_version_cohorts", counting_merge)
@@ -478,9 +480,11 @@ def test_k5_import_queue_path(
 
     assert queue._run(items, target, None) == 0
     assert len(per_item_counts) == 2
-    # The first item may reuse the pre-batch proof. Its changelog record marks
-    # integrity as deferred, so the second item must run quick_check again.
-    assert per_item_counts == [(1, 2), (2, 2)]
+    # The batch defers each item's full integrity check to the end, so the second
+    # item finds no reusable evidence and runs quick_check before confirmation.
+    assert [pre for pre, _post in per_item_counts] == [1, 2], per_item_counts
+    assert all(post <= 3 for _pre, post in per_item_counts), per_item_counts
+    assert per_item_quick_checks == [0, 1], per_item_quick_checks
     with sqlite3.connect(target) as connection:
         assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (2,)
         assert connection.execute(

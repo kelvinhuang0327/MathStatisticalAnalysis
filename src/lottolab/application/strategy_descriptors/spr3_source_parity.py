@@ -22,6 +22,7 @@ class _BacktestAprioriSourceParityLayoutAdapter(PortfolioBetAdapter):
     """Best-known 13-ticket layout wrapper for the repaired Apriori adapter."""
 
     strategy_id = f"{BACKTEST_APRIORI_SOURCE_PARITY_ID}_layout"
+    parent_strategy_id = BACKTEST_APRIORI_SOURCE_PARITY_ID
     strategy_name = "大樂透 Apriori 關聯規則回測預測器（來源對齊修正版） — 結構版"  # noqa: RUF001
     strategy_version = "v1.0+layout_v1"
     min_history = BigLottoBacktestAprioriSourceParityAdapter.min_history

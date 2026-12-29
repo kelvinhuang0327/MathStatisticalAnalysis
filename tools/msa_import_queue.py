@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Plan or run a sequence of independently verified replay imports."""
+"""Plan or run a sequence of independently verified replay imports.
+
+The Owner approves the whole list, including the old backups to clear, with one y.
+Each file is still previewed, backed up, written, compared row by row and recorded
+with its SHA-256 before and after. The whole-database foreign_key_check and
+integrity_check run once, after the last file. Until they pass, no file counts as
+finished, and the pre-batch backup, every source stage and MERGE_PENDING.json stay.
+If they fail, the database is restored to its pre-batch content. If the batch is
+interrupted, new imports are refused until ``complete-batch-check`` has run.
+"""
 
 # pyright: reportPrivateUsage=false
 from __future__ import annotations

@@ -263,8 +263,8 @@ def run_interactive(
 ) -> int:
     master, slave = os.openpty()
     try:
-        type_answer_when_prompted(monkeypatch, master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--source", str(case.source), *extra])
     finally:
@@ -468,8 +468,8 @@ def execute_database(path: Path, statements: Sequence[tuple[str, tuple[object, .
 def run_lineage_install_interactive(monkeypatch: pytest.MonkeyPatch, answer: str) -> int:
     master, slave = os.openpty()
     try:
-        type_answer_when_prompted(monkeypatch, master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--install-lineage-schema"])
     finally:
@@ -745,8 +745,8 @@ def run_repair_interactive(
 ) -> int:
     master, slave = os.openpty()
     try:
-        type_answer_when_prompted(monkeypatch, master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--source", str(source)])
     finally:
@@ -1362,11 +1362,11 @@ def test_owner_status_wrapper_preserves_successful_import_output_and_data(
     def run_wrapped() -> int:
         master, slave = os.openpty()
         try:
-            type_answer_when_prompted(monkeypatch, master, b"y\n")
             with (
                 os.fdopen(slave, "r", encoding="utf-8") as terminal,
                 monkeypatch.context() as patch,
             ):
+                type_answer_when_prompted(patch, master, b"y\n")
                 patch.setattr(sys, "stdin", terminal)
                 return merge.main(["--source", str(case.source), "--execute"])
         finally:

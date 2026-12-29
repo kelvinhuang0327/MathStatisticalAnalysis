@@ -7,11 +7,14 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
 import re
+import shlex
 import stat
 import sys
 import unicodedata
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -216,7 +219,7 @@ def _code_relation(topic_code: str, directory_code: str) -> str | None:
     if norm(topic_code) == norm(directory_code):
         return "exact"
     topic_short = re.fullmatch(
-        r"[a-z0-9]+", unicodedata.normalize("NFKC", topic_code).casefold()
+        r"(?P<base>[a-z0-9]+)(?:-c\d+[a-z]?)?", unicodedata.normalize("NFKC", topic_code).casefold()
     )
     directory_short = re.fullmatch(
         r"[a-z0-9]+", unicodedata.normalize("NFKC", directory_code).casefold()
@@ -224,6 +227,12 @@ def _code_relation(topic_code: str, directory_code: str) -> str | None:
     directory_prefix = _dated_execution_prefix(directory_code)
     if topic_short is not None and directory_prefix == topic_short.group(0):
         return "dated-alias"
+    # Planner codes are deliberately short; run-guard codes carry a readable
+    # slug after that stable prefix (and continuation slugs may use another
+    # task's prefix).  The separator prevents FWD1 from matching FWD10.
+    directory_normalized = unicodedata.normalize("NFKC", directory_code).casefold()
+    if topic_short is not None and directory_normalized.startswith(topic_short.group("base") + "-"):
+        return "slug-alias"
     topic_prefix = _dated_execution_prefix(topic_code)
     if directory_short is not None and topic_prefix == directory_short.group(0):
         return "dated-alias"
@@ -253,19 +262,48 @@ def _guard_roots(root: Path) -> tuple[list[Path], bool]:
 def _candidate_directories(
     root: Path, code: str
 ) -> tuple[list[tuple[Path, str]], bool]:
-    guard_roots, uncertain = _guard_roots(root)
+    index, uncertain = _guard_entry_index(root)
+    normalized = unicodedata.normalize("NFKC", code).casefold()
+    keys = {normalized}
+    dated_prefix = _dated_execution_prefix(code)
+    if dated_prefix is not None:
+        keys.add(dated_prefix)
+    short = re.fullmatch(r"(?P<base>[a-z0-9]+)(?:-c\d+[a-z]?)?", normalized)
+    if short is not None:
+        keys.add(short.group("base"))
     candidates: list[tuple[Path, str]] = []
-    for guard_root in guard_roots:
-        try:
-            entries = list(guard_root.iterdir())
-        except OSError:
-            uncertain = True
-            continue
-        for path in entries:
+    seen: set[Path] = set()
+    for key in keys:
+        for path in index.get(key, ()):
+            if path in seen:
+                continue
             relation = _code_relation(code, path.name)
             if relation is not None:
                 candidates.append((path, relation))
+                seen.add(path)
     return candidates, uncertain
+
+
+@lru_cache(maxsize=8)
+def _guard_entry_index(root: Path) -> tuple[dict[str, tuple[Path, ...]], bool]:
+    guard_roots, uncertain = _guard_roots(root)
+    entries: dict[str, list[Path]] = {}
+    for guard_root in guard_roots:
+        try:
+            with os.scandir(guard_root) as scanned:
+                for entry in scanned:
+                    path = guard_root / entry.name
+                    normalized = unicodedata.normalize("NFKC", entry.name).casefold()
+                    keys = {normalized}
+                    if (dated := _dated_execution_prefix(entry.name)) is not None:
+                        keys.add(dated)
+                    if (slug := re.match(r"^([a-z0-9]+)-", normalized)) is not None:
+                        keys.add(slug.group(1))
+                    for key in keys:
+                        entries.setdefault(key, []).append(path)
+        except OSError:
+            uncertain = True
+    return {key: tuple(paths) for key, paths in entries.items()}, uncertain
 
 
 def _owner_goal(owner: dict[str, Any]) -> str | None:
@@ -325,38 +363,128 @@ def _done_status(directory: Path, owner_code: str) -> str:
     return outcomes.get(outcome, "unknown") if isinstance(outcome, str) else "unknown"
 
 
-def _execution_status(root: Path, code: str, goal: str) -> str:
+def _execution_status(
+    root: Path, code: str, goal: str, *, draft_resolved: bool = False
+) -> tuple[str, str | None, int | None]:
     candidates, uncertain = _candidate_directories(root, code)
     exact = [path for path, relation in candidates if relation == "exact"]
     selected = exact if exact else [path for path, _ in candidates]
+    if not exact and len(selected) > 1 and all(
+        relation == "slug-alias" for _, relation in candidates
+    ):
+        owners = [(path, _read_execution_owner(path)) for path in selected]
+        goals = [_owner_goal(owner) if owner is not None else None for _, owner in owners]
+        if goals and goals[0] is not None and len(set(goals)) == 1:
+            def created_key(item: tuple[Path, dict[str, Any] | None]) -> tuple[str, str]:
+                path, owner = item
+                created = owner.get("created_at", "") if owner else ""
+                return (str(created), path.name)
+
+            selected = [max(owners, key=created_key)[0]]
     if uncertain or len(selected) > 1:
-        return "unknown"
+        return "unknown", None, None
     if not selected:
-        return "not-registered"
+        return "not-registered", None, None
     directory = selected[0]
     owner = _read_execution_owner(directory)
     if owner is None:
-        return "unknown"
+        return "unknown", directory.name, None
     owner_code = owner.get("code")
     if (
         not isinstance(owner_code, str)
         or norm(owner_code) != norm(directory.name)
         or _code_relation(code, owner_code) is None
     ):
-        return "unknown"
+        return "unknown", directory.name, None
     owner_goal = _owner_goal(owner)
-    if owner_goal is None or owner_goal != normalize_goal(goal):
-        return "unknown"
-    return _done_status(directory, owner_code)
+    if owner_goal is None:
+        return "unknown", directory.name, None
+    relation = next((relation for path, relation in candidates if path == directory), "exact")
+    if (
+        relation in {"slug-alias", "dated-alias"}
+        and not draft_resolved
+        and owner_goal != normalize_goal(goal)
+    ):
+        return "unknown", directory.name, None
+    status = _done_status(directory, owner_code)
+    pull_request = owner.get("pr")
+    pr = (
+        pull_request
+        if isinstance(pull_request, int) and not isinstance(pull_request, bool)
+        else None
+    )
+    return status, directory.name, pr
 
 
 def execution_statuses(
     root: Path, topics: list[tuple[str, str]]
-) -> dict[tuple[str, str], str]:
+) -> dict[tuple[str, str], tuple[str, str | None, int | None]]:
     return {
         (norm(code), normalize_goal(goal)): _execution_status(root, code, goal)
         for code, goal in topics
     }
+
+
+def _draft_for(event: dict[str, Any], draft_root: Path | None) -> Path | None:
+    draft = event.get("draft")
+    if isinstance(draft, str) and draft:
+        path = Path(draft)
+        if not path.is_absolute() and draft_root is not None:
+            path = draft_root / path
+        return path if path.is_file() else None
+    if draft_root is None:
+        return None
+    code = str(event.get("code", ""))
+    for directory in _recent_draft_directories(draft_root):
+        for suffix in (".txt", ".md"):
+            candidate = directory / f"{code}{suffix}"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+@lru_cache(maxsize=8)
+def _recent_draft_directories(draft_root: Path) -> tuple[Path, ...]:
+    return tuple(sorted(draft_root.glob("next-round-20*"), reverse=True)[:2])
+
+
+def _draft_code(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    # Treat draft text strictly as data. Only parse the first msa_start line.
+    for line in text.splitlines():
+        if "msa_start" not in line or "--check-only" in line:
+            continue
+        try:
+            words = shlex.split(line.strip().strip("`").strip())
+        except ValueError:
+            continue
+        for index, word in enumerate(words[:-1]):
+            if word == "msa_start":
+                return words[index + 1]
+    return None
+
+
+def topic_run_status(
+    root: Path, event: dict[str, Any], draft_root: Path | None
+) -> tuple[str, str | None, int | None]:
+    claim_code = str(event.get("code", ""))
+    path = _draft_for(event, draft_root)
+    execution_code = _draft_code(path) or claim_code
+    status, full_code, pr = _execution_status(
+        root, execution_code, str(event.get("goal", "")), draft_resolved=path is not None
+    )
+    # When no exact/unique candidate was found, retain useful prefix candidates
+    # in the unknown result rather than implying that nobody registered it.
+    if status == "unknown" and full_code is None:
+        candidates, _ = _candidate_directories(root, execution_code)
+        names = sorted({candidate.name for candidate, _ in candidates})
+        full_code = ",".join(names) if names else None
+    return status, full_code, pr
 
 
 def listing(args: argparse.Namespace) -> int:
@@ -371,15 +499,23 @@ def listing(args: argparse.Namespace) -> int:
         if args.filter and not all(norm(q) in norm(searchable) for q in args.filter):
             continue
         rows.append(event)
-    statuses = execution_statuses(
-        args.run_guard_root,
-        [(str(row["code"]), str(row.get("goal", ""))) for row in rows],
-    )
+    status_labels = {
+        "not-registered": "沒登記", "registered": "進行中", "finished": "已完成",
+        "partial": "部分完成", "blocked": "卡住", "failed": "中斷",
+        "aborted": "中斷", "unknown": "unknown",
+    }
+    open_only = bool(getattr(args, "open_only", False))
     for e in sorted(rows, key=lambda x: (x["time"], x["code"])):
-        draft = e.get("draft")
-        has_draft = bool(draft and args.draft_root and (args.draft_root / draft).is_file())
-        topic_key = (norm(str(e["code"])), normalize_goal(str(e.get("goal", ""))))
-        run_status = statuses.get(topic_key, "unknown")
+        draft_path = _draft_for(e, args.draft_root)
+        run_status, full_code, pr = topic_run_status(args.run_guard_root, e, args.draft_root)
+        if open_only and run_status != "not-registered":
+            continue
+        draft_value = str(draft_path) if draft_path else "none"
+        status_value = status_labels.get(run_status, "unknown")
+        if full_code:
+            status_value += f" [{full_code}]"
+        if pr is not None:
+            status_value += f" PR#{pr}"
         print(
             " | ".join(
                 (
@@ -388,8 +524,9 @@ def listing(args: argparse.Namespace) -> int:
                     str(e["time"]),
                     str(e["recipient"]),
                     str(e["goal"]),
-                    f"draft={'yes' if has_draft else 'no'}",
-                    f"run={run_status}",
+                    f"draft={'yes' if draft_path else 'no'}",
+                    f"run={status_value}",
+                    *( [f"draft_path={draft_value}"] if open_only else [] ),
                 )
             )
         )
@@ -428,6 +565,7 @@ def parser() -> argparse.ArgumentParser:
     r.set_defaults(run=release)
     list_cmd = sub.add_parser("list")
     list_cmd.add_argument("filter", nargs="*")
+    list_cmd.add_argument("--open", dest="open_only", action="store_true")
     list_cmd.set_defaults(run=listing)
     i = sub.add_parser("import-preview")
     i.add_argument("readme", type=Path)

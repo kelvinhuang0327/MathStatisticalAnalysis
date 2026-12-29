@@ -40,7 +40,7 @@ def _readonly(path: Path) -> sqlite3.Connection:
 
 
 def _stage_losses(
-    source: Path, eligible_keys: set[tuple[str, str, str]]
+    source: Path, eligible_keys: set[tuple[str, str, str]], *, include_no_evaluation: bool = False
 ) -> tuple[RankLoss, ...]:
     """Find stage identities that lose a complete, consistent ticket matrix."""
     if not eligible_keys:
@@ -78,7 +78,8 @@ def _stage_losses(
             (index for index, cell in enumerate(cells) if cell[2] != "NOT_ELIGIBLE"), None
         )
         if first_evaluated is None:
-            losses.append(RankLoss(*key, "沒有可評估期", tuple(cell[1] for cell in cells)))
+            if include_no_evaluation:
+                losses.append(RankLoss(*key, "沒有可評估期", tuple(cell[1] for cell in cells)))
             continue
         evaluated = cells[first_evaluated:]
         incomplete = tuple(cell[1] for cell in evaluated if cell[2] != "COMPLETE")

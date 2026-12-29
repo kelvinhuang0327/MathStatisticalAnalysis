@@ -274,6 +274,39 @@ def _bounded_source(source: Path) -> set[tuple[str, str, str]]:
         }
 
 
+def _check_source_paths(sources: list[Path]) -> None:
+    """Refuse mistyped sources before the target check, which takes minutes."""
+    problems: list[str] = []
+    seen: set[Path] = set()
+    for source_arg in sources:
+        if not source_arg.expanduser().is_absolute():
+            full_path = Path(os.path.abspath(source_arg))
+            hint = (
+                f"請改用完整路徑: {full_path}"
+                if full_path.is_file()
+                else "從目前資料夾也找不到這個檔案"
+            )
+            problems.append(f"{source_arg}: 不是完整路徑, {hint}")
+            continue
+        try:
+            source = merge._resolve_stage_source(source_arg)
+        except (OSError, ValueError) as exc:
+            problems.append(f"{source_arg}: {exc}")
+            continue
+        if source in seen:
+            problems.append(f"{source_arg}: 重複列出")
+        elif not source.is_file():
+            problems.append(f"{source_arg}: 找不到檔案")
+        elif not (source.parent / "MERGE_PENDING.json").is_file():
+            problems.append(f"{source_arg}: 旁邊沒有 MERGE_PENDING.json")
+        seen.add(source)
+    if problems:
+        raise ValueError(
+            "來源檔路徑有問題, 還沒開始檢查正式庫, 沒有寫入任何資料:\n  - "
+            + "\n  - ".join(problems)
+        )
+
+
 def _inventory(sources: list[Path], target: Path) -> list[Item]:
     items: list[Item] = []
     seen_sources: set[Path] = set()
@@ -486,6 +519,7 @@ def _plan(
     space_lease: _QueueSpaceLease | None = None,
 ) -> tuple[list[Item], list[str]]:
     merge._check_batch_integrity_pending(target)
+    _check_source_paths(sources)
     root = merge.canonical_project_root()
     registry = merge.verify_registry(root)
     if registry.status != "OK":

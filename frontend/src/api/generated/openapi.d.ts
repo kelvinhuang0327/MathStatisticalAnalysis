@@ -4748,7 +4748,7 @@ export interface components {
           "rank"?: null
         }
     "OfficialRankingSourceParity": {
-          "conclusion": "SAME" | "TIE_ONLY" | "DIFFERENT" | "UNSEEDED" | "UNRESOLVED" | "NOT_CHECKED" | "UNAVAILABLE"
+          "conclusion": "SAME" | "TIE_ONLY" | "DIFFERENT" | "UNSEEDED" | "UNRESOLVED" | "NO_ORIGINAL" | "NOT_CHECKED" | "UNAVAILABLE"
           "compared_periods": number | null
           "different_periods": number | null
           "repaired_strategy_id": string | null

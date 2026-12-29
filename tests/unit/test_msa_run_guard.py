@@ -2789,6 +2789,18 @@ def test_registration_without_conversation_id_keeps_legacy_finish_behavior(
     assert done["result"] == "948"
 
 
+def test_antigravity_conversation_id_is_saved_when_environment_provides_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "ag-session-123")
+    monkeypatch.delenv("GEMINI_SESSION_ID", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+
+    module = _load_guard_module()
+    assert module._conversation_id() == "antigravity:ag-session-123"
+
+
 def test_finish_without_conversation_id_cannot_close_new_registration(
     isolate_guard_root: Path,
 ) -> None:

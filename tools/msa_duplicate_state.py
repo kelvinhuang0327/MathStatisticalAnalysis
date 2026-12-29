@@ -79,6 +79,7 @@ CONTINUATION_SUFFIX = re.compile(r"-c(\d+)$")
 class ChatRoots:
     codex_sessions: Path
     claude_projects: Path
+    antigravity_brain: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +172,15 @@ def chat_state(conversation_id: object, roots: ChatRoots, now: float) -> Chat:
             logs = list(roots.codex_sessions.glob(f"*/*/*/rollout-*-{identifier}*.jsonl"))
         elif kind == "claude":
             logs = list(roots.claude_projects.glob(f"*/{identifier}.jsonl"))
+        elif kind == "antigravity" and roots.antigravity_brain is not None:
+            log = (
+                roots.antigravity_brain
+                / identifier
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            logs = [log] if log.is_file() else []
         else:
             return Chat("unknown")
         if not logs:
@@ -182,6 +192,91 @@ def chat_state(conversation_id: object, roots: ChatRoots, now: float) -> Chat:
     except OSError:
         return Chat("unknown")
     return Chat("working" if idle < guard.PARENT_IDLE_MINUTES else "silent", idle)
+
+
+def _antigravity_chats(
+    code: str, root: Path | None, now: float
+) -> tuple[tuple[str, Chat], ...] | None:
+    """Find Antigravity sessions that actually ran this task's msa_start command.
+
+    Transcript message, planning, and response text is intentionally never read.
+    Only run_command tool arguments are inspected, after an mtime prefilter.
+    ``None`` means the source was unavailable or could not be read reliably.
+    """
+    if root is None or not root.is_dir():
+        return None
+    cutoff = now - guard.PARENT_IDLE_MINUTES * 60
+    matched: list[tuple[str, Chat]] = []
+    try:
+        for log in root.glob("*/.system_generated/logs/transcript.jsonl"):
+            try:
+                modified = log.stat().st_mtime
+            except OSError:
+                return None
+            if modified < cutoff:
+                continue
+            identifier = log.parents[2].name
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier) is None:
+                continue
+            found = False
+            valid_record = False
+            malformed = False
+            with log.open("r", encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        record: object = json.loads(line)
+                    except (ValueError, RecursionError):
+                        malformed = True
+                        continue
+                    valid_record = True
+                    if not isinstance(record, dict):
+                        malformed = True
+                        continue
+                    record_object = cast(dict[str, object], record)
+                    if not all(
+                        isinstance(record_object.get(key), str)
+                        for key in ("source", "type", "status")
+                    ):
+                        malformed = True
+                        continue
+                    if record_object.get("source") != "MODEL":
+                        continue
+                    calls = record_object.get("tool_calls")
+                    if not isinstance(calls, list):
+                        continue
+                    for raw_call in cast(list[object], calls):
+                        if not isinstance(raw_call, dict):
+                            continue
+                        call = cast(dict[str, object], raw_call)
+                        if call.get("name") != "run_command":
+                            continue
+                        args = call.get("args")
+                        command = (
+                            cast(dict[str, object], args).get("CommandLine")
+                            if isinstance(args, dict)
+                            else None
+                        )
+                        if not isinstance(command, str):
+                            continue
+                        if re.search(
+                            rf"(?<![A-Za-z0-9_-])msa_start\s+{re.escape(code)}(?=\s|$)",
+                            command,
+                        ):
+                            found = True
+                            break
+                    if found:
+                        break
+            if malformed or not valid_record:
+                return None
+            if found:
+                idle = max(0, int((now - modified) // 60))
+                status: Literal["working", "silent"] = (
+                    "working" if idle < guard.PARENT_IDLE_MINUTES else "silent"
+                )
+                matched.append((identifier, Chat(status, idle)))
+    except (OSError, UnicodeError):
+        return None
+    return tuple(sorted(matched))
 
 
 def _live_jobs(code: str, scratch_root: Path) -> tuple[str, ...]:
@@ -263,7 +358,33 @@ def classify(
         return replace(base, state="NEEDS_OWNER" if waits_for_owner else "INTERRUPTED")
     if own_conversation is not None and owner.get("conversation_id") == own_conversation:
         return replace(base, state="OWN_TASK", evidence=("same conversation",))
-    chat = chat_state(owner.get("conversation_id"), chat_roots, now.timestamp())
+    conversation_id = owner.get("conversation_id")
+    normalized_conversation_id = _text(conversation_id)
+    use_antigravity = normalized_conversation_id is None or normalized_conversation_id.startswith(
+        "antigravity:"
+    )
+    chats = (
+        _antigravity_chats(code, chat_roots.antigravity_brain, now.timestamp())
+        if use_antigravity
+        else None
+    )
+    if chats:
+        chat = (
+            Chat("working")
+            if any(item.status == "working" for _, item in chats)
+            else chats[0][1]
+        )
+        chat_detail = "antigravity=" + ",".join(
+            f"{identifier}:{item.status}:"
+            f"{item.idle_minutes if item.idle_minutes is not None else 'unknown'}"
+            for identifier, item in chats
+        )
+    elif chats == () and use_antigravity:
+        chat = Chat("unknown")
+        chat_detail = "antigravity=unknown"
+    else:
+        chat = chat_state(conversation_id, chat_roots, now.timestamp())
+        chat_detail = chat.describe()
     try:
         blocked = guard._parent_idle_block(  # pyright: ignore[reportPrivateUsage]
             path, roots[0], now
@@ -272,11 +393,11 @@ def classify(
             path, roots[0], now.timestamp()
         )
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
-        return replace(base, evidence=(f"activity cannot be read: {exc}", chat.describe()))
+        return replace(base, evidence=(f"activity cannot be read: {exc}", chat_detail))
     if blocked is not None and blocked.startswith("PARENT_UNKNOWN="):
-        return replace(base, evidence=(blocked, chat.describe()))
+        return replace(base, evidence=(blocked, chat_detail))
     idle = max(0, int((now.timestamp() - latest) // 60))
-    base = replace(base, evidence=(f"files_idle_minutes={idle}", chat.describe()))
+    base = replace(base, evidence=(f"files_idle_minutes={idle}", chat_detail))
     if chat.status == "working":
         return replace(base, state="IN_PROGRESS")
     waits: list[int] = []
@@ -421,6 +542,10 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ.get(guard.CODEX_SESSIONS_ROOT_ENV) or Path.home() / ".codex" / "sessions"
             ),
             Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects",
+            Path(
+                os.environ.get("ANTIGRAVITY_BRAIN_ROOT")
+                or Path.home() / ".gemini" / "antigravity" / "brain"
+            ),
         )
         verdict = judge(
             cast(str, args.task),

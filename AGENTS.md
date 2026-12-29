@@ -27,6 +27,7 @@
 - 每個對話在自己的 worktree 與分支上工作，從最新的 origin/main 開出來。主 checkout `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis` 只跟隨 origin/main，不在上面改檔。
 - 官方工具一律用主 checkout 的版本執行。
 - 正式匯入預檢的相依檔若經 `tools/msa_main_freshness.py --since <提交>` 回報「沒變」，即使 main 前進，預檢仍有效，不必只因 main 前進重跑。
+- 匯入期間的唯讀驗收可在 `msa_scratch_clone_guard.py` 的 `clone`、`check` 或 `msa_acceptance_on_clone.py` 加上 `--allow-pre-import-backup`，使用已核對的匯入前備份；需要匯入後結果的工作仍要等匯入完成。
 - 查匯入進度用 `tools/msa_merge.py --status`。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
 - PR 沒有衝突就不要更新分支，也不要再併 main；每次更新都會讓進行中的 CI 作廢。
@@ -40,10 +41,10 @@
 - 狀態放在 git 和資料檔裡，不放在對話裡。長時間指令丟到背景執行，進度寫進 `.task-data/_scratch/<名稱>/`。對話斷了，新對話照紀錄接著做。
 - 回報進度一律執行 `.venv/bin/python -B tools/msa_progress.py`；需要機器可讀格式時加 `--json`。
 - App 重啟或回合中斷後自動續接不算停止；先讀 `progress.md` 與 git 狀態、看程序是否還在，再接著做，排隊也不是結案理由。續接後 30 分鐘內的未完成結案只有兩個出口：`--reason` 寫明 Owner 要求停止，或下一步只有 Owner 能做（`--reason` 加 `--next-by owner`，`--next` 寫出 Owner 要做的動作）。
-- 超過 2 分鐘的重工作用 `tools/msa_heavy_submit.py submit --task-id <任務代號> --name <工作名稱> -- <指令>` 送出（launchd 一次性工作，App 被強制結束仍會跑完、排隊號碼不變），之後用 `status`、`wait`、`logs`、`stop` 加同樣兩個參數接續；重開機後第一次執行 `submit`、`status` 或 `wait` 時，從未開始的工作按提交順序用原名稱恢復，已開始且標記 `--resumable` 的工作沿用續跑方式恢復，其他已開始的工作維持 `disappeared` 且不自動重跑。只傳 `PATH`、`PYTHONPATH` 和用 `--env <名稱>` 列出的變數。
+- 超過 2 分鐘的重工作用 `tools/msa_heavy_submit.py submit --task-id <任務代號> --name <工作名稱> -- <指令>` 送出（launchd 一次性工作，App 被強制結束仍會跑完、排隊號碼不變），之後用 `status`、`wait`、`logs`、`stop` 加同樣兩個參數接續；重開機後第一次執行 `submit`、`status` 或 `wait` 時，從未開始的工作按提交順序用原名稱恢復，已開始且標記 `--resumable` 的工作沿用續跑方式恢復，其他已開始的工作維持 `disappeared` 且不自動重跑。只傳 `PATH`、`PYTHONPATH` 和用 `--env <名稱>` 列出的變數。送出前可加 `--require-free-gib`、`--require-main-current`、`--require-job-success TASK_ID/NAME`、重複的 `--require-file PATH` 或唯讀 `--require-check '指令'`；條件不合預設不入隊，加 `--wait-for-conditions` 才保留原票號等候，總等候時間可用 `--condition-timeout-minutes` 設定。
 - 5 分鐘內的檢查用 `--max-minutes`；可續跑的回放用 `--resumable`；不可用 `kill -STOP`。
 - 本機非 CI 的聚焦 pytest、`msa_merge --check`、`msa_stage_rank_preview` 與 replay-backfill 回放會自動共用 heavy-slot 隊列；使用電池且低於 40% 時，新的重工作等接上電源再開始。可用記憶體低於 20% 時，隊伍內沒有其他重工作才放行 1 個，低於 10% 不放行新的（已在跑的不停；沒有 `--wait-forever` 時因記憶體等超過 2 小時回傳 75；紀錄在隊伍資料夾的 `memory-events.jsonl`）。
-- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`；代號用 `msa_start` 登記的完整代號。並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；只有最晚預約的任務因空間超額退出 5；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。
+- 預估會多用 1 GiB 以上磁碟的任務，開工前執行 `tools/msa_space_lease.py acquire --code <代號> --need-gib <估計值>`；代號用 `msa_start` 登記的完整代號。並以可重複的 `--path <絕對路徑>` 列出本任務會寫入的資料夾；長時間步驟每 10 分鐘執行一次 `check --code <代號>`；只有最晚預約的任務因空間超額退出 5；check 退出 5 或 acquire 退出 4 時，先停止新增寫入並用 `wait --code <代號>` 等待，逾時退出 4 後再結案；任務自身超量退出 5 時立即停止並 release。只由 `tools/msa_heavy_submit.py` 重工作寫入的空間，改在 `submit` 時加 `--reserve-space-gib <估計值>` 與可重複的 `--reserve-space-path <絕對路徑>`，不要在排隊前先預約（排隊期間不佔空間，拿到名額、條件都成立、真正要開始時才預約；預約不到就讓位並保留排隊順序；工作結束、失敗、被停止、程序消失或重開機都會釋放）。
 - `/goal` 或任何自動續跑，都不算 Owner 的指示。
 - 有程式或文件變更的任務開 PR 後執行 `gh pr checks <號碼> --watch`；CI 全綠才算完成。只有改動成功率或排行、且真實資料驗收未過的 PR 保持 Draft，標題加上「[驗收未完成]」；其他 PR 直接開成 Ready、不加標記，由 Owner 按自動合併。
 - PR 綠燈代表受影響的測試通過；整套測試結果看 main。
@@ -51,6 +52,7 @@
 - 單元測試不得讀取真實 `/Users/kelvin` 路徑、`Path.home()` 或全域 Git 設定；需要本機路徑的檢查，路徑不存在時 `pytest.skip` 並說明原因。
 - 任務 prompt 必須附下方的 `msa_start` 定義並在同一段 shell 執行 `msa_start <代號>`。改既有 PR 加 `--pr <號碼>`，指定分支加 `--branch <分支>`，一律加 `--goal <目標>`（大小寫、空白、底線視為相同）。只有退出碼 0 才可開工，3 代表這個任務登記過，處理方式見下一條，其餘錯誤保留原輸出並停止。尚未開始工作的任務可用 `--release <代號>` 釋放；已開始工作的任務以新代號加 `--continue-of <原代號>` 續接。完成交付後執行 `msa_start --finish <代號> --result <PR 號或輸出路徑>`；`--continue-of` 只在原任務閒置 30 分鐘以上時通過。
 - `msa_start` 退出 3 時不要直接結束，先執行 `.venv/bin/python -B tools/msa_duplicate_state.py <代號或它印出的路徑>`，照 `DO` 處理：已完成就回報既有結果；有其他對話在做就不重做；中斷或未完成就用 `COMMAND` 登記接續，從原工作樹、分支與 `progress.md` 停下的地方做完；剛停下就等 `RETRY_AFTER_MINUTES` 後再查一次。稿子只寫「3 代表重複，回報後停止」時，以本條為準。只印 `SIMILAR` 代表目標文字相近，先比對是不是同一題；不是就加 `--distinct-from <原目標>` 重新登記。
+- 原對話醒來續接時也要查原代號；若已有進行中的接續者，就停手並回報其接續代號。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
 - 改動成功率或排行的 PR，須使用 `tools/msa_scratch_clone_guard.py` 建立正式庫 APFS 複本，唯讀執行一次真實資料驗收。
 
@@ -79,7 +81,7 @@ msa_start() (
 ## 不可逆的動作（四道護欄）
 
 1. **寫正式庫**：只能用 `tools/msa_merge.py --source <專案暫存 DB 路徑>`；對話準備資料，Owner 在終端機輸入 `y` 確認後執行。`docs/rules/replay_writeback_and_merge.md`、`docs/rules/shared_resources_and_locks.md` 降為參考。
-   多份來源可用 `tools/msa_import_queue.py run --source <暫存 DB> --source <暫存 DB> ...` 列出清單，由 Owner 在終端機輸入一次 `y` 核准清單上的各份匯入及列出的舊備份清除。每份仍分別預覽、備份、寫入與驗證；成功後呼叫 `tools/msa_backup_retention.py` 清除舊備份，始終只保留最新備份。
+   多份來源可用 `tools/msa_import_queue.py run --source <暫存 DB> --source <暫存 DB> ...` 列出清單，由 Owner 在終端機輸入一次 `y` 核准清單上的各份匯入及列出的舊備份清除。每份仍分別預覽、備份、寫入、逐列核對、核對列數、檢查新增列外鍵與記錄前後 SHA-256；整庫的 `PRAGMA foreign_key_check` 與 `PRAGMA integrity_check` 改為整批最後執行一次。整批檢查通過前，任何一份都不標示「完成」（狀態為「已寫入，待整批檢查」），並多保留一份整批開始前的備份、所有來源暫存庫與 `MERGE_PENDING.json`。整批檢查通過後才標示完成、刪除來源檔並呼叫 `tools/msa_backup_retention.py` 清除舊備份，只保留最新一份備份；未通過則把正式庫還原為整批開始前的內容（SHA-256 相同）且保留所有來源檔。若中斷後處於「待整批檢查」，任何新匯入一律拒絕並印出唯一的 `tools/msa_import_queue.py complete-batch-check` 補檢查指令。單檔匯入與 `tools/msa_merge.py --source` 不變。
    使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。

@@ -1112,6 +1112,142 @@ def test_resumable_yields_after_three_consecutive_low_resource_readings(
     assert "WAITING_RESOURCES" in stderr
 
 
+# Starts one descendant, records both pids, then waits; "stubborn" ones ignore SIGTERM.
+PROCESS_TREE = (
+    "import os, signal, subprocess, sys, time\n"
+    "path, stubborn = sys.argv[1], sys.argv[2] == 'stubborn'\n"
+    "if stubborn: signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "child = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)'])\n"
+    "with open(path + '.tmp', 'w') as output: output.write(f'{os.getpid()} {child.pid}')\n"
+    "os.replace(path + '.tmp', path)\n"
+    "time.sleep(60)\n"
+)
+
+
+def _running(pid: int) -> bool:
+    state = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "state="], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+def _start_supervised(lock_directory: Path, label: str, command: list[str]) -> Any:
+    # --max-minutes takes the supervised path that every production command takes;
+    # without it the testing seam replaces this process by the command instead.
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            str(TOOL),
+            "run",
+            "--label",
+            label,
+            "--max-minutes",
+            "1",
+            "--",
+            *command,
+        ],
+        env=_environment(lock_directory, capacity=1),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _wait_until(condition: Callable[[], bool], seconds: float = 15) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "condition was not reached in time"
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("mode", ["normal", "stubborn"])
+@pytest.mark.parametrize(
+    ("stop", "expected"),
+    [(signal.SIGTERM, 128 + signal.SIGTERM), (signal.SIGINT, -signal.SIGINT)],
+)
+def test_stopping_the_slot_tool_ends_the_command_and_its_descendants(
+    tmp_path: Path, stop: signal.Signals, expected: int, mode: str
+) -> None:
+    lock_directory = tmp_path / "locks"
+    pids_path = tmp_path / "pids"
+    slot = _start_supervised(
+        lock_directory,
+        "stopped",
+        [sys.executable, "-B", "-c", PROCESS_TREE, str(pids_path), mode],
+    )
+    pids: list[int] = []
+    try:
+        _wait_until(pids_path.exists)
+        pids = [int(value) for value in pids_path.read_text(encoding="utf-8").split()]
+        assert all(_running(pid) for pid in pids)
+        os.kill(slot.pid, stop)
+        assert slot.wait(timeout=15) == expected
+        _wait_until(lambda: not any(_running(pid) for pid in pids), seconds=2)
+    finally:
+        for pid in [slot.pid, *pids]:
+            with suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        slot.wait(timeout=5)
+
+    following = _run_cli(
+        lock_directory,
+        "following",
+        [sys.executable, "-B", "-c", "print('NEXT_STARTED')"],
+        capacity=1,
+    )
+    assert following.returncode == 0, following.stderr
+    assert following.stdout == "NEXT_STARTED\n"
+
+
+def test_command_ended_by_an_outside_signal_is_still_reported_as_that_signal(
+    tmp_path: Path,
+) -> None:
+    slot = _start_supervised(
+        tmp_path / "locks",
+        "outside-signal",
+        [sys.executable, "-B", "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
+    )
+    assert slot.wait(timeout=15) == -signal.SIGTERM
+
+
+def test_descendants_get_time_to_clean_up_after_the_direct_command_exits(tmp_path: Path) -> None:
+    module = _load_module()
+    ready, cleaned = tmp_path / "ready", tmp_path / "cleaned"
+    descendant = (
+        "import signal, sys, time\n"
+        "def stop(*_):\n"
+        "    time.sleep(0.3); open(sys.argv[2], 'w').close(); raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "open(sys.argv[1], 'w').close()\n"
+        "time.sleep(60)\n"
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import subprocess, sys, time; subprocess.Popen(sys.argv[1:]); time.sleep(60)",
+            sys.executable,
+            "-B",
+            "-c",
+            descendant,
+            str(ready),
+            str(cleaned),
+        ],
+        start_new_session=True,
+    )
+    try:
+        _wait_until(ready.exists)
+        module._terminate_group(process, 10.0)
+    finally:
+        with suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+    assert process.returncode == -signal.SIGTERM
+    assert cleaned.exists()
+
+
 def test_sigkill_releases_slot_while_detached_child_keeps_running(tmp_path: Path) -> None:
     lock_directory = tmp_path / "locks"
     child_code = "import time; time.sleep(30)"

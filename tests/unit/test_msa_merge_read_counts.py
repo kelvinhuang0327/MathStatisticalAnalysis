@@ -448,9 +448,10 @@ def test_k5_import_queue_path(
 
     assert queue._run(items, target, None) == 0
     assert len(per_item_counts) == 2
-    for pre, post in per_item_counts:
-        assert pre <= 1, per_item_counts
-        assert post <= 3, per_item_counts
+    # The batch defers each item's full integrity check to the end, so the second
+    # item finds no reusable evidence and runs quick_check before confirmation.
+    assert [pre for pre, _post in per_item_counts] == [1, 2], per_item_counts
+    assert all(post <= 3 for _pre, post in per_item_counts), per_item_counts
     with sqlite3.connect(target) as connection:
         assert connection.execute("SELECT COUNT(*) FROM replay_backfill_cells").fetchone() == (2,)
         assert connection.execute(

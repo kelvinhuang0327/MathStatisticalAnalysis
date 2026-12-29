@@ -12,8 +12,15 @@ from pathlib import Path
 
 from backend_test_shards import CERTIFICATE_FILES  # pyright: ignore[reportMissingTypeStubs]
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.msa_heavy_conditions import ConditionChecker
+
 ROOT = Path(__file__).resolve().parents[1]
 HEAVY_SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"
+_GIB = 1024**3
+_FOCUSED_MINIMUM_BYTES = 3 * _GIB
 
 
 def _target_arguments(arguments: list[str]) -> list[str]:
@@ -78,6 +85,8 @@ def _enter_heavy_slot(dispatch_arguments: list[str]) -> bool:
         "--label",
         f"focused-pytest-{os.getpid()}",
         "--wait-forever",
+        "--require-free-gib",
+        "3",
         "--",
         sys.executable,
         "-B",
@@ -94,6 +103,39 @@ def _enter_heavy_slot(dispatch_arguments: list[str]) -> bool:
         )
         return False
     return True
+
+
+def _pytest_space_preflight(
+    validated_temp_root: Path, *, include_reservations: bool = False
+) -> str | None:
+    """Check both pytest output volumes, then reserve-aware space before queueing."""
+    root = ROOT.resolve(strict=True)
+    destinations: dict[int, Path] = {}
+    for destination in (root, validated_temp_root.resolve(strict=True)):
+        destinations.setdefault(destination.stat().st_dev, destination)
+    for destination in destinations.values():
+        available = shutil.disk_usage(destination).free
+        if available < _FOCUSED_MINIMUM_BYTES:
+            return (
+                "pytest disk budget refused (all tests need 3 GiB): "
+                f"{available} bytes available, {_FOCUSED_MINIMUM_BYTES} bytes required "
+                f"at {destination}"
+            )
+    if include_reservations:
+        checker = ConditionChecker(
+            {"free_gib": 3.0},
+            project_root=root,
+            jobs_root=root / ".task-data" / "_scratch" / "heavy-jobs",
+            cwd=root,
+            environment=os.environ,
+            task_id=f"focused-pytest-{os.getpid()}",
+        )
+        result = checker.check(force_space=True)
+        if not result.satisfied:
+            return "pytest disk budget refused by space reservations: " + "; ".join(
+                result.missing
+            )
+    return None
 
 
 def _finish_basetemp(
@@ -217,9 +259,20 @@ def main() -> int:
 
     basetemp_argument = sys.argv[1]
     validated_temp_root_argument = sys.argv[2]
-    base = Path(basetemp_argument)
     selected_targets = _target_arguments(sys.argv[3:])
-    if _should_use_heavy_slot(selected_targets) and not _enter_heavy_slot(sys.argv[1:]):
+    needs_heavy_slot = _should_use_heavy_slot(selected_targets)
+    base = Path(basetemp_argument)
+    if os.environ.get("MSA_HEAVY_SLOT_HELD") != "1":
+        try:
+            space_error = _pytest_space_preflight(
+                Path(validated_temp_root_argument), include_reservations=needs_heavy_slot
+            )
+        except OSError as exc:
+            space_error = f"pytest disk budget refused: could not verify available space: {exc}"
+        if space_error is not None:
+            print(space_error, file=sys.stderr, flush=True)
+            return 4
+    if needs_heavy_slot and not _enter_heavy_slot(sys.argv[1:]):
         return 75
     options, groups = partition(sys.argv[3:])
     if not groups:

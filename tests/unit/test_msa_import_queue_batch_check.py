@@ -1224,7 +1224,7 @@ def test_k5_deferred_per_item_fk_failure_triggers_rollback(
 
 def _import_one(monkeypatch: pytest.MonkeyPatch, source: Path, target: Path) -> None:
     master, slave = pty.openpty()
-    os.write(master, b"y\n")
+    type_answer_when_prompted(monkeypatch, master, b"y\n")
     try:
         with os.fdopen(slave, "r", encoding="utf-8") as terminal:
             monkeypatch.setattr("sys.stdin", terminal)

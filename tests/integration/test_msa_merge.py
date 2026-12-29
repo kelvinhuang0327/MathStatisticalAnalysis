@@ -1362,7 +1362,7 @@ def test_owner_status_wrapper_preserves_successful_import_output_and_data(
     def run_wrapped() -> int:
         master, slave = os.openpty()
         try:
-            os.write(master, b"y\n")
+            type_answer_when_prompted(monkeypatch, master, b"y\n")
             with (
                 os.fdopen(slave, "r", encoding="utf-8") as terminal,
                 monkeypatch.context() as patch,

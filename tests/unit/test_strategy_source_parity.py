@@ -188,3 +188,72 @@ def test_pwl1_power_13_have_one_final_source_disposition_each() -> None:
         if entry.strategy_id == "power_biglotto_two_bet_final_2bet_layout"
     )
     assert layout.inherited_from_strategy_id == "power_biglotto_two_bet_final_2bet"
+
+
+def test_no_original_entry_and_layout_inheritance(tmp_path: Path) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    _write_registry(
+        path,
+        [
+            _entry(
+                lottery_type="BIG_LOTTO",
+                strategy_id="research_native_strategy",
+                conclusion="NO_ORIGINAL",
+                compared_periods=0,
+                different_periods=None,
+                repaired_strategy_id=None,
+            ),
+            _entry(
+                lottery_type="BIG_LOTTO",
+                strategy_id="research_native_strategy_layout",
+                strategy_version="v1+layout_v1",
+                conclusion="NO_ORIGINAL",
+                compared_periods=0,
+                different_periods=None,
+                repaired_strategy_id=None,
+                inherited_from_strategy_id="research_native_strategy",
+            ),
+        ],
+    )
+
+    registry = load_strategy_source_parity(path)
+    parent = registry.resolve("BIG_LOTTO", "research_native_strategy", "v1")
+    layout = registry.resolve("BIG_LOTTO", "research_native_strategy_layout", "v1+layout_v1")
+
+    assert parent is not None
+    assert parent.conclusion == "NO_ORIGINAL"
+    assert parent.compared_periods == 0
+    assert parent.different_periods is None
+    assert not parent.blocks_activation
+    assert layout is not None
+    assert layout.conclusion == "NO_ORIGINAL"
+    assert layout.inherited_from_strategy_id == "research_native_strategy"
+    assert not layout.blocks_activation
+
+
+@pytest.mark.parametrize(
+    ("compared_periods", "different_periods"),
+    [(1, None), (0, 0), (10, 0)],
+)
+def test_no_original_rejects_nonzero_or_known_different_periods(
+    tmp_path: Path, compared_periods: int, different_periods: int | None
+) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    _write_registry(
+        path,
+        [
+            _entry(
+                lottery_type="BIG_LOTTO",
+                strategy_id="research_native_strategy",
+                conclusion="NO_ORIGINAL",
+                compared_periods=compared_periods,
+                different_periods=different_periods,
+                repaired_strategy_id=None,
+            )
+        ],
+    )
+
+    with pytest.raises(StrategySourceParityError) as error:
+        load_strategy_source_parity(path)
+
+    assert error.value.reason_code == "INVALID_PERIOD_COUNTS"

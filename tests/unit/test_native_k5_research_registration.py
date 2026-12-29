@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 import pytest
 from tools import msa_regen_snapshots as regen
 
 from lottolab.application.biglotto_borda_interleaved_k5 import BordaInterleavedTailK5
 from lottolab.application.biglotto_consensus_k5 import ConsensusRankedSupplementK5
+from lottolab.application.biglotto_fused_tail_single_replacement_k5 import (
+    FusedTailSingleReplacementK5,
+)
 from lottolab.application.biglotto_structural_variants import structural_strategy_id
 from lottolab.application.biglotto_tail_blocks_k5 import InterleavedRank30TailK5
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.domain.draws import LotteryType
+from lottolab.domain.historical_replay import ReplayDraw
 from lottolab.strategies.adapters.base import (
     CausalDrawRow,
     InsufficientHistory,
@@ -51,6 +57,9 @@ K5_STRATEGIES = {
     "research_cwmc_consensus_borda10_ranked_k5_r6": "CWMC_CONSENSUS_V1",
     "research_cwmc_rank30_interleaved_tail_k5_r6": "CWMC_RANK30_INTERLEAVED_TAIL_V1",
     "research_cwmc_borda10_interleaved_tail_k5_r8": "CWMC_BORDA10_INTERLEAVED_TAIL_V1",
+    "research_cwmc_borda_ranked_tail_single_replacement_k5_r1": (
+        "CWMC_BORDA_RANKED_TAIL_SINGLE_REPLACEMENT_V1"
+    ),
     "research_cwmc_weighted_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_uniform_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_weighted_pool15_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
@@ -74,6 +83,7 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
                 "research_cwmc_consensus_borda10_ranked_k5_r6",
                 "research_cwmc_rank30_interleaved_tail_k5_r6",
                 "research_cwmc_borda10_interleaved_tail_k5_r8",
+                "research_cwmc_borda_ranked_tail_single_replacement_k5_r1",
             }
         )
     }
@@ -108,6 +118,7 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
                 "research_cwmc_consensus_borda10_ranked_k5_r6",
                 "research_cwmc_rank30_interleaved_tail_k5_r6",
                 "research_cwmc_borda10_interleaved_tail_k5_r8",
+                "research_cwmc_borda_ranked_tail_single_replacement_k5_r1",
             }
         )
     )
@@ -166,6 +177,18 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
             "src/lottolab/strategies/adapters/base.py",
         },
+        "research_cwmc_borda_ranked_tail_single_replacement_k5_r1": {
+            "src/lottolab/application/biglotto_fused_tail_single_replacement_k5.py",
+            "src/lottolab/application/strategy_descriptors/fused_tail_single_replacement_k5.py",
+            "src/lottolab/application/biglotto_consensus_k5.py",
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/domain/era_scorer.py",
+            "src/lottolab/domain/historical_replay.py",
+            "src/lottolab/application/historical_replay_adapters.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+            "src/lottolab/strategies/adapters/base.py",
+        },
     }.items():
         source_hashes = accounts[strategy_id]["implementation_fingerprint_source_sha256"]
         assert required_sources <= set(source_hashes)
@@ -180,6 +203,7 @@ def test_repeated_native_inventory_builds_include_all_explicit_k5_strategies() -
         "research_cwmc_consensus_borda10_ranked_k5_r6",
         "research_cwmc_rank30_interleaved_tail_k5_r6",
         "research_cwmc_borda10_interleaved_tail_k5_r8",
+        "research_cwmc_borda_ranked_tail_single_replacement_k5_r1",
     }
     first, _ = native_strategy_inventory(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True
@@ -363,6 +387,7 @@ def test_k5_bindings_ignore_earlier_history_and_reject_target_or_future_rows() -
         "research_cwmc_consensus_borda10_ranked_k5_r6",
         "research_cwmc_rank30_interleaved_tail_k5_r6",
         "research_cwmc_borda10_interleaved_tail_k5_r8",
+        "research_cwmc_borda_ranked_tail_single_replacement_k5_r1",
     )
     full_history = _causal_history(800)
     recent_history = full_history[-751:]
@@ -388,3 +413,78 @@ def test_k5_bindings_ignore_earlier_history_and_reject_target_or_future_rows() -
                 strategy.get_bets_for_target(
                     history_with_future, LotteryType.BIG_LOTTO, "000000801"
                 )
+
+
+def _replay_history(count: int) -> tuple[ReplayDraw, ...]:
+    start = date(2020, 1, 1)
+    rows: list[ReplayDraw] = []
+    for index in range(count):
+        numbers = tuple(((index * 11 + offset * 7) % 49) + 1 for offset in range(6))
+        special = next(number for number in range(1, 50) if number not in numbers)
+        rows.append(
+            ReplayDraw(
+                lottery_type=LotteryType.BIG_LOTTO,
+                draw_number=str(103000018 + index),
+                draw_date=start + timedelta(days=index),
+                main_numbers=numbers,
+                special_number=special,
+            )
+        )
+    return tuple(rows)
+
+
+def test_fused_tail_replacement_is_causal_and_returns_disjoint_k5() -> None:
+    strategy = FusedTailSingleReplacementK5()
+    history = _replay_history(754)
+    target = ReplayDraw(
+        lottery_type=LotteryType.BIG_LOTTO,
+        draw_number="103000772",
+        draw_date=date(2022, 2, 2),
+        main_numbers=(1, 2, 3, 4, 5, 6),
+        special_number=7,
+    )
+    changed_target_outcome = ReplayDraw(
+        lottery_type=LotteryType.BIG_LOTTO,
+        draw_number=target.draw_number,
+        draw_date=target.draw_date,
+        main_numbers=(44, 45, 46, 47, 48, 49),
+        special_number=43,
+    )
+
+    tickets = strategy.get_replay_tickets(history[-751:], target)
+
+    assert tickets == strategy.get_replay_tickets(history, changed_target_outcome)
+    assert len(tickets) == 5
+    assert all(len(ticket.main_numbers) == 6 for ticket in tickets)
+    assert len({number for ticket in tickets for number in ticket.main_numbers}) == 30
+    assert len(range(21, 31)) * len(range(31, 36)) == 50
+
+
+def test_fused_tail_replacement_uses_special_rule_only_from_its_training_era() -> None:
+    from lottolab.application import biglotto_fused_tail_single_replacement_k5 as fused
+
+    ticket_masks = np.asarray([sum(1 << (number - 1) for number in range(1, 7))], dtype=np.uint64)
+    history = (
+        ReplayDraw(
+            LotteryType.BIG_LOTTO,
+            "103000080",
+            date(2020, 1, 1),
+            (1, 2, 8, 9, 10, 11),
+            3,
+        ),
+        ReplayDraw(
+            LotteryType.BIG_LOTTO,
+            "103000081",
+            date(2020, 1, 2),
+            (1, 2, 8, 9, 10, 11),
+            3,
+        ),
+    )
+
+    scorer = cast(
+        Callable[[np.ndarray, tuple[ReplayDraw, ...]], np.ndarray],
+        fused._ticket_successes,  # pyright: ignore[reportPrivateUsage]
+    )
+    successes = scorer(ticket_masks, history)
+
+    assert successes.tolist() == [[False, True]]

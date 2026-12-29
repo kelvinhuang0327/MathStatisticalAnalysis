@@ -4160,6 +4160,16 @@
       "compared_periods": 0,
       "conclusion": "NO_ORIGINAL",
       "different_periods": null,
+      "evidence_path": ".task-data/_scratch/K5POOL11/independent_audit.jsonl",
+      "lottery_type": "BIG_LOTTO",
+      "reason": "專案原生研究策略，沒有對應的舊版原始程式；K5POOL11 的獨立稽核只核對研究回放決策，不構成舊版來源對票。",
+      "strategy_id": "research_cwmc_borda_ranked_tail_single_replacement_k5_r1",
+      "strategy_version": "CWMC_BORDA_RANKED_TAIL_SINGLE_REPLACEMENT_V1"
+    },
+    {
+      "compared_periods": 0,
+      "conclusion": "NO_ORIGINAL",
+      "different_periods": null,
       "evidence_path": ".task-data/_scratch/spr1-biglotto-source-parity-complete-20261229/no-original-audit.json",
       "lottery_type": "BIG_LOTTO",
       "reason": "專案原生研究策略，沒有對應的舊版原始程式。",

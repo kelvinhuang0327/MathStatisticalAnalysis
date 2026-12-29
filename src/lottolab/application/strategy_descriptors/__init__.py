@@ -35,6 +35,7 @@ class StrategyDescriptor:
         "marginal_coverage",
         "marginal_coverage_wide",
         "k5_borda_interleaved",
+        "k5_borda_tail_single_replacement",
         "bhy1",
         "ehg4",
         "k5_switch_r9",

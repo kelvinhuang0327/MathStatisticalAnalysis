@@ -20,6 +20,9 @@ from lottolab.application.biglotto_consensus_k5 import (
 )
 from lottolab.application.biglotto_cross_k5 import WeightedRankedSupplementK5
 from lottolab.application.biglotto_front12_k5 import FrontTwoPartitionK5
+from lottolab.application.biglotto_fused_tail_single_replacement_k5 import (
+    FusedTailSingleReplacementK5,
+)
 from lottolab.application.biglotto_layout_replay import (
     LAYOUT_ADAPTER_TYPES,
     BigLottoLayoutAdapter,
@@ -155,6 +158,7 @@ SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS = frozenset(
         ConsensusRankedSupplementK5,
         InterleavedRank30TailK5,
         BordaInterleavedTailK5,
+        FusedTailSingleReplacementK5,
     )
 )
 
@@ -292,6 +296,20 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_borda_interleaved"] = (
     *_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_consensus"],
     "src/lottolab/application/biglotto_tail_blocks_k5.py",
     "src/lottolab/application/biglotto_rank30_k5.py",
+)
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_borda_tail_single_replacement"] = (
+    "src/lottolab/application/biglotto_fused_tail_single_replacement_k5.py",
+    "src/lottolab/application/strategy_descriptors/fused_tail_single_replacement_k5.py",
+    "src/lottolab/application/biglotto_consensus_k5.py",
+    "src/lottolab/application/biglotto_cross_k5.py",
+    "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+    "src/lottolab/application/biglotto_marginal_coverage.py",
+    "src/lottolab/application/biglotto_best_layout.py",
+    "src/lottolab/domain/era_scorer.py",
+    "src/lottolab/domain/historical_replay.py",
+    "src/lottolab/application/historical_replay_adapters.py",
+    "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+    "src/lottolab/strategies/adapters/base.py",
 )
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_switch_r9"] = (
     "src/lottolab/strategies/adapters/biglotto_switch_r9.py",
@@ -438,6 +456,7 @@ def _native_implementation_fingerprint(
         "k5_consensus",
         "rank30_interleaved_tail",
         "k5_borda_interleaved",
+        "k5_borda_tail_single_replacement",
         "layout",
         "bhy1",
         "ehg4",
@@ -477,6 +496,7 @@ def _native_implementation_fingerprint(
             "marginal_coverage_wide",
             "single_exchange",
             "k5_borda_interleaved",
+            "k5_borda_tail_single_replacement",
             "ehg4",
         }
         else {}

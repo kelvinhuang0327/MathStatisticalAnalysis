@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 from tools import msa_progress as progress
@@ -592,6 +593,29 @@ def test_progress_cli_ranking_is_opt_in(
     assert progress.main(arguments) == 0
     assert seen == [expected]
     assert '"ranking_snapshot": null' in capsys.readouterr().out
+
+
+def test_current_checkout_text_has_no_lag_notice(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    report = progress.build_report(
+        main_commit="a" * 40,
+        executable=set(),
+        exclusions=set(),
+        exclusion_entry_count=0,
+        enabled_from_database=set(),
+        imported_run_ids=set(),
+        stage_summaries=[],
+    )
+    report["source_freshness"] = {}
+    monkeypatch.setattr(progress, "collect_report", Mock(return_value=report))
+    monkeypatch.setattr(progress, "resolve_main_checkout_root", Mock(return_value=tmp_path))
+    monkeypatch.setattr(progress, "collect_forward_forecast", Mock(return_value="unavailable"))
+
+    assert progress.main([]) == 0
+    output = capsys.readouterr().out
+    assert "origin/main " + "a" * 40 in output
+    assert "落後但輸入未變" not in output
 
 
 def test_malformed_and_incomplete_manifests_are_reported(tmp_path: Path) -> None:

@@ -2114,7 +2114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(render_text(report))
         print(f"來源：origin/main {cast(dict[str, object], report['strategy_source'])['commit']}")
         freshness = cast(dict[str, object], report["source_freshness"])
-        if freshness["status"] == "UNCHANGED_INPUTS":
+        if freshness.get("status") == "UNCHANGED_INPUTS":
             print(
                 "本 checkout 落後但輸入未變："
                 f"{freshness['behind_commits']} 個提交；比較 "

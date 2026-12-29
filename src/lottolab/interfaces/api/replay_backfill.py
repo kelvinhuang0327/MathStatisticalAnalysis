@@ -238,6 +238,10 @@ class OfficialRankingRow(BaseModel):
         default=None,
         description="For a structural row, the original strategy's evaluated periods.",
     )
+    structural_comparison_note: str | None = Field(
+        default=None,
+        description="Evidence note when a structural comparison uses different dataset identities.",
+    )
     predictive_gain_ci_low: float | None = Field(
         default=None,
         description="95% exact (Clopper-Pearson) lower bound of the predictive gain. Display only.",

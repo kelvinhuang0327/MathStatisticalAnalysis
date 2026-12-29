@@ -1,20 +1,33 @@
 """Only an unambiguous structural comparison can replace an original in the view."""
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from lottolab.application.biglotto_layout_replay import BigLottoHighPrizeTrendLayoutAdapter
+from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.replay_official_ranking import (
     STRUCTURAL_PAIRING_FIELDS,
     JsonObject,
     aggregate_ranking,
     link_structural_variants,
 )
+from lottolab.domain.draws import LotteryType
 
 _LAYOUT = BigLottoHighPrizeTrendLayoutAdapter
 _PARENT = _LAYOUT.parent_adapter_type
+_REGISTERED_BINDINGS, _ = native_strategy_inventory(
+    LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+)
+_REGISTERED_LAYOUT_BINDING = next(
+    binding for binding in _REGISTERED_BINDINGS
+    if binding.strategy.strategy_id == _LAYOUT.strategy_id
+)
+_REGISTERED_LAYOUT_VERSION = _REGISTERED_LAYOUT_BINDING.strategy.strategy_version
+_REGISTERED_PARENT_VERSION = cast(
+    Any, _REGISTERED_LAYOUT_BINDING.implementation
+).parent.strategy_version
 _IDS = ["110000001", "110000002"]
 _OTHER_IDS = ["110000003", "110000004"]
 
@@ -23,7 +36,7 @@ def _row(*, layout: bool = False, **overrides: Any) -> JsonObject:
     adapter = _LAYOUT if layout else _PARENT
     return {
         "strategy_id": adapter.strategy_id,
-        "strategy_version": adapter.strategy_version,
+        "strategy_version": _REGISTERED_LAYOUT_VERSION if layout else _REGISTERED_PARENT_VERSION,
         "lottery_type": "BIG_LOTTO",
         "window": "FULL",
         "run_id": "layout-run" if layout else "parent-run",
@@ -63,6 +76,47 @@ def test_registered_pair_preserves_zero_rate_and_all_non_pairing_fields() -> Non
         {k: v for k, v in row.items() if k not in STRUCTURAL_PAIRING_FIELDS} for row in rows
     ]
     assert json.loads(json.dumps(remaining)) == before
+
+
+def test_different_dataset_pairs_only_with_identical_draw_evidence() -> None:
+    parent = _row(dataset_identity="source-a")
+    child = _row(layout=True, dataset_identity="source-b")
+    evidence: dict[int, str | None] = {
+        id(parent): "verified-draws",
+        id(child): "verified-draws",
+    }
+
+    link_structural_variants([parent, child], draw_evidence_by_row=evidence)
+
+    assert child["structural_parent_id"] == _PARENT.strategy_id
+    assert child["structural_comparison_note"] == "資料版本不同，開獎號碼已核對相同"  # noqa: RUF001
+    assert parent["structural_variant_id"] == _LAYOUT.strategy_id
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [None, "different-draws"],
+)
+def test_different_dataset_without_matching_draw_evidence_does_not_pair(
+    evidence: str | None,
+) -> None:
+    parent = _row(dataset_identity="source-a")
+    child = _row(layout=True, dataset_identity="source-b")
+    draws: dict[int, str | None] = {id(parent): "verified-draws", id(child): evidence}
+
+    link_structural_variants([parent, child], draw_evidence_by_row=draws)
+
+    _assert_unlinked(parent, child)
+
+
+def test_different_execution_versions_never_pair_even_with_matching_draws() -> None:
+    parent = _row()
+    child = _row(layout=True, execution_version="other-engine")
+    draws: dict[int, str | None] = {id(parent): "verified-draws", id(child): "verified-draws"}
+
+    link_structural_variants([parent, child], draw_evidence_by_row=draws)
+
+    _assert_unlinked(parent, child)
 
 
 def test_structural_pairing_ignores_matching_leading_warmup_ids():

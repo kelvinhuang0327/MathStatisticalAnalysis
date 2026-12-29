@@ -529,7 +529,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
               <small v-else>修正版啟用狀態無法取得：{{ sourceParityOf(row).repaired_strategy_id }}</small>
             </template>
             <br><small data-testid="parameter-source-text">{{ row.parameter_source_text }}</small>
-            <br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span>
+            <br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）<template v-if="row.structural_comparison_note">；{{ row.structural_comparison_note }}</template></span>
             <br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span>
           </td>
           <td>{{ row.ticket_count ?? 'UNKNOWN' }}</td><td>{{ row.strategy_version }}</td><td>{{ row.execution_version }}</td><td>{{ row.dataset_identity }}</td>

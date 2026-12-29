@@ -4714,6 +4714,7 @@ export interface components {
           "structural_variant_id"?: string | null
           "original_rate"?: number | null
           "original_evaluated"?: number | null
+          "structural_comparison_note"?: string | null
           "predictive_gain_ci_low"?: number | null
           "predictive_gain_ci_high"?: number | null
           "predictive_gain_p_value"?: number | null

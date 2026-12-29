@@ -1896,7 +1896,12 @@ def aggregate_ranking(
         )
     annotate_comparison_groups(rows, draw_evidence_by_row, lottery_type=lottery_type, window=window)
     annotate_strategy_representatives(rows, outcomes_by_row)
-    link_structural_variants(rows, lottery_type=lottery_type, window=window)
+    link_structural_variants(
+        rows,
+        lottery_type=lottery_type,
+        window=window,
+        draw_evidence_by_row=draw_evidence_by_row,
+    )
     return rows
 
 
@@ -1906,6 +1911,7 @@ STRUCTURAL_PAIRING_FIELDS = (
     "structural_variant_id",
     "original_rate",
     "original_evaluated",
+    "structural_comparison_note",
 )
 
 
@@ -1914,19 +1920,32 @@ type _StrategyKey = tuple[str, str, int]  # strategy id, version, native ticket 
 
 @lru_cache(maxsize=3)
 def _layout_parents(lottery_type: str) -> dict[_StrategyKey, _StrategyKey]:
-    """Resolve the registered wrapper, including its parent's actual version."""
+    """Resolve layout wrappers through the same live bindings used by replay."""
     if lottery_type == "BIG_LOTTO":
-        # The layout catalog imports ranking probabilities, so load adapters lazily.
-        from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES
+        from lottolab.application.native_replay_inventory import native_strategy_inventory
+        from lottolab.domain.draws import LotteryType
 
-        return {
-            (adapter.strategy_id, adapter.strategy_version, adapter.native_ticket_count): (
-                adapter.parent_strategy_id,
-                adapter.parent_adapter_type.strategy_version,
-                adapter.native_ticket_count,
-            )
-            for adapter in LAYOUT_ADAPTER_TYPES
-        }
+        bindings, accounts = native_strategy_inventory(
+            LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+        )
+        parents: dict[_StrategyKey, _StrategyKey] = {}
+        for binding in bindings:
+            strategy = binding.strategy
+            account = accounts.get(strategy.strategy_id, {})
+            parent_id = account.get("parent_strategy_id")
+            parent_version = account.get("parent_strategy_version")
+            if (
+                isinstance(parent_id, str)
+                and isinstance(parent_version, str)
+                and strategy.strategy_id.endswith(STRUCTURAL_SUFFIX)
+            ):
+                key = (
+                    strategy.strategy_id,
+                    strategy.strategy_version,
+                    strategy.native_ticket_count,
+                )
+                parents[key] = (parent_id, parent_version, strategy.native_ticket_count)
+        return parents
     if lottery_type not in ("DAILY_539", "POWER_LOTTO"):
         return {}
     from lottolab.application.other_lottery_layout_replay import (
@@ -2002,13 +2021,17 @@ def _comparable_targets(row: JsonObject) -> frozenset[str] | None:
 
 
 def link_structural_variants(
-    rows: list[JsonObject], *, lottery_type: str | None = None, window: str | None = None
+    rows: list[JsonObject],
+    *,
+    lottery_type: str | None = None,
+    window: str | None = None,
+    draw_evidence_by_row: dict[int, str | None] | None = None,
 ) -> None:
     """Annotate only one-to-one comparisons within the same evaluated draw set.
 
     The API supplies lottery and window once per response. A run identifies
-    either row independently. Dataset and execution identities must agree
-    because no compatibility mapping for different sources is available.
+    either row independently. Different dataset identities require matching,
+    verified winning-draw fingerprints; execution identities must always agree.
     """
     originals: dict[tuple[Any, ...], list[JsonObject]] = {}
     variants: dict[tuple[Any, ...], list[JsonObject]] = {}
@@ -2046,15 +2069,30 @@ def link_structural_variants(
         else:
             parent = strategy
             group = originals
-        key = (game, scope, parent, row["dataset_identity"], row["execution_version"], targets)
+        key = (game, scope, parent, row["execution_version"], targets)
         group.setdefault(key, []).append(row)
 
     for key, children in variants.items():
         candidates = originals.get(key, [])
-        if len(children) != 1 or len(candidates) != 1:
+        if len(children) != 1:
             continue
-        child, original = children[0], candidates[0]
+        child = children[0]
+        child_evidence = (draw_evidence_by_row or {}).get(id(child))
+        compatible = [
+            original
+            for original in candidates
+            if original["dataset_identity"] == child["dataset_identity"]
+            or (
+                child_evidence
+                and child_evidence == (draw_evidence_by_row or {}).get(id(original))
+            )
+        ]
+        if len(compatible) != 1:
+            continue
+        original = compatible[0]
         child["structural_parent_id"] = original["strategy_id"]
         child["original_rate"] = original["rate"]
         child["original_evaluated"] = original["evaluated"]
+        if child["dataset_identity"] != original["dataset_identity"]:
+            child["structural_comparison_note"] = "資料版本不同，開獎號碼已核對相同"  # noqa: RUF001
         original["structural_variant_id"] = child["strategy_id"]

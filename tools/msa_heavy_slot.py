@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -68,7 +69,6 @@ DISK_PRESSURE_EXIT_GIB = 5.0
 SWAP_GROWTH_WINDOW_SECONDS = 300.0
 SWAP_GROWTH_ENTER_GIB = 0.5
 SWAP_GROWTH_EXIT_GIB = 0.25
-_RESERVATION_CACHE: dict[tuple[str, str | None, int, int], int] = {}
 SHORT_CAPACITY = 1
 MEMORY_EVENTS_NAME = "memory-events.jsonl"
 MEMORY_EVENTS_MAX_BYTES = 1024 * 1024
@@ -459,27 +459,21 @@ def read_queue_disk_swap_status(*, own_reservation_code: str | None = None) -> D
     reserved = 0
     try:
         lease_root = Path(os.environ.get("MSA_SPACE_LEASE_ROOT", str(msa_space_lease.DEFAULT_ROOT)))
-        root_mtime = lease_root.stat().st_mtime_ns if lease_root.exists() else 0
-        queue_state = lease_root.parent / "msa-import-queue" / "latest.json"
-        try:
-            queue_mtime = queue_state.stat().st_mtime_ns
-        except OSError:
-            queue_mtime = 0
-        cache_key = (str(lease_root), own_reservation_code, root_mtime, queue_mtime)
-        cached = _RESERVATION_CACHE.get(cache_key)
-        if cached is None:
-            leases = msa_space_lease._read_leases(lease_root)  # pyright: ignore[reportPrivateUsage]
-            reserved_codes = {str(lease["code"]) for lease in leases}
-            for lease in leases:
-                if lease["code"] != own_reservation_code:
-                    reserved += int(float(lease["need_gib"]) * 1024**3)
-            reserved += _active_import_unleased_bytes(
-                lease_root.parent / "msa-import-queue", reserved_codes
-            )
-            _RESERVATION_CACHE.clear()
-            _RESERVATION_CACHE[cache_key] = reserved
-        else:
-            reserved = cached
+        now = datetime.now().astimezone()
+        leases = msa_space_lease._read_leases(lease_root)  # pyright: ignore[reportPrivateUsage]
+        states = msa_space_lease._lease_states(  # pyright: ignore[reportPrivateUsage]
+            leases, now, lease_root
+        )
+        live_leases = [
+            lease for lease, participation in states if participation.counted
+        ]
+        reserved_codes = {lease["code"] for lease in live_leases}
+        for lease in live_leases:
+            if lease["code"] != own_reservation_code:
+                reserved += int(float(lease["need_gib"]) * 1024**3)
+        reserved += _active_import_unleased_bytes(
+            lease_root.parent / "msa-import-queue", reserved_codes
+        )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return DiskSwapStatus(reason=f"reservation reading unavailable: {type(exc).__name__}")
     return read_disk_swap_status(ROOT / "data", reserved_bytes=reserved)

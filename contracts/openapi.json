@@ -19578,6 +19578,18 @@
             "title": "Original Evaluated",
             "description": "For a structural row, the original strategy's evaluated periods."
           },
+          "structural_comparison_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structural Comparison Note",
+            "description": "Evidence note when a structural comparison uses different dataset identities."
+          },
           "predictive_gain_ci_low": {
             "anyOf": [
               {

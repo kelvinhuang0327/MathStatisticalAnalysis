@@ -26,6 +26,9 @@ CHILD_TABLES = (
 LINEAGE_TABLE = "replay_backfill_execution_lineage"
 RETIRED_EXECUTION_PREFIX = "retired-before-terminal:"
 
+CohortKey = tuple[str, str, str]
+ExecutionKey = tuple[str, str, str, str]
+
 
 def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     resolved = path.resolve(strict=True)
@@ -97,63 +100,165 @@ def _require_scratch_output(path: Path) -> Path:
     return resolved
 
 
-def lineage_states(
+def _is_non_empty_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def resolve_removable_replacements(
     connection: sqlite3.Connection,
+    *,
+    check_cells: bool = True,
 ) -> tuple[
-    set[tuple[str, str, str, str]],
-    set[tuple[str, str, str, str]],
-    dict[tuple[str, str, str], list[tuple[str, str]]],
+    dict[ExecutionKey, ExecutionKey],
+    set[ExecutionKey],
+    dict[CohortKey, list[tuple[str, str]]],
 ]:
-    """Only retire one-edge cohorts; all versions in longer chains stay recoverable in place."""
+    """Resolve removable retired executions mapped to their unique effective terminal.
+
+    Aligns strictly with ``replay_backfill_lineage._resolve_execution_group``:
+    any fork, merge, duplicate edge, missing/multiple activation root, cycle,
+    disconnected component, invalid/colliding retirement marker, malformed row,
+    or unlinked observed execution causes the entire cohort to be retained.
+    """
     if not _table_exists(connection, LINEAGE_TABLE):
-        return set(), set(), {}
+        return {}, set(), {}
     rows = connection.execute(
         f"SELECT decision_type,lottery_type,strategy_id,strategy_version,execution_version,"
         f"replacement_execution_version FROM {LINEAGE_TABLE}"
     )
-    activated: set[tuple[str, str, str, str]] = set()
-    superseded: dict[tuple[str, str, str], list[tuple[str, str]]] = {}
+    cohorts: dict[CohortKey, list[tuple[object, object, object]]] = {}
+    superseded: dict[CohortKey, list[tuple[str, str]]] = {}
     for kind, lottery, strategy, version, execution, replacement in rows:
-        cohort = (str(lottery), str(strategy), str(version))
-        if kind == "ACTIVATE":
-            activated.add((*cohort, str(execution)))
-        elif kind == "SUPERSEDE" and replacement is not None:
+        if not (
+            _is_non_empty_text(lottery)
+            and _is_non_empty_text(strategy)
+            and _is_non_empty_text(version)
+        ):
+            continue
+        cohort: CohortKey = (str(lottery), str(strategy), str(version))
+        cohorts.setdefault(cohort, []).append((kind, execution, replacement))
+        if (
+            kind == "SUPERSEDE"
+            and _is_non_empty_text(execution)
+            and _is_non_empty_text(replacement)
+        ):
             superseded.setdefault(cohort, []).append((str(execution), str(replacement)))
-    candidates: set[tuple[str, str, str, str]] = set()
-    effective: set[tuple[str, str, str, str]] = {
-        item for item in activated if item[:3] not in superseded
-    }
-    for cohort, edges in superseded.items():
-        sources = {prior for prior, _replacement in edges}
-        roots = {root[3] for root in activated if root[:3] == cohort}
-        if len(roots) != 1:
-            continue
-        for root_execution in roots:
-            cursor = root_execution
-            seen = {cursor}
-            while True:
-                successor = next((target for prior, target in edges if prior == cursor), None)
-                if successor is None or successor in seen:
+
+    has_cells_table = check_cells and _table_exists(connection, CELL_TABLE)
+    replacements: dict[ExecutionKey, ExecutionKey] = {}
+    effective: set[ExecutionKey] = set()
+
+    for cohort, cohort_rows in cohorts.items():
+        activations: list[str] = []
+        chain_edges: list[tuple[str, str]] = []
+        retired_markers: set[str] = set()
+        valid = True
+
+        for kind, execution, replacement in cohort_rows:
+            if not _is_non_empty_text(execution):
+                valid = False
+                break
+            execution_text = str(execution)
+            if kind == "ACTIVATE":
+                if replacement is not None:
+                    valid = False
                     break
-                seen.add(successor)
-                cursor = successor
-            if cursor not in sources:
-                effective.add((*cohort, cursor))
-        if len(edges) != 1:
+                activations.append(execution_text)
+            elif kind == "SUPERSEDE":
+                if not _is_non_empty_text(replacement):
+                    valid = False
+                    break
+                replacement_text = str(replacement)
+                if replacement_text == execution_text:
+                    valid = False
+                    break
+                if replacement_text.startswith(RETIRED_EXECUTION_PREFIX):
+                    expected_marker = f"{RETIRED_EXECUTION_PREFIX}{execution_text}"
+                    if replacement_text != expected_marker or execution_text in retired_markers:
+                        valid = False
+                        break
+                    retired_markers.add(execution_text)
+                else:
+                    chain_edges.append((execution_text, replacement_text))
+            else:
+                valid = False
+                break
+
+        if not valid or len(activations) != 1:
             continue
-        prior, replacement = edges[0]
-        # Keep every version in a multi-edge chain. A normal edge must point to
-        # the effective execution. A retirement marker is the store's explicit
-        # record that this prior execution was retired before the active
-        # terminal; it is removable only when that terminal is effective.
-        marker = replacement == f"{RETIRED_EXECUTION_PREFIX}{prior}"
-        effective_terminal = any((*cohort, root) in effective for root in roots)
-        has_effective_replacement = (
-            effective_terminal if marker else (*cohort, replacement) in effective
-        )
-        if len(roots) == 1 and (*cohort, prior) not in effective and has_effective_replacement:
-            candidates.add((*cohort, prior))
-    return candidates, effective, superseded
+
+        root = activations[0]
+        outgoing: dict[str, str] = {}
+        incoming: dict[str, str] = {}
+        nodes: set[str] = {root}
+        for prior, replacement_text in chain_edges:
+            if prior in outgoing or replacement_text in incoming:
+                valid = False
+                break
+            outgoing[prior] = replacement_text
+            incoming[replacement_text] = prior
+            nodes.update((prior, replacement_text))
+
+        if not valid or root in incoming:
+            continue
+
+        chain: list[str] = []
+        visited: set[str] = set()
+        cursor: str | None = root
+        while cursor is not None:
+            if cursor in visited:
+                valid = False
+                break
+            visited.add(cursor)
+            chain.append(cursor)
+            cursor = outgoing.get(cursor)
+
+        if not valid or visited != nodes:
+            continue
+        if retired_markers & visited:
+            continue
+
+        terminal = chain[-1]
+        if has_cells_table:
+            observed = {
+                str(row[0])
+                for row in connection.execute(
+                    f"SELECT DISTINCT execution_version FROM {CELL_TABLE} "
+                    "WHERE lottery_type=? AND strategy_id=? AND strategy_version=?",
+                    cohort,
+                )
+            }
+            if observed:
+                if not observed.issubset(visited | retired_markers):
+                    continue
+                if terminal not in observed:
+                    continue
+
+        effective_key: ExecutionKey = (*cohort, terminal)
+        effective.add(effective_key)
+        for prior in (*chain[:-1], *sorted(retired_markers)):
+            if prior == terminal:
+                raise RuntimeError("refusing to mark effective terminal as removable")
+            prior_key: ExecutionKey = (*cohort, prior)
+            if prior_key == effective_key:
+                raise RuntimeError("refusing to mark effective execution key as removable")
+            replacements[prior_key] = effective_key
+
+    if set(replacements) & effective:
+        raise RuntimeError("removable candidate set overlaps effective executions")
+    return replacements, effective, superseded
+
+
+def lineage_states(
+    connection: sqlite3.Connection,
+) -> tuple[
+    set[ExecutionKey],
+    set[ExecutionKey],
+    dict[CohortKey, list[tuple[str, str]]],
+]:
+    """Return removable retired executions, effective terminals, and supersession edges."""
+    replacements, effective, superseded = resolve_removable_replacements(connection)
+    return set(replacements), effective, superseded
 
 
 def _rows(connection: sqlite3.Connection, table: str, cell_ids: list[str]) -> list[tuple[Any, ...]]:
@@ -382,11 +487,77 @@ def inventory(database: Path, output: Path) -> None:
         connection.close()
 
 
+def _cell_count_for_execution(connection: sqlite3.Connection, key: ExecutionKey) -> int:
+    if not _table_exists(connection, CELL_TABLE):
+        return 0
+    row = connection.execute(
+        f"SELECT COUNT(*) FROM {CELL_TABLE} WHERE lottery_type=? "
+        "AND strategy_id=? AND strategy_version=? AND execution_version=?",
+        key,
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def export_candidates(
+    database: Path,
+    output: Path,
+    lottery: str | None = None,
+    *,
+    include_empty: bool = False,
+) -> tuple[int, int]:
+    """Write removable retired execution candidates mapped to their effective terminal."""
+    output = _require_scratch_output(output)
+    connection = _connect(database, read_only=True)
+    try:
+        replacements, effective, _superseded = resolve_removable_replacements(connection)
+        if set(replacements) & effective:
+            raise RuntimeError("removable candidate set overlaps effective executions")
+        selected = sorted(
+            key for key in replacements if lottery is None or key[0] == lottery
+        )
+        rows_to_write: list[tuple[str, str, str, str, str, int]] = []
+        non_empty_count = 0
+        for key in selected:
+            count = _cell_count_for_execution(connection, key)
+            if count > 0:
+                non_empty_count += 1
+            if count > 0 or include_empty:
+                effective_key = replacements[key]
+                rows_to_write.append((*key, effective_key[3], count))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output.with_name(f".{output.name}.partial")
+        with temporary.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(
+                (
+                    "lottery_type",
+                    "strategy_id",
+                    "strategy_version",
+                    "execution_version",
+                    "effective_execution_version",
+                    "cell_count",
+                )
+            )
+            writer.writerows(rows_to_write)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, output)
+        print(
+            f"CANDIDATE_EXECUTIONS={len(selected)} "
+            f"NON_EMPTY_CANDIDATES={non_empty_count} EFFECTIVE_SELECTED=0"
+        )
+        return len(selected), non_empty_count
+    finally:
+        connection.close()
+
+
 def _archive_execution(
     source: sqlite3.Connection,
-    key: tuple[str, str, str, str],
+    key: ExecutionKey,
     path: Path,
     child_tables: tuple[str, ...],
+    *,
+    effective_replacement: ExecutionKey | None = None,
 ) -> dict[str, Any]:
     cells = list(
         source.execute(
@@ -408,7 +579,7 @@ def _archive_execution(
                 zipped.write((_json({"table": table, "values": list(row)}) + "\n").encode("utf-8"))
         raw.flush()
         os.fsync(raw.fileno())
-    return {
+    metadata: dict[str, Any] = {
         "identity": list(key),
         "cell_count": len(cells),
         "row_count": len(records),
@@ -416,6 +587,9 @@ def _archive_execution(
         "archive_sha256": _file_sha256(path),
         "archive": path.name,
     }
+    if effective_replacement is not None:
+        metadata["effective_replacement"] = list(effective_replacement)
+    return metadata
 
 
 def slim(
@@ -440,10 +614,12 @@ def slim(
         source_path = database.resolve(strict=True)
         source = _connect(source_path, read_only=True)
         try:
-            candidates, _effective, _superseded = lineage_states(source)
+            replacements, effective, _superseded = resolve_removable_replacements(source)
             candidates_with_cells = {
-                key for key in candidates if lottery is None or key[0] == lottery
+                key for key in replacements if lottery is None or key[0] == lottery
             }
+            if candidates_with_cells & effective:
+                raise RuntimeError("removable candidate set overlaps effective executions")
             candidates = {
                 key
                 for key in candidates_with_cells
@@ -491,8 +667,20 @@ def slim(
         os.chmod(temporary_db, 0o644)
         connection = sqlite3.connect(temporary_db)
         try:
-            removable, _effective, _superseded = lineage_states(connection)
-            candidates = sorted(key for key in removable if lottery is None or key[0] == lottery)
+            replacements, effective, _superseded = resolve_removable_replacements(connection)
+            selected = {key for key in replacements if lottery is None or key[0] == lottery}
+            if selected & effective:
+                raise RuntimeError("removable candidate set overlaps effective executions")
+            candidates = sorted(
+                key
+                for key in selected
+                if connection.execute(
+                    "SELECT 1 FROM replay_backfill_cells WHERE lottery_type=? "
+                    "AND strategy_id=? AND strategy_version=? AND execution_version=? LIMIT 1",
+                    key,
+                ).fetchone()
+                is not None
+            )
             child_tables = _cell_child_tables(connection)
             manifest: dict[str, Any] = {
                 "format": 1,
@@ -503,7 +691,13 @@ def slim(
             archived_ids: list[str] = []
             for number, key in enumerate(candidates):
                 archive = bundle / f"execution-{number:04d}.jsonl.gz"
-                item = _archive_execution(connection, key, archive, child_tables)
+                item = _archive_execution(
+                    connection,
+                    key,
+                    archive,
+                    child_tables,
+                    effective_replacement=replacements[key],
+                )
                 manifest["executions"].append(item)
                 archived_ids.extend(
                     str(row[0])
@@ -609,6 +803,11 @@ def main(argv: list[str] | None = None) -> int:
     p_inventory = subparsers.add_parser("inventory")
     p_inventory.add_argument("database", type=Path)
     p_inventory.add_argument("--output", type=Path, required=True)
+    p_candidates = subparsers.add_parser("candidates")
+    p_candidates.add_argument("database", type=Path)
+    p_candidates.add_argument("--output", type=Path, required=True)
+    p_candidates.add_argument("--lottery")
+    p_candidates.add_argument("--include-empty", action="store_true")
     p_slim = subparsers.add_parser("slim")
     p_slim.add_argument("database", type=Path)
     p_slim.add_argument("--output", type=Path, required=True)
@@ -625,6 +824,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.action == "inventory":
             inventory(args.database, args.output)
+        elif args.action == "candidates":
+            export_candidates(
+                args.database,
+                args.output,
+                args.lottery,
+                include_empty=args.include_empty,
+            )
         elif args.action == "slim":
             slim(args.database, args.output, args.lottery, vacuum=args.vacuum)
         else:

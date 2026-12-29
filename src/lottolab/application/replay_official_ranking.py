@@ -813,6 +813,7 @@ def _aggregate_ranking_materialized(
     outcomes_by_row: dict[int, dict[str, bool]] | None = None,
     *,
     confirmed_future: frozenset[tuple[str, str, str]] | None = None,
+    unresolved_parameter_dependencies: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> list[JsonObject]:
     """Build run-isolated cohorts from persisted evidence, without modifying it."""
     from lottolab.application.strategy_dispositions import (
@@ -1354,6 +1355,9 @@ def _aggregate_ranking_materialized(
             if key in active_confirmed_future:
                 row["rank"] = None
                 row["ranking_exclusion_reason"] = CONFIRMED_FUTURE_PARAMETERS_REASON
+            elif key in unresolved_parameter_dependencies:
+                row["rank"] = None
+                row["ranking_exclusion_reason"] = "SOURCE_UNKNOWN"
             else:
                 rank += 1
                 row["rank"] = rank
@@ -1361,7 +1365,10 @@ def _aggregate_ranking_materialized(
         for row in cohort:
             row["zero_predictive_gain"] = is_zero_predictive_gain(row.get("predictive_gain_shrunk"))
     for row in rows:
-        if row.get("ranking_exclusion_reason") != CONFIRMED_FUTURE_PARAMETERS_REASON:
+        if row.get("ranking_exclusion_reason") not in {
+            CONFIRMED_FUTURE_PARAMETERS_REASON,
+            "SOURCE_UNKNOWN",
+        }:
             row["ranking_exclusion_reason"] = ranking_exclusion_reason(row)
     return rows
 
@@ -1686,21 +1693,61 @@ def _resolve_confirmed_future_keys(
     *,
     parameter_sources: Any | None = None,
     parameter_sources_path: Path | None = None,
+    parameter_dependencies: Any | None = None,
+    parameter_dependencies_path: Path | None = None,
 ) -> frozenset[tuple[str, str, str]]:
+    return _resolve_parameter_rank_keys(
+        parameter_sources=parameter_sources,
+        parameter_sources_path=parameter_sources_path,
+        parameter_dependencies=parameter_dependencies,
+        parameter_dependencies_path=parameter_dependencies_path,
+    )[0]
+
+
+def _resolve_parameter_rank_keys(
+    *,
+    parameter_sources: Any | None = None,
+    parameter_sources_path: Path | None = None,
+    parameter_dependencies: Any | None = None,
+    parameter_dependencies_path: Path | None = None,
+) -> tuple[
+    frozenset[tuple[str, str, str]],
+    frozenset[tuple[str, str, str]],
+]:
+    from lottolab.application.strategy_parameter_dependencies import (
+        DEFAULT_PARAMETER_DEPENDENCY_PATH,
+        require_strategy_parameter_dependencies,
+        resolve_all_parameter_dependencies,
+    )
     from lottolab.application.strategy_parameter_sources import (
         DEFAULT_PARAMETER_SOURCE_PATH,
-        confirmed_future_parameter_keys,
         require_strategy_parameter_sources,
     )
 
-    registry = (
+    source_registry = (
         parameter_sources
         if parameter_sources is not None
         else require_strategy_parameter_sources(
             parameter_sources_path or DEFAULT_PARAMETER_SOURCE_PATH
         )
     )
-    return confirmed_future_parameter_keys(registry)
+    dependency_registry = (
+        parameter_dependencies
+        if parameter_dependencies is not None
+        else require_strategy_parameter_dependencies(
+            parameter_dependencies_path or DEFAULT_PARAMETER_DEPENDENCY_PATH
+        )
+    )
+    resolutions = resolve_all_parameter_dependencies(source_registry, dependency_registry)
+    confirmed_future = frozenset(
+        key
+        for key, resolution in resolutions.items()
+        if resolution.lookahead_status == "CONFIRMED_FUTURE"
+    )
+    unresolved = frozenset(
+        key for key, resolution in resolutions.items() if resolution.dependency_uncertain
+    )
+    return confirmed_future, unresolved
 
 
 def ranking_exclusion_reason(row: JsonObject) -> str | None:
@@ -1712,6 +1759,8 @@ def ranking_exclusion_reason(row: JsonObject) -> str | None:
         return "NO_MANIFEST"
     if scope == "WINDOW_UNDETERMINED":
         return "CUTOFF_UNKNOWN"
+    if row.get("ranking_exclusion_reason") == "SOURCE_UNKNOWN":
+        return "SOURCE_UNKNOWN"
     target_ids = row.get("target_ids")
     if (
         not isinstance(target_ids, list)
@@ -1827,11 +1876,15 @@ def aggregate_ranking(
     lineage_resolutions: Iterable[Any] | None = None,
     parameter_sources: Any | None = None,
     parameter_sources_path: Path | None = None,
+    parameter_dependencies: Any | None = None,
+    parameter_dependencies_path: Path | None = None,
 ) -> list[JsonObject]:
     """Aggregate run partitions after applying explicit cohort execution lineage."""
-    confirmed_future = _resolve_confirmed_future_keys(
+    confirmed_future, unresolved_parameter_dependencies = _resolve_parameter_rank_keys(
         parameter_sources=parameter_sources,
         parameter_sources_path=parameter_sources_path,
+        parameter_dependencies=parameter_dependencies,
+        parameter_dependencies_path=parameter_dependencies_path,
     )
     resolution_by_cohort: dict[tuple[str, str, str], Any | None] = {}
     for resolution in lineage_resolutions or ():
@@ -1892,6 +1945,7 @@ def aggregate_ranking(
                 draw_evidence_by_row,
                 outcomes_by_row,
                 confirmed_future=confirmed_future,
+                unresolved_parameter_dependencies=unresolved_parameter_dependencies,
             )
         )
     annotate_comparison_groups(rows, draw_evidence_by_row, lottery_type=lottery_type, window=window)

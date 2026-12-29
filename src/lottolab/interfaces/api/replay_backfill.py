@@ -42,11 +42,14 @@ from lottolab.application.replay_portfolio_qualification import assess_research_
 from lottolab.application.replay_strategy_inventory import load_replay_strategy_inventory
 from lottolab.application.replay_uniform_reference import uniform_eight_reference
 from lottolab.application.seeded_single_replay import seeded_replay_version
+from lottolab.application.strategy_parameter_dependencies import (
+    require_strategy_parameter_dependencies,
+    resolved_source_fields_for_row,
+)
 from lottolab.application.strategy_parameter_sources import (
     load_strategy_parameter_sources,
     parameter_lookahead_counts,
     parameter_source_counts,
-    source_fields_for_row,
 )
 from lottolab.application.strategy_source_parity import load_strategy_source_parity
 from lottolab.domain.draws import LotteryType
@@ -1304,14 +1307,16 @@ def create_replay_backfill_router(
             )
         eligibility = ranking_eligibility_summary(all_items)
         source_registry = load_strategy_parameter_sources()
+        dependency_registry = require_strategy_parameter_dependencies()
         annotated_items = [
             {
                 **item,
-                **source_fields_for_row(
+                **resolved_source_fields_for_row(
                     source_registry,
                     lottery_type=lottery_type.value,
                     strategy_id=str(item.get("strategy_id", "")),
                     strategy_version=str(item.get("strategy_version", "")),
+                    dependencies=dependency_registry,
                 ),
             }
             for item in all_items

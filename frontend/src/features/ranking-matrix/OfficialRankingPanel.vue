@@ -72,7 +72,9 @@ let generation = 0
 let layoutGeneration = 0
 function displayRowsOf(result: OfficialRankingResponse): OfficialRankingRow[] {
   const futureUnranked = (result.excluded_items ?? []).filter(
-    (row) => row.ranking_exclusion_reason === 'CONFIRMED_FUTURE_PARAMETERS',
+    (row) => row.ranking_exclusion_reason === 'CONFIRMED_FUTURE_PARAMETERS'
+      || (row.ranking_exclusion_reason === 'SOURCE_UNKNOWN'
+        && row.parameter_source_reason?.startsWith('DEPENDENCY_')),
   )
   return [...result.items, ...futureUnranked]
 }
@@ -267,6 +269,10 @@ function rankingCellText(row: OfficialRankingRow): string {
   if (row.ranking_exclusion_reason === 'CONFIRMED_FUTURE_PARAMETERS') {
     return '不列名次：參數確認用到未來資料'
   }
+  if (row.ranking_exclusion_reason === 'SOURCE_UNKNOWN'
+      && row.parameter_source_reason?.startsWith('DEPENDENCY_')) {
+    return '不列名次：參數依賴無法核實'
+  }
   const size = row.comparison_group_size ?? null
   const rank = row.comparison_rank ?? null
   if (rank !== null && size !== null) return `第 ${rank} 名／共 ${size} 個`
@@ -413,7 +419,7 @@ const groupLuckLines = computed(() => {
   const fingerprints = new Map<string, Set<string>>()
   for (const row of rows.value) {
     if (row.comparison_group_id === null || row.comparison_group_id === undefined) continue
-    if (row.ranking_exclusion_reason === 'CONFIRMED_FUTURE_PARAMETERS') continue
+    if (row.ranking_exclusion_reason !== null && row.ranking_exclusion_reason !== undefined) continue
     const group = grouped.get(row.comparison_group_id) ?? []
     const seen = fingerprints.get(row.comparison_group_id) ?? new Set<string>()
     if (!row.ticket_sequence_fingerprint || !seen.has(row.ticket_sequence_fingerprint)) {
@@ -529,6 +535,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
               <small v-else>修正版啟用狀態無法取得：{{ sourceParityOf(row).repaired_strategy_id }}</small>
             </template>
             <br><small data-testid="parameter-source-text">{{ row.parameter_source_text }}</small>
+            <br v-if="row.parameter_source_reason"><small data-testid="parameter-source-reason">{{ row.parameter_source_reason }}</small>
             <br v-if="row.structural_parent_id"><span v-if="row.structural_parent_id" data-testid="structural-original">結構版；原版 {{ row.structural_parent_id }} 同窗口成功率 {{ percent(row.original_rate ?? null) }}（{{ row.original_evaluated ?? 0 }} 期）</span>
             <br v-if="row.structural_variant_id"><span v-if="row.structural_variant_id" data-testid="has-structural">原版；結構版為 {{ row.structural_variant_id }}</span>
           </td>

@@ -1389,6 +1389,7 @@ it('shows CONFIRMED_FUTURE_PARAMETERS rows unranked while keeping metrics, filte
     parameter_source_category: 'BACKTEST_SELECTED',
     parameter_lookahead_status: 'CONFIRMED_FUTURE',
     parameter_source_text: '參數：按回測勝率挑選；確認用到未來資料，期別未記錄（沿用大樂透原策略）',
+    parameter_source_reason: 'DEPENDENCY_CONFIRMED_FUTURE: BIG_LOTTO:legacy_composite__quick_predict_5bet_ts3_markov_freqort@v0.1 roles=PRIOR_OUTCOME_SCORING,CONDITIONAL_TICKET_SOURCE',
     ranking_exclusion_reason: 'CONFIRMED_FUTURE_PARAMETERS',
   })
   const wrapper = await mountRows([rankedRow, peerRow], {
@@ -1412,6 +1413,7 @@ it('shows CONFIRMED_FUTURE_PARAMETERS rows unranked while keeping metrics, filte
   expect(futureTr.get('[data-testid="comparison-rank"]').text()).toBe('不列名次：參數確認用到未來資料')
   expect(futureTr.text()).toContain('26.00%')
   expect(futureTr.text()).toContain('500')
+  expect(futureTr.get('[data-testid="parameter-source-reason"]').text()).toContain('Quick')
 
   const leaderTr = wrapper.get('[data-strategy-id="power_biglotto_high_prize_trend_7bet_layout"]')
   expect(leaderTr.get('[data-testid="comparison-rank"]').text()).toBe('第 1 名／共 2 個')
@@ -1427,6 +1429,22 @@ it('shows CONFIRMED_FUTURE_PARAMETERS rows unranked while keeping metrics, filte
   await wrapper.get('[data-testid="parameter-source-filter"]').setValue('CONFIRMED_NO_FUTURE')
   expect(rankingRows(wrapper)).toHaveLength(2)
   expect(visibleStrategyIds(wrapper)).not.toContain('power_biglotto_elite_7bet_layout')
+})
+
+it('shows unresolved parameter dependencies without assigning a rank', async () => {
+  const unresolved = comparisonRow('dependent-cycle', {
+    rank: null,
+    comparison_note: 'NOT_RANKED',
+    parameter_source_category: 'PENDING_AUDIT',
+    parameter_lookahead_status: 'UNDETERMINED',
+    parameter_source_text: '參數依賴：來源或版本無法核實',
+    parameter_source_reason: 'DEPENDENCY_CYCLE: BIG_LOTTO:dependent-cycle@v1 -> BIG_LOTTO:parent@v1',
+    ranking_exclusion_reason: 'SOURCE_UNKNOWN',
+  })
+  const wrapper = await mountRows([], { excluded_items: [unresolved] })
+  const row = wrapper.get('[data-strategy-id="dependent-cycle"]')
+  expect(row.get('[data-testid="comparison-rank"]').text()).toBe('不列名次：參數依賴無法核實')
+  expect(row.get('[data-testid="parameter-source-reason"]').text()).toContain('DEPENDENCY_CYCLE')
 })
 
 it('hides represented runs by default and reveals their representative', async () => {

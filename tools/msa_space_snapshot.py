@@ -1162,6 +1162,331 @@ def compare_snapshots(
     }
 
 
+def _nonnegative_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _scratch_root_view(
+    snapshot: dict[str, Any], root_path: str
+) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]], list[str]]:
+    errors: list[str] = []
+    roots = snapshot.get("roots")
+    if not isinstance(roots, list):
+        return None, {}, ["roots is not a list"]
+    roots = cast(list[Any], roots)
+    root_records = [cast(dict[str, Any], root) for root in roots if isinstance(root, dict)]
+    matching = [root for root in root_records if root.get("path") == root_path]
+    if len(matching) != 1:
+        return None, {}, [f"target root match count is {len(matching)}"]
+    root = matching[0]
+    if _nonnegative_int(root.get("errors")) != 0:
+        errors.append("target root has read errors")
+    items = root.get("items")
+    if not isinstance(items, list):
+        return root, {}, [*errors, "target root items is not a list"]
+    items = cast(list[Any], items)
+    item_records = [cast(dict[str, Any], item) for item in items if isinstance(item, dict)]
+    root_items = [
+        item
+        for item in item_records
+        if item.get("path") == root_path and item.get("is_root") is True
+    ]
+    if len(root_items) != 1:
+        errors.append(f"root item match count is {len(root_items)}")
+    children: dict[str, dict[str, Any]] = {}
+    conflicting_paths: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        typed_item = cast(dict[str, Any], item)
+        if typed_item.get("is_root") is True:
+            continue
+        path = typed_item.get("path")
+        if not isinstance(path, str) or os.path.dirname(path) != root_path:
+            errors.append("root has a malformed or non-direct child item")
+            continue
+        prior = children.get(path)
+        if prior is None:
+            children[path] = typed_item
+        elif any(
+            prior.get(field) != typed_item.get(field)
+            for field in ("kind", "private_bytes", "logical_bytes", "errors")
+        ):
+            conflicting_paths.add(path)
+        # Identical duplicate paths are represented once; root totals stay authoritative.
+    for path in conflicting_paths:
+        children[path] = {"path": path, "private_bytes": None, "logical_bytes": None, "errors": 1}
+    for item in root_items:
+        if _nonnegative_int(item.get("errors")) != 0:
+            errors.append("root summary item has read errors")
+    return root, children, errors
+
+
+def _plan_reason_index(
+    plan: dict[str, Any], root_path: str
+) -> tuple[dict[str, set[tuple[str, str]]], int, list[str]]:
+    errors: list[str] = []
+    if plan.get("status") != "COMPLETE":
+        errors.append("reclaim plan status is not COMPLETE")
+    if _parse_aware_timestamp(plan.get("observed_at")) is None:
+        errors.append("reclaim plan observed_at is missing or invalid")
+    entries = plan.get("items")
+    if not isinstance(entries, list):
+        return {}, 0, [*errors, "reclaim plan items is not a list"]
+    entries = cast(list[Any], entries)
+    reason_index: dict[str, set[tuple[str, str]]] = {}
+    duplicate_rows = 0
+    for raw_entry in entries:
+        if not isinstance(raw_entry, dict):
+            errors.append("reclaim plan has a non-object item")
+            continue
+        entry = cast(dict[str, Any], raw_entry)
+        raw_path = entry.get("path")
+        if not isinstance(raw_path, str) or not os.path.isabs(raw_path):
+            errors.append("reclaim plan has a missing or non-absolute path")
+            continue
+        path = os.path.abspath(raw_path)
+        if path != root_path and not _is_descendant(path, root_path):
+            continue
+        category = entry.get("category")
+        reason = entry.get("reason")
+        if (
+            not isinstance(category, str)
+            or not category
+            or not isinstance(reason, str)
+            or not reason
+        ):
+            errors.append("reclaim plan has a missing category or reason")
+            continue
+        values = reason_index.setdefault(path, set())
+        if values:
+            duplicate_rows += 1
+        values.add((category, reason))
+    return reason_index, duplicate_rows, errors
+
+
+def attribute_scratch_delta(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    plan: dict[str, Any],
+    *,
+    root_path: str,
+) -> dict[str, Any]:
+    """Join historical private-byte deltas to bounded reclaim-plan reasons.
+
+    This function reads supplied records only. Plan logical sizes are never used as
+    private-size measurements, and a historical reason is never a deletion grant.
+    """
+    root_path = os.path.abspath(root_path)
+    before_at = _parse_aware_timestamp(before.get("captured_at"))
+    after_at = _parse_aware_timestamp(after.get("captured_at"))
+    base: dict[str, Any] = {
+        "status": "UNKNOWN",
+        "root_path": root_path,
+        "before_captured_at": before.get("captured_at"),
+        "after_captured_at": after.get("captured_at"),
+        "reclaim_plan_observed_at": plan.get("observed_at"),
+        "historical_classification_only": True,
+        "cleanup_permission": False,
+        "errors": [],
+    }
+    errors: list[str] = []
+    before_schema = before.get("schema_version")
+    after_schema = after.get("schema_version")
+    if type(before_schema) is not int or type(after_schema) is not int:
+        errors.append("snapshot schema_version is missing or invalid")
+    elif before_schema != 2 or after_schema != 2:
+        errors.append("snapshot schema_version is unsupported")
+    elif before_schema != after_schema:
+        errors.append("snapshot schema_version differs")
+    if before_at is None or after_at is None:
+        errors.append("snapshot timestamp is missing, naive, or invalid")
+    elif after_at <= before_at:
+        errors.append("after snapshot is not later than before snapshot")
+
+    before_root, before_items, before_errors = _scratch_root_view(before, root_path)
+    after_root, after_items, after_errors = _scratch_root_view(after, root_path)
+    errors.extend(f"before: {error}" for error in before_errors)
+    errors.extend(f"after: {error}" for error in after_errors)
+    if errors or before_root is None or after_root is None:
+        return {**base, "errors": errors or ["target root is unavailable"]}
+
+    before_summary = next(
+        item
+        for item in before_root["items"]
+        if item.get("path") == root_path and item.get("is_root") is True
+    )
+    after_summary = next(
+        item
+        for item in after_root["items"]
+        if item.get("path") == root_path and item.get("is_root") is True
+    )
+    before_private = _nonnegative_int(before_summary.get("private_bytes"))
+    after_private = _nonnegative_int(after_summary.get("private_bytes"))
+    before_logical = _nonnegative_int(before_summary.get("logical_bytes"))
+    after_logical = _nonnegative_int(after_summary.get("logical_bytes"))
+    if before_private is None or after_private is None:
+        errors.append("root private_bytes is missing or invalid")
+    if before_logical is None or after_logical is None:
+        errors.append("root logical_bytes is missing or invalid")
+    if errors:
+        return {**base, "errors": errors}
+
+    reason_index, duplicate_plan_rows, plan_errors = _plan_reason_index(plan, root_path)
+    all_paths = set(before_items) | set(after_items)
+    reason_totals: dict[tuple[str, str], dict[str, Any]] = {}
+    known_private_delta = 0
+    classified_private_delta = 0
+    unclassified_private_delta = 0
+    unknown_path_count = 0
+    unknown_reason_count = 0
+    counts = {key: 0 for key in ("added", "grown", "shrunk", "disappeared", "unchanged", "unknown")}
+
+    def classify(path: str) -> tuple[str, str] | None:
+        candidates = [
+            (candidate, choices)
+            for candidate, choices in reason_index.items()
+            if candidate == path or _is_descendant(path, candidate)
+        ]
+        if not candidates:
+            return None
+        longest = max(len(candidate) for candidate, _ in candidates)
+        choices = {
+            value
+            for candidate, values in candidates
+            if len(candidate) == longest
+            for value in values
+        }
+        return next(iter(choices)) if len(choices) == 1 else None
+
+    for path in sorted(all_paths):
+        old_item = before_items.get(path)
+        new_item = after_items.get(path)
+        if old_item is None:
+            old_value = 0
+        else:
+            old_value = _nonnegative_int(old_item.get("private_bytes"))
+            if _nonnegative_int(old_item.get("errors")) != 0:
+                old_value = None
+        if new_item is None:
+            new_value = 0
+        else:
+            new_value = _nonnegative_int(new_item.get("private_bytes"))
+            if _nonnegative_int(new_item.get("errors")) != 0:
+                new_value = None
+        if old_value is None or new_value is None:
+            unknown_path_count += 1
+            counts["unknown"] += 1
+            continue
+        delta = new_value - old_value
+        known_private_delta += delta
+        if old_item is None:
+            counts["added"] += 1
+        elif new_item is None:
+            counts["disappeared"] += 1
+        elif delta > 0:
+            counts["grown"] += 1
+        elif delta < 0:
+            counts["shrunk"] += 1
+        else:
+            counts["unchanged"] += 1
+        reason = classify(path)
+        if reason is None:
+            unknown_reason_count += 1
+            unclassified_private_delta += delta
+            continue
+        classified_private_delta += delta
+        total = reason_totals.setdefault(
+            reason,
+            {
+                "category": reason[0],
+                "reason": reason[1],
+                "path_count": 0,
+                "private_delta_bytes": 0,
+            },
+        )
+        total["path_count"] += 1
+        total["private_delta_bytes"] += delta
+
+    if known_private_delta != classified_private_delta + unclassified_private_delta:
+        errors.append("reason totals do not reconcile to known path deltas")
+    root_private_delta = cast(int, after_private) - cast(int, before_private)
+    residual = root_private_delta - known_private_delta
+    reconciliation_complete = unknown_path_count == 0 and residual == 0
+    volume_before = _nonnegative_int(before.get("data_volume_available_bytes"))
+    volume_after = _nonnegative_int(after.get("data_volume_available_bytes"))
+    plan_valid = not plan_errors
+    if not unknown_path_count and residual != 0:
+        status = "FAIL"
+    elif reconciliation_complete and plan_valid and unknown_reason_count == 0:
+        status = "COMPLETE"
+    else:
+        status = "PARTIAL"
+    return {
+        **base,
+        "status": status,
+        "errors": errors + plan_errors,
+        "before_root_private_bytes": before_private,
+        "after_root_private_bytes": after_private,
+        "root_private_delta_bytes": root_private_delta,
+        "before_root_logical_bytes": before_logical,
+        "after_root_logical_bytes": after_logical,
+        "root_logical_delta_bytes": cast(int, after_logical) - cast(int, before_logical),
+        "available_space_delta_bytes": (
+            volume_after - volume_before
+            if volume_before is not None and volume_after is not None
+            else None
+        ),
+        "comparable_path_count": len(all_paths),
+        "unknown_path_count": unknown_path_count,
+        "path_change_counts": counts,
+        "known_path_private_delta_bytes": known_private_delta,
+        "root_reconciliation_residual_bytes": residual if unknown_path_count == 0 else None,
+        "root_reconciliation_status": (
+            "PASS" if reconciliation_complete else "FAIL" if unknown_path_count == 0 else "UNKNOWN"
+        ),
+        "classified_private_delta_bytes": classified_private_delta,
+        "unclassified_private_delta_bytes": unclassified_private_delta,
+        "unknown_reason_count": unknown_reason_count,
+        "duplicate_plan_rows": duplicate_plan_rows,
+        "plan_status": plan.get("status"),
+        "plan_is_preview_only": plan.get("estimates_are_preview_only") is True,
+        "reason_totals": [reason_totals[key] for key in sorted(reason_totals)],
+    }
+
+
+def format_scratch_attribution(result: dict[str, Any]) -> str:
+    lines = [
+        f"離線歸因狀態: {result['status']}",
+        f"快照: {result.get('before_captured_at')} → {result.get('after_captured_at')}",
+        "私有位元組: "
+        f"{_format_size(result.get('before_root_private_bytes'))} → "
+        f"{_format_size(result.get('after_root_private_bytes'))} "
+        f"(Δ {_format_size(result.get('root_private_delta_bytes'), signed=True)})",
+        "邏輯位元組變化 (獨立指標): "
+        f"{_format_size(result.get('root_logical_delta_bytes'), signed=True)}",
+        "卷可用空間變化 (獨立指標): "
+        f"{_format_size(result.get('available_space_delta_bytes'), signed=True)}",
+        "路徑私有 delta 對帳: "
+        f"{result.get('root_reconciliation_status')} / "
+        f"殘差 {_format_size(result.get('root_reconciliation_residual_bytes'), signed=True)}",
+        f"路徑變化數: {result.get('path_change_counts')}",
+        "未分類 private delta: "
+        f"{_format_size(result.get('unclassified_private_delta_bytes'), signed=True)}; "
+        f"UNKNOWN 路徑/原因: {result.get('unknown_path_count')} / "
+        f"{result.get('unknown_reason_count')}",
+        "歷史保留理由僅作歸因. 不授權現在刪除.",
+    ]
+    for row in result.get("reason_totals", []):
+        lines.append(
+            f"  {row['category']} | {row['reason']}: {row['path_count']} paths, "
+            f"private Δ {_format_size(row['private_delta_bytes'], signed=True)}"
+        )
+    for error in result.get("errors", []):
+        lines.append(f"  UNKNOWN: {error}")
+    return "\n".join(lines)
+
+
 def _format_size(value: int | None, *, signed: bool = False) -> str:
     if value is None:
         return "未知"
@@ -1259,9 +1584,7 @@ def is_compressed_file(file_flags: int) -> bool:
     return bool(file_flags & _UF_COMPRESSED)
 
 
-def iter_file_physical_extents(
-    file_descriptor: int, file_size: int
-) -> Iterator[tuple[int, int]]:
+def iter_file_physical_extents(file_descriptor: int, file_size: int) -> Iterator[tuple[int, int]]:
     """Yield physical (device offset, length) extents without reading file data."""
     if fcntl is None or not callable(getattr(fcntl, "fcntl", None)):
         raise OSError("fcntl is unavailable")
@@ -1896,6 +2219,17 @@ def _build_parser() -> argparse.ArgumentParser:
     diff_parser.add_argument("--after", type=int, help="zero-based snapshot index")
     diff_parser.add_argument("--limit", type=int, default=30)
 
+    attribution_parser = subparsers.add_parser(
+        "scratch-attribution",
+        help="attribute an offline private-size delta to existing reclaim-plan reasons",
+    )
+    attribution_parser.add_argument("--file", type=Path, default=SNAPSHOT_FILE)
+    attribution_parser.add_argument("--plan", type=Path, required=True)
+    attribution_parser.add_argument("--before-at", required=True)
+    attribution_parser.add_argument("--after-at", required=True)
+    attribution_parser.add_argument("--root", required=True)
+    attribution_parser.add_argument("--json", action="store_true")
+
     reclaim_parser = subparsers.add_parser(
         "set-reclaim", help="estimate exact reclaimable APFS blocks for a target set"
     )
@@ -1950,6 +2284,40 @@ def main(argv: list[str] | None = None) -> int:
         result = compare_volume_snapshots(before, after)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
         return 0 if result["status"] == "COMPLETE" else 2
+    if args.command == "scratch-attribution":
+        try:
+            records = _read_snapshots(args.file)
+            raw_plan = json.loads(args.plan.read_text(encoding="utf-8"))
+            if not isinstance(raw_plan, dict):
+                raise ValueError("reclaim plan must be a JSON object")
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+            result = {"status": "UNKNOWN", "errors": [str(exc)]}
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+            return 2
+        before_matches = [
+            record for record in records if record.get("captured_at") == args.before_at
+        ]
+        after_matches = [record for record in records if record.get("captured_at") == args.after_at]
+        if len(before_matches) != 1 or len(after_matches) != 1:
+            result = {
+                "status": "UNKNOWN",
+                "errors": [
+                    "snapshot match counts are "
+                    f"before={len(before_matches)} after={len(after_matches)}"
+                ],
+            }
+        else:
+            result = attribute_scratch_delta(
+                before_matches[0],
+                after_matches[0],
+                cast(dict[str, Any], raw_plan),
+                root_path=args.root,
+            )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+        else:
+            print(format_scratch_attribution(result))
+        return 0 if result.get("status") == "COMPLETE" else 2
     if args.command == "snapshot":
         try:
             record = create_snapshot(args.root)

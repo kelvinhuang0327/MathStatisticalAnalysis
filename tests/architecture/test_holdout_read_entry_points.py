@@ -181,6 +181,10 @@ _GUARDED_ENTRIES: dict[str, str] = {
 }
 
 _ALLOWED_ENTRIES: dict[str, str] = {
+    "tools/msa_ranking_warm_cache.py": (
+        "warms only the official ranking API, which applies the configured selection cutoff "
+        "and holdout read guard before accessing replay data"
+    ),
     _PROMOTION_ENTRY_POINT: (
         "the promotion command: the only reader of holdout draws (AGENTS.md 封存保留期)"
     ),

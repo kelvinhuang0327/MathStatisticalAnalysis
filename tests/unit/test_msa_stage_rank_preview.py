@@ -387,6 +387,17 @@ def test_short_window_is_reported_without_blocking() -> None:
     assert msa_stage_full_rank.require_named_zero_rank_exceptions(ranks, ()) == ()
 
 
+def test_held_execution_is_not_counted_as_an_imported_rank() -> None:
+    ranked = (msa_stage_full_rank.StageRank(("BIG_LOTTO", "held", "v1"), True, 1000, (), ()),)
+    held = msa_stage_full_rank.apply_activated_holds(
+        ranked, (("BIG_LOTTO", "held", "v1", "exec-v2"),)
+    )
+    assert held[0].ranked is False
+    assert "現有血緣將保留此執行版本" in held[0].reasons
+    with pytest.raises(ValueError, match="held"):
+        msa_stage_full_rank.require_named_zero_rank_exceptions(held, ())
+
+
 def test_multiple_execution_versions_are_undetermined(tmp_path: Path) -> None:
     database = tmp_path / "versions.sqlite3"
     _create_stage(database)

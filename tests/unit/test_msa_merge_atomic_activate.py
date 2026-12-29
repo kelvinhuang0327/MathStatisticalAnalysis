@@ -1147,6 +1147,8 @@ def test_activated_cohort_would_hold_gate_is_preserved(
             str(source),
             FLAG,
             "--accept-activated-holds",
+            "--allow-zero-rank-strategy",
+            "atomic-strategy",
             "--clone-target",
             str(target),
         ]

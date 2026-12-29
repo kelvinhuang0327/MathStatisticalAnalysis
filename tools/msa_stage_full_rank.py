@@ -10,6 +10,8 @@ import sqlite3
 import subprocess
 import tempfile
 from collections import defaultdict
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +61,19 @@ def rank_approval(results: tuple[StageRank, ...]) -> dict[str, int]:
         "total": len(results),
         "unknown": sum(item.ranked is None for item in results),
     }
+
+
+def apply_activated_holds(
+    results: tuple[StageRank, ...], holds: Sequence[tuple[str, str, str, str]]
+) -> tuple[StageRank, ...]:
+    """Reflect a previously activated cohort whose new execution remains held."""
+    held_keys = {hold[:3] for hold in holds}
+    return tuple(
+        StageRank(item.key, False, item.total_periods,
+                  (*item.reasons, "現有血緣將保留此執行版本"), item.draw_ids)
+        if item.key in held_keys else item
+        for item in results
+    )
 
 
 def require_named_zero_rank_exceptions(
@@ -170,6 +185,17 @@ def _save_cache(path: Path, results: tuple[StageRank, ...]) -> None:
     os.replace(temporary, path)
 
 
+def _shared_losses(source: Path, ordered: list[Key]) -> dict[Key, list[gate.RankLoss]]:
+    losses: dict[Key, list[gate.RankLoss]] = {}
+    for start in range(0, len(ordered), 200):
+        for loss in gate._stage_losses(
+            source, set(ordered[start : start + 200]), include_no_evaluation=True
+        ):
+            key = (loss.lottery_type, loss.strategy_id, loss.strategy_version)
+            losses.setdefault(key, []).append(loss)
+    return losses
+
+
 def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple[StageRank, ...]:
     """Use the official stage preview as authority; retain shared loss diagnostics."""
     source = source.resolve(strict=True)
@@ -222,14 +248,10 @@ def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple
             targets_by_key[(lottery, strategy, version)].update(targets_by_run[(run, lottery)])
 
     ordered = sorted(keys)
-    losses: dict[Key, list[gate.RankLoss]] = {}
-    for start in range(0, len(ordered), 200):
-        for loss in gate._stage_losses(
-            source, set(ordered[start : start + 200]), include_no_evaluation=True
-        ):
-            key = (loss.lottery_type, loss.strategy_id, loss.strategy_version)
-            losses.setdefault(key, []).append(loss)
-    result = preview.preview_database(source, full_only=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending_losses = pool.submit(_shared_losses, source, ordered)
+        result = preview.preview_database(source, full_only=True)
+        losses = pending_losses.result()
     standings: dict[Key, tuple[bool | None, list[str], list[str]]] = {}
     for lottery in result["lotteries"]:
         for strategy in lottery["strategies"]:

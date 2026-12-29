@@ -22,6 +22,7 @@ from tools.msa_merge_safety import (
 from tools.msa_merge_space import estimate_stage, lease_root, require_space
 from tools.msa_stage_full_rank import (
     StageRank,
+    apply_activated_holds,
     format_rank_report,
     require_named_zero_rank_exceptions,
 )
@@ -962,6 +963,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
 
     # Silent when nothing would be held, so ordinary stages print exactly as before.
     hold_lines: list[str] = []
+    rank_holds: tuple[ActivatedHold, ...] = ()
     if hooks.selection_boundary is not None and not selection_boundary_ok:
         checks.append(
             _Check(
@@ -975,6 +977,8 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         try:
             holds = hooks.activated_holds(target, source)
             if holds:
+                if not takeover_ready:
+                    rank_holds = holds
                 hold_lines = format_activated_holds(holds)
                 if schema_ok:
                     try:
@@ -1087,6 +1091,7 @@ def run_source_preflight(source_arg: Path, hooks: SourcePreflightHooks) -> int:
         step_started = start_step()
         try:
             ranks = hooks.full_rank(source)
+            ranks = apply_activated_holds(ranks, rank_holds)
             rank_lines = format_rank_report(ranks)
             require_named_zero_rank_exceptions(ranks, hooks.allow_zero_rank_strategies)
             checks.append(_Check("full rank", True, rank_lines[0]))

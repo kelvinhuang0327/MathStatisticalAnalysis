@@ -145,6 +145,7 @@ from tools.msa_merge_runtime import (
 from tools.msa_scratch_clone_guard import _record_from_sidecar, _sqlite_header_version
 from tools.msa_stage_full_rank import (
     StageRank,
+    apply_activated_holds,
     format_rank_report,
     inspect_stage,
     rank_approval,
@@ -4731,6 +4732,7 @@ def _merge_and_activate_single_version_cohorts_impl(
     ):
         raise ValueError("approved backup path is outside the target backup directory or exists")
     ranks = _inspect_source_rank(source)
+    ranks = apply_activated_holds(ranks, activated_holds)
     for line in format_rank_report(ranks):
         print(line)
     accepted_zero_rank = require_named_zero_rank_exceptions(ranks, allow_zero_rank_strategies)
@@ -5779,6 +5781,8 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 paths=lease_paths,
             )
             ranks = _inspect_source_rank(source)
+            if takeover is None:
+                ranks = apply_activated_holds(ranks, activated_holds)
             for line in format_rank_report(ranks):
                 print(line)
             accepted_zero_rank = require_named_zero_rank_exceptions(

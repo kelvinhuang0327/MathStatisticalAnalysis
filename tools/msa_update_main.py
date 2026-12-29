@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -21,7 +22,7 @@ from typing import Any, TextIO, cast
 
 DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REMOVE_LIMIT = 25
-REMOVE_SCAN_WORKERS = 4
+REMOVE_SCAN_WORKERS = 64
 
 
 def send_macos_notification(message: str) -> None:
@@ -795,23 +796,7 @@ def _parse_worktrees(output: str) -> list[dict[str, str | bool]]:
     return worktrees
 
 
-def _protected_worktree_paths(main_checkout: Path) -> list[tuple[Path, bool]]:
-    protected_file = main_checkout / "tools" / "protected_paths.txt"
-    lines = protected_file.read_text(encoding="utf-8").splitlines()
-    scratch_root = (main_checkout / ".task-data" / "_scratch").resolve()
-    paths: list[tuple[Path, bool]] = []
-    for raw_line in lines:
-        value = raw_line.strip()
-        if not value or value.startswith("#"):
-            continue
-        path = Path(value)
-        if path.is_absolute():
-            container = path.name in {".task-data", ".worktrees"} or path.resolve() == scratch_root
-            paths.append((path, container))
-    return paths
-
-
-def _recent_merge_second_parents(main_checkout: Path) -> tuple[set[str], set[str]]:
+def _recent_merge_second_parents(main_checkout: Path) -> set[str]:
     main_ref = "refs/remotes/origin/main"
     cutoff = int((datetime.now(UTC) - timedelta(days=30)).timestamp())
     merges = _git_output(
@@ -830,29 +815,7 @@ def _recent_merge_second_parents(main_checkout: Path) -> tuple[set[str], set[str
         if commit_time >= cutoff:
             second_parents.add(fields[3])
 
-    first_parent_output = _git_output(["rev-list", "--first-parent", main_ref], main_checkout)
-    first_parent_chain = set(first_parent_output.splitlines())
-    return second_parents, first_parent_chain
-
-
-def _clean_worktree_status(path: Path, main_checkout: Path) -> bool:
-    result = _git(
-        [
-            "-c",
-            "core.fsmonitor=false",
-            "--no-optional-locks",
-            "-C",
-            str(path),
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=normal",
-        ],
-        main_checkout,
-    )
-    if result.returncode != 0:
-        raise ValueError(f"cannot inspect worktree status for {path}: {result.stderr.strip()}")
-    return not result.stdout
+    return second_parents
 
 
 def _load_msa_delete_module() -> Any:
@@ -868,18 +831,14 @@ def _load_msa_delete_module() -> Any:
 
 
 def _merged_clean_worktrees(main_checkout: Path, *, workers: int = 1) -> list[Path]:
-    msa_delete = _load_msa_delete_module()
+    del workers  # Safety and worktree state are assessed once by msa_delete's batch scan.
     listing = _git_output(["worktree", "list", "--porcelain"], main_checkout)
-    second_parents, first_parent_chain = _recent_merge_second_parents(main_checkout)
-    protected = msa_delete.ProtectionSnapshot(
-        paths=[
-            msa_delete.ProtectedPath(path, "tools/protected_paths.txt", container)
-            for path, container in _protected_worktree_paths(main_checkout)
-        ]
-    )
-    prepared_protections = msa_delete.prepare_protected_paths(protected)
+    # A worktree is merged whenever its HEAD is reachable from origin/main.
+    # Looking only at recent merge second parents misses mainline HEADs and
+    # older merged commits, which can remain parked indefinitely.
+    merged_commits = set(_git_output(["rev-list", "origin/main"], main_checkout).splitlines())
     primary = main_checkout.resolve()
-    unchecked: list[Path] = []
+    candidates: list[Path] = []
     for record in _parse_worktrees(listing):
         raw_path = record.get("worktree")
         head = record.get("HEAD")
@@ -888,49 +847,31 @@ def _merged_clean_worktrees(main_checkout: Path, *, workers: int = 1) -> list[Pa
         path = Path(raw_path).resolve()
         if path == primary:
             continue
+        if not path.is_dir():
+            continue
         if record.get("locked") or record.get("prunable"):
             continue
-        if head not in second_parents or head in first_parent_chain:
+        if head not in merged_commits:
             continue
-        if msa_delete.protected_overlap(path, protected, prepared_protections) is not None:
-            continue
-        unchecked.append(path)
-
-    def is_clean(path: Path) -> bool:
-        return _clean_worktree_status(path, main_checkout)
-
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        clean = list(executor.map(is_clean, unchecked))
-    return sorted((path for path, ok in zip(unchecked, clean, strict=True) if ok), key=str)
+        candidates.append(path)
+    return sorted(candidates, key=str)
 
 
-def _worktree_du_bytes(path: Path) -> int | None:
-    try:
-        result = subprocess.run(
-            ["du", "-sk", str(path)],
-            cwd=path.parent,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    try:
-        return int(result.stdout.split(maxsplit=1)[0]) * 1024
-    except (IndexError, ValueError):
-        return None
-
-
-def _candidate_du_total(candidates: list[Path]) -> tuple[int, int]:
-    if not candidates:
-        return 0, 0
-    with ThreadPoolExecutor(max_workers=min(64, len(candidates))) as executor:
-        sizes = list(executor.map(_worktree_du_bytes, candidates))
-    known = [size for size in sizes if size is not None]
-    return sum(known), len(sizes) - len(known)
+def _worktree_groups(main_checkout: Path, candidates: list[Path]) -> dict[str, list[Path]]:
+    """Split recently merged branch tips from older/mainline parked worktrees."""
+    second_parents = _recent_merge_second_parents(main_checkout)
+    records = _parse_worktrees(_git_output(["worktree", "list", "--porcelain"], main_checkout))
+    heads: dict[Path, str] = {}
+    for record in records:
+        raw_path = record.get("worktree")
+        head = record.get("HEAD")
+        if isinstance(raw_path, str) and isinstance(head, str):
+            heads[Path(raw_path).resolve()] = head
+    groups: dict[str, list[Path]] = {"branch-tip": [], "parked-merged": []}
+    for path in candidates:
+        group = "branch-tip" if heads.get(path) in second_parents else "parked-merged"
+        groups[group].append(path)
+    return groups
 
 
 def _write_reclaim_list(main_checkout: Path, candidates: list[Path]) -> Path:
@@ -945,36 +886,113 @@ def _write_reclaim_list(main_checkout: Path, candidates: list[Path]) -> Path:
 
 
 def _print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
+    preview_started = time.monotonic()
     candidates = _merged_clean_worktrees(main_checkout)
+    discovery_seconds = time.monotonic() - preview_started
     if not candidates:
         print("Reclaim hint: candidates=0; no clean merged worktrees are eligible.", file=stdout)
         return
+    msa_delete = _load_msa_delete_module()
+    runtime = msa_delete.default_runtime()
+    manager = msa_delete.DeleteManager(runtime, msa_delete._capture_execution_guard(runtime))
+    manager._batch_cache_enabled = True
+    manager._superseded_batch = list(candidates)
+    manager.prepare_recent_conversation_paths([str(path) for path in candidates])
+    manager._collect_protections()
+    manager._processes_using_worktree(candidates[0])
+    setup_seconds = time.monotonic() - preview_started - discovery_seconds
+    allowed: list[Path] = []
+    estimated_bytes: dict[Path, int | None] = {}
+    blocked: dict[str, int] = {}
 
-    total_bytes, unknown_count = _candidate_du_total(candidates)
-    listing = _write_reclaim_list(main_checkout, candidates)
+    def assess(path: Path) -> Any:
+        return msa_delete.assess_recent_use(manager, str(path))
+
+    with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
+        assessments = list(executor.map(assess, candidates))
+    recent_seconds = time.monotonic() - preview_started - discovery_seconds - setup_seconds
+    idle: list[Path] = []
+    for path, assessment in zip(candidates, assessments, strict=True):
+        manager.cache_recent_use_assessment(str(path), assessment)
+        if assessment.recent or assessment.error:
+            category = "24 小時內使用" if assessment.recent else "無法確認近期使用狀態"
+            blocked[category] = blocked.get(category, 0) + 1
+        else:
+            idle.append(path)
+    process_snapshot = manager._worktree_process_assessments
+    if process_snapshot is not None:
+        without_active_processes: list[Path] = []
+        for path in idle:
+            if process_snapshot.get(path.resolve()):
+                blocked["程序使用中"] = blocked.get("程序使用中", 0) + 1
+            else:
+                without_active_processes.append(path)
+        idle = without_active_processes
+    with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
+        decisions = list(executor.map(manager.evaluate, (str(path) for path in idle)))
+    decision_seconds = (
+        time.monotonic() - preview_started - discovery_seconds - setup_seconds - recent_seconds
+    )
+    for path, decision in zip(idle, decisions, strict=True):
+        if decision.allowed:
+            allowed.append(path)
+            estimated_bytes[path] = decision.size_bytes
+        else:
+            reason = decision.reason
+            if "未提交" in reason or "dirty" in reason.lower():
+                category = "未提交改動"
+            elif "未推送" in reason:
+                category = "未推送提交"
+            elif "近期" in reason or "最近" in reason:
+                category = "24 小時內使用"
+            elif "程序" in reason or "PID" in reason:
+                category = "程序使用中"
+            elif "任務" in reason or "工作" in reason or "holder" in reason.lower():
+                category = "任務/重工作引用"
+            elif "保護" in reason:
+                category = "受保護路徑"
+            else:
+                category = "其他安全檢查"
+            blocked[category] = blocked.get(category, 0) + 1
+    size_seconds = 0.0
+    unknown_count = sum(size is None for size in estimated_bytes.values())
+    listing = _write_reclaim_list(main_checkout, allowed) if allowed else None
     root = main_checkout.resolve()
-    command = " ".join(
-        [
-            shlex.quote(str(root / ".venv/bin/python")),
-            "-B",
-            shlex.quote(str(root / "tools/msa_delete.py")),
-            "--execute",
-            "--from-list",
-            shlex.quote(str(listing.resolve())),
-        ]
-    )
+    groups = _worktree_groups(main_checkout, allowed)
+    size_by_path = {path: size or 0 for path, size in estimated_bytes.items()}
     print(
-        f"Reclaim hint: candidates={len(candidates)} du_total_bytes={total_bytes} "
-        f"du_unknown={unknown_count}",
+        f"Reclaim hint: candidates={len(allowed)} branch-tip={len(groups['branch-tip'])} "
+        f"estimated_bytes={sum(size_by_path[path] for path in groups['branch-tip'])} "
+        f"parked-merged={len(groups['parked-merged'])} "
+        f"estimated_bytes={sum(size_by_path[path] for path in groups['parked-merged'])} "
+        f"blocked={sum(blocked.values())} size_unknown={unknown_count}",
         file=stdout,
     )
-    print(f"List: {listing.resolve()}", file=stdout)
-    print(f"Owner command: {command}", file=stdout)
+    print(f"Blocked reasons: {blocked or 'none'}", file=stdout)
     print(
-        "msa_delete 會在 y 前重新預覽，被擋的項目會自動略過；執行期間不要合併 PR；"  # noqa: RUF001
-        "y 要在同一分頁輸入。",
+        f"Preview timing: discovery={discovery_seconds:.2f}s setup={setup_seconds:.2f}s "
+        f"recent={recent_seconds:.2f}s decisions={decision_seconds:.2f}s "
+        f"private-size={size_seconds:.2f}s total={time.monotonic() - preview_started:.2f}s",
         file=stdout,
     )
+    if listing is not None:
+        command = " ".join(
+            [
+                shlex.quote(str(root / ".venv/bin/python")),
+                "-B",
+                shlex.quote(str(root / "tools/msa_delete.py")),
+                "--execute",
+                "--from-list",
+                shlex.quote(str(listing.resolve())),
+            ]
+        )
+        print(f"List: {listing.resolve()}", file=stdout)
+        print(f"Owner command: {command}", file=stdout)
+        print(
+            "msa_delete 會在 y 前重新預覽，被擋的項目會自動略過；執行期間不要合併 PR；"  # noqa: RUF001
+            "y 要在同一分頁輸入。",
+            file=stdout,
+        )
 
 
 def _safe_print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
@@ -1046,6 +1064,7 @@ def _remove_merged_locked(
     targets: list[str] = []
     decisions: list[Any] = []
     blocked = 0
+    blocked_reasons: dict[str, int] = {}
 
     def assess(name: str) -> Any:
         return msa_delete.assess_recent_use(manager, name)
@@ -1064,10 +1083,24 @@ def _remove_merged_locked(
             # Recently used ones are certain to be blocked: do not measure them.
             if assessment.recent or assessment.error:
                 blocked += 1
+                category = "24 小時內使用" if assessment.recent else "無法確認近期使用狀態"
+                blocked_reasons[category] = blocked_reasons.get(category, 0) + 1
             else:
                 idle.append(path)
-        ranked = _ranked_by_private_size(msa_delete, idle)
         manager._collect_protections()
+        if idle:
+            manager._processes_using_worktree(idle[0])
+            process_snapshot = manager._worktree_process_assessments
+            if process_snapshot is not None:
+                without_active_processes: list[Path] = []
+                for path in idle:
+                    if process_snapshot.get(path.resolve()):
+                        blocked += 1
+                        blocked_reasons["程序使用中"] = blocked_reasons.get("程序使用中", 0) + 1
+                    else:
+                        without_active_processes.append(path)
+                idle = without_active_processes
+        ranked = _ranked_by_private_size(msa_delete, idle)
         for start in range(0, len(ranked), REMOVE_SCAN_WORKERS):
             if len(targets) >= limit:
                 break
@@ -1087,9 +1120,21 @@ def _remove_merged_locked(
                     decisions.append(decision)
                 else:
                     blocked += 1
+                    reason = decision.reason
+                    category = (
+                        "未提交改動" if "未提交" in reason else
+                        "未推送提交" if "未推送" in reason else
+                        "24 小時內使用" if "近期" in reason or "最近" in reason else
+                        "程序使用中" if "程序" in reason or "PID" in reason else
+                        "受保護路徑" if "保護" in reason else
+                        "任務/重工作引用" if "任務" in reason or "holder" in reason.lower() else
+                        "其他安全檢查"
+                    )
+                    blocked_reasons[category] = blocked_reasons.get(category, 0) + 1
 
     if not targets:
         print(f"沒有可移除的工作樹 (安全判斷擋下 {blocked} 棵)。", file=stdout)
+        print(f"擋下原因: {blocked_reasons or '無'}", file=stdout)
         return
 
     files: dict[tuple[int, int], int] = {}
@@ -1098,6 +1143,26 @@ def _remove_merged_locked(
     print(
         f"可移除 {len(targets)} 棵 (一次最多 {limit} 棵; 本次檢查另擋下 {blocked} 棵), "
         f"預期至少釋出 {msa_delete._format_size(sum(files.values()))}",
+        file=stdout,
+    )
+    groups = _worktree_groups(main_checkout, [Path(target) for target in targets])
+    group_bytes: dict[str, int] = {"branch-tip": 0, "parked-merged": 0}
+    for group_name, group_paths in groups.items():
+        group_bytes[group_name] = sum(
+            sum(
+                cast(
+                    dict[tuple[int, int], int],
+                    manager.private_sizes[str(path)].files or {},
+                ).values()
+            )
+            for path in group_paths
+        )
+    print(
+        f"類別: 近期分支終點 {len(groups['branch-tip'])} 棵 / "
+        f"{msa_delete._format_size(group_bytes['branch-tip'])}; "
+        f"停在已合併提交 {len(groups['parked-merged'])} 棵 / "
+        f"{msa_delete._format_size(group_bytes['parked-merged'])}; "
+        f"擋下原因: {blocked_reasons or '無'}",
         file=stdout,
     )
     print("獨占空間前 10 大:", file=stdout)

@@ -189,10 +189,16 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
     def no_processes(_main_checkout: Path) -> list[msa_update_main.ProcessAssessment]:
         return []
 
+    def no_worktree_processes(
+        worktrees: list[Path],
+    ) -> dict[Path, list[msa_update_main.ProcessAssessment]]:
+        return {path.resolve(): [] for path in worktrees}
+
     monkeypatch.setattr(msa_delete, "default_runtime", lambda: runtime)
     monkeypatch.setattr(msa_delete, "check_main_freshness", no_freshness_block)
     stub_official_tool_version(monkeypatch, msa_delete)
     monkeypatch.setattr(msa_update_main, "inspect_processes", no_processes)
+    monkeypatch.setattr(msa_update_main, "inspect_processes_by_checkout", no_worktree_processes)
     return Repo(primary, seed, removable, kept)
 
 
@@ -207,6 +213,36 @@ def test_yes_removes_only_the_three_safe_worktrees(repo: Repo) -> None:
     assert "獨占空間前 10 大" in text
     assert text.index("可移除 3 棵") < text.index("請輸入一次小寫 y")
     assert "實際移除 3 棵" in text
+
+
+def test_merged_candidates_include_main_head_and_older_merged_commit(repo: Repo) -> None:
+    parked_main = repo.primary.parent / "parked-main-head"
+    parked_old = repo.primary.parent / "parked-old-merged"
+    main_head = git("rev-parse", "origin/main", cwd=repo.primary)
+    old_merged = git("rev-parse", "origin/base-only", cwd=repo.primary)
+    git("worktree", "add", "--detach", str(parked_main), main_head, cwd=repo.primary)
+    git("worktree", "add", "--detach", str(parked_old), old_merged, cwd=repo.primary)
+    _age(parked_main)
+    _age(parked_old)
+
+    candidates = msa_update_main._merged_clean_worktrees(repo.primary)  # pyright: ignore[reportPrivateUsage]
+
+    assert {parked_main.resolve(), parked_old.resolve(), *repo.removable}.issubset(set(candidates))
+
+
+def test_reclaim_hint_does_not_list_fresh_main_head_worktree(repo: Repo) -> None:
+    fresh = repo.primary.parent / "fresh-main-head"
+    main_head = git("rev-parse", "origin/main", cwd=repo.primary)
+    git("worktree", "add", "--detach", str(fresh), main_head, cwd=repo.primary)
+    output = io.StringIO()
+
+    assert repo.update(io.StringIO(), output, "--reclaim-hint-only") == 0
+
+    text = output.getvalue()
+    assert "Blocked reasons:" in text
+    list_line = next(line for line in text.splitlines() if line.startswith("List: "))
+    list_path = Path(list_line.removeprefix("List: "))
+    assert str(fresh) not in list_path.read_text(encoding="utf-8")
 
 
 def test_limit_caps_one_run(repo: Repo) -> None:

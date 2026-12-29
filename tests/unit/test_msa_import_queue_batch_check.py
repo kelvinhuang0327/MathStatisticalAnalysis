@@ -766,8 +766,12 @@ def test_k4_single_file_merge_unchanged(
         master, slave = pty.openpty()
         type_answer_when_prompted(monkeypatch, master, b"y\n")
         try:
-            with os.fdopen(slave, "r", encoding="utf-8") as terminal:
-                monkeypatch.setattr("sys.stdin", terminal)
+            # A nested context restores sys.stdin before the terminal closes.
+            with (
+                os.fdopen(slave, "r", encoding="utf-8") as terminal,
+                monkeypatch.context() as patch,
+            ):
+                patch.setattr("sys.stdin", terminal)
                 assert (
                     merge.main(
                         [

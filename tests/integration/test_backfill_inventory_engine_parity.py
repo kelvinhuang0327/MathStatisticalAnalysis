@@ -122,6 +122,11 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         ),
         (
             LotteryType.BIG_LOTTO,
+            "research_cwmc_borda_ranked_tail_single_replacement_k5_r1",
+            "CWMC_BORDA_RANKED_TAIL_SINGLE_REPLACEMENT_V1",
+        ),
+        (
+            LotteryType.BIG_LOTTO,
             "biglotto__test_4bet_dcb__3c7e3e661ad8__rank_successor",
             "v1.0",
         ),

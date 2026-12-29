@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tools import msa_stage_full_rank
 from tools import msa_stage_rank_preview as preview
 
 from lottolab.application.replay_official_ranking import BigLottoExpectations
@@ -276,6 +277,23 @@ def test_opening_warmup_middle_gap_and_failed_cell_are_distinguished(tmp_path: P
     assert strategies["failed-cell"]["windows"]["FULL"]["gaps"] == [
         {"type": "FAILED", "position": "middle", "count": 1, "draw_ids": [draws[1]]}
     ]
+
+
+def test_full_rank_inspection_reports_missing_periods(tmp_path: Path) -> None:
+    database = tmp_path / "stage.sqlite3"
+    _create_stage(database)
+    draws = _draw_ids(200, 4)
+    with sqlite3.connect(database) as connection:
+        _add_run(
+            connection, run_id="missing", lottery="BIG_LOTTO", strategy_id="missing",
+            draw_ids=draws, statuses={draws[0]: "COMPLETE", draws[1]: None,
+                                     draws[2]: "COMPLETE", draws[3]: "COMPLETE"},
+        )
+    (result,) = msa_stage_full_rank.inspect_stage(database)
+    assert result.ranked is False
+    assert result.total_periods == 4
+    assert "MISSING" in result.reasons
+    assert draws[1] in result.draw_ids
 
 
 def test_multiple_execution_versions_are_undetermined(tmp_path: Path) -> None:

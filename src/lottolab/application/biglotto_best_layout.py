@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from types import MappingProxyType
 
+from lottolab.research.biglotto_k5_parent_portfolios import FIXED_DISJOINT_K5
+
 type Ticket = tuple[int, ...]
 type Tickets = tuple[Ticket, ...]
 
@@ -28,13 +30,7 @@ BEST_LAYOUT_TICKETS: Mapping[int, Tickets] = MappingProxyType(
         (38, 39, 40, 41, 42, 43),
         (44, 45, 46, 47, 48, 49),
     ),
-    5: (
-        (20, 21, 22, 23, 24, 25),
-        (26, 27, 28, 29, 30, 31),
-        (32, 33, 34, 35, 36, 37),
-        (38, 39, 40, 41, 42, 43),
-        (44, 45, 46, 47, 48, 49),
-    ),
+    5: FIXED_DISJOINT_K5,
     6: (
         (14, 15, 16, 17, 18, 19),
         (20, 21, 22, 23, 24, 25),

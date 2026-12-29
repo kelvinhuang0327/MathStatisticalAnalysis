@@ -9,13 +9,18 @@ from datetime import date
 from itertools import combinations
 from threading import Lock
 
-from lottolab.application.biglotto_consensus_k5 import ConsensusRankedSupplementK5
-from lottolab.application.biglotto_rank30_k5 import Rank30K5
-from lottolab.application.biglotto_wide_marginal_coverage import FixedDisjointK5
 from lottolab.domain import era_scorer
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw, ReplayTicket
 from lottolab.domain.prize_evaluation import evaluate_historical_lottery_prize
+from lottolab.research import (
+    biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1 as ranker,
+)
+from lottolab.research.biglotto_k5_parent_portfolios import (
+    consensus_ranked_parent,
+    fixed_disjoint_portfolio,
+    rank30_portfolio,
+)
 from lottolab.strategies.adapters.base import (
     CausalDrawRow,
     InsufficientHistory,
@@ -29,12 +34,10 @@ type Tickets = tuple[Ticket, ...]
 
 _MOVE_LOOKBACK = 751
 _MOVE_CANDIDATE_SWAPS = 360
+_MOVE_PARENT_MIN_HISTORY = ranker.MINIMUM_HISTORY
 _PAIR_LOOKBACK = 251
 _PAIR_OVERLAP_CUTOFF = 19
-_MOVE_PARENT = ConsensusRankedSupplementK5()
-_RANK30 = Rank30K5()
-_FIXED = FixedDisjointK5()
-_PAIR_PARENT_MIN_HISTORY = max(_RANK30.min_history, _FIXED.min_history)
+_PAIR_PARENT_MIN_HISTORY = ranker.MINIMUM_HISTORY
 _PORTFOLIO_CACHE_LIMIT = 4096
 _PAIR_PORTFOLIO_CACHE: OrderedDict[
     bytes, tuple[Tickets, Tickets]
@@ -214,10 +217,9 @@ def _parent_portfolios(
         if cached is not None:
             _PAIR_PORTFOLIO_CACHE.move_to_end(fingerprint)
             return cached
-    portfolios = (
-        _RANK30.get_bets_for_target(causal_prefix, LotteryType.BIG_LOTTO, target_id),
-        _FIXED.get_bets_for_target(causal_prefix, LotteryType.BIG_LOTTO, target_id),
-    )
+    del target_id
+    number_history = tuple(row.numbers for row in causal_prefix)
+    portfolios = (rank30_portfolio(number_history), fixed_disjoint_portfolio())
     _validate_portfolio(portfolios[0], "K5PAIR10 Rank30 parent")
     _validate_portfolio(portfolios[1], "K5PAIR10 fixed parent")
     with _PAIR_CACHE_LOCK:
@@ -276,7 +278,7 @@ class BigLottoMove10Swap360K5Adapter(PortfolioBetAdapter):
     strategy_id = "research_k5_move10_swap360_751"
     strategy_name = "大樂透 K5 Borda 排名池 360 次跨注互換"
     strategy_version = "K5MOVE10_SWAP360_V1"
-    min_history = max(_MOVE_PARENT.min_history, _MOVE_LOOKBACK)
+    min_history = max(_MOVE_PARENT_MIN_HISTORY, _MOVE_LOOKBACK)
     supported_lottery_types = (LotteryType.BIG_LOTTO,)
     native_ticket_count = 5
 
@@ -294,8 +296,9 @@ class BigLottoMove10Swap360K5Adapter(PortfolioBetAdapter):
                 f"{self.strategy_id}: needs {self.min_history} prior draws, got {len(history)}"
             )
         causal = _validated_history(history, target, self.strategy_id)
-        parent = _MOVE_PARENT.get_bets_for_target(
-            causal, LotteryType.BIG_LOTTO, target.draw_number
+        parent = consensus_ranked_parent(
+            tuple(row.numbers for row in causal),
+            int(target.draw_number) < era_scorer.BOUNDARY,
         )
         training = history[-_MOVE_LOOKBACK:]
         selected = _choose_move10_layout(parent, training)

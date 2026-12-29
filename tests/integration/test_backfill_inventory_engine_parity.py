@@ -214,7 +214,16 @@ def test_inventory_capabilities_match_real_worker_bindings() -> None:
         )
     }
     exposed = {key for key, row in rows.items() if row.backfill_runnable}
-    assert exposed == set(engine)
+    engine_identities = set(engine)
+    assert engine_identities <= set(rows)
+    no_formal_history = {
+        identity for identity in engine_identities if rows[identity].reconstructable is not True
+    }
+    assert exposed == engine_identities - no_formal_history
+    assert all(rows[identity].backfill_native_binding is True for identity in engine_identities)
+    for identity in no_formal_history:
+        assert rows[identity].backfill_runnable is False
+        assert rows[identity].execution_block_reason == "NO_RECONSTRUCTABLE_REPLAY_DATA"
     assert other_lottery_layouts <= exposed
     assert fixed_layout_references <= exposed
     assert expected_new_identities <= exposed

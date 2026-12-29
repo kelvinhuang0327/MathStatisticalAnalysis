@@ -9,6 +9,10 @@ from lottolab.domain.draws import LotteryType
 from lottolab.research import (
     biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1 as ranker,
 )
+from lottolab.research.biglotto_k5_parent_portfolios import (
+    ranked_numbers,
+    tickets_from_ranked_numbers,
+)
 from lottolab.strategies.adapters.base import (
     CausalDrawRow,
     InvalidOutput,
@@ -20,47 +24,6 @@ type Allocation = Literal["consecutive", "serpentine"]
 RANKED_NUMBER_COUNT = 30
 TICKET_COUNT = 5
 NUMBERS_PER_TICKET = 6
-
-
-def tickets_from_ranked_numbers(
-    ranked_numbers: tuple[int, ...], allocation: Allocation
-) -> Tickets:
-    """Partition exactly thirty ranked values into five disjoint six-number tickets."""
-
-    if (
-        len(ranked_numbers) != RANKED_NUMBER_COUNT
-        or len(set(ranked_numbers)) != RANKED_NUMBER_COUNT
-        or any(type(number) is not int or not 1 <= number <= 49 for number in ranked_numbers)
-    ):
-        raise ValueError("expected thirty distinct integer numbers in 1..49")
-    if allocation not in {"consecutive", "serpentine"}:
-        raise ValueError("unknown rank-30 allocation")
-
-    tickets: list[list[int]] = [[] for _ in range(TICKET_COUNT)]
-    if allocation == "consecutive":
-        for ticket_index in range(TICKET_COUNT):
-            start = ticket_index * NUMBERS_PER_TICKET
-            tickets[ticket_index].extend(
-                ranked_numbers[start : start + NUMBERS_PER_TICKET]
-            )
-    else:
-        for round_index in range(NUMBERS_PER_TICKET):
-            start = round_index * TICKET_COUNT
-            numbers = ranked_numbers[start : start + TICKET_COUNT]
-            ticket_order = (
-                range(TICKET_COUNT)
-                if round_index % 2 == 0
-                else range(TICKET_COUNT - 1, -1, -1)
-            )
-            for ticket_index, number in zip(ticket_order, numbers, strict=True):
-                tickets[ticket_index].append(number)
-
-    result = tuple(tuple(sorted(ticket)) for ticket in tickets)
-    if any(len(ticket) != NUMBERS_PER_TICKET for ticket in result):
-        raise ValueError("each rank-30 ticket must contain six numbers")
-    if len({number for ticket in result for number in ticket}) != RANKED_NUMBER_COUNT:
-        raise ValueError("rank-30 allocation must not overlap tickets")
-    return result
 
 
 def _issue(value: str) -> int:
@@ -103,9 +66,7 @@ class Rank30K5(TargetAwarePortfolioBetAdapter):
             previous_issue, previous_date = issue, row.date
 
         prior_numbers = tuple(row.numbers for row in history[-self.min_history :])
-        ordered = ranker.calculate_fused_number_ranking(
-            prior_numbers, len(prior_numbers)
-        ).ORDERED_NUMBERS[:RANKED_NUMBER_COUNT]
+        ordered = ranked_numbers(prior_numbers, RANKED_NUMBER_COUNT)
         return tickets_from_ranked_numbers(ordered, self.allocation)
 
 

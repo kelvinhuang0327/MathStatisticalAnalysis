@@ -310,15 +310,13 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_switch_r9"] = (
 )
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_move_pair10"] = (
     "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
-    "src/lottolab/application/biglotto_consensus_k5.py",
-    "src/lottolab/application/biglotto_cross_k5.py",
-    "src/lottolab/application/biglotto_wide_marginal_coverage.py",
-    "src/lottolab/application/biglotto_rank30_k5.py",
-    "src/lottolab/application/biglotto_best_layout.py",
+    "src/lottolab/research/biglotto_k5_parent_portfolios.py",
+    "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
     "src/lottolab/domain/prize_evaluation.py",
     "src/lottolab/domain/era_scorer.py",
+    "src/lottolab/domain/historical_replay.py",
+    "src/lottolab/domain/draws.py",
     "src/lottolab/strategies/adapters/base.py",
-    "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
 )
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["spr3_source_parity"] = (
     "src/lottolab/strategies/adapters/biglotto_spr3_source_parity.py",
@@ -494,6 +492,7 @@ def _native_implementation_fingerprint(
             "conditional_te",
             "marginal_coverage",
             "marginal_coverage_wide",
+            "k5_move_pair10",
             "single_exchange",
             "k5_borda_interleaved",
             "ehg4",

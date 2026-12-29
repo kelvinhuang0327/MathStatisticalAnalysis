@@ -6,12 +6,19 @@ from typing import ClassVar, Literal
 
 from lottolab.application.biglotto_best_layout import Tickets
 from lottolab.application.biglotto_cross_k5 import (
-    tickets_from_components,
     weighted_first_ten,
 )
+from lottolab.domain import era_scorer
 from lottolab.domain.draws import LotteryType
 from lottolab.research import (
     biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1 as ranker,
+)
+from lottolab.research.biglotto_k5_parent_portfolios import (
+    combine_first_ten,
+    ranked_numbers,
+)
+from lottolab.research.biglotto_k5_parent_portfolios import (
+    consensus_portfolios as build_consensus_portfolios,
 )
 from lottolab.strategies.adapters.base import (
     CausalDrawRow,
@@ -35,38 +42,6 @@ def _issue(value: str) -> int:
     return int(value)
 
 
-def combine_first_ten(
-    weighted: tuple[int, ...], ranked: tuple[int, ...]
-) -> tuple[int, ...]:
-    """Combine the shared ten-number set by fixed equal-weight Borda ranks."""
-    if (
-        len(weighted) != FIRST_POOL_COUNT
-        or len(set(weighted)) != FIRST_POOL_COUNT
-        or len(ranked) < FIRST_POOL_COUNT
-        or len(set(ranked[:FIRST_POOL_COUNT])) != FIRST_POOL_COUNT
-        or set(weighted) != set(ranked[:FIRST_POOL_COUNT])
-        or any(type(number) is not int or not 1 <= number <= 49 for number in weighted)
-        or any(
-            type(number) is not int or not 1 <= number <= 49
-            for number in ranked[:FIRST_POOL_COUNT]
-        )
-    ):
-        raise ValueError("weighted and fused top ten must contain the same ten distinct numbers")
-
-    weighted_rank = {number: index for index, number in enumerate(weighted, start=1)}
-    fused_rank = {number: index for index, number in enumerate(ranked[:FIRST_POOL_COUNT], start=1)}
-    return tuple(
-        sorted(
-            weighted_rank,
-            key=lambda number: (
-                weighted_rank[number] + fused_rank[number],
-                fused_rank[number],
-                number,
-            ),
-        )
-    )
-
-
 def _ranked_numbers(history: tuple[CausalDrawRow, ...], target_draw_id: str) -> tuple[int, ...]:
     target = _issue(target_draw_id)
     if len(history) < MINIMUM_HISTORY:
@@ -81,10 +56,7 @@ def _ranked_numbers(history: tuple[CausalDrawRow, ...], target_draw_id: str) -> 
             raise InvalidOutput("history must be chronological and strictly prior")
         previous_issue, previous_date = issue, row.date
 
-    recent = history[-MINIMUM_HISTORY:]
-    ordered = ranker.calculate_fused_number_ranking(
-        tuple(row.numbers for row in recent), len(recent)
-    ).ORDERED_NUMBERS
+    ordered = ranked_numbers(tuple(row.numbers for row in history), 49)
     if (
         len(ordered) != 49
         or len(set(ordered)) != 49
@@ -116,19 +88,12 @@ def consensus_portfolio(
 def consensus_portfolios(
     history: tuple[CausalDrawRow, ...], target_draw_id: str
 ) -> dict[SupplementMode, Tickets]:
-    """Build both frozen supplements from one causal fused-ranking calculation."""
+    """Build both frozen supplements from the shared pure K5 parent core."""
     target = _issue(target_draw_id)
-    ranked = _ranked_numbers(history, str(target))
-    first_ten = combine_first_ten(
-        weighted_first_ten(history, str(target)), ranked
+    _ranked_numbers(history, str(target))
+    return build_consensus_portfolios(
+        tuple(row.numbers for row in history), target < era_scorer.BOUNDARY
     )
-    first_set = set(first_ten)
-    ascending = tuple(number for number in range(1, 50) if number not in first_set)[:20]
-    fused_tail = tuple(ranked[FIRST_POOL_COUNT:RANKED_NUMBER_COUNT])
-    return {
-        "ascending": tickets_from_components(first_ten, ascending),
-        "ranked": tickets_from_components(first_ten, fused_tail),
-    }
 
 
 class _ConsensusK5(TargetAwarePortfolioBetAdapter):

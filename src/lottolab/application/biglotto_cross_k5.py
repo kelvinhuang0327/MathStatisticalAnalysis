@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from functools import lru_cache
 from typing import ClassVar, Literal
 
 from lottolab.application.biglotto_best_layout import Tickets
-from lottolab.application.biglotto_wide_marginal_coverage import WeightedPool10K5
+from lottolab.domain import era_scorer
 from lottolab.domain.draws import LotteryType
 from lottolab.research import (
     biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1 as ranker,
+)
+from lottolab.research.biglotto_k5_parent_portfolios import (
+    ranked_numbers,
+    tickets_from_components,
+    weighted_first_ten_from_history,
 )
 from lottolab.strategies.adapters.base import (
     CausalDrawRow,
@@ -39,7 +43,7 @@ def _fused_ranking(history: tuple[CausalDrawRow, ...]) -> tuple[int, ...]:
     if len(history) < ranker.MINIMUM_HISTORY:
         raise ValueError("at least 751 earlier draws are required")
     main_numbers = tuple(row.numbers for row in history[-ranker.MINIMUM_HISTORY :])
-    ordered = ranker.calculate_fused_number_ranking(main_numbers, len(main_numbers)).ORDERED_NUMBERS
+    ordered = ranked_numbers(main_numbers, 49)
     if (
         len(ordered) != 49
         or len(set(ordered)) != 49
@@ -54,63 +58,12 @@ def weighted_first_ten(
 ) -> tuple[int, ...]:
     """Order the weighted parent numbers by frequency and their first occurrence."""
     target = _issue(target_draw_id)
-    parent_tickets = WeightedPool10K5(target).get_bets_for_target(
-        history, LotteryType.BIG_LOTTO, str(target)
-    )
-    frequencies: Counter[int] = Counter()
-    first_seen: dict[int, tuple[int, int]] = {}
-    for ticket_index, ticket in enumerate(parent_tickets):
-        for number_index, number in enumerate(ticket):
-            frequencies[number] += 1
-            first_seen.setdefault(number, (ticket_index, number_index))
-    ordered = tuple(
-        sorted(
-            frequencies,
-            key=lambda number: (-frequencies[number], *first_seen[number], number),
-        )
+    ordered = weighted_first_ten_from_history(
+        tuple(row.numbers for row in history), target < era_scorer.BOUNDARY
     )
     if len(ordered) != FIRST_POOL_COUNT:
         raise ValueError("weighted parent did not provide exactly ten pool numbers")
     return ordered
-
-
-def _validate_first_ten(first_ten: tuple[int, ...]) -> None:
-    if (
-        len(first_ten) != FIRST_POOL_COUNT
-        or len(set(first_ten)) != FIRST_POOL_COUNT
-        or any(type(number) is not int or not 1 <= number <= 49 for number in first_ten)
-    ):
-        raise ValueError("first ten must contain ten distinct Big Lotto numbers")
-
-
-def tickets_from_components(
-    first_ten: tuple[int, ...], supplemental_twenty: tuple[int, ...]
-) -> Tickets:
-    """Partition a fixed 10+20 ordered pool into five consecutive K5 tickets."""
-    _validate_first_ten(first_ten)
-    if (
-        len(supplemental_twenty) != 20
-        or len(set(supplemental_twenty)) != 20
-        or any(
-            type(number) is not int or not 1 <= number <= 49
-            for number in supplemental_twenty
-        )
-    ):
-        raise ValueError("supplemental pool must contain twenty distinct Big Lotto numbers")
-    combined = (*first_ten, *supplemental_twenty)
-    if len(set(combined)) != RANKED_NUMBER_COUNT:
-        raise ValueError("the first ten and supplemental twenty must be disjoint")
-    tickets = tuple(
-        tuple(sorted(combined[start : start + NUMBERS_PER_TICKET]))
-        for start in range(0, RANKED_NUMBER_COUNT, NUMBERS_PER_TICKET)
-    )
-    if (
-        len(tickets) != TICKET_COUNT
-        or any(len(ticket) != NUMBERS_PER_TICKET for ticket in tickets)
-        or len({number for ticket in tickets for number in ticket}) != RANKED_NUMBER_COUNT
-    ):
-        raise ValueError("invalid disjoint K5 portfolio")
-    return tickets
 
 
 def cross_portfolio(

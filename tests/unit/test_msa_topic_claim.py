@@ -39,7 +39,7 @@ def add_execution(
         text = owner_text or json.dumps(
             {
                 "code": code,
-                "created_at": datetime.now(UTC).isoformat(),
+                "created_at": datetime(2026, 12, 26, 12, tzinfo=UTC).isoformat(),
                 "goal": normalized_goal,
                 "goal_normalized": normalized_goal,
                 "goal_raw": goal,

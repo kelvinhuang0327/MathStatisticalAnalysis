@@ -415,6 +415,9 @@ def test_import_queue_mixes_plain_and_lineage_takeover_sources(
         shutil.copyfile(target_path, backup_path)
         return cast(Any, SimpleNamespace(original_sha256=original_sha256, kind="atomic_exchange"))
 
+    def test_clone(source: Path, destination: Path) -> None:
+        shutil.copy2(source, destination)
+
     def fake_private_size(path: Path) -> int:
         return path.stat().st_size
 
@@ -440,6 +443,7 @@ def test_import_queue_mixes_plain_and_lineage_takeover_sources(
     monkeypatch.setattr(msa_import_queue, "_write_state", no_state_write)
     monkeypatch.setattr(msa_import_queue, "_write_run_state", no_state_write)
     monkeypatch.setattr(msa_import_queue.merge, "_validated_clone_target", use_clone)
+    monkeypatch.setattr(msa_import_queue.merge, "_clonefile", test_clone)
     monkeypatch.setattr(msa_import_queue.merge, "_backup", test_backup)
 
     ordinary = _stage(world.root / "ordinary", "exec-other", (OTHER,))

@@ -410,6 +410,167 @@ def test_scratch_attribution_cli_reports_malformed_json_unknown(
     assert json.loads(capsys.readouterr().out)["status"] == "UNKNOWN"
 
 
+def test_scratch_attribution_without_plan_preserves_unknown_reason_and_private_delta() -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=100,
+        logical_bytes=100,
+        children=[_scratch_child(f"{root}/item", 100, 100)],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=150,
+        logical_bytes=150,
+        children=[_scratch_child(f"{root}/item", 150, 150)],
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(before, after, None, root_path=root)
+
+    assert result["status"] == "PARTIAL"
+    assert result["plan_provided"] is False
+    assert result["plan_status"] == "NOT_PROVIDED"
+    assert result["plan_is_preview_only"] is None
+    assert result["unknown_reason_count"] == 1
+    assert result["unclassified_private_delta_bytes"] == 50
+    assert result["cleanup_permission"] is False
+
+
+def test_scratch_attribution_top_n_is_stable_and_reports_omitted_delta() -> None:
+    result = {
+        "status": "PARTIAL",
+        "reason_totals": [
+            {
+                "category": "SCRATCH_ACTIVE",
+                "reason": "small",
+                "path_count": 1,
+                "private_delta_bytes": 5,
+            },
+            {
+                "category": "SCRATCH_REFERENCED",
+                "reason": "large shrink",
+                "path_count": 1,
+                "private_delta_bytes": -30,
+            },
+            {
+                "category": "SCRATCH_CLONE",
+                "reason": "medium growth",
+                "path_count": 1,
+                "private_delta_bytes": 20,
+            },
+        ],
+        "path_growth_totals": [
+            {"relative_path": "small", "change": "grown", "private_delta_bytes": 5},
+            {"relative_path": "large", "change": "added", "private_delta_bytes": 20},
+            {"relative_path": "medium", "change": "grown", "private_delta_bytes": 10},
+            {"relative_path": "shrink", "change": "shrunk", "private_delta_bytes": -100},
+        ],
+    }
+
+    limited = msa_space_snapshot.limit_scratch_attribution(result, 2)
+
+    assert [row["reason"] for row in limited["reason_totals"]] == [
+        "large shrink",
+        "medium growth",
+    ]
+    assert limited["reason_totals_total_count"] == 3
+    assert limited["reason_totals_displayed_count"] == 2
+    assert limited["reason_totals_omitted_count"] == 1
+    assert limited["reason_totals_omitted_private_delta_bytes"] == 5
+    growth_paths = [row["relative_path"] for row in limited["path_growth_top"]]
+    assert growth_paths == ["large", "medium"]
+    assert limited["path_growth_candidate_count"] == 3
+    assert limited["path_growth_total_private_delta_bytes"] == 35
+    assert limited["path_growth_omitted_count"] == 1
+    assert limited["path_growth_omitted_private_delta_bytes"] == 5
+
+
+def test_growth_top_n_keeps_positive_path_when_shrink_is_larger() -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=101,
+        logical_bytes=101,
+        children=[
+            _scratch_child(f"{root}/shrink", 100, 100),
+            _scratch_child(f"{root}/grow", 1, 1),
+        ],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=12,
+        logical_bytes=12,
+        children=[
+            _scratch_child(f"{root}/shrink", 1, 1),
+            _scratch_child(f"{root}/grow", 11, 11),
+        ],
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(before, after, None, root_path=root)
+    limited = msa_space_snapshot.limit_scratch_attribution(result, 1)
+
+    assert result["root_private_delta_bytes"] == -89
+    assert result["path_change_counts"]["shrunk"] == 1
+    assert result["path_change_counts"]["grown"] == 1
+    assert [row["relative_path"] for row in limited["path_growth_top"]] == ["grow"]
+    assert limited["path_growth_top"][0]["private_delta_bytes"] == 10
+    assert limited["path_growth_total_private_delta_bytes"] == 10
+
+
+def test_scratch_attribution_cli_accepts_missing_plan_and_limits_json_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=100,
+        logical_bytes=100,
+        children=[_scratch_child(f"{root}/item", 100, 100)],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=150,
+        logical_bytes=150,
+        children=[_scratch_child(f"{root}/item", 150, 150)],
+    )
+    snapshots = tmp_path / "snapshots.jsonl"
+    snapshots.write_text(
+        "\n".join(json.dumps(record) for record in (before, after)) + "\n",
+        encoding="utf-8",
+    )
+
+    exit_code = msa_space_snapshot.main(
+        [
+            "scratch-attribution",
+            "--file",
+            str(snapshots),
+            "--before-at",
+            before["captured_at"],
+            "--after-at",
+            after["captured_at"],
+            "--root",
+            root,
+            "--limit",
+            "0",
+            "--json",
+        ]
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert exit_code == 2
+    assert output["status"] == "PARTIAL"
+    assert output["plan_status"] == "NOT_PROVIDED"
+    assert output["reason_totals"] == []
+    assert output["reason_totals_total_count"] == 0
+    assert output["reason_totals_omitted_count"] == 0
+    assert output["path_growth_top"] == []
+    assert output["path_growth_candidate_count"] == 1
+    assert output["path_growth_total_private_delta_bytes"] == 50
+    assert output["path_growth_omitted_count"] == 1
+    assert output["path_growth_omitted_private_delta_bytes"] == 50
+    assert output["unclassified_private_delta_bytes"] == 50
+
+
 def _reference_flatten_items(
     snapshot: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:

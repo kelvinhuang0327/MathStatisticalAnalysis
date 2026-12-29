@@ -1268,7 +1268,7 @@ def _plan_reason_index(
 def attribute_scratch_delta(
     before: dict[str, Any],
     after: dict[str, Any],
-    plan: dict[str, Any],
+    plan: dict[str, Any] | None,
     *,
     root_path: str,
 ) -> dict[str, Any]:
@@ -1285,7 +1285,8 @@ def attribute_scratch_delta(
         "root_path": root_path,
         "before_captured_at": before.get("captured_at"),
         "after_captured_at": after.get("captured_at"),
-        "reclaim_plan_observed_at": plan.get("observed_at"),
+        "reclaim_plan_observed_at": plan.get("observed_at") if plan is not None else None,
+        "plan_provided": plan is not None,
         "historical_classification_only": True,
         "cleanup_permission": False,
         "errors": [],
@@ -1332,9 +1333,14 @@ def attribute_scratch_delta(
     if errors:
         return {**base, "errors": errors}
 
-    reason_index, duplicate_plan_rows, plan_errors = _plan_reason_index(plan, root_path)
+    if plan is None:
+        reason_index, duplicate_plan_rows = {}, 0
+        plan_errors = ["reclaim plan was not provided; reason attribution is UNKNOWN"]
+    else:
+        reason_index, duplicate_plan_rows, plan_errors = _plan_reason_index(plan, root_path)
     all_paths = set(before_items) | set(after_items)
     reason_totals: dict[tuple[str, str], dict[str, Any]] = {}
+    growth_rows: list[dict[str, Any]] = []
     known_private_delta = 0
     classified_private_delta = 0
     unclassified_private_delta = 0
@@ -1391,6 +1397,18 @@ def attribute_scratch_delta(
         else:
             counts["unchanged"] += 1
         reason = classify(path)
+        if delta > 0:
+            growth_rows.append(
+                {
+                    "relative_path": os.path.relpath(path, root_path),
+                    "change": "added" if old_item is None else "grown",
+                    "before_private_bytes": old_value,
+                    "after_private_bytes": new_value,
+                    "private_delta_bytes": delta,
+                    "category": reason[0] if reason is not None else None,
+                    "reason": reason[1] if reason is not None else None,
+                }
+            )
         if reason is None:
             unknown_reason_count += 1
             unclassified_private_delta += delta
@@ -1449,15 +1467,60 @@ def attribute_scratch_delta(
         "unclassified_private_delta_bytes": unclassified_private_delta,
         "unknown_reason_count": unknown_reason_count,
         "duplicate_plan_rows": duplicate_plan_rows,
-        "plan_status": plan.get("status"),
-        "plan_is_preview_only": plan.get("estimates_are_preview_only") is True,
+        "plan_status": plan.get("status") if plan is not None else "NOT_PROVIDED",
+        "plan_is_preview_only": (
+            plan.get("estimates_are_preview_only") is True if plan is not None else None
+        ),
         "reason_totals": [reason_totals[key] for key in sorted(reason_totals)],
+        "path_growth_totals": growth_rows,
     }
 
 
-def format_scratch_attribution(result: dict[str, Any]) -> str:
+def limit_scratch_attribution(result: dict[str, Any], limit: int) -> dict[str, Any]:
+    if limit < 0:
+        raise ValueError("display limit must be nonnegative")
+    rows = result.get("reason_totals", [])
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            -abs(row["private_delta_bytes"]),
+            row["category"],
+            row["reason"],
+        ),
+    )
+    displayed = ordered[:limit]
+    omitted = ordered[limit:]
+    growth = sorted(
+        (row for row in result.get("path_growth_totals", []) if row["private_delta_bytes"] > 0),
+        key=lambda row: (-row["private_delta_bytes"], row["relative_path"]),
+    )
+    displayed_growth = growth[:limit]
+    omitted_growth = growth[limit:]
+    limited = {key: value for key, value in result.items() if key != "path_growth_totals"}
+    return {
+        **limited,
+        "reason_totals": displayed,
+        "reason_totals_total_count": len(ordered),
+        "reason_totals_displayed_count": len(displayed),
+        "reason_totals_omitted_count": len(omitted),
+        "reason_totals_omitted_private_delta_bytes": sum(
+            row["private_delta_bytes"] for row in omitted
+        ),
+        "path_growth_top": displayed_growth,
+        "path_growth_candidate_count": len(growth),
+        "path_growth_total_private_delta_bytes": sum(row["private_delta_bytes"] for row in growth),
+        "path_growth_omitted_count": len(omitted_growth),
+        "path_growth_omitted_private_delta_bytes": sum(
+            row["private_delta_bytes"] for row in omitted_growth
+        ),
+    }
+
+
+def format_scratch_attribution(result: dict[str, Any], *, limit: int = 30) -> str:
+    displayed = limit_scratch_attribution(result, limit)
     lines = [
         f"離線歸因狀態: {result['status']}",
+        f"計畫: {result.get('plan_status')} (提供={result.get('plan_provided')})",
         f"快照: {result.get('before_captured_at')} → {result.get('after_captured_at')}",
         "私有位元組: "
         f"{_format_size(result.get('before_root_private_bytes'))} → "
@@ -1476,11 +1539,33 @@ def format_scratch_attribution(result: dict[str, Any]) -> str:
         f"UNKNOWN 路徑/原因: {result.get('unknown_path_count')} / "
         f"{result.get('unknown_reason_count')}",
         "歷史保留理由僅作歸因. 不授權現在刪除.",
+        "保留理由前 N 項 (依 private delta 絕對值排序): "
+        f"{displayed['reason_totals_displayed_count']}/{displayed['reason_totals_total_count']}; "
+        f"省略 {displayed['reason_totals_omitted_count']} 項, "
+        "省略項 private delta 合計 "
+        f"{_format_size(displayed['reason_totals_omitted_private_delta_bytes'], signed=True)}",
+        "私有空間正增長合計: "
+        f"{_format_size(displayed['path_growth_total_private_delta_bytes'], signed=True)}; "
+        "Top N: "
+        f"{len(displayed['path_growth_top'])}/{displayed['path_growth_candidate_count']}; "
+        f"省略 {displayed['path_growth_omitted_count']} 項, "
+        "省略項 private delta 合計 "
+        f"{_format_size(displayed['path_growth_omitted_private_delta_bytes'], signed=True)}",
     ]
-    for row in result.get("reason_totals", []):
+    for row in displayed["reason_totals"]:
         lines.append(
             f"  {row['category']} | {row['reason']}: {row['path_count']} paths, "
             f"private Δ {_format_size(row['private_delta_bytes'], signed=True)}"
+        )
+    for row in displayed["path_growth_top"]:
+        reason = (
+            f" | {row['category']}: {row['reason']}"
+            if row["category"] is not None and row["reason"] is not None
+            else " | 保留理由 UNKNOWN"
+        )
+        lines.append(
+            f"  {_format_size(row['private_delta_bytes'], signed=True):>12} "
+            f"{row['relative_path']} ({row['change']}){reason}"
         )
     for error in result.get("errors", []):
         lines.append(f"  UNKNOWN: {error}")
@@ -2224,10 +2309,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="attribute an offline private-size delta to existing reclaim-plan reasons",
     )
     attribution_parser.add_argument("--file", type=Path, default=SNAPSHOT_FILE)
-    attribution_parser.add_argument("--plan", type=Path, required=True)
+    attribution_parser.add_argument("--plan", type=Path, help="optional existing reclaim plan")
     attribution_parser.add_argument("--before-at", required=True)
     attribution_parser.add_argument("--after-at", required=True)
     attribution_parser.add_argument("--root", required=True)
+    attribution_parser.add_argument(
+        "--limit",
+        type=int,
+        default=30,
+        help="maximum reason groups and positive-growth paths to display (default: 30)",
+    )
     attribution_parser.add_argument("--json", action="store_true")
 
     reclaim_parser = subparsers.add_parser(
@@ -2265,7 +2356,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     if args.command == "volume-snapshot":
         result = capture_volume_snapshot()
         print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
@@ -2285,11 +2377,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
         return 0 if result["status"] == "COMPLETE" else 2
     if args.command == "scratch-attribution":
+        if args.limit < 0:
+            parser.error("--limit must be nonnegative")
         try:
             records = _read_snapshots(args.file)
-            raw_plan = json.loads(args.plan.read_text(encoding="utf-8"))
-            if not isinstance(raw_plan, dict):
-                raise ValueError("reclaim plan must be a JSON object")
+            raw_plan = None
+            if args.plan is not None:
+                loaded_plan = json.loads(args.plan.read_text(encoding="utf-8"))
+                if not isinstance(loaded_plan, dict):
+                    raise ValueError("reclaim plan must be a JSON object")
+                raw_plan = cast(dict[str, Any], loaded_plan)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
             result = {"status": "UNKNOWN", "errors": [str(exc)]}
             print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
@@ -2310,13 +2407,20 @@ def main(argv: list[str] | None = None) -> int:
             result = attribute_scratch_delta(
                 before_matches[0],
                 after_matches[0],
-                cast(dict[str, Any], raw_plan),
+                raw_plan,
                 root_path=args.root,
             )
         if args.json:
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+            print(
+                json.dumps(
+                    limit_scratch_attribution(result, args.limit),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    indent=2,
+                )
+            )
         else:
-            print(format_scratch_attribution(result))
+            print(format_scratch_attribution(result, limit=args.limit))
         return 0 if result.get("status") == "COMPLETE" else 2
     if args.command == "snapshot":
         try:

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lottolab.application.holdout.promotion import (
     DrawReadMode,
@@ -46,6 +47,7 @@ from lottolab.infrastructure.persistence.project_database_paths import (
     project_database_environment,
 )
 from lottolab.infrastructure.persistence.replay_backfill_store import SQLiteBackfillStore
+from tools.msa_stage_full_rank import RankCacheSession, StageRank
 
 Identity = tuple[str, str, str]
 LOTTERY_ORDER = ("BIG_LOTTO", "DAILY_539", "POWER_LOTTO")
@@ -86,6 +88,7 @@ class StageSummary:
     identities_by_run: Mapping[str, frozenset[Identity]]
     issues: tuple[str, ...] = ()
     created_at: str = ""
+    source_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1244,6 +1247,7 @@ def inspect_stage_manifest(
             (),
             str(manifest.get("created_at", "")),
         )
+    source_field = manifest.get("db_path")
     return StageSummary(
         path,
         "待匯入",
@@ -1252,6 +1256,7 @@ def inspect_stage_manifest(
         {run_id: frozenset(values) for run_id, values in identities_by_run.items()},
         (),
         str(manifest.get("created_at", "")),
+        Path(source_field) if isinstance(source_field, str) else None,
     )
 
 
@@ -1341,6 +1346,54 @@ def _pct(numerator: int, denominator: int) -> float | None:
     return round(100 * numerator / denominator, 1) if denominator else None
 
 
+def allocate_rank_credit(
+    stages: Sequence[StageSummary],
+    eligible: set[Identity],
+    enabled: set[Identity],
+    imported_runs: set[str],
+    unknown_runs: set[str],
+    inspect: Callable[[StageSummary], tuple[StageRank, ...]],
+) -> tuple[dict[Identity, Path], dict[Path, tuple[StageRank, ...]], dict[Path, str]]:
+    """Give overlapping pending identities to a ranked or more complete source."""
+    candidates: dict[Identity, list[StageSummary]] = {}
+    for stage in sorted(stages, key=lambda row: (row.created_at, row.path.as_posix())):
+        if stage.status != "待匯入":
+            continue
+        available: set[Identity] = set()
+        for run_id in stage.run_ids - imported_runs - unknown_runs:
+            available.update(stage.identities_by_run.get(run_id, frozenset()))
+        for identity in available & eligible - enabled:
+            candidates.setdefault(identity, []).append(stage)
+    assessed: dict[Path, tuple[StageRank, ...]] = {}
+    errors: dict[Path, str] = {}
+    indexed: dict[Path, dict[Identity, StageRank]] = {}
+    owners: dict[Identity, Path] = {}
+    for identity, choices in sorted(candidates.items()):
+        best_path = choices[0].path
+        best_score = (-1, -10**9, 0)
+        for stage in choices:
+            if stage.path not in indexed and stage.path not in errors:
+                try:
+                    result = inspect(stage)
+                    assessed[stage.path] = result
+                    indexed[stage.path] = {item.key: item for item in result}
+                except Exception as exc:
+                    errors[stage.path] = f"{type(exc).__name__}: {exc}"
+            item = indexed.get(stage.path, {}).get(identity)
+            if item is None or item.ranked is None:
+                score = (0, -10**9, 0)
+            elif item.ranked:
+                score = (2, 0, item.total_periods)
+            else:
+                score = (1, -len(item.draw_ids) if item.draw_ids else -10**9, item.total_periods)
+            if score > best_score:
+                best_path, best_score = stage.path, score
+            if item is not None and item.ranked is True:
+                break
+        owners[identity] = best_path
+    return owners, assessed, errors
+
+
 def build_report(
     *,
     main_commit: str,
@@ -1355,6 +1408,9 @@ def build_report(
     partial_run_ids: set[str] | None = None,
     unknown_run_ids: set[str] | None = None,
     source_statuses: Mapping[Identity, str] | None = None,
+    rank_owners: Mapping[Identity, Path] | None = None,
+    rank_assessments: Mapping[Path, tuple[StageRank, ...]] | None = None,
+    rank_errors: Mapping[Path, str] | None = None,
 ) -> dict[str, object]:
     """Build the same normalized report used by text and JSON output."""
     matched_exclusions = executable & exclusions
@@ -1367,6 +1423,7 @@ def build_report(
     unknown_import_runs = unknown_run_ids or set()
     known_imported_runs = imported_run_ids - unknown_import_runs
     ordered = sorted(stage_summaries, key=lambda row: (row.created_at, row.path.as_posix()))
+    stage_order = {stage.path: index for index, stage in enumerate(ordered)}
     for stage in ordered:
         if stage.status in {"不屬於回放匯入", "已匯入"}:
             if stage.status == "不屬於回放匯入":
@@ -1401,9 +1458,17 @@ def build_report(
         excluded: set[Identity] = all_stage_identities & exclusions & executable
         known_pending_for_file = pending_identities & denominator_identities
         already_enabled: set[Identity] = known_pending_for_file & enabled
-        already_pending: set[Identity] = known_pending_for_file & known_pending
-        additions: set[Identity] = known_pending_for_file - enabled - known_pending
-        known_pending.update(known_pending_for_file)
+        if rank_owners is None:
+            already_pending = known_pending_for_file & known_pending
+            additions = known_pending_for_file - enabled - known_pending
+            known_pending.update(known_pending_for_file)
+        else:
+            potential = known_pending_for_file - enabled
+            additions = {
+                identity for identity in potential if rank_owners.get(identity) == stage.path
+            }
+            already_pending = potential - additions
+            known_pending.update(additions)
         source_counts = {"SAME": 0, "DIFFERENT": 0, "UNRESOLVED": 0, "UNREGISTERED": 0}
         if source_statuses is not None:
             for identity in all_stage_identities:
@@ -1428,6 +1493,9 @@ def build_report(
             {
                 "file": stage.path.name,
                 "path": str(stage.path),
+                "source_database": (
+                    str(stage.source_path) if stage.source_path is not None else None
+                ),
                 "status": stage.status,
                 "run_count_pending": len(not_imported),
                 "strategy_count_in_file": len(all_stage_identities),
@@ -1453,6 +1521,24 @@ def build_report(
                 ),
             }
         )
+        if rank_assessments is not None and stage.path in rank_assessments:
+            inspected = rank_assessments[stage.path]
+            files[-1]["full_ranked_count"] = sum(item.ranked is True for item in inspected)
+            files[-1]["full_rank_total"] = len(inspected)
+            files[-1]["full_rank_unknown_count"] = sum(item.ranked is None for item in inspected)
+            files[-1]["full_rank_exceptions"] = [
+                {"identity": list(item.key), "reasons": list(item.reasons),
+                 "draw_ids": list(item.draw_ids), "total_periods": item.total_periods}
+                for item in inspected if item.ranked is not True
+            ]
+        if rank_errors is not None and stage.path in rank_errors:
+            files[-1]["full_rank_error"] = rank_errors[stage.path]
+        if rank_owners is not None:
+            files[-1]["rank_credit_reassigned_count"] = sum(
+                1 for identity in known_pending_for_file - enabled
+                if (owner := rank_owners.get(identity)) is not None
+                and stage_order.get(owner, -1) > stage_order[stage.path]
+            )
         if unknown:
             issues.append(
                 {
@@ -1482,6 +1568,7 @@ def build_report(
             )
     uncovered = denominator_identities - enabled - known_pending
     ranked: dict[str, object] | None = None
+    formal_ranked_ids: set[Identity] | None = None
     selection_bounded_preview: dict[str, object] | None = None
     snapshot_status = "沒有目前有效的排行快照；只顯示已啟用進度。"
     snapshot_source: dict[str, object] | None = None
@@ -1526,6 +1613,7 @@ def build_report(
                     continue
                 ranked_ids.add((cast(str, parts[0]), cast(str, parts[1]), cast(str, parts[2])))
             ranked_ids &= denominator_identities
+            formal_ranked_ids = ranked_ids
             ranked = {
                 "count": len(ranked_ids),
                 "by_lottery": {
@@ -1635,6 +1723,29 @@ def build_report(
         ],
         "summary": summary,
     }
+    if rank_owners is not None:
+        new_ranked: set[Identity] = set()
+        unknown_ranks: set[Identity] = set()
+        for identity, owner in rank_owners.items():
+            match = next(
+                (item for item in (rank_assessments or {}).get(owner, ()) if item.key == identity),
+                None,
+            )
+            if match is None or match.ranked is None:
+                unknown_ranks.add(identity)
+            elif match.ranked:
+                new_ranked.add(identity)
+        forecast_count = (
+            len((formal_ranked_ids | new_ranked) & denominator_identities)
+            if formal_ranked_ids is not None and not unknown_ranks and not rank_errors else None
+        )
+        result["full_rank_forecast"] = {
+            "count": forecast_count,
+            "denominator": len(denominator_identities),
+            "pending_ranked_count": len(new_ranked),
+            "pending_unknown_count": len(unknown_ranks),
+            "status": "UNKNOWN" if forecast_count is None else "ESTIMATE",
+        }
     return result
 
 
@@ -1698,10 +1809,11 @@ def render_text(report: Mapping[str, object]) -> str:
         )
     for item in cast(list[dict[str, object]], report["pending_files"]):
         if item["status"] == "待匯入":
+            overlap_label = "其他檔案" if "rank_credit_reassigned_count" in item else "前面檔案"
             lines.append(
                 f"待匯入 {item['file']}：單檔淨新增 {item['new_strategy_count']} 組；"
                 f"已啟用重疊 {item['already_enabled_count']} 組、排除 {item['excluded_count']} 組；"
-                f"和前面檔案重疊 {item['already_pending_count']} 組；"
+                f"和{overlap_label}重疊 {item['already_pending_count']} 組；"
                 f"匯入後 {item['cumulative_enabled']}／{denominator['count']}＝"
                 f"{_pct_text(item['cumulative_percent'])}。"
             )
@@ -1710,6 +1822,21 @@ def render_text(report: Mapping[str, object]) -> str:
                     f"  同檔匯入狀態混合：已有 {item['imported_strategy_count']} 組入庫，"
                     f"仍有 {item['run_count_pending']} 個 run 待匯入。"
                 )
+            reassigned = item.get("rank_credit_reassigned_count")
+            if isinstance(reassigned, int) and reassigned:
+                lines.append(f"  {reassigned} 組由後續有名次或缺漏較少的檔案承接。")
+            if "full_ranked_count" in item:
+                lines.append(
+                    f"  會有全期名次 {item['full_ranked_count']}/{item['full_rank_total']}；"
+                    f"無法判定 {item['full_rank_unknown_count']}。"
+                )
+                exceptions = cast(list[dict[str, object]], item["full_rank_exceptions"])
+                for exception in exceptions:
+                    identity = cast(list[str], exception["identity"])
+                    reasons = cast(list[str], exception["reasons"])
+                    lines.append(f"    {'|'.join(identity)}：{', '.join(reasons) or '原因不明'}")
+            if isinstance(rank_error := item.get("full_rank_error"), str):
+                lines.append(f"  全期名次 UNKNOWN：{rank_error}")
         else:
             lines.append(
                 f"{item['status']} {item['file']}：正式庫匯入 "
@@ -1750,6 +1877,15 @@ def render_text(report: Mapping[str, object]) -> str:
                 f"{row['lottery_type']}:{row['strategy_id']}@{row['strategy_version']}"
                 for row in uncovered
             )
+        )
+    if isinstance(forecast := report.get("full_rank_forecast"), dict):
+        value = cast(dict[str, object], forecast)
+        count = value.get("count")
+        rendered_count = str(count) if type(count) is int else "UNKNOWN"
+        lines.append(
+            f"全部匯入後，預計有全期名次 {rendered_count}/{value['denominator']}；"
+            f"待匯入已確認 {value['pending_ranked_count']}、"
+            f"無法判定 {value['pending_unknown_count']}。"
         )
     lines.append(
         f"PGC1：進度 {summary['enabled']}／{summary['denominator']}＝"
@@ -1889,6 +2025,59 @@ def collect_report(repo_root: Path, *, with_ranking: bool = False) -> dict[str, 
         metadata = path.stat()
         if (metadata.st_size, metadata.st_mtime_ns) != before:
             raise ProgressError(f"待匯入清單在讀取期間有變動：{path}")
+    cache_root = Path(os.environ.get(
+        "MSA_FULL_RANK_CACHE_DIR", str(scratch_root / "msa-stage-full-rank-cache")
+    )).resolve()
+    if (
+        not cache_root.is_relative_to(scratch_root.resolve())
+        or cache_root == scratch_root.resolve()
+    ):
+        raise ProgressError("全期名次快取必須在專案 scratch 內")
+
+    source_stats: dict[Path, tuple[int, int, int, int, int]] = {}
+
+    def source_identity(source: Path) -> tuple[int, int, int, int, int]:
+        metadata = source.stat()
+        return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+                metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+    def inspect_pending(stage: StageSummary, session: RankCacheSession) -> tuple[StageRank, ...]:
+        if stage.source_path is None or not stage.source_path.is_absolute():
+            raise ValueError("清單缺少絕對暫存庫路徑")
+        if stage.source_path.is_symlink():
+            raise ValueError("暫存庫不能是符號連結")
+        source = stage.source_path.resolve(strict=True)
+        if not source.is_relative_to(scratch_root.resolve()) or source.parent != stage.path.parent:
+            raise ValueError("暫存庫不在清單同一個 scratch 資料夾")
+        identity = source_identity(source)
+        result = session.inspect(source)
+        if source_identity(source) != identity:
+            raise ValueError("暫存庫在名次預測期間變動")
+        source_stats[source] = identity
+        return result
+
+    try:
+        with RankCacheSession(cache_root) as cache_session:
+            rank_owners, rank_assessments, rank_errors = allocate_rank_credit(
+                stage_summaries, executable - exclusions, formal.activated, formal.imported_run_ids,
+                formal.unknown_run_ids, lambda stage: inspect_pending(stage, cache_session),
+            )
+    except (OSError, ValueError) as exc:
+        raise ProgressError(f"全期名次預測失敗：{exc}") from exc
+    for source, before in source_stats.items():
+        if source_identity(source) != before:
+            raise ProgressError(f"暫存庫在整段名次預測期間有變動：{source}")
+    for path, before in manifest_stats.items():
+        metadata = path.stat()
+        if (metadata.st_size, metadata.st_mtime_ns) != before:
+            raise ProgressError(f"待匯入清單在名次預測期間有變動：{path}")
+    if lease.exists():
+        raise ImportInProgressError("正式庫匯入租約在名次預測期間出現；本次結果作廢")
+    after_rank = database.stat()
+    if (after_rank.st_dev, after_rank.st_ino, after_rank.st_size, after_rank.st_mtime_ns) != (
+        database_stat
+    ):
+        raise ProgressError("正式回放庫在名次預測期間有變動；本次結果作廢")
     report = build_report(
         main_commit=main_commit,
         executable=executable,
@@ -1902,6 +2091,9 @@ def collect_report(repo_root: Path, *, with_ranking: bool = False) -> dict[str, 
         partial_run_ids=formal.partial_run_ids,
         unknown_run_ids=formal.unknown_run_ids,
         source_statuses=source_statuses,
+        rank_owners=rank_owners,
+        rank_assessments=rank_assessments,
+        rank_errors=rank_errors,
     )
     for section in ("pending_files", "issues"):
         entries = cast(list[dict[str, object]], report[section])

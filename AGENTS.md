@@ -83,6 +83,7 @@ msa_start() (
    使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。
+   匯入檢查會列出預計有全期名次的策略數；若整份均無名次，只有以重複的 `--allow-zero-rank-strategy <策略名稱>` 逐一指定全部策略才放行，例外會記入異動紀錄。
    開獎資料寫進 `data/databases/lottolab.db` 只能用 `tools/msa_sync_draws.py`（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`）；把資料庫加入可寫登記用 `db-registry add-writable`（Owner 在終端機輸入 `y`）。
 2. **刪檔、移除 worktree**：用 `tools/msa_delete.py <絕對路徑或 launchd label>` 預設只預覽；加 `--execute` 後由 Owner 在終端機輸入 `y` 才執行。`docs/rules/disk_and_artifacts.md` 降為參考。
    - 已被接替的待合併暫存庫，先用 `tools/msa_stage_superseded.py <舊暫存庫> <接替檔> [其他接替檔 ...]` 逐格核對。資料集、彩種、策略、期號、日期、狀態、重試次數與票面都必須相同；相同 `cell_identity` 還必須有逐位元組相同的 `payload_json` 和相同的資料庫 `result_identity`。不同 `cell_identity` 時，解析 payload 後只容許 `cell_identity`、`result_identity`、`execution_version`、`engine_version` 四個身分鍵不同，其餘鍵及票面都必須相同。工具輸出兩條 payload 規則各涵蓋幾格，只有新版完整證明可供 `tools/msa_delete.py` 預覽；舊版證明無效，純檔案預覽模式維持原有封鎖。

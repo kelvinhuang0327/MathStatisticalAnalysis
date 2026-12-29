@@ -13,6 +13,7 @@ from typing import cast
 
 import pytest
 from tools import msa_progress as progress
+from tools.msa_stage_full_rank import StageRank
 
 from lottolab.infrastructure.persistence.replay_backfill_store import SCHEMA_SQL
 
@@ -95,6 +96,49 @@ def test_pending_files_dedupe_and_report_outside_strategy_and_missing_exclusion(
     denominator = cast(dict[str, object], report["denominator"])
     assert denominator["exclusion_entries_not_in_current_list"] == ["retired-id"]
     assert report["uncovered_count"] == 1
+
+
+def test_rank_credit_prefers_ranked_then_less_incomplete_source(tmp_path: Path) -> None:
+    first = _manifest(tmp_path / "first.json", "run-1", ["a", "b"])
+    second = _manifest(tmp_path / "second.json", "run-2", ["a", "b"])
+    key_a = ("BIG_LOTTO", "a", "v1")
+    key_b = ("BIG_LOTTO", "b", "v1")
+    results = {
+        first.path: (
+            StageRank(key_a, False, 10, ("TYPED_CLOSURE",), ("1", "2", "3")),
+            StageRank(key_b, False, 10, ("TYPED_CLOSURE",), ("1", "2", "3")),
+        ),
+        second.path: (
+            StageRank(key_a, True, 10, (), ()),
+            StageRank(key_b, False, 10, ("MISSING",), ("3",)),
+        ),
+    }
+    calls: list[Path] = []
+
+    def inspect(stage: progress.StageSummary) -> tuple[StageRank, ...]:
+        calls.append(stage.path)
+        return results[stage.path]
+
+    owners, assessments, errors = progress.allocate_rank_credit(
+        [first, second], {key_a, key_b}, set(), set(), set(),
+        inspect,
+    )
+    assert errors == {}
+    assert calls == [first.path, second.path]
+    assert owners == {key_a: second.path, key_b: second.path}
+    report = progress.build_report(
+        main_commit="a" * 40, executable={key_a, key_b}, exclusions=set(),
+        exclusion_entry_count=0, enabled_from_database=set(), imported_run_ids=set(),
+        stage_summaries=[first, second], rank_owners=owners, rank_assessments=assessments,
+    )
+    rows = cast(list[dict[str, object]], report["pending_files"])
+    assert [row["new_strategy_count"] for row in rows] == [0, 2]
+    assert rows[1]["full_ranked_count"] == 1
+    assert cast(dict[str, object], report["summary"])["denominator"] == 2
+    forecast = cast(dict[str, object], report["full_rank_forecast"])
+    assert forecast["count"] is None
+    assert forecast["pending_ranked_count"] == 1
+    assert "預計有全期名次 UNKNOWN/2" in progress.render_text(report)
 
 
 def test_small_report_preserves_enabled_method_and_lottery_counts() -> None:

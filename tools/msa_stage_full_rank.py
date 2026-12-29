@@ -12,7 +12,7 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -202,13 +202,17 @@ def _shared_losses(source: Path, ordered: list[Key]) -> dict[Key, list[gate.Rank
     return losses
 
 
-def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple[StageRank, ...]:
+def inspect_stage(
+    source: Path, *, cache_directory: Path | None = None, _session_revision: str | None = None
+) -> tuple[StageRank, ...]:
     """Use the official stage preview as authority; retain shared loss diagnostics."""
     source = source.resolve(strict=True)
     identity = _file_identity(source)
     if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("stage has SQLite sidecars")
-    revision = _clean_revision() if cache_directory is not None else None
+    revision = (
+        (_session_revision or _clean_revision()) if cache_directory is not None else None
+    )
     cache = _cache_file(source, cache_directory, revision) if cache_directory and revision else None
     if cache is not None:
         cached = _load_cache(cache)
@@ -216,7 +220,7 @@ def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple
             cached is not None and _file_identity(source) == identity
             and not any(Path(str(source) + suffix).exists()
                         for suffix in ("-wal", "-shm", "-journal"))
-            and _clean_revision() == revision
+            and (_session_revision is not None or _clean_revision() == revision)
         ):
             return cached
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
@@ -292,6 +296,29 @@ def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple
     if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("stage acquired SQLite sidecars during ranking inspection")
     results = tuple(output)
-    if cache is not None and _clean_revision() == revision:
+    if cache is not None and (_session_revision is not None or _clean_revision() == revision):
         _save_cache(cache, results)
     return results
+
+
+class RankCacheSession(AbstractContextManager["RankCacheSession"]):
+    """Reuse one checked revision across a read-only batch, then recheck it."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.revision: str | None = None
+
+    def __enter__(self) -> RankCacheSession:
+        self.revision = _clean_revision()
+        return self
+
+    def inspect(self, source: Path) -> tuple[StageRank, ...]:
+        if self.revision is None:
+            return inspect_stage(source)
+        return inspect_stage(
+            source, cache_directory=self.directory, _session_revision=self.revision
+        )
+
+    def __exit__(self, *args: object) -> None:
+        if self.revision is not None and _clean_revision() != self.revision:
+            raise ValueError("ranking code changed during cached batch")

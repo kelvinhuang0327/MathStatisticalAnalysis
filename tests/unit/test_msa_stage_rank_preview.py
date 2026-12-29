@@ -318,6 +318,38 @@ def test_full_rank_gap_details_exclude_legitimate_leading_warmup(tmp_path: Path)
     assert "NOT_ELIGIBLE" not in result.reasons
 
 
+def test_wrong_warmup_status_remains_a_gap(tmp_path: Path) -> None:
+    database = tmp_path / "stage.sqlite3"
+    _create_stage(database)
+    draws = _draw_ids(200, 3)
+    with sqlite3.connect(database) as connection:
+        _add_run(
+            connection, run_id="wrong", lottery="BIG_LOTTO", strategy_id="wrong",
+            draw_ids=draws, statuses={draws[0]: "TYPED_CLOSURE", draws[1]: "NOT_ELIGIBLE",
+                                     draws[2]: "COMPLETE"},
+        )
+    (result,) = msa_stage_full_rank.inspect_stage(database)
+    assert result.ranked is False
+    assert set(result.draw_ids) == {draws[0], draws[1]}
+    assert "TYPED_CLOSURE" in result.reasons
+
+
+def test_inconsistent_ticket_counts_prevent_full_rank(tmp_path: Path) -> None:
+    database = tmp_path / "stage.sqlite3"
+    _create_stage(database)
+    draws = _draw_ids(200, 3)
+    with sqlite3.connect(database) as connection:
+        _add_run(
+            connection, run_id="tickets", lottery="BIG_LOTTO", strategy_id="tickets",
+            draw_ids=draws, statuses=dict.fromkeys(draws, "COMPLETE"),
+            ticket_counts={draws[0]: 2, draws[1]: 1, draws[2]: 2},
+        )
+    (result,) = msa_stage_full_rank.inspect_stage(database)
+    assert result.ranked is False
+    assert "票數不一致" in result.reasons
+    assert draws[1] in result.draw_ids
+
+
 def test_full_rank_inspection_rejects_a_changed_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -379,6 +411,22 @@ def test_full_rank_cache_is_invalidated_when_stage_changes(
     assert calls == 3
 
 
+def test_rank_cache_session_rejects_a_changed_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    revisions = iter(("a" * 40, "b" * 40))
+
+    def next_revision() -> str:
+        return next(revisions)
+
+    monkeypatch.setattr(msa_stage_full_rank, "_clean_revision", next_revision)
+    with (
+        pytest.raises(ValueError, match="ranking code changed"),
+        msa_stage_full_rank.RankCacheSession(tmp_path / "cache"),
+    ):
+        pass
+
+
 def test_zero_rank_requires_each_strategy_name() -> None:
     bad = (
         msa_stage_full_rank.StageRank(("BIG_LOTTO", "a", "v1"), False, 2, ("缺期",), ("1",)),
@@ -402,6 +450,22 @@ def test_short_window_is_reported_without_blocking() -> None:
         "short" in line and "750" in line for line in msa_stage_full_rank.format_rank_report(ranks)
     )
     assert msa_stage_full_rank.require_named_zero_rank_exceptions(ranks, ()) == ()
+
+
+def test_real_750_period_stage_is_ranked_and_warned(tmp_path: Path) -> None:
+    database = tmp_path / "stage.sqlite3"
+    _create_stage(database)
+    draws = _draw_ids(200, 750)
+    with sqlite3.connect(database) as connection:
+        _add_run(
+            connection, run_id="short", lottery="BIG_LOTTO", strategy_id="short",
+            draw_ids=draws, statuses=dict.fromkeys(draws, "COMPLETE"),
+        )
+    results = msa_stage_full_rank.inspect_stage(database)
+    assert len(results) == 1 and results[0].ranked is True
+    assert results[0].total_periods == 750
+    assert any("750" in line for line in msa_stage_full_rank.format_rank_report(results))
+    assert msa_stage_full_rank.require_named_zero_rank_exceptions(results, ()) == ()
 
 
 def test_held_execution_is_not_counted_as_an_imported_rank() -> None:

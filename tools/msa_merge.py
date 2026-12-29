@@ -41,13 +41,13 @@ from typing import Any, Literal, NamedTuple, cast
 
 from fastapi.routing import APIRoute
 
-from tools import msa_merge_runtime
-
 if __package__:
     from .msa_main_freshness import check_main_freshness, check_official_tool_version
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
+
+from tools import msa_merge_runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -188,17 +188,22 @@ if __package__:
     )
     from .msa_merge_safety import (
         BackupArtifact,
+        FileIdentity,
         IntegrityEvidence,
+        WholeDbReadTracker,
         _clonefile,
         _exchange_files,
+        _integrity_evidence_digest,
         _rename_exclusive,
         clone_space_requirement,
         create_backup,
+        file_identity,
         full_copy_space_requirement,
         promote_preview_with_backup,
         restore_backup,
         sync_directory,
         verify_database_integrity,
+        verify_file_unchanged,
     )
     from .msa_merge_space import (
         SpaceEstimate,
@@ -223,17 +228,22 @@ else:
     )
     from tools.msa_merge_safety import (
         BackupArtifact,
+        FileIdentity,
         IntegrityEvidence,
+        WholeDbReadTracker,
         _clonefile,
         _exchange_files,
+        _integrity_evidence_digest,
         _rename_exclusive,
         clone_space_requirement,
         create_backup,
+        file_identity,
         full_copy_space_requirement,
         promote_preview_with_backup,
         restore_backup,
         sync_directory,
         verify_database_integrity,
+        verify_file_unchanged,
     )
     from tools.msa_merge_space import (
         SpaceEstimate,
@@ -245,6 +255,13 @@ else:
         lease_root,
         require_space,
     )
+
+
+def _accepts_read_tracker(function: Callable[..., Any]) -> bool:
+    """True for the real helpers; test doubles with the old signature keep old behaviour."""
+    import inspect
+
+    return "tracker" in inspect.signature(function).parameters
 
 
 def _sha256(path: Path) -> str:
@@ -1496,7 +1513,19 @@ def _backup(
     preserve_failed: bool = False,
     require_clone: bool = False,
     integrity_evidence: IntegrityEvidence | None = None,
+    expected_target_sha256: str | None = None,
+    expected_target_identity: FileIdentity | None = None,
+    writer_lock_held: bool = False,
+    tracker: WholeDbReadTracker | None = None,
 ) -> BackupArtifact:
+    extra_kwargs: dict[str, Any] = {}
+    if _accepts_read_tracker(create_backup):
+        extra_kwargs = {
+            "expected_target_sha256": expected_target_sha256,
+            "expected_target_identity": expected_target_identity,
+            "writer_lock_held": writer_lock_held,
+            "tracker": tracker,
+        }
     if require_clone:
         if preserve_failed:
             return create_backup(
@@ -1506,6 +1535,7 @@ def _backup(
                 preserve_failed=True,
                 require_clone=True,
                 integrity_evidence=integrity_evidence,
+                **extra_kwargs,
             )
         return create_backup(
             target,
@@ -1513,6 +1543,7 @@ def _backup(
             workload_bytes=workload_bytes,
             require_clone=True,
             integrity_evidence=integrity_evidence,
+            **extra_kwargs,
         )
     if preserve_failed:
         return create_backup(
@@ -1521,9 +1552,14 @@ def _backup(
             workload_bytes=workload_bytes,
             preserve_failed=True,
             integrity_evidence=integrity_evidence,
+            **extra_kwargs,
         )
     return create_backup(
-        target, backup, workload_bytes=workload_bytes, integrity_evidence=integrity_evidence
+        target,
+        backup,
+        workload_bytes=workload_bytes,
+        integrity_evidence=integrity_evidence,
+        **extra_kwargs,
     )
 
 
@@ -1532,6 +1568,75 @@ class _ImportTargetSnapshot(NamedTuple):
     sha256: str
     rows: dict[str, int]
     integrity: IntegrityEvidence
+    file_identity: FileIdentity | None = None
+
+
+def _default_changelog_path(target: Path, *, clone_target: Path | None = None) -> Path:
+    if clone_target is not None:
+        return target.parent / "clone-merge-changelog.jsonl"
+    try:
+        if target == _registered_backfill_database():
+            return canonical_project_root() / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+    except Exception:
+        pass
+    return target.parent / "clone-merge-changelog.jsonl"
+
+
+def _changelog_integrity_evidence(
+    target: Path, target_sha256: str, changelog_path: Path | None
+) -> IntegrityEvidence | None:
+    """Reuse prior integrity_check only when the last changelog entry is a matching import."""
+    if changelog_path is None or changelog_path.is_symlink() or not changelog_path.is_file():
+        return None
+    try:
+        lines = [
+            line
+            for line in changelog_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if not lines:
+            return None
+        parsed: object = json.loads(lines[-1])
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    record = cast(dict[str, object], parsed)
+    if record.get("target") != str(target):
+        return None
+    after_sha256 = record.get("after_sha256")
+    if (
+        not isinstance(after_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", after_sha256) is None
+        or after_sha256 != target_sha256
+    ):
+        return None
+    operation = record.get("operation")
+    if operation not in {
+        "merge_and_activate_single_version_cohorts",
+        "import_queue_batch_integrity_check",
+    }:
+        return None
+    explicit_check = record.get("integrity_check", "ok")
+    if explicit_check not in ("ok", True):
+        return None
+    if operation == "merge_and_activate_single_version_cohorts":
+        # Legacy records omit integrity_check, but this operation writes its
+        # record only after _verify_target_integrity succeeds.
+        stage_sha256 = record.get("stage_sha256")
+        if (
+            not isinstance(stage_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", stage_sha256) is None
+        ):
+            return None
+    elif explicit_check != "ok":
+        return None
+    return IntegrityEvidence(
+        database_sha256=target_sha256,
+        check="integrity_check",
+        result="ok",
+        evidence_sha256=_integrity_evidence_digest(target_sha256, "integrity_check", "ok"),
+    )
 
 
 def _announce_pre_confirmation_check() -> None:
@@ -1544,12 +1649,55 @@ def _announce_pre_confirmation_check() -> None:
 
 
 def _prepare_import_target(
-    target: Path, *, check_foreign_keys: bool = False
+    target: Path,
+    *,
+    check_foreign_keys: bool = False,
+    changelog_path: Path | None = None,
+    writer_lock_held: bool = False,
+    tracker: WholeDbReadTracker | None = None,
+    allow_changelog_reuse: bool = True,
 ) -> _ImportTargetSnapshot:
     """Run stable integrity and foreign-key checks before the owner confirms a write."""
     if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing a hash-bound integrity snapshot")
-    integrity = verify_database_integrity(target)
+    before_identity = file_identity(target)
+    target_sha256 = _sha256(target)
+    if tracker is not None:
+        tracker.record_read("pre_confirmation", "prepare_target_initial", "sha256", "initial_hash")
+    after_identity = file_identity(target)
+    if before_identity != after_identity:
+        raise ValueError("target changed while preparing the import snapshot")
+    resolved_changelog = (
+        changelog_path
+        if changelog_path is not None
+        else _default_changelog_path(target)
+    )
+    cached_integrity = (
+        _changelog_integrity_evidence(target, target_sha256, resolved_changelog)
+        if allow_changelog_reuse
+        else None
+    )
+    if cached_integrity is not None:
+        integrity = cached_integrity
+        if tracker is not None:
+            tracker.record_skipped(
+                "pre_confirmation",
+                "prepare_target_quick_check",
+                "quick_check",
+                "changelog_after_sha256+integrity_check",
+            )
+    elif _accepts_read_tracker(verify_database_integrity):
+        integrity = verify_database_integrity(
+            target,
+            writer_lock_held=writer_lock_held,
+            known_sha256=target_sha256,
+            known_identity=after_identity,
+            tracker=tracker,
+            phase="pre_confirmation",
+            hash_file=_sha256,
+        )
+    else:
+        integrity = verify_database_integrity(target)
     with closing(_readonly(target)) as connection:
         connection.execute("BEGIN")
         if (
@@ -1558,9 +1706,20 @@ def _prepare_import_target(
         ):
             raise ValueError("target has foreign-key violations before confirmation")
         rows = {table: _table_count(connection, table) for table in _MERGE_TABLES}
-    if _sha256(target) != integrity.database_sha256:
+    if not verify_file_unchanged(
+        target,
+        expected_sha256=integrity.database_sha256,
+        expected_identity=after_identity,
+        writer_lock_held=writer_lock_held,
+        phase="pre_confirmation",
+        step="prepare_target_after_counts",
+        tracker=tracker,
+        hash_file=_sha256,
+    ):
         raise ValueError("target changed while preparing the import snapshot")
-    return _ImportTargetSnapshot(integrity.database_sha256, rows, integrity)
+    return _ImportTargetSnapshot(integrity.database_sha256, rows, integrity, after_identity)
+
+
 
 
 def _import_stage_from_snapshot(
@@ -4626,11 +4785,25 @@ def _merge_and_activate_single_version_cohorts_impl(
         else target.parent / "lineage-evidence"
     )
     stage_run_ids = set(cast(list[str], manifest["run_ids"]))
+    read_tracker = WholeDbReadTracker() if execute and not promote_preview else None
+    changelog_path = _default_changelog_path(target, clone_target=clone_target)
     if execute:
         _announce_pre_confirmation_check()
-    prepared_target_snapshot = (
-        _prepare_import_target(target, check_foreign_keys=promote_preview) if execute else None
-    )
+    if not execute:
+        prepared_target_snapshot = None
+    elif _accepts_read_tracker(_prepare_import_target):
+        prepared_target_snapshot = _prepare_import_target(
+            target,
+            check_foreign_keys=promote_preview,
+            changelog_path=None if promote_preview else changelog_path,
+            writer_lock_held=bool(not promote_preview and import_lock is not None),
+            tracker=read_tracker,
+            allow_changelog_reuse=not promote_preview,
+        )
+    else:
+        prepared_target_snapshot = _prepare_import_target(
+            target, check_foreign_keys=promote_preview
+        )
     if prepared_target_snapshot is None:
         with closing(_readonly(target)) as connection:
             connection.execute("BEGIN")
@@ -4724,7 +4897,20 @@ def _merge_and_activate_single_version_cohorts_impl(
     )
     if execute and (
         prepared_target_snapshot is None
-        or _sha256(target) != prepared_target_snapshot.sha256
+        or (
+            _sha256(target) != prepared_target_snapshot.sha256
+            if promote_preview
+            else not verify_file_unchanged(
+                target,
+                expected_sha256=prepared_target_snapshot.sha256,
+                expected_identity=prepared_target_snapshot.file_identity,
+                writer_lock_held=import_lock is not None,
+                phase="pre_confirmation",
+                step="pre_confirmation_after_space_wait",
+                tracker=read_tracker,
+                hash_file=_sha256,
+            )
+        )
         or source_database_hash(source) != stage_hash
         or _sha256(manifest_path) != manifest_hash
     ):
@@ -5010,7 +5196,16 @@ def _merge_and_activate_single_version_cohorts_impl(
             or locked_pending != predicted_pending
         ):
             raise ValueError("import or activation plan changed after confirmation")
-        if prepared_target_snapshot is None or _sha256(target) != prepared_target_snapshot.sha256:
+        if prepared_target_snapshot is None or not verify_file_unchanged(
+            target,
+            expected_sha256=prepared_target_snapshot.sha256,
+            expected_identity=prepared_target_snapshot.file_identity,
+            writer_lock_held=import_lock is not None,
+            phase="post_confirmation",
+            step="post_confirmation_after_locked_preview",
+            tracker=read_tracker,
+            hash_file=_sha256,
+        ):
             raise ValueError("target changed after confirmation")
         _require_import_space(
             estimate,
@@ -5023,14 +5218,28 @@ def _merge_and_activate_single_version_cohorts_impl(
             wait_if_insufficient=False,
         )
 
-        backup_artifact = _backup(
-            target,
-            backup,
-            workload_bytes=source.stat().st_size,
-            preserve_failed=clone_target is not None,
-            require_clone=True,
-            integrity_evidence=prepared_target_snapshot.integrity,
-        )
+        if _accepts_read_tracker(_backup):
+            backup_artifact = _backup(
+                target,
+                backup,
+                workload_bytes=source.stat().st_size,
+                preserve_failed=clone_target is not None,
+                require_clone=True,
+                integrity_evidence=prepared_target_snapshot.integrity,
+                expected_target_sha256=prepared_target_snapshot.sha256,
+                expected_target_identity=prepared_target_snapshot.file_identity,
+                writer_lock_held=import_lock is not None,
+                tracker=read_tracker,
+            )
+        else:
+            backup_artifact = _backup(
+                target,
+                backup,
+                workload_bytes=source.stat().st_size,
+                preserve_failed=clone_target is not None,
+                require_clone=True,
+                integrity_evidence=prepared_target_snapshot.integrity,
+            )
         original_hash = backup_artifact.original_sha256
         if original_hash != prepared_target_snapshot.sha256:
             raise ValueError("backup does not match the approved target snapshot")
@@ -5089,12 +5298,26 @@ def _merge_and_activate_single_version_cohorts_impl(
                 _verify_inserted_rows_foreign_keys(source, target)
             else:
                 _verify_target_integrity(target)
+                if read_tracker is not None:
+                    read_tracker.record_read(
+                        "post_confirmation",
+                        "post_write_integrity",
+                        "integrity_check",
+                        "full_integrity_check",
+                    )
             if (
                 source_database_hash(source) != stage_hash
                 or _sha256(manifest_path) != manifest_hash
             ):
                 raise ValueError("stage or manifest changed before changelog")
             after_hash = _sha256(target)
+            if read_tracker is not None:
+                read_tracker.record_read(
+                    "post_confirmation",
+                    "post_write_after_hash",
+                    "sha256",
+                    "changelog_after_sha256",
+                )
             record: dict[str, Any] = {
                 "time_utc": datetime.now(UTC).isoformat(),
                 "task_id": manifest["task_id"],
@@ -5188,6 +5411,8 @@ def _merge_and_activate_single_version_cohorts_impl(
         f"backup: {backup} ({backup_artifact.kind})"
     )
     print(completion_note(estimate, backup))
+    if read_tracker is not None:
+        print(read_tracker.format_summary())
     _post_merge_reclaim_hint(root)
     return 0
 
@@ -5698,7 +5923,17 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         required_space = clone_space_requirement(stage_size)
         estimate = estimate_stage(source, target, floor_bytes=required_space)
         space_root = lease_root(root)
-        target_snapshot = _prepare_import_target(target)
+        plain_read_tracker = WholeDbReadTracker()
+        plain_changelog_path = _default_changelog_path(target, clone_target=args.clone_target)
+        if _accepts_read_tracker(_prepare_import_target):
+            target_snapshot = _prepare_import_target(
+                target,
+                changelog_path=plain_changelog_path,
+                writer_lock_held=True,
+                tracker=plain_read_tracker,
+            )
+        else:
+            target_snapshot = _prepare_import_target(target)
         takeover: TakeoverBatchPlan | None = None
         if args.take_over_lineage:
             # Validate before reserving space. The source and target hashes are
@@ -5720,7 +5955,16 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         with import_space_lease(
             estimate, space_root, paths=lease_paths, wait_on_capacity=True
         ) as space_code:
-            if _sha256(target) != target_snapshot.sha256:
+            if not verify_file_unchanged(
+                target,
+                expected_sha256=target_snapshot.sha256,
+                expected_identity=target_snapshot.file_identity,
+                writer_lock_held=True,
+                phase="pre_confirmation",
+                step="pre_confirmation_after_space_lease",
+                tracker=plain_read_tracker,
+                hash_file=_sha256,
+            ):
                 raise ValueError("target changed after integrity check; repeat the merge preview")
             if (
                 source_database_hash(source) != stage_hash
@@ -5801,7 +6045,16 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             if (
                 source_database_hash(source) != stage_hash
                 or _sha256(manifest_path) != manifest_hash
-                or _sha256(target) != target_snapshot.sha256
+                or not verify_file_unchanged(
+                    target,
+                    expected_sha256=target_snapshot.sha256,
+                    expected_identity=target_snapshot.file_identity,
+                    writer_lock_held=True,
+                    phase="pre_confirmation",
+                    step="pre_confirmation_after_space_wait",
+                    tracker=plain_read_tracker,
+                    hash_file=_sha256,
+                )
             ):
                 raise ValueError("target, stage or manifest changed while waiting for space")
             print(
@@ -5880,18 +6133,40 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                     wait_if_insufficient=False,
                 )
                 if (
-                    _sha256(target) != target_snapshot.sha256
+                    not verify_file_unchanged(
+                        target,
+                        expected_sha256=target_snapshot.sha256,
+                        expected_identity=target_snapshot.file_identity,
+                        writer_lock_held=True,
+                        phase="post_confirmation",
+                        step="post_confirmation_after_writer_lock",
+                        tracker=plain_read_tracker,
+                        hash_file=_sha256,
+                    )
                     or source_database_hash(source) != stage_hash
                     or _sha256(manifest_path) != manifest_hash
                 ):
                     raise ValueError("target, stage or manifest changed while waiting for space")
-                backup_artifact = _backup(
-                    target,
-                    backup,
-                    workload_bytes=source.stat().st_size,
-                    preserve_failed=args.clone_target is not None,
-                    integrity_evidence=target_snapshot.integrity,
-                )
+                if _accepts_read_tracker(_backup):
+                    backup_artifact = _backup(
+                        target,
+                        backup,
+                        workload_bytes=source.stat().st_size,
+                        preserve_failed=args.clone_target is not None,
+                        integrity_evidence=target_snapshot.integrity,
+                        expected_target_sha256=target_snapshot.sha256,
+                        expected_target_identity=target_snapshot.file_identity,
+                        writer_lock_held=True,
+                        tracker=plain_read_tracker,
+                    )
+                else:
+                    backup_artifact = _backup(
+                        target,
+                        backup,
+                        workload_bytes=source.stat().st_size,
+                        preserve_failed=args.clone_target is not None,
+                        integrity_evidence=target_snapshot.integrity,
+                    )
                 original_hash = backup_artifact.original_sha256
                 if original_hash != target_snapshot.sha256:
                     raise ValueError(
@@ -5947,12 +6222,19 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                         or _sha256(manifest_path) != manifest_hash
                     ):
                         raise ValueError("stage or manifest changed before cleanup")
+                    plain_after_hash = _sha256(target)
+                    plain_read_tracker.record_read(
+                        "post_confirmation",
+                        "post_write_after_hash",
+                        "sha256",
+                        "changelog_after_sha256",
+                    )
                     record = {
                         "time_utc": datetime.now(UTC).isoformat(),
                         "task_id": manifest["task_id"],
                         "target": str(target),
                         "before_sha256": original_hash,
-                        "after_sha256": _sha256(target),
+                        "after_sha256": plain_after_hash,
                         "backup": str(backup),
                         "backup_kind": backup_artifact.kind,
                         "stage": str(source),
@@ -6014,6 +6296,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                         f"{len(takeover.runs)} run{'s' if len(takeover.runs) != 1 else ''}"
                     )
             print(completion_note(estimate, backup))
+            print(plain_read_tracker.format_summary())
             _post_merge_reclaim_hint(root)
             return 0
     except Exception as exc:

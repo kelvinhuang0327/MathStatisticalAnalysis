@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 from tests.msa_tool_version_support import stub_official_tool_version
+from tests.support.terminal_answers import type_answer_when_prompted
 from tools import msa_merge_safety, msa_merge_space, msa_space_lease
 from tools.msa_repair_delta import (
     READ_SCOPE_TABLES,
@@ -263,8 +264,8 @@ def run_interactive(
 ) -> int:
     master, slave = os.openpty()
     try:
-        os.write(master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--source", str(case.source), *extra])
     finally:
@@ -297,6 +298,7 @@ def test_import_flow_audits_every_repository_file_against_merge_dependencies(
     runner = tmp_path / "audited_merge_flow.py"
     runner.write_text(
         '''from __future__ import annotations
+import builtins
 import json
 import os
 import sqlite3
@@ -354,9 +356,17 @@ msa_merge._resolve_stage_manifest_path = lambda path, _source: Path(path).resolv
 msa_merge.verify_registry = lambda _root: SimpleNamespace(status="OK", registry_sha256="test")
 msa_merge._verify_store_commit = lambda _commit: None
 
+pending_answers = []
+real_input = builtins.input
+
+def answer_after_prompt(prompt=""):
+    os.write(master, pending_answers.pop())
+    return real_input(prompt)
+
+builtins.input = answer_after_prompt
 check_status = msa_merge.main(["--source", str(source), "--check"])
 master, slave = os.openpty()
-os.write(master, b"y\\n")
+pending_answers.append(b"y\\n")
 terminal = os.fdopen(slave, "r", encoding="utf-8")
 old_stdin = sys.stdin
 try:
@@ -373,7 +383,7 @@ with sqlite3.connect(target) as connection:
         "SELECT lottery_type FROM replay_backfill_cells LIMIT 1"
     ).fetchone()[0]
 master, slave = os.openpty()
-os.write(master, b"y\\n")
+pending_answers.append(b"y\\n")
 terminal = os.fdopen(slave, "r", encoding="utf-8")
 try:
     sys.stdin = terminal
@@ -459,8 +469,8 @@ def execute_database(path: Path, statements: Sequence[tuple[str, tuple[object, .
 def run_lineage_install_interactive(monkeypatch: pytest.MonkeyPatch, answer: str) -> int:
     master, slave = os.openpty()
     try:
-        os.write(master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--install-lineage-schema"])
     finally:
@@ -736,8 +746,8 @@ def run_repair_interactive(
 ) -> int:
     master, slave = os.openpty()
     try:
-        os.write(master, (answer + "\n").encode())
         with os.fdopen(slave, "r", encoding="utf-8") as terminal, monkeypatch.context() as patch:
+            type_answer_when_prompted(patch, master, (answer + "\n").encode())
             patch.setattr(sys, "stdin", terminal)
             return merge.main(["--source", str(source)])
     finally:
@@ -1353,11 +1363,11 @@ def test_owner_status_wrapper_preserves_successful_import_output_and_data(
     def run_wrapped() -> int:
         master, slave = os.openpty()
         try:
-            os.write(master, b"y\n")
             with (
                 os.fdopen(slave, "r", encoding="utf-8") as terminal,
                 monkeypatch.context() as patch,
             ):
+                type_answer_when_prompted(patch, master, b"y\n")
                 patch.setattr(sys, "stdin", terminal)
                 return merge.main(["--source", str(case.source), "--execute"])
         finally:

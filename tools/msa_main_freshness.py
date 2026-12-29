@@ -134,11 +134,17 @@ TOOL_RUNTIME_DATA_PATHS: dict[str, tuple[str, ...]] = {
     "msa_merge": MERGE_RUNTIME_DATA_PATHS,
     "msa_delete": ("tools/protected_paths.txt",),
     "msa_merge_marker_retire": ("config", "src/lottolab/strategies/data"),
+    "msa_backup_retention": (),
+    "msa_import_queue": MERGE_RUNTIME_DATA_PATHS,
 }
+# The import queue runs msa_merge, whose closure loads strategies dynamically.
+MERGE_CLOSURE_TOOLS = frozenset({"msa_merge", "msa_import_queue"})
 # Tools whose outdated primary checkout is judged by their own dependencies.
 UNRELATED_ADVANCE_TOOL_LABELS = {
     "msa_delete": "刪除工具",
     "msa_merge_marker_retire": "標記改名工具",
+    "msa_backup_retention": "備份清理工具",
+    "msa_import_queue": "匯入佇列",
 }
 
 
@@ -346,7 +352,12 @@ def _is_write_action(tool_name: str, args: Sequence[str]) -> bool:
             _source_check_command(args) is not None
             or set(args) == {"--install-lineage-schema", "--check"}
         )
-    if tool_name in {"msa_delete", "msa_backup_retention", "msa_merge_marker_retire"}:
+    if tool_name in {
+        "msa_delete",
+        "msa_backup_retention",
+        "msa_import_queue",
+        "msa_merge_marker_retire",
+    }:
         return "--execute" in args
     # Every valid promotion run can append a holdout check to the ledger.
     return tool_name == "msa_promote"
@@ -466,7 +477,7 @@ def tool_dependency_paths(repo_root: str, tool_name: str) -> frozenset[str] | No
             return None
         for node in ast.walk(tree):
             # msa_merge keeps PR 1233's rule; its closure loads strategies dynamically.
-            if tool_name != "msa_merge" and _is_dynamic_import(node):
+            if tool_name not in MERGE_CLOSURE_TOOLS and _is_dynamic_import(node):
                 return None
             modules: list[str] = []
             if isinstance(node, ast.Import):

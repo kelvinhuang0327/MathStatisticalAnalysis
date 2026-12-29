@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import pty
 import sqlite3
 import statistics
 import tempfile
@@ -825,25 +827,31 @@ def test_install_lineage_schema_then_chain_mode_preview_succeeds(
     monkeypatch.setattr(
         merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
     )
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    terminal_master, terminal_slave = pty.openpty()
+    terminal_input = os.fdopen(terminal_slave, "r", encoding="utf-8")
+    monkeypatch.setattr("sys.stdin", terminal_input)
 
     def approve_input(_prompt: object = "") -> str:
         return "y"
 
     monkeypatch.setattr("builtins.input", approve_input)
 
-    installed = merge_module.main(["--install-lineage-schema", "--clone-target", str(target)])
-    assert installed == 0
-    assert "Lineage schema installed" in capsys.readouterr().out
+    try:
+        installed = merge_module.main(["--install-lineage-schema", "--clone-target", str(target)])
+        assert installed == 0
+        assert "Lineage schema installed" in capsys.readouterr().out
 
-    preview = merge_module.main(
-        ["--chain-multi-version-cohorts", "--clone-target", str(target)]
-    )
+        preview = merge_module.main(
+            ["--chain-multi-version-cohorts", "--clone-target", str(target)]
+        )
 
-    assert preview == 0
-    output = capsys.readouterr().out
-    assert "Multi-version lineage chains: 0" in output
-    assert "Preview only; no database or evidence files were written." in output
+        assert preview == 0
+        output = capsys.readouterr().out
+        assert "Multi-version lineage chains: 0" in output
+        assert "Preview only; no database or evidence files were written." in output
+    finally:
+        terminal_input.close()
+        os.close(terminal_master)
 
 
 def test_msa_merge_chain_mode_refuses_execute_without_a_terminal(

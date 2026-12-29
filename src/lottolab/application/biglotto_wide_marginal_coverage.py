@@ -12,6 +12,7 @@ from lottolab.research import (
 )
 from lottolab.research.biglotto_k5_parent_portfolios import (
     POOL_WIDTHS,
+    Counts,
     conditional_counts,
     fair_counts,
     fixed_disjoint_portfolio,
@@ -137,6 +138,7 @@ class FixedDisjointK5(WidePoolCoverageK5):
 
 __all__ = [
     "POOL_WIDTHS",
+    "Counts",
     "FixedDisjointK5",
     "UniformPool10K5",
     "UniformPool12K5",

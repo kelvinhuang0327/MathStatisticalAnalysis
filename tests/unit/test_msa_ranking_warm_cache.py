@@ -219,6 +219,23 @@ def test_exact_expectation_preflight_requires_explicit_slow_run_approval(
     assert warm._exact_expectation_preflight(tmp_path, allow_slow=True) is True
 
 
+def test_main_uses_canonical_project_root_for_cache_and_import_guards(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    observed: list[tuple[Path, bool]] = []
+
+    def run(root: Path, *, allow_slow_expectations: bool = False) -> int:
+        observed.append((root, allow_slow_expectations))
+        return 0
+
+    monkeypatch.setattr(warm, "canonical_project_root", lambda: tmp_path)
+    monkeypatch.setattr(warm, "_warm_pages", run)
+    monkeypatch.setattr(warm.sys, "argv", ["msa_ranking_warm_cache.py"])
+
+    assert warm.main() == 0
+    assert observed == [(tmp_path, False)]
+
+
 def test_warm_result_is_reused_by_local_app_and_invalidated_by_input_identity(
     tmp_path: Path, monkeypatch: Any
 ) -> None:

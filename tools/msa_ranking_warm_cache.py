@@ -18,7 +18,10 @@ from typing import Any, cast
 from fastapi.testclient import TestClient
 from httpx import Response
 
-from lottolab.infrastructure.persistence.project_database_paths import project_database_environment
+from lottolab.infrastructure.persistence.project_database_paths import (
+    canonical_project_root,
+    project_database_environment,
+)
 from lottolab.interfaces.api.local_app import create_local_app
 
 _WINDOWS = ("FULL", "RECENT_750", "RECENT_300", "RECENT_50")
@@ -224,7 +227,7 @@ class _set_environment:
 
 
 def main() -> int:
-    project_root = Path(__file__).resolve().parents[1]
+    project_root = canonical_project_root()
     allow_slow_expectations = "--allow-slow-expectations" in sys.argv[1:]
     if allow_slow_expectations:
         sys.argv.remove("--allow-slow-expectations")

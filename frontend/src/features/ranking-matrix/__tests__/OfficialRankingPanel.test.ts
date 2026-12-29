@@ -150,6 +150,79 @@ it('resets the ticket filter when lottery or window changes', async () => {
   expect(rankingRows(wrapper)).toHaveLength(2)
 })
 
+it('shows a database-version-compatible previous result until the current ranking finishes', async () => {
+  const fixture = (rankingFixtures as Record<string, Record<string, unknown>>)['BIG_LOTTO|RECENT_300']!
+  const fixtureItems = fixture.items as Array<Record<string, unknown>>
+  const previousResult = {
+    ...fixture,
+    items: fixtureItems.map(row => ({ ...row, strategy_name: '舊正式庫結果' })),
+  }
+  const currentResult = {
+    ...fixture,
+    items: fixtureItems.map(row => ({ ...row, strategy_name: '目前正式庫結果' })),
+  }
+  const urls: string[] = []
+  let resolveCurrent: ((value: Response) => void) | undefined
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const url = String(input)
+    urls.push(url)
+    if (url.includes('/official-ranking/previous?')) {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          available: true,
+          stale: true,
+          generated_at: '2026-12-29T00:00:00Z',
+          result: previousResult,
+        }),
+      } as Response)
+    }
+    if (url.includes('/official-ranking/status?')) {
+      return Promise.resolve({ ok: true, json: async () => ({ status: 'computing' }) } as Response)
+    }
+    return new Promise<Response>(resolve => { resolveCurrent = resolve })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  const previousRequest = urls.find(url => url.includes('/official-ranking/previous?'))
+  expect(previousRequest).toBeDefined()
+  const query = new URL(previousRequest!, 'http://localhost').searchParams
+  expect(query.get('lottery_type')).toBe('BIG_LOTTO')
+  expect(query.get('window')).toBe('RECENT_300')
+  expect(query.get('include_excluded')).toBe('true')
+  expect(wrapper.findAll('[role="status"]').map(status => status.text()).join(' ')).toContain('匯入前的結果')
+  expect(wrapper.text()).toContain('舊正式庫結果')
+
+  resolveCurrent?.({ ok: true, json: async () => currentResult } as Response)
+  await flushPromises()
+  expect(wrapper.text()).toContain('目前正式庫結果')
+  expect(wrapper.text()).not.toContain('匯入前的結果')
+})
+
+it('does not display a previous result when the server rejects its identity', async () => {
+  const fixture = (rankingFixtures as Record<string, Record<string, unknown>>)['BIG_LOTTO|RECENT_300']!
+  let resolveCurrent: ((value: Response) => void) | undefined
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    if (String(input).includes('/official-ranking/previous?')) {
+      return Promise.resolve({ ok: true, json: async () => ({ available: false }) } as Response)
+    }
+    if (String(input).includes('/official-ranking/status?')) {
+      return Promise.resolve({ ok: true, json: async () => ({ status: 'computing' }) } as Response)
+    }
+    return new Promise<Response>(resolve => { resolveCurrent = resolve })
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await flushPromises()
+
+  expect(wrapper.find('[role="status"]').exists()).toBe(true)
+  expect(wrapper.text()).not.toContain('舊正式庫結果')
+  expect(wrapper.text()).not.toContain('匯入前的結果')
+  resolveCurrent?.({ ok: true, json: async () => fixture } as Response)
+  await flushPromises()
+})
+
 it('shows excluded warmup periods beside the displayed date range only when present', async () => {
   const base = {
     registered: true,

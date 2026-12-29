@@ -72,6 +72,48 @@ def test_previous_result_requires_same_program_and_query(tmp_path: Path) -> None
     assert cache.previous(database, "BIG_LOTTO", "FULL", False) is None
 
 
+@pytest.mark.parametrize(
+    ("changed_identity", "previous_available"),
+    [
+        ("formal_database", True),
+        ("program", False),
+        ("lottery", False),
+        ("window", False),
+        ("excluded_rows", False),
+    ],
+)
+def test_previous_result_five_identity_compatibility_matrix(
+    tmp_path: Path, changed_identity: str, previous_available: bool
+) -> None:
+    database = _database(tmp_path / "formal.db")
+    program = ["program-a"]
+    cache = _cache(tmp_path, lambda: program[0])
+    result = {"answer": 42}
+    cache.get_or_compute(database, "BIG_LOTTO", "FULL", False, lambda: result)
+
+    lottery = "BIG_LOTTO"
+    window = "FULL"
+    include_excluded = False
+    if changed_identity == "formal_database":
+        replacement = _database(tmp_path / "replacement.db")
+        replacement.replace(database)
+    elif changed_identity == "program":
+        program[0] = "program-b"
+    elif changed_identity == "lottery":
+        lottery = "DAILY_539"
+    elif changed_identity == "window":
+        window = "RECENT_50"
+    else:
+        include_excluded = True
+
+    previous = cache.previous(database, lottery, window, include_excluded)
+    assert (previous is not None) is previous_available
+    if previous_available:
+        assert previous is not None
+        assert previous["result"] == result
+        assert isinstance(previous["generated_at"], str)
+
+
 def test_expected_value_cache_identity_changes_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -346,6 +388,82 @@ def test_active_flight_continues_when_another_waiter_remains(tmp_path: Path) -> 
     assert not first.is_alive()
     assert not second.is_alive()
     assert results == [{"complete": True}, {"complete": True}]
+
+
+def test_cancelled_waiter_keeps_database_connection_and_worker_for_remaining_waiter(
+    tmp_path: Path,
+) -> None:
+    database = _database(tmp_path / "formal.db")
+    cache = _cache(tmp_path)
+    leader_cancel = threading.Event()
+    connection_open = threading.Event()
+    probe_connection = threading.Event()
+    connection_probed = threading.Event()
+    release_compute = threading.Event()
+    connection_closed = threading.Event()
+    query_results: list[tuple[int]] = []
+    cancellation_states: list[bool] = []
+    results: list[dict[str, object]] = []
+
+    def compute(cancel: threading.Event) -> dict[str, object]:
+        connection = sqlite3.connect(database)
+        connection_open.set()
+        try:
+            assert probe_connection.wait(2)
+            query_results.append(connection.execute("SELECT COUNT(*) FROM sample").fetchone())
+            cancellation_states.append(cancel.is_set())
+            connection_probed.set()
+            assert release_compute.wait(2)
+            return {"database_rows": query_results[0][0]}
+        finally:
+            connection.close()
+            connection_closed.set()
+
+    def leader() -> None:
+        results.append(
+            cache.get_or_compute(
+                database,
+                "BIG_LOTTO",
+                "FULL",
+                False,
+                compute,
+                cancellation_event=leader_cancel,
+            )
+        )
+
+    first = threading.Thread(target=leader)
+    first.start()
+    assert connection_open.wait(1)
+    key = cache.key(database, "BIG_LOTTO", "FULL", False)
+    flight = cache._flights[key]  # pyright: ignore[reportPrivateUsage]
+    observed = _ObservedWaitEvent(flight["event"])
+    flight["event"] = observed
+    second = threading.Thread(
+        target=lambda: results.append(
+            cache.get_or_compute(database, "BIG_LOTTO", "FULL", False, compute)
+        )
+    )
+    second.start()
+    assert observed.wait_started.wait(1)
+
+    try:
+        leader_cancel.set()
+        probe_connection.set()
+        assert connection_probed.wait(1)
+        assert query_results == [(1,)]
+        assert cancellation_states == [False]
+        assert first.is_alive()
+        assert not connection_closed.is_set()
+        assert not flight["cancellation"].is_set()
+    finally:
+        release_compute.set()
+        first.join(timeout=2)
+        second.join(timeout=2)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert connection_closed.is_set()
+    assert results == [{"database_rows": 1}, {"database_rows": 1}]
 
 
 def test_identical_concurrent_failure_is_shared(tmp_path: Path) -> None:

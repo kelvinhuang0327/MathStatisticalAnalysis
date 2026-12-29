@@ -192,6 +192,7 @@ changed_files=()
 changed_test_files=()
 pyright_force_full=false
 has_python_changes=false
+import_tools_changed=false
 changed_paths_file=$(mktemp "${TMPDIR:-/tmp}/msa-pre-push-paths.XXXXXX") || {
     printf 'ERROR: could not create a temporary file for the changed-file list.\n' >&2
     exit 2
@@ -207,6 +208,11 @@ else
     exit 2
 fi
 while IFS= read -r -d '' change_status && IFS= read -r -d '' path; do
+    case "$path" in
+        tools/msa_import_queue.py|tools/msa_merge*.py|tools/msa_backup_retention.py|tools/msa_space_lease.py|tools/msa_scratch_clone_guard.py|tools/msa_main_freshness.py)
+            import_tools_changed=true
+            ;;
+    esac
     if [[ "$change_status" == D ]]; then
         case "$path" in
             *.py|*.pyi) pyright_force_full=true ;;
@@ -459,6 +465,19 @@ fi
 
 if (( ruff_status == 0 && pyright_status == 0 )); then
     printf 'Pre-push checks passed: Ruff and Pyright reported 0 errors.\n'
+    if [[ "$import_tools_changed" == true ]]; then
+        rehearsal_tool="$repo_root/tools/msa_import_rehearsal.py"
+        if [[ ! -f "$rehearsal_tool" ]]; then
+            printf 'ERROR: import tool(s) changed, but %s is missing.\n' "$rehearsal_tool" >&2
+            printf 'Pre-push checks failed; push was blocked.\n' >&2
+            exit 1
+        fi
+        printf 'Import tool(s) changed relative to origin/main; running happy-path rehearsal...\n'
+        if ! "$python" -B "$rehearsal_tool" --commit HEAD --scenario happy-path; then
+            printf 'Import queue rehearsal failed; push was blocked.\n' >&2
+            exit 1
+        fi
+    fi
     exit 0
 fi
 

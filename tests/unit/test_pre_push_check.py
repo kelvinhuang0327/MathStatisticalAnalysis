@@ -729,3 +729,102 @@ def test_pre_push_check_rejects_type_errors_then_passes_fixed_and_ignores_deleti
     assert "No committed file changes relative to origin/main." not in deletion_only.stdout
     assert "Pyright mode: full project." in deletion_only.stdout
     assert "Checking " not in deletion_only.stdout
+
+
+@pytest.mark.parametrize(
+    "import_tool",
+    [
+        "tools/msa_import_queue.py",
+        "tools/msa_merge.py",
+        "tools/msa_merge_space.py",
+        "tools/msa_backup_retention.py",
+        "tools/msa_space_lease.py",
+        "tools/msa_scratch_clone_guard.py",
+        "tools/msa_main_freshness.py",
+    ],
+)
+def test_pre_push_check_triggers_rehearsal_for_import_tools(
+    tmp_path: Path, import_tool: str
+) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path=import_tool)
+    rehearsal_script = repository / "tools" / "msa_import_rehearsal.py"
+    rehearsal_script.write_text("# stub rehearsal tool\n", encoding="utf-8")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "rehearsal")
+    (env_bin / "python").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-B" ] && [ "${2##*/}" = "msa_import_rehearsal.py" ]; then\n'
+        '    printf \'REHEARSAL_CALLED %s\\n\' "$*"\n'
+        "    exit 0\n"
+        "fi\n"
+        'if [ "$1" = "-" ] || [ "${1##*/}" = "msa_import_dependents.py" ]; then\n'
+        f"    exec {shlex.quote(sys.executable)} \"$@\"\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (env_bin / "python").chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "REHEARSAL_CALLED -B" in output
+    assert "--commit HEAD --scenario happy-path" in output
+
+
+def test_pre_push_check_blocks_push_when_rehearsal_fails(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path="tools/msa_import_queue.py")
+    (repository / "tools" / "msa_import_rehearsal.py").write_text("# stub\n", encoding="utf-8")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "rehearsal_fail")
+    (env_bin / "python").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-B" ] && [ "${2##*/}" = "msa_import_rehearsal.py" ]; then\n'
+        '    printf \'REHEARSAL_FAILED\\n\' >&2\n'
+        "    exit 1\n"
+        "fi\n"
+        'if [ "$1" = "-" ] || [ "${1##*/}" = "msa_import_dependents.py" ]; then\n'
+        f"    exec {shlex.quote(sys.executable)} \"$@\"\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (env_bin / "python").chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "REHEARSAL_FAILED" in output
+    assert "Import queue rehearsal failed; push was blocked." in output
+
+
+def test_pre_push_check_skips_rehearsal_for_unrelated_files(tmp_path: Path) -> None:
+    repository = _prepare_tool_resolution_repo(tmp_path, changed_path="tools/helper.py")
+    (repository / "tools" / "msa_import_rehearsal.py").write_text("# stub\n", encoding="utf-8")
+    env_bin = tmp_path / "fake-tools"
+    _write_fake_tools(env_bin, "no_rehearsal")
+    (env_bin / "python").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-B" ] && [ "${2##*/}" = "msa_import_rehearsal.py" ]; then\n'
+        '    printf \'REHEARSAL_SHOULD_NOT_RUN\\n\' >&2\n'
+        "    exit 99\n"
+        "fi\n"
+        'if [ "$1" = "-" ] || [ "${1##*/}" = "msa_import_dependents.py" ]; then\n'
+        f"    exec {shlex.quote(sys.executable)} \"$@\"\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (env_bin / "python").chmod(0o755)
+    env = os.environ.copy()
+    env["MSA_VENV_BIN"] = str(env_bin)
+
+    result = _run_script(repository, "tools/pre_push_check.sh", env=env)
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "REHEARSAL_SHOULD_NOT_RUN" not in output
+    assert "Import tool(s) changed" not in output

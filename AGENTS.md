@@ -55,6 +55,7 @@
 - 原對話醒來續接時也要查原代號；若已有進行中的接續者，就停手並回報其接續代號。
 - 下一輪任務清單只保留 `.task-data/_scratch/next-round-<日期>/README.md` 一份；新清單註明取代哪一份。
 - 改動成功率或排行的 PR，須使用 `tools/msa_scratch_clone_guard.py` 建立正式庫 APFS 複本，唯讀執行一次真實資料驗收。
+- 改到匯入工具的 PR，合併前要有演練 PASS。
 
 ### 共用啟動（bash / zsh）
 

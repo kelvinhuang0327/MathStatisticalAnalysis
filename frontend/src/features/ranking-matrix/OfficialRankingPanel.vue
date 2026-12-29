@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   fetchOfficialRanking,
+  fetchPreviousOfficialRanking,
+  getOfficialRankingStatus,
   CANONICAL_TICKET_COUNTS,
   type OfficialRankingFamilyVerdict,
   type OfficialRankingRow,
@@ -60,6 +62,8 @@ const loading = ref(false)
 const exclusionWarning = ref('')
 const loadedAt = ref('')
 const elapsedSeconds = ref(0)
+const rankingStatus = ref<'idle' | 'queued' | 'computing' | 'unavailable'>('idle')
+const showingPreviousResult = ref(false)
 const rankingCache = new Map<string, { result: OfficialRankingResponse; loadedAt: string }>()
 const exclusionWarnings = new Map<string, string>()
 let elapsedTimer: ReturnType<typeof setInterval> | undefined
@@ -69,6 +73,7 @@ const layoutLoading = ref(true)
 const layoutLoadError = ref(false)
 const layoutTableCache = new Map<LotteryType, Map<number, number | null>>()
 let generation = 0
+let rankingController: AbortController | undefined
 let layoutGeneration = 0
 function displayRowsOf(result: OfficialRankingResponse): OfficialRankingRow[] {
   const futureUnranked = (result.excluded_items ?? []).filter(
@@ -86,7 +91,9 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
   const selectedWindow = windowSize.value
   const cacheKey = `${selectedLottery}/${selectedWindow}`
   const current = ++generation
-  if (force) rankingCache.delete(cacheKey)
+  rankingController?.abort()
+  const controller = new AbortController()
+  rankingController = controller
   const cached = rankingCache.get(cacheKey)
   exclusionWarning.value = exclusionWarnings.get(cacheKey) ?? ''
   if (!force && cached) {
@@ -103,25 +110,39 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
     return
   }
   loading.value = true
-  loadedAt.value = ''
+  showingPreviousResult.value = rows.value.length > 0
   elapsedSeconds.value = 0
   if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
-  elapsedTimer = setInterval(() => { if (current === generation) elapsedSeconds.value += 1 }, 1000)
+  rankingStatus.value = 'queued'
+  elapsedTimer = setInterval(() => {
+    if (current !== generation) return
+    elapsedSeconds.value += 1
+    void getOfficialRankingStatus(selectedLottery, selectedWindow).then((status) => {
+      if (current === generation) rankingStatus.value = status
+    })
+  }, 1000)
   error.value = ''
-  rows.value = []
-  runDiagnostics.value = []
-  familyVerdict.value = null
-  eligibilitySummary.value = null
-  parameterSourceSummary.value = null
   try {
+    const previous = await fetchPreviousOfficialRanking(selectedLottery, selectedWindow)
+    if (current === generation && previous) {
+      const loaded = previous.generatedAt ? new Date(previous.generatedAt).toLocaleString() : '時間未知'
+      showingPreviousResult.value = true
+      rows.value = displayRowsOf(previous.result)
+      runDiagnostics.value = previous.result.run_diagnostics ?? []
+      familyVerdict.value = previous.result.family_verdict ?? null
+      eligibilitySummary.value = previous.result.eligibility_summary
+      parameterSourceSummary.value = previous.result.parameter_source_summary
+      loadedAt.value = loaded
+    }
     const result = await fetchOfficialRanking(selectedLottery, selectedWindow, (reason) => {
       const selectionChanged = `${lottery.value}/${windowSize.value}` !== cacheKey
       if (current === generation || selectionChanged) exclusionWarnings.set(cacheKey, reason)
       if (current === generation && !selectionChanged) exclusionWarning.value = reason
-    })
+    }, controller.signal)
     if (current === generation) {
       const loaded = new Date().toLocaleTimeString()
       rankingCache.set(cacheKey, { result, loadedAt: loaded })
+      showingPreviousResult.value = false
       const combinedRows = displayRowsOf(result)
       if (ticketFilter.value !== 'ALL'
         && !CANONICAL_TICKET_COUNTS.includes(Number(ticketFilter.value) as (typeof CANONICAL_TICKET_COUNTS)[number])
@@ -134,10 +155,19 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
       loadedAt.value = loaded
     }
   } catch (e) {
-    if (current === generation) error.value = e instanceof Error ? e.message : '載入失敗'
+    if (current === generation && !controller.signal.aborted) {
+      error.value = e instanceof Error ? e.message : '排行計算無法完成'
+      showingPreviousResult.value = false
+      rows.value = []
+      runDiagnostics.value = []
+      familyVerdict.value = null
+      eligibilitySummary.value = null
+      parameterSourceSummary.value = null
+    }
   } finally {
     if (current === generation) {
       loading.value = false
+      rankingStatus.value = 'idle'
       if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
       elapsedTimer = undefined
     }
@@ -158,7 +188,7 @@ function updateUrl(): void {
   window.history.replaceState(window.history.state, '', `${next.pathname}${next.search}${next.hash}`)
 }
 watch([lottery, windowSize, ticketFilter], updateUrl, { immediate: true })
-onBeforeUnmount(() => { if (elapsedTimer !== undefined) clearInterval(elapsedTimer); elapsedTimer = undefined })
+onBeforeUnmount(() => { rankingController?.abort(); rankingController = undefined; if (elapsedTimer !== undefined) clearInterval(elapsedTimer); elapsedTimer = undefined })
 watch(lottery, async (selectedLottery) => {
   const current = ++layoutGeneration
   layoutLoading.value = true
@@ -495,7 +525,7 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <p v-if="sortBy === 'rate' && windowSize === 'RECENT_50'" data-testid="short-rate-warning" role="note">期數少，成功率受運氣影響大。</p>
     <p v-if="windowSize === 'FULL' && !loading && !error" data-testid="short-history-summary" role="note">全期中歷史較短：全部 {{ allShortHistoryCount }} 列；目前顯示 {{ shortHistoryRows.length }} 列（低於最長可評估期數的 {{ Math.round(SHORT_HISTORY_THRESHOLD * 100) }}%）。</p>
     <p v-if="!loading && !error && rowsWithoutExact" data-testid="gain-fallback" role="note">{{ rowsWithoutExact }} 列沒有精確期望，結構增益與預測增益顯示 UNKNOWN；這些列照舊看「成功率 vs 基準」（差值欄）。</p>
-    <p v-if="loading">載入中…<template v-if="elapsedSeconds >= 5"> 已等 {{ elapsedSeconds }} 秒；第一次計算可能需要數分鐘。</template></p><p v-else-if="error" role="alert">{{ error }}</p>
+    <p v-if="loading" role="status">{{ showingPreviousResult && rows.length ? `匯入前的結果，正在重算（產生時間：${loadedAt || '未知'}）` : rankingStatus === 'queued' ? '排行排隊中…' : rankingStatus === 'computing' ? '排行計算中…' : '正在確認排行狀態…' }}<template v-if="elapsedSeconds >= 5"> 已等 {{ elapsedSeconds }} 秒。</template></p><p v-else-if="error" role="alert">{{ error }}</p>
     <div v-else class="table-wrap"><table><thead><tr><th :style="rankingScopeCellStyle">同組排名</th><th>策略</th><th>注數</th><th>策略版本</th><th>執行版本</th><th>資料身份</th><th>Run / 期別</th><th>成功</th><th>可評估</th><th>缺漏</th><th>UNKNOWN</th><th>失敗</th><th>不符合資格</th><th>成功率</th><th>基準</th><th>差值</th><th>精確期望</th><th>改用最佳排法</th><th>結構增益</th><th>預測增益</th><th>預測增益 95% 區間</th><th>p 值 / 組內 Holm 校正</th><th>收縮後預測增益</th><th>最小可偵測增益</th><th>未知原因</th></tr></thead><tbody>
       <template v-for="(row, index) in visibleRows" :key="JSON.stringify([row.strategy_id,row.strategy_version,row.execution_version,row.dataset_identity,row.run_id,row.scope_status,row.ticket_count])">
         <tr data-ranking-row :data-strategy-id="row.strategy_id" :data-strategy-version="row.strategy_version" tabindex="-1">

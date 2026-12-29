@@ -67,6 +67,7 @@ export async function fetchOfficialRanking(
   lottery: LotteryType,
   window: RankingWindow,
   onExclusionRecordError?: (message: string) => void,
+  signal?: AbortSignal,
 ): Promise<OfficialRankingResponse> {
   if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') {
     const preview = await fetchOfficialRankingReadOnlyPreview(lottery, window)
@@ -74,8 +75,20 @@ export async function fetchOfficialRanking(
     return preview as OfficialRankingResponse
   }
   const query = new URLSearchParams({ lottery_type: lottery, window, include_excluded: 'true' })
-  const response = await fetch(`/api/v1/replay-backfill/official-ranking?${query}`)
-  if (!response.ok) throw new Error(`正式庫排行載入失敗（${response.status}）`)
+  const response = await fetch(`/api/v1/replay-backfill/official-ranking?${query}`, { signal })
+  if (!response.ok) {
+    let code = ''
+    try { code = (await response.json() as { error_code?: string }).error_code ?? '' } catch { /* use safe fallback */ }
+    const messages: Record<string, string> = {
+      REPLAY_BACKFILL_NOT_CONFIGURED: '正式庫尚未設定',
+      OFFICIAL_REPLAY_DATABASE_MISMATCH: '正式庫忙碌或正在匯入',
+      OFFICIAL_REPLAY_DATABASE_BUSY: '正式庫忙碌或正在匯入',
+      PROJECT_DATABASE_WRITE_NOT_READY: '正式庫忙碌或正在匯入',
+      REPLAY_RANKING_CANCELLED: '計算已取消',
+      REPLAY_RANKING_TIMEOUT: '排行計算逾時',
+    }
+    throw new Error(messages[code] ?? '排行計算無法完成')
+  }
   // Preserve the established write-capable route contract. The stricter runtime
   // shape check belongs to the separate read-only preview route above.
   const payload = await response.json() as OfficialRankingResponse
@@ -116,6 +129,46 @@ export async function fetchOfficialRanking(
     })) ?? payload.excluded_items,
   }
 }
+
+export async function getOfficialRankingStatus(
+  lottery: LotteryType,
+  window: RankingWindow,
+): Promise<'idle' | 'queued' | 'computing' | 'unavailable'> {
+  if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') return 'idle'
+  const query = new URLSearchParams({ lottery_type: lottery, window, include_excluded: 'true' })
+  try {
+    const response = await fetch(`/api/v1/replay-backfill/official-ranking/status?${query}`)
+    if (!response.ok) return 'unavailable'
+    const status = (await response.json() as { status?: string }).status
+    return status === 'queued' || status === 'computing' || status === 'idle' ? status : 'unavailable'
+  } catch {
+    return 'unavailable'
+  }
+}
+
+export async function fetchPreviousOfficialRanking(
+  lottery: LotteryType,
+  window: RankingWindow,
+): Promise<{ result: OfficialRankingResponse; generatedAt: string } | null> {
+  if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') return null
+  const query = new URLSearchParams({ lottery_type: lottery, window, include_excluded: 'true' })
+  try {
+    const response = await fetch(`/api/v1/replay-backfill/official-ranking/previous?${query}`)
+    if (!response.ok) return null
+    const payload = await response.json() as {
+      available?: boolean
+      stale?: boolean
+      generated_at?: string
+      result?: OfficialRankingResponse
+    }
+    if (!payload.available || !payload.stale || !payload.result
+      || !isValidOfficialRankingResponse(payload.result, lottery, window)) return null
+    return { result: payload.result, generatedAt: payload.generated_at ?? '' }
+  } catch {
+    return null
+  }
+}
+
 export type B649Sealed084Window = 'FULL' | 'RECENT_750' | 'RECENT_300' | 'RECENT_50'
 
 export interface B649Sealed084Source {

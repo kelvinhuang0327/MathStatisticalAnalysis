@@ -15,7 +15,7 @@ import json
 import os
 import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from datetime import date
 from fractions import Fraction
@@ -1197,7 +1197,8 @@ def create_replay_backfill_router(
             503: {"model": ReplayBackfillErrorResponse},
         },
     )
-    def official_ranking(
+    async def official_ranking(
+        request: Request,
         lottery_type: LotteryType,
         window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"] = "FULL",
         include_excluded: bool = False,
@@ -1206,9 +1207,14 @@ def create_replay_backfill_router(
             return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
         try:
             registered = project_database_environment({}).get("LOTTOLAB_REPLAY_BACKFILL_DB")
-            if not registered or store.database.resolve() != Path(registered).resolve():
+            if not registered:
                 return _error(503, "OFFICIAL_REPLAY_DATABASE_MISMATCH")
-            require_project_database_write_ready(store.database.resolve())
+            if store.database.resolve() != Path(registered).resolve():
+                return _error(503, "OFFICIAL_REPLAY_DATABASE_MISMATCH")
+            try:
+                require_project_database_write_ready(store.database.resolve())
+            except (PermissionError, FileNotFoundError):
+                return _error(503, "OFFICIAL_REPLAY_DATABASE_BUSY")
             global _official_ranking_cache
             selected_cache = _official_ranking_cache
             if selected_cache is None:
@@ -1232,22 +1238,111 @@ def create_replay_backfill_router(
                         )
                         _official_ranking_cache = selected_cache
             selected_store = store
-            cached_response = selected_cache.get_or_compute(
-                store.database.resolve(),
-                lottery_type.value,
-                window,
-                include_excluded,
-                lambda: ranking_response(selected_store, lottery_type, window, include_excluded),
+            assert selected_store is not None
+
+            def compute_ranking(active: threading.Event) -> JsonObject:
+                return ranking_response(
+                    selected_store, lottery_type, window, include_excluded, active
+                )
+
+            cached_response = await _run_cancellable_coverage_query(
+                request,
+                lambda cancellation: selected_cache.get_or_compute(
+                    selected_store.database.resolve(),
+                    lottery_type.value,
+                    window,
+                    include_excluded,
+                    compute_ranking,
+                    cancellation_event=cancellation,
+                ),
+                timeout_seconds=1800,
             )
             return add_source_parity(cached_response, selected_store, lottery_type.value)
+        except CoverageQueryInterrupted as error:
+            if str(error) == "cancelled":
+                return _error(503, "REPLAY_RANKING_CANCELLED")
+            return _error(503, "REPLAY_RANKING_TIMEOUT")
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+
+    @router.get("/official-ranking/previous")
+    def official_ranking_previous(
+        lottery_type: LotteryType,
+        window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"] = "FULL",
+        include_excluded: bool = True,
+    ) -> JsonObject:
+        global _official_ranking_cache
+        if store is None:
+            return {"available": False}
+        try:
+            registered = project_database_environment({}).get("LOTTOLAB_REPLAY_BACKFILL_DB")
+            if not registered or store.database.resolve() != Path(registered).resolve():
+                return {"available": False}
+            selected_cache = _official_ranking_cache
+            if selected_cache is None:
+                source_root = Path(__file__).resolve().parents[4]
+                project_root = canonical_project_root()
+                cache_directory = (
+                    project_root / ".task-data" / "_scratch" / "official-ranking-result-cache"
+                )
+                with _official_ranking_cache_lock:
+                    selected_cache = _official_ranking_cache
+                    if selected_cache is None:
+                        selected_cache = OfficialRankingResultCache(
+                            cache_directory,
+                            program_digest=lambda: ranking_program_digest(
+                                source_root, manifest_path=cache_directory / ".program-inputs.json"
+                            ),
+                        )
+                        _official_ranking_cache = selected_cache
+            previous = selected_cache.previous(
+                store.database.resolve(), lottery_type.value, window, include_excluded
+            )
+            if previous is None:
+                return {"available": False}
+            cached_result = previous.get("result")
+            if not isinstance(cached_result, dict):
+                return {"available": False}
+            return {
+                "available": True,
+                "stale": True,
+                "generated_at": previous.get("generated_at"),
+                "result": add_source_parity(
+                    cast(JsonObject, cached_result), store, lottery_type.value
+                ),
+            }
+        except Exception:
+            return {"available": False}
+
+    @router.get("/official-ranking/status")
+    def official_ranking_status(
+        lottery_type: LotteryType,
+        window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"] = "FULL",
+        include_excluded: bool = False,
+    ) -> JsonObject:
+        if store is None:
+            return {"status": "unavailable"}
+        try:
+            registered = project_database_environment({}).get("LOTTOLAB_REPLAY_BACKFILL_DB")
+            if not registered or store.database.resolve() != Path(registered).resolve():
+                return {"status": "unavailable"}
+            selected_cache = _official_ranking_cache
+            if selected_cache is None:
+                return {"status": "idle"}
+            return {
+                "status": selected_cache.state(
+                    store.database.resolve(), lottery_type.value, window, include_excluded
+                )
+            }
+        except Exception:
+            return {"status": "unavailable"}
 
     def ranking_response(
         selected_store: SQLiteBackfillStore,
         lottery_type: LotteryType,
         window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"],
         include_excluded: bool,
+        cancellation: threading.Event | None = None,
     ) -> JsonObject:
         names = {
             (item.strategy_id, item.strategy_version or ""): item.display_name
@@ -1259,12 +1354,18 @@ def create_replay_backfill_router(
             cells,
             lineage_resolutions,
         ):
+            def cancellable_cells() -> Iterator[JsonObject]:
+                for cell in cells:
+                    if cancellation is not None and cancellation.is_set():
+                        raise CoverageQueryInterrupted("cancelled")
+                    yield cell
+
             run_diagnostics: list[JsonObject] = []
             all_items = aggregate_ranking(
                 lottery_type.value,
                 window,
                 targets,
-                cells,
+                cancellable_cells(),
                 names,
                 run_diagnostics=run_diagnostics,
                 lineage_resolutions=lineage_resolutions,

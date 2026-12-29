@@ -243,6 +243,7 @@ it('imports excluded ranking records into the separate experiment results store'
 
 it('keeps the ranking visible and reports an exclusion POST failure', async () => {
   const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ available: false }) } as Response)
     .mockResolvedValueOnce({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response)
     .mockResolvedValueOnce({ ok: false, status: 500 } as Response)
   vi.stubGlobal('fetch', fetchMock)
@@ -702,6 +703,9 @@ it('clears a prior family verdict when a new window fails to load', async () => 
   }
   let rejectPending: ((reason: Error) => void) | undefined
   const fetchMock = vi.fn((url: string) => {
+    if (url.includes('/official-ranking/previous?')) {
+      return Promise.resolve({ ok: true, json: async () => ({ available: false }) } as Response)
+    }
     if (url.includes('window=RECENT_300')) {
       return Promise.resolve({
         ok: true,
@@ -718,7 +722,7 @@ it('clears a prior family verdict when a new window fails to load', async () => 
 
   await wrapper.get('[data-testid="official-window"]').setValue('FULL')
   await flushPromises()
-  expect(wrapper.find('[data-testid="family-verdict"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="family-verdict"]').text()).toContain('舊資料策略')
 
   expect(rejectPending).toBeTypeOf('function')
   rejectPending!(new Error('transport failed'))

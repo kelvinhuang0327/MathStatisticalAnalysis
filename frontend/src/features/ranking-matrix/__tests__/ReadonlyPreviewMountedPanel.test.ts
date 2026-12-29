@@ -101,9 +101,10 @@ it('ordinary default mode preserves the existing endpoint and POST behavior', as
   }))
   mount(OfficialRankingPanel)
   await flushPromises()
-  expect(calls.map(call => call.method)).toEqual(['GET', 'POST'])
-  expect(calls[0].url).toContain('/official-ranking?')
-  expect(calls[1].url).toContain('/ranking-exclusions')
+  expect(calls.map(call => call.method)).toEqual(['GET', 'GET', 'POST'])
+  expect(calls[0].url).toContain('/official-ranking/previous?')
+  expect(calls[1].url).toContain('/official-ranking?')
+  expect(calls[2].url).toContain('/ranking-exclusions')
 })
 
 it('rejects mismatched or malformed preview data without fallback', async () => {

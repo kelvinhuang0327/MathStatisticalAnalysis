@@ -54,6 +54,24 @@ def test_database_replacement_changes_inode_key(tmp_path: Path) -> None:
     assert cache.key(database, "BIG_LOTTO", "FULL", False) != key
 
 
+def test_previous_result_requires_same_program_and_query(tmp_path: Path) -> None:
+    database = _database(tmp_path / "formal.db")
+    program = ["program-a"]
+    cache = _cache(tmp_path, lambda: program[0])
+    result = {"answer": 42}
+    cache.get_or_compute(database, "BIG_LOTTO", "FULL", False, lambda: result)
+    replacement = _database(tmp_path / "replacement.db")
+    replacement.replace(database)
+    previous = cache.previous(database, "BIG_LOTTO", "FULL", False)
+    assert previous is not None
+    assert previous["result"] == result
+    assert cache.previous(database, "DAILY_539", "FULL", False) is None
+    assert cache.previous(database, "BIG_LOTTO", "RECENT_50", False) is None
+    assert cache.previous(database, "BIG_LOTTO", "FULL", True) is None
+    program[0] = "program-b"
+    assert cache.previous(database, "BIG_LOTTO", "FULL", False) is None
+
+
 def test_expected_value_cache_identity_changes_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -210,6 +228,124 @@ def test_identical_concurrent_requests_compute_once(tmp_path: Path) -> None:
     waiter.join()
     assert count == 1
     assert values == [{"answer": 42}, {"answer": 42}]
+
+
+def test_distinct_requests_never_compute_concurrently(tmp_path: Path) -> None:
+    database = _database(tmp_path / "formal.db")
+    cache = _cache(tmp_path)
+    active = 0
+    maximum = 0
+    guard = threading.Lock()
+
+    def compute(_cancel: threading.Event) -> dict[str, object]:
+        nonlocal active, maximum
+        with guard:
+            active += 1
+            maximum = max(maximum, active)
+        threading.Event().wait(0.05)
+        with guard:
+            active -= 1
+        return {"ok": True}
+
+    workers = [
+        threading.Thread(
+            target=cache.get_or_compute,
+            args=(database, lottery, window, False, compute),
+        )
+        for lottery, window in (
+            ("BIG_LOTTO", "RECENT_50"),
+            ("BIG_LOTTO", "RECENT_300"),
+            ("POWER_LOTTO", "RECENT_50"),
+            ("POWER_LOTTO", "RECENT_300"),
+            ("DAILY_539", "RECENT_50"),
+            ("DAILY_539", "RECENT_300"),
+        )
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=2)
+    assert all(not worker.is_alive() for worker in workers)
+    assert maximum == 1
+
+
+def test_last_cancelled_waiter_interrupts_active_computation(tmp_path: Path) -> None:
+    database = _database(tmp_path / "formal.db")
+    cache = _cache(tmp_path)
+    cancellation = threading.Event()
+    started = threading.Event()
+    stopped = threading.Event()
+
+    def compute(cancel: threading.Event) -> dict[str, object]:
+        started.set()
+        while not cancel.wait(0.01):
+            pass
+        stopped.set()
+        raise InterruptedError("ranking request cancelled")
+
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            cache.get_or_compute(
+                database, "BIG_LOTTO", "FULL", False, compute, cancellation_event=cancellation
+            )
+        except BaseException as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert started.wait(1)
+    cancellation.set()
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert stopped.is_set()
+    assert errors and isinstance(errors[0], InterruptedError)
+
+
+def test_active_flight_continues_when_another_waiter_remains(tmp_path: Path) -> None:
+    database = _database(tmp_path / "formal.db")
+    cache = _cache(tmp_path)
+    leader_cancel = threading.Event()
+    started = threading.Event()
+    release_compute = threading.Event()
+    results: list[dict[str, object]] = []
+
+    def compute(_cancel: threading.Event) -> dict[str, object]:
+        started.set()
+        release_compute.wait(1)
+        return {"complete": True}
+
+    def leader() -> None:
+        results.append(
+            cache.get_or_compute(
+                database, "BIG_LOTTO", "FULL", False, compute, cancellation_event=leader_cancel
+            )
+        )
+
+    first = threading.Thread(target=leader)
+    first.start()
+    assert started.wait(1)
+    key = cache.key(database, "BIG_LOTTO", "FULL", False)
+    flight = cache._flights[key]  # pyright: ignore[reportPrivateUsage]
+    observed = _ObservedWaitEvent(flight["event"])
+    flight["event"] = observed
+    second = threading.Thread(
+        target=lambda: results.append(
+            cache.get_or_compute(database, "BIG_LOTTO", "FULL", False, compute)
+        )
+    )
+    second.start()
+    assert observed.wait_started.wait(1)
+    leader_cancel.set()
+    threading.Event().wait(0.05)
+    assert not flight["cancellation"].is_set()
+    release_compute.set()
+    first.join(timeout=1)
+    second.join(timeout=1)
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert results == [{"complete": True}, {"complete": True}]
 
 
 def test_identical_concurrent_failure_is_shared(tmp_path: Path) -> None:

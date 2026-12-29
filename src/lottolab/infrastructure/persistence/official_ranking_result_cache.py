@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import json
 import os
 import threading
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast, overload
 
 JsonObject = dict[str, object]
 
 
 class _Flight(TypedDict):
     event: threading.Event
+    cancellation: threading.Event
+    waiters: int
     result: NotRequired[JsonObject]
     error: NotRequired[BaseException]
 
@@ -304,11 +308,67 @@ class OfficialRankingResultCache:
         self._program_digest = program_digest
         self._guard = threading.Lock()
         self._flights: dict[str, _Flight] = {}
+        self._compute_lock = threading.Lock()
+        self._states: dict[str, str] = {}
 
     def key(self, database: Path, lottery_type: str, window: str, include_excluded: bool) -> str:
         value, _database_group = self._key_value(database, lottery_type, window, include_excluded)
         canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def state(self, database: Path, lottery_type: str, window: str, include_excluded: bool) -> str:
+        key = self.key(database, lottery_type, window, include_excluded)
+        with self._guard:
+            return self._states.get(key, "idle")
+
+    def previous(
+        self, database: Path, lottery_type: str, window: str, include_excluded: bool
+    ) -> JsonObject | None:
+        """Return a prior database-version payload for display while the current key computes."""
+        value, _database_group = self._key_value(database, lottery_type, window, include_excluded)
+        comparable_value = json.loads(json.dumps(value, ensure_ascii=False))
+        comparable = {
+            key: item for key, item in cast(dict[str, object], comparable_value).items()
+            if key != "database"
+        }
+        newest: tuple[str, JsonObject] | None = None
+        try:
+            paths = tuple(self.directory.glob("rsc1-*.json"))
+        except OSError:
+            return None
+        for path in paths:
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                envelope_value: object = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(envelope_value, dict):
+                    continue
+                envelope = cast(dict[str, object], envelope_value)
+                old_value = envelope.get("key_value")
+                payload = envelope.get("payload")
+                created_at = envelope.get("created_at")
+                if not isinstance(old_value, dict) or not isinstance(payload, dict):
+                    continue
+                old_key_value = cast(dict[str, object], old_value)
+                previous_comparable = {
+                    key: item for key, item in old_key_value.items() if key != "database"
+                }
+                if previous_comparable != comparable:
+                    continue
+                canonical = json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                if envelope.get("sha256") != hashlib.sha256(canonical.encode()).hexdigest():
+                    continue
+                if not isinstance(created_at, str):
+                    continue
+                if newest is None or created_at > newest[0]:
+                    newest = (created_at, cast(JsonObject, payload))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+        if newest is None:
+            return None
+        return {"result": newest[1], "generated_at": newest[0]}
 
     def _key_value(
         self, database: Path, lottery_type: str, window: str, include_excluded: bool
@@ -339,13 +399,39 @@ class OfficialRankingResultCache:
         }
         return value, database_group
 
+    @overload
     def get_or_compute(
         self,
         database: Path,
         lottery_type: str,
         window: str,
         include_excluded: bool,
-        compute: Callable[[], JsonObject],
+        compute: Callable[[], Any],
+        *,
+        cancellation_event: threading.Event | None = None,
+    ) -> JsonObject: ...
+
+    @overload
+    def get_or_compute(
+        self,
+        database: Path,
+        lottery_type: str,
+        window: str,
+        include_excluded: bool,
+        compute: Callable[[threading.Event], Any],
+        *,
+        cancellation_event: threading.Event | None = None,
+    ) -> JsonObject: ...
+
+    def get_or_compute(
+        self,
+        database: Path,
+        lottery_type: str,
+        window: str,
+        include_excluded: bool,
+        compute: Callable[..., JsonObject],
+        *,
+        cancellation_event: threading.Event | None = None,
     ) -> JsonObject:
         value, database_group = self._key_value(database, lottery_type, window, include_excluded)
         canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -354,25 +440,67 @@ class OfficialRankingResultCache:
             flight = self._flights.get(key)
             leader = flight is None
             if flight is None:
-                flight = _Flight(event=threading.Event())
+                flight = _Flight(
+                    event=threading.Event(), cancellation=threading.Event(), waiters=0
+                )
                 self._flights[key] = flight
+                self._states[key] = "queued"
+            flight["waiters"] += 1
         event = flight["event"]
         if not leader:
-            event.wait()
-            error = flight.get("error")
-            if isinstance(error, BaseException):
-                raise error
-            result = flight.get("result")
-            if result is None:
-                raise RuntimeError("ranking cache flight completed without a result")
-            return result
+            try:
+                while not event.wait(0.05):
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        raise InterruptedError("ranking request cancelled")
+                error = flight.get("error")
+                if isinstance(error, BaseException):
+                    raise error
+                result = flight.get("result")
+                if result is None:
+                    raise RuntimeError("ranking cache flight completed without a result")
+                return result
+            finally:
+                self._leave_flight(key, flight)
         try:
             cached = self._read(key, database_group)
             if cached is not None:
                 flight["result"] = cached
                 return cached
+            while not self._compute_lock.acquire(timeout=0.05):
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise InterruptedError("ranking request cancelled")
+            try:
+                if flight["cancellation"].is_set():
+                    raise InterruptedError("ranking request cancelled")
+                if cancellation_event is not None and cancellation_event.is_set():
+                    raise InterruptedError("ranking request cancelled")
+                # Another key may have populated its own entry while this flight
+                # waited for the one calculation slot.
+                cached = self._read(key, database_group)
+                if cached is not None:
+                    flight["result"] = cached
+                    return cached
+                monitor: threading.Thread | None = None
+                if cancellation_event is not None:
+                    def relay_cancellation() -> None:
+                        while not event.wait(0.05):
+                            if cancellation_event.is_set():
+                                with self._guard:
+                                    if flight["waiters"] <= 1:
+                                        flight["cancellation"].set()
+                                return
+
+                    monitor = threading.Thread(target=relay_cancellation, daemon=True)
+                    monitor.start()
+                with self._guard:
+                    self._states[key] = "computing"
+                if len(inspect.signature(compute).parameters) == 0:
+                    result = cast(Callable[[], JsonObject], compute)()
+                else:
+                    result = compute(flight["cancellation"])
+            finally:
+                self._compute_lock.release()
             before = key
-            result = compute()
             after_value, _after_group = self._key_value(
                 database, lottery_type, window, include_excluded
             )
@@ -382,7 +510,7 @@ class OfficialRankingResultCache:
             after = hashlib.sha256(after_canonical.encode()).hexdigest()
             if after == before:
                 with suppress(OSError):
-                    self._write(key, database_group, result)
+                    self._write(key, database_group, result, value)
             flight["result"] = result
             return result
         except BaseException as error:
@@ -390,8 +518,19 @@ class OfficialRankingResultCache:
             raise
         finally:
             with self._guard:
+                if flight["waiters"] > 0:
+                    flight["waiters"] -= 1
                 self._flights.pop(key, None)
+                self._states.pop(key, None)
                 event.set()
+
+    def _leave_flight(self, key: str, flight: _Flight) -> None:
+        with self._guard:
+            current = self._flights.get(key)
+            if current is flight:
+                flight["waiters"] -= 1
+                if flight["waiters"] == 0:
+                    flight["cancellation"].set()
 
     def _read(self, key: str, database_group: str) -> JsonObject | None:
         path = self.directory / f"rsc1-{database_group}-{key}.json"
@@ -420,7 +559,9 @@ class OfficialRankingResultCache:
                 pass
             return None
 
-    def _write(self, key: str, database_group: str, result: JsonObject) -> None:
+    def _write(
+        self, key: str, database_group: str, result: JsonObject, key_value: dict[str, object]
+    ) -> None:
         temporary: Path | None = None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -431,6 +572,8 @@ class OfficialRankingResultCache:
             envelope = {
                 "sha256": hashlib.sha256(canonical.encode()).hexdigest(),
                 "payload": payload,
+                "key_value": key_value,
+                "created_at": datetime.now(UTC).isoformat(),
             }
             temporary = (
                 self.directory

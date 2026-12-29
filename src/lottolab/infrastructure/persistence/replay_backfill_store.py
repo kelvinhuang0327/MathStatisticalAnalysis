@@ -244,6 +244,16 @@ def saved_ticket_group_details(
         if type(raw_position) is not int or raw_position < 1 or raw_position in saved_by_position:
             valid = False
             continue
+        payload_ticket = payload_by_position.get(raw_position)
+        if (
+            payload_ticket is not None
+            and raw_main_json == str(list(payload_ticket[0]))
+            and raw_special_json == str(list(payload_ticket[1]))
+        ):
+            # Integer-list repr is valid JSON. An exact match needs no second
+            # parse: it is identical to the already validated payload ticket.
+            saved_by_position[raw_position] = payload_ticket
+            continue
         try:
             main_values: object = json.loads(cast(str, raw_main_json))
             special_values: object = (

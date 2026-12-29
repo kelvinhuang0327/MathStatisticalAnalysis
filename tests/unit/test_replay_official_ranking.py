@@ -37,7 +37,31 @@ from lottolab.infrastructure.persistence import (
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_SQL,
     SQLiteBackfillStore,
+    saved_ticket_group_details,
 )
+
+
+@pytest.mark.parametrize(
+    ("payload_numbers", "saved_main", "saved_special", "valid"),
+    [
+        ([1, 2, 3, 4, 5], "[1, 2, 3, 4, 5]", "[]", True),
+        ([1, 2, 3, 4, 5], "[1,2,3,4,5]", "[ ]", True),
+        ([1, 2, 3, 4, 5], "[1, 2, 3, 4, 6]", "[]", False),
+        ([1, 1, 3, 4, 5], "[1, 1, 3, 4, 5]", "[]", False),
+        ([1, 2, 3, 4, 5], "[1, 2, 3, 4, 5]", "{}", False),
+    ],
+)
+def test_saved_ticket_validation_keeps_exact_and_fallback_paths_equal(
+    payload_numbers: list[int], saved_main: str, saved_special: str, valid: bool
+) -> None:
+    payload: JsonObject = {
+        "predicted_tickets": [{"ticket_position": 1, "main_numbers": payload_numbers}]
+    }
+    details = saved_ticket_group_details(
+        payload, [(1, saved_main, saved_special)], lottery_type="DAILY_539"
+    )
+    positions = [] if saved_special == "{}" else [1]
+    assert details == {"ticket_count": 1, "ticket_positions": positions, "valid": valid}
 
 
 def test_big_lotto_seventh_prize_and_no_prize():

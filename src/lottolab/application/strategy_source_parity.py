@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Final, Literal, TypeGuard, cast
 
-SourceParityConclusion = Literal["SAME", "TIE_ONLY", "DIFFERENT", "UNSEEDED", "UNRESOLVED"]
+SourceParityConclusion = Literal[
+    "SAME", "TIE_ONLY", "DIFFERENT", "UNSEEDED", "UNRESOLVED", "NO_ORIGINAL"
+]
 StrategySourceParityKey = tuple[str, str, str]
 
 CONCLUSIONS: Final[frozenset[str]] = frozenset(
-    {"SAME", "TIE_ONLY", "DIFFERENT", "UNSEEDED", "UNRESOLVED"}
+    {"SAME", "TIE_ONLY", "DIFFERENT", "UNSEEDED", "UNRESOLVED", "NO_ORIGINAL"}
 )
 LOTTERY_TYPES: Final[frozenset[str]] = frozenset(
     {"BIG_LOTTO", "DAILY_539", "POWER_LOTTO"}
@@ -127,7 +129,10 @@ def _parse_entry(value: object) -> StrategySourceParity:
     if compared_periods is None:
         raise StrategySourceParityError("INVALID_PERIOD_COUNTS")
     different_periods = _period_count(value, "different_periods", allow_unknown=True)
-    if compared_periods <= 0 or (
+    if raw_conclusion == "NO_ORIGINAL":
+        if compared_periods != 0 or different_periods is not None:
+            raise StrategySourceParityError("INVALID_PERIOD_COUNTS")
+    elif compared_periods <= 0 or (
         different_periods is not None and different_periods > compared_periods
     ):
         raise StrategySourceParityError("INVALID_PERIOD_COUNTS")

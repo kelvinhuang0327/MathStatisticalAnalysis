@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -274,6 +274,39 @@ def _bounded_source(source: Path) -> set[tuple[str, str, str]]:
         }
 
 
+def _check_source_paths(sources: list[Path]) -> None:
+    """Refuse mistyped sources before the target check, which takes minutes."""
+    problems: list[str] = []
+    seen: set[Path] = set()
+    for source_arg in sources:
+        if not source_arg.expanduser().is_absolute():
+            full_path = Path(os.path.abspath(source_arg))
+            hint = (
+                f"請改用完整路徑: {full_path}"
+                if full_path.is_file()
+                else "從目前資料夾也找不到這個檔案"
+            )
+            problems.append(f"{source_arg}: 不是完整路徑, {hint}")
+            continue
+        try:
+            source = merge._resolve_stage_source(source_arg)
+        except (OSError, ValueError) as exc:
+            problems.append(f"{source_arg}: {exc}")
+            continue
+        if source in seen:
+            problems.append(f"{source_arg}: 重複列出")
+        elif not source.is_file():
+            problems.append(f"{source_arg}: 找不到檔案")
+        elif not (source.parent / "MERGE_PENDING.json").is_file():
+            problems.append(f"{source_arg}: 旁邊沒有 MERGE_PENDING.json")
+        seen.add(source)
+    if problems:
+        raise ValueError(
+            "來源檔路徑有問題, 還沒開始檢查正式庫, 沒有寫入任何資料:\n  - "
+            + "\n  - ".join(problems)
+        )
+
+
 def _inventory(sources: list[Path], target: Path) -> list[Item]:
     items: list[Item] = []
     seen_sources: set[Path] = set()
@@ -393,26 +426,45 @@ def _space(
     old_backup_bytes = sum(row.private_bytes or 0 for row in old_rows)
     baseline_free = free + old_backup_bytes
     completed_permanent_bytes = 0
-    retained_backup_bytes = old_backup_bytes
     errors: list[str] = []
     for index, item in enumerate(items):
+        if index == 0:
+            retained_backup_bytes = old_backup_bytes
+            pre_batch_extra = 0
+        else:
+            retained_backup_bytes = sum(
+                items[j].estimate.rewrite_bytes for j in range(index)
+            )
+            pre_batch_extra = sum(
+                items[j].estimate.rewrite_bytes for j in range(index - 1)
+            )
         available = baseline_free - completed_permanent_bytes - retained_backup_bytes - reserved
         short = max(0, item.estimate.required_bytes - available)
         print(
             f"SPACE_STEP {index + 1}/{len(items)} "
             f"disk_free={free} completed_permanent={completed_permanent_bytes} "
-            f"old_backup_retained={retained_backup_bytes} reserved_by_others={reserved} "
+            f"old_backup_retained={retained_backup_bytes} "
+            f"pre_batch_backup_retained={pre_batch_extra} "
+            f"reserved_by_others={reserved} "
             f"available_for_peak={available} next_peak={item.estimate.required_bytes} short={short}"
         )
         if short:
+            extra_note = (
+                f"（含整批檢查通過前多保留的整批前備份 {pre_batch_extra} bytes）"  # noqa: RUF001
+                if pre_batch_extra > 0
+                else ""
+            )
             errors.append(
                 f"insufficient space at step {index + 1} for {item.source}: "
-                f"need {item.estimate.required_bytes}, available {available}, short {short}"
+                f"need {item.estimate.required_bytes}, available {available}, "
+                f"short {short}{extra_note}"
             )
         completed_permanent_bytes += item.estimate.growth_bytes
-        retained_backup_bytes = item.estimate.rewrite_bytes
+        retained_after_step = sum(
+            items[j].estimate.rewrite_bytes for j in range(index + 1)
+        )
         item.remaining = (
-            baseline_free - completed_permanent_bytes - retained_backup_bytes - reserved
+            baseline_free - completed_permanent_bytes - retained_after_step - reserved
         )
     return errors
 
@@ -430,7 +482,14 @@ def _table(items: list[Item]) -> None:
         )
         for path in items[0].initial_backup_paths:
             print(f"  DELETE_AFTER_FIRST_SUCCESS {path}")
-        print("  Each successful stage keeps its new backup until the next stage validates.")
+        print(
+            f"  KEEP_UNTIL_BATCH_CHECK_PASSES {items[0].backup_path} "
+            "(pre-batch backup; removed after the batch-end full integrity check passes)"
+        )
+        print(
+            "  All sources and MERGE_PENDING.json are kept until the batch-end "
+            "full integrity check passes."
+        )
     for index, item in enumerate(items):
         activation = f"{len(item.projected_activation or [])} (projected)"
         print(
@@ -439,7 +498,9 @@ def _table(items: list[Item]) -> None:
             f"{item.estimate.required_bytes / GIB:.2f} | "
             f"{item.remaining / GIB:.2f} | {item.backup_path}"
         )
-        if index + 1 < len(items):
+        if index == 0 and len(items) > 1:
+            print(f"  DELETE_AFTER_BATCH_CHECK_PASSES {item.backup_path}")
+        elif index > 0 and index + 1 < len(items):
             print(f"  DELETE_AFTER_NEXT_SUCCESS {item.backup_path}")
         print(f"  stage_sha256={item.stage_sha256} manifest_sha256={item.manifest_sha256}")
         if item.approval is not None:
@@ -457,6 +518,8 @@ def _plan(
     clone_target: Path | None = None,
     space_lease: _QueueSpaceLease | None = None,
 ) -> tuple[list[Item], list[str]]:
+    merge._check_batch_integrity_pending(target)
+    _check_source_paths(sources)
     root = merge.canonical_project_root()
     registry = merge.verify_registry(root)
     if registry.status != "OK":
@@ -931,6 +994,298 @@ def _verify_item_ready(
         raise ValueError(f"approved source or manifest changed: {item.source}")
 
 
+def _sync_dir_best_effort(directory: Path) -> None:
+    try:
+        merge.sync_directory(directory)
+    except OSError:
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _write_batch_marker(target: Path, payload: dict[str, Any]) -> Path:
+    marker = merge._batch_integrity_marker(target)
+    if marker.parent.is_symlink():
+        raise ValueError(f"batch integrity marker directory is a symlink: {marker.parent}")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=marker.parent, prefix=".batch-check-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, marker)
+        _sync_dir_best_effort(marker.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return marker
+
+
+def _read_batch_marker(target: Path) -> dict[str, Any]:
+    marker = merge._batch_integrity_marker(target)
+    if not os.path.lexists(marker):
+        raise FileNotFoundError(f"no pending batch integrity check marker: {marker}")
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError(f"pending batch integrity check marker is unsafe: {marker}")
+    parsed: object = json.loads(marker.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("pending batch integrity check marker is not a JSON object")
+    data = cast(dict[str, Any], parsed)
+    for key in ("run_id", "target", "batch_before_sha256", "batch_backup_path", "status"):
+        if not isinstance(data.get(key), str) or not data[key]:
+            raise ValueError(f"pending batch integrity check marker missing {key}")
+    if data["target"] != str(target):
+        raise ValueError("pending batch integrity check marker target mismatch")
+    if data["status"] != "PENDING_BATCH_CHECK":
+        raise ValueError(f"unexpected batch integrity check marker status: {data['status']}")
+    if not isinstance(data.get("written_items"), list):
+        raise ValueError("pending batch integrity check marker written_items invalid")
+    return data
+
+
+def _remove_batch_marker(target: Path) -> None:
+    marker = merge._batch_integrity_marker(target)
+    if os.path.lexists(marker):
+        if marker.is_symlink():
+            raise ValueError(f"refusing to remove symlink batch marker: {marker}")
+        marker.unlink()
+        _sync_dir_best_effort(marker.parent)
+
+
+def _cleanup_evidence_files(written_items: list[dict[str, Any]]) -> None:
+    for entry in reversed(written_items):
+        evidence_list = entry.get("created_evidence_files")
+        if isinstance(evidence_list, list):
+            for raw_item in cast(list[object], evidence_list):
+                if not isinstance(raw_item, dict):
+                    continue
+                item = cast(dict[str, object], raw_item)
+                path_raw = item.get("path")
+                expected_sha = item.get("sha256")
+                if not isinstance(path_raw, str) or not isinstance(expected_sha, str):
+                    continue
+                evidence_path = Path(path_raw)
+                if (
+                    evidence_path.is_file()
+                    and not evidence_path.is_symlink()
+                    and merge._sha256(evidence_path) == expected_sha
+                ):
+                    evidence_path.unlink()
+        if not entry.get("evidence_directory_existed"):
+            directory_raw = entry.get("evidence_directory")
+            if isinstance(directory_raw, str):
+                with suppress(OSError):
+                    Path(directory_raw).rmdir()
+
+
+def _batch_changelog_path(target: Path, clone_target: Path | None) -> Path:
+    if clone_target is not None:
+        return target.parent / "clone-merge-changelog.jsonl"
+    return merge.canonical_project_root() / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+
+
+def _load_or_init_run_state(
+    run_id: str, supplied: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if supplied is not None:
+        return supplied
+    try:
+        path = _run_state_path(run_id)
+        if path.is_symlink() or not path.is_file():
+            return None
+        parsed: object = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return cast(dict[str, Any], parsed)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return None
+
+
+def _finalize_pending_batch(
+    target: Path,
+    clone_target: Path | None,
+    *,
+    state: dict[str, Any] | None = None,
+    lock_held: bool = False,
+    partial_failure: bool = False,
+) -> int:
+    """Run the single batch-end full integrity check, or roll back the entire batch."""
+    lock_fd: int | None = None
+    if not lock_held:
+        lock_path = _state_path().with_name("queue.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(lock_fd)
+            raise RuntimeError("another import queue is running") from exc
+    try:
+        with merge._acquire_writer_lock(target):
+            marker_data = _read_batch_marker(target)
+            run_id = str(marker_data["run_id"])
+            batch_before_sha256 = str(marker_data["batch_before_sha256"])
+            batch_backup_path = Path(str(marker_data["batch_backup_path"]))
+            written_items = cast(list[dict[str, Any]], marker_data["written_items"])
+            latest_backup_raw = marker_data.get("latest_backup_path")
+            latest_backup_path = (
+                Path(latest_backup_raw)
+                if isinstance(latest_backup_raw, str) and latest_backup_raw
+                else batch_backup_path
+            )
+            effective_state = _load_or_init_run_state(run_id, state)
+            if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+                raise ValueError(
+                    "target has SQLite sidecars; run msa_merge.py --recover-check first"
+                )
+            if not written_items:
+                if merge._sha256(target) != batch_before_sha256:
+                    raise ValueError(
+                        "target changed despite zero written batch items; inspect backup"
+                    )
+                _remove_batch_marker(target)
+                return 0
+            try:
+                merge._verify_target_integrity(target)
+            except BaseException as check_exc:
+                failed_sha256 = merge._sha256(target)
+                if (
+                    batch_backup_path.is_symlink()
+                    or not batch_backup_path.is_file()
+                    or merge._sha256(batch_backup_path) != batch_before_sha256
+                ):
+                    raise RuntimeError(
+                        f"pre-batch backup {batch_backup_path} missing or SHA-256 mismatch; "
+                        f"cannot restore after batch integrity failure: {check_exc}"
+                    ) from check_exc
+                merge._restore(batch_backup_path, target, batch_before_sha256)
+                _cleanup_evidence_files(written_items)
+                merge._append_log(
+                    _batch_changelog_path(target, clone_target),
+                    {
+                        "time_utc": datetime.now(UTC).isoformat(),
+                        "task_id": run_id,
+                        "operation": "import_queue_batch_rollback",
+                        "target": str(target),
+                        "before_sha256": failed_sha256,
+                        "after_sha256": batch_before_sha256,
+                        "restored_from_backup": str(batch_backup_path),
+                        "integrity_check": "failed",
+                        "foreign_key_check": "failed",
+                        "reason": f"{type(check_exc).__name__}: {check_exc}",
+                        "batch_run_id": run_id,
+                        "written_sources": [
+                            str(entry.get("source", "")) for entry in written_items
+                        ],
+                    },
+                )
+                if effective_state is not None:
+                    written_sources = {
+                        str(entry.get("source", "")) for entry in written_items
+                    }
+                    for item_state in cast(list[dict[str, Any]], effective_state.get("items", [])):
+                        if item_state.get("source") in written_sources:
+                            item_state["state"] = "已還原"
+                    effective_state["phase"] = "FAILED"
+                    effective_state["reason"] = (
+                        f"batch integrity check failed and rolled back: "
+                        f"{type(check_exc).__name__}: {check_exc}"
+                    )
+                    _write_run_state(effective_state)
+                    _write_state(effective_state)
+                    _write_state(effective_state, summary=True)
+                _remove_batch_marker(target)
+                print(
+                    f"BATCH_INTEGRITY_FAILED: rolled back to {batch_before_sha256}; "
+                    f"sources retained; reason: {type(check_exc).__name__}: {check_exc}",
+                    file=sys.stderr,
+                )
+                return 1
+
+            # Passed the single full integrity check for the entire batch.
+            verified_sha256 = merge._sha256(target)
+            merge._append_log(
+                _batch_changelog_path(target, clone_target),
+                {
+                    "time_utc": datetime.now(UTC).isoformat(),
+                    "task_id": run_id,
+                    "operation": "import_queue_batch_integrity_check",
+                    "target": str(target),
+                    "before_sha256": verified_sha256,
+                    "after_sha256": verified_sha256,
+                    "batch_before_sha256": batch_before_sha256,
+                    "batch_backup": str(batch_backup_path),
+                    "latest_backup": str(latest_backup_path),
+                    "integrity_check": "ok",
+                    "foreign_key_check": "ok",
+                    "batch_run_id": run_id,
+                    "sources": [str(entry.get("source", "")) for entry in written_items],
+                },
+            )
+            if clone_target is None:
+                for entry in written_items:
+                    for key in ("source", "manifest"):
+                        raw_path = entry.get(key)
+                        if isinstance(raw_path, str) and raw_path:
+                            candidate = Path(raw_path)
+                            if candidate.is_file() and not candidate.is_symlink():
+                                candidate.unlink()
+            _remove_batch_marker(target)
+            if len(written_items) >= 2 and batch_backup_path != latest_backup_path:
+                expected_delete = {str(batch_backup_path)}
+                expected_keep = str(latest_backup_path)
+                expected_all = expected_delete | {expected_keep}
+
+                def approve_final_cleanup(plan: backup_retention.Plan) -> bool:
+                    rows = [row for row in plan.rows if row.action in {"KEEP", "DELETE"}]
+                    return (
+                        {str(row.path) for row in rows} == expected_all
+                        and {str(row.path) for row in plan.deletions} == expected_delete
+                        and len(plan.kept) == 1
+                        and str(plan.kept[0].path) == expected_keep
+                    )
+
+                cleanup_output = io.StringIO()
+                cleanup_code = backup_retention.execute_approved_cleanup(
+                    approve_final_cleanup,
+                    runtime=_retention_runtime(target, clone_target),
+                    stdout=cleanup_output,
+                )
+                details = cleanup_output.getvalue()
+                print(details, end="" if details.endswith("\n") else "\n")
+                if cleanup_code != 0:
+                    raise RuntimeError(
+                        "batch integrity check passed, but retiring the pre-batch backup failed"
+                    )
+            if effective_state is not None:
+                written_sources = {
+                    str(entry.get("source", "")) for entry in written_items
+                }
+                for item_state in cast(list[dict[str, Any]], effective_state.get("items", [])):
+                    if item_state.get("source") in written_sources:
+                        item_state["state"] = "完成"
+                if not partial_failure:
+                    effective_state["phase"] = "COMPLETED"
+                    effective_state["reason"] = None
+                effective_state["space_wait"] = None
+                _write_run_state(effective_state)
+                _write_state(effective_state)
+                _write_state(effective_state, summary=True)
+            print(
+                f"BATCH_INTEGRITY_OK: verified {len(written_items)} written source(s); "
+                f"sha256={verified_sha256}",
+                flush=True,
+            )
+            return 0
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
 def _run(
     items: list[Item],
     target: Path,
@@ -941,6 +1296,7 @@ def _run(
     space_wait_max_minutes: float = SPACE_WAIT_MAX_MINUTES,
     space_wait_poll_seconds: float = SPACE_WAIT_POLL_SECONDS,
 ) -> int:
+    merge._check_batch_integrity_pending(target)
     if run_state is None:
         run_state = _new_run_state([item.source for item in items])
     run_state["items"] = [
@@ -1011,6 +1367,10 @@ def _run(
         state["phase"] = "RUNNING"
         state["reason"] = None
         result = 1
+        written_items: list[dict[str, Any]] = []
+        batch_before_sha256: str | None = None
+        batch_marker_created = False
+        batch_backup_path = items[0].backup_path if items else None
         try:
             _write_run_state(state)
             _write_state(state)
@@ -1034,6 +1394,26 @@ def _run(
                     _verify_item_ready(
                         items, index, target, clone_target, expected_target_identity
                     )
+                    if index == 0 and batch_backup_path is not None:
+                        batch_before_sha256 = merge._sha256(target)
+                        _write_batch_marker(
+                            target,
+                            {
+                                "run_id": state["run_id"],
+                                "status": "PENDING_BATCH_CHECK",
+                                "target": str(target),
+                                "clone_target": (
+                                    str(clone_target) if clone_target is not None else None
+                                ),
+                                "batch_before_sha256": batch_before_sha256,
+                                "batch_backup_path": str(batch_backup_path),
+                                "latest_backup_path": str(batch_backup_path),
+                                "current_target_sha256": batch_before_sha256,
+                                "planned_sources": [str(entry.source) for entry in items],
+                                "written_items": [],
+                            },
+                        )
+                        batch_marker_created = True
                     state["phase"] = "RUNNING"
                     state["space_wait"] = None
                     state["items"][index]["state"] = "進行中"
@@ -1044,6 +1424,8 @@ def _run(
                         if value != expected.approval:
                             raise ValueError(f"approved preview changed: {expected.source}")
                         return True
+
+                    observed_batch_record: list[dict[str, Any]] = []
 
                     # Hand off space reservation to msa_merge so queue and merge
                     # leases never double-count the same import.
@@ -1056,29 +1438,92 @@ def _run(
                         accept_activated_holds=False,
                         confirmation=confirm,
                         backup_path=item.backup_path,
+                        defer_full_integrity_check=True,
+                        defer_source_cleanup=True,
+                        batch_run_id=str(state["run_id"]),
+                        batch_record_observer=observed_batch_record.append,
                     )
                     if code:
                         raise ValueError(f"import failed for {item.source} (exit {code})")
-                    state["items"][index]["state"] = "完成"
-                    _write_run_state(state)
-                    _write_state(state)
-                    cleanup_code, cleanup_message, retained_signature = _cleanup_older_backups(
-                        items, index, target, clone_target
+                    item_record: dict[str, Any] = (
+                        observed_batch_record[-1]
+                        if observed_batch_record
+                        else {
+                            "source": str(item.source),
+                            "manifest": str(item.source.parent / "MERGE_PENDING.json"),
+                            "backup": str(item.backup_path),
+                            "after_sha256": merge._sha256(target),
+                            "created_evidence_files": [],
+                        }
                     )
-                    state["items"][index]["backup_cleanup"] = cleanup_message
+                    written_items.append(item_record)
+                    if batch_marker_created and batch_before_sha256 is not None:
+                        _write_batch_marker(
+                            target,
+                            {
+                                "run_id": state["run_id"],
+                                "status": "PENDING_BATCH_CHECK",
+                                "target": str(target),
+                                "clone_target": (
+                                    str(clone_target) if clone_target is not None else None
+                                ),
+                                "batch_before_sha256": batch_before_sha256,
+                                "batch_backup_path": str(batch_backup_path),
+                                "latest_backup_path": str(item.backup_path),
+                                "current_target_sha256": item_record.get("after_sha256"),
+                                "planned_sources": [str(entry.source) for entry in items],
+                                "written_items": written_items,
+                            },
+                        )
+                    state["items"][index]["state"] = "已寫入，待整批檢查"  # noqa: RUF001
                     _write_run_state(state)
                     _write_state(state)
-                    if cleanup_code:
-                        raise ValueError(
-                            f"backup retention refused after {item.source}; queue stopped"
+                    if (
+                        index == 1
+                        and batch_backup_path is not None
+                        and item.backup_path is not None
+                    ):
+                        # Keep both the pre-batch backup (B_0) and this backup (B_1).
+                        current_plan = backup_retention.build_plan(
+                            _retention_runtime(target, clone_target),
+                            keep=1,
+                            protect_paths=frozenset({batch_backup_path}),
                         )
-                    state["items"][index]["backup_cleanup"] = "完成"
-                    if retained_signature is None:
-                        raise ValueError(
-                            "backup retention did not preserve the approved newest backup"
+                        current_row = next(
+                            (
+                                row
+                                for row in current_plan.kept
+                                if str(row.path) == str(item.backup_path)
+                            ),
+                            None,
                         )
-                    item.retained_backup_signature = retained_signature
-                    state["items"][index]["retained_backup_signature"] = retained_signature
+                        if current_row is None:
+                            raise ValueError(
+                                "backup retention did not preserve the approved newest backup"
+                            )
+                        item.retained_backup_signature = _row_identity(current_row)
+                        state["items"][index]["backup_cleanup"] = "保留整批前備份與最新備份"
+                        state["items"][index]["retained_backup_signature"] = (
+                            item.retained_backup_signature
+                        )
+                    else:
+                        cleanup_code, cleanup_message, retained_signature = (
+                            _cleanup_older_backups(items, index, target, clone_target)
+                        )
+                        state["items"][index]["backup_cleanup"] = cleanup_message
+                        _write_run_state(state)
+                        _write_state(state)
+                        if cleanup_code:
+                            raise ValueError(
+                                f"backup retention refused after {item.source}; queue stopped"
+                            )
+                        state["items"][index]["backup_cleanup"] = "完成"
+                        if retained_signature is None:
+                            raise ValueError(
+                                "backup retention did not preserve the approved newest backup"
+                            )
+                        item.retained_backup_signature = retained_signature
+                        state["items"][index]["retained_backup_signature"] = retained_signature
                     expected_target_identity = _target_identity(target)
                     _write_run_state(state)
                     if index + 1 < len(items):
@@ -1090,6 +1535,16 @@ def _run(
                             max_remaining.estimate,
                             _queue_lease_paths(remaining_items, target),
                         )
+                if batch_marker_created:
+                    final_code = _finalize_pending_batch(
+                        target,
+                        clone_target,
+                        state=state,
+                        lock_held=True,
+                        partial_failure=False,
+                    )
+                    if final_code != 0:
+                        return 1
             result = 0
             state["phase"] = "COMPLETED"
             state["space_wait"] = None
@@ -1103,6 +1558,28 @@ def _run(
                 elif item_state["state"] == "等空間":
                     item_state["state"] = "未開始"
             print(state["reason"], file=sys.stderr)
+            if batch_marker_created:
+                if written_items:
+                    try:
+                        _finalize_pending_batch(
+                            target,
+                            clone_target,
+                            state=state,
+                            lock_held=True,
+                            partial_failure=True,
+                        )
+                    except BaseException as final_exc:
+                        state["reason"] = (
+                            f"{state['reason']}; batch check error: "
+                            f"{type(final_exc).__name__}: {final_exc}"
+                        )
+                        print(state["reason"], file=sys.stderr)
+                elif batch_before_sha256 is not None:
+                    try:
+                        if merge._sha256(target) == batch_before_sha256:
+                            _remove_batch_marker(target)
+                    except BaseException:
+                        pass
         finally:
             try:
                 _write_run_state(state)
@@ -1125,13 +1602,17 @@ def _cleanup_older_backups(
     item = items[index]
     if item.backup_path is None or item.backup_plan_signature is None:
         return 1, "missing approved backup identity", None
+    pre_batch_backup = items[0].backup_path if index >= 2 else None
     expected_delete = (
         {str(path) for path in item.initial_backup_paths}
         if index == 0
         else {str(items[index - 1].backup_path)}
     )
     current_backup = str(item.backup_path)
-    expected_paths = expected_delete | {current_backup}
+    expected_kept = {current_backup}
+    if pre_batch_backup is not None:
+        expected_kept.add(str(pre_batch_backup))
+    expected_paths = expected_delete | expected_kept
     expected_existing: dict[str, list[object]] = {}
     if index == 0:
         for signature in item.backup_plan_signature:
@@ -1152,7 +1633,7 @@ def _cleanup_older_backups(
             return False
         if {str(row.path) for row in plan.deletions} != expected_delete:
             return False
-        if len(plan.kept) != 1 or str(plan.kept[0].path) != current_backup:
+        if {str(row.path) for row in plan.kept} != expected_kept:
             return False
         for row in rows:
             path = str(row.path)
@@ -1166,16 +1647,25 @@ def _cleanup_older_backups(
         return True
 
     output = io.StringIO()
+    protect: frozenset[Path] = (
+        frozenset({pre_batch_backup}) if pre_batch_backup is not None else frozenset()
+    )
     code = backup_retention.execute_approved_cleanup(
         approve,
         runtime=_retention_runtime(target, clone_target),
         stdout=output,
+        protect_paths=protect,
     )
     details = output.getvalue()
     print(details, end="" if details.endswith("\n") else "\n")
     retained_signature = None
     if code == 0 and captured:
-        retained_signature = _row_identity(captured[-1].kept[0])
+        kept_row = next(
+            (row for row in captured[-1].kept if str(row.path) == current_backup),
+            None,
+        )
+        if kept_row is not None:
+            retained_signature = _row_identity(kept_row)
     return code, details.strip(), retained_signature
 
 
@@ -1184,7 +1674,16 @@ def _backup_boundary_error(
 ) -> str | None:
     if not items or items[index].backup_plan_signature is None:
         return "missing approved backup signature; queue stopped"
-    plan = backup_retention.build_plan(_retention_runtime(target, clone_target), keep=1)
+    protect: frozenset[Path] = (
+        frozenset({items[0].backup_path})
+        if index >= 2 and items[0].backup_path is not None
+        else frozenset()
+    )
+    plan = backup_retention.build_plan(
+        _retention_runtime(target, clone_target),
+        keep=1,
+        protect_paths=protect,
+    )
     if index == 0:
         if _retention_signature(plan) != items[index].backup_plan_signature:
             return "approved backup list changed after confirmation; queue stopped"
@@ -1193,12 +1692,29 @@ def _backup_boundary_error(
     if previous.backup_path is None or previous.retained_backup_signature is None:
         return "previous stage backup is not verified; queue stopped"
     candidates = [row for row in plan.rows if row.action in {"KEEP", "DELETE"}]
+    if index == 1:
+        if (
+            len(candidates) != 1
+            or plan.deletions
+            or len(plan.kept) != 1
+            or str(plan.kept[0].path) != str(previous.backup_path)
+            or _row_identity(plan.kept[0]) != previous.retained_backup_signature
+        ):
+            return "backup set changed between imports; queue stopped before the next stage"
+        return None
+    pre_batch = items[0]
+    if pre_batch.backup_path is None or pre_batch.retained_backup_signature is None:
+        return "pre-batch backup is not verified; queue stopped"
+    kept_by_path = {str(row.path): row for row in plan.kept}
+    expected_paths = {str(pre_batch.backup_path), str(previous.backup_path)}
     if (
-        len(candidates) != 1
+        len(candidates) != len(expected_paths)
         or plan.deletions
-        or len(plan.kept) != 1
-        or str(plan.kept[0].path) != str(previous.backup_path)
-        or _row_identity(plan.kept[0]) != previous.retained_backup_signature
+        or set(kept_by_path) != expected_paths
+        or _row_identity(kept_by_path[str(pre_batch.backup_path)])
+        != pre_batch.retained_backup_signature
+        or _row_identity(kept_by_path[str(previous.backup_path)])
+        != previous.retained_backup_signature
     ):
         return "backup set changed between imports; queue stopped before the next stage"
     return None
@@ -1206,7 +1722,9 @@ def _backup_boundary_error(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "run", "status"))
+    parser.add_argument(
+        "action", choices=("plan", "run", "status", "complete-batch-check")
+    )
     parser.add_argument("--source", action="append", type=Path, default=[])
     parser.add_argument("--clone-target", type=Path)
     parser.add_argument(
@@ -1219,6 +1737,45 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "status":
         print(json.dumps(_status_snapshot(), ensure_ascii=False, indent=2))
         return 0
+    if args.action == "complete-batch-check":
+        try:
+            official_tool = merge.canonical_project_root() / "tools" / "msa_import_queue.py"
+            if (
+                args.clone_target is None
+                and Path(__file__).resolve() != official_tool.resolve()
+            ):
+                raise ValueError("formal batch check requires the main checkout's queue tool")
+            if args.clone_target is None:
+                version = merge.check_official_tool_version(
+                    "msa_merge", ["--execute"], tool_path=Path(merge.__file__)
+                )
+                retention_version = backup_retention.check_official_tool_version(
+                    backup_retention.TOOL_NAME,
+                    ["--execute"],
+                    tool_path=Path(backup_retention.__file__),
+                )
+                freshness = merge.check_main_freshness("msa_merge", ["--execute"])
+                retention_freshness = backup_retention.check_main_freshness(
+                    backup_retention.TOOL_NAME,
+                    ["--execute"],
+                    repo_path=merge.canonical_project_root(),
+                )
+                if version or retention_version or freshness or retention_freshness:
+                    return version or retention_version or freshness or retention_freshness
+            target = (
+                merge._registered_backfill_database()
+                if args.clone_target is None
+                else merge._validated_clone_target(
+                    args.clone_target, merge.canonical_project_root()
+                )
+            )
+            if not os.path.lexists(merge._batch_integrity_marker(target)):
+                print("沒有待整批檢查的項目。")
+                return 0
+            return _finalize_pending_batch(target, args.clone_target)
+        except Exception as exc:
+            print(f"msa_import_queue: {exc}", file=sys.stderr)
+            return 1
     if len(args.source) < 2:
         parser.error("at least two --source paths are required")
     completed = False

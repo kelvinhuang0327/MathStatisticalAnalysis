@@ -38,6 +38,7 @@ class StrategyDescriptor:
         "bhy1",
         "ehg4",
         "k5_switch_r9",
+        "k5_move_pair10",
         "fixed_reference",
         "spr3_source_parity",
     ]

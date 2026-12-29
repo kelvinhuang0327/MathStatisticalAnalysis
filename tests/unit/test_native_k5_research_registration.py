@@ -51,6 +51,8 @@ K5_STRATEGIES = {
     "research_cwmc_consensus_borda10_ranked_k5_r6": "CWMC_CONSENSUS_V1",
     "research_cwmc_rank30_interleaved_tail_k5_r6": "CWMC_RANK30_INTERLEAVED_TAIL_V1",
     "research_cwmc_borda10_interleaved_tail_k5_r8": "CWMC_BORDA10_INTERLEAVED_TAIL_V1",
+    "research_k5_move10_swap360_751": "K5MOVE10_SWAP360_V1",
+    "research_k5_pair10_overlap19_switch_251": "K5PAIR10_OVERLAP19_PRIOR251_V1",
     "research_cwmc_weighted_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_uniform_pool14_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
     "research_cwmc_weighted_pool15_exchange_k5_r3": "CWMC_POOL_V2+SINGLE_EXCHANGE_V1",
@@ -74,6 +76,8 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
                 "research_cwmc_consensus_borda10_ranked_k5_r6",
                 "research_cwmc_rank30_interleaved_tail_k5_r6",
                 "research_cwmc_borda10_interleaved_tail_k5_r8",
+                "research_k5_move10_swap360_751",
+                "research_k5_pair10_overlap19_switch_251",
             }
         )
     }
@@ -108,6 +112,8 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
                 "research_cwmc_consensus_borda10_ranked_k5_r6",
                 "research_cwmc_rank30_interleaved_tail_k5_r6",
                 "research_cwmc_borda10_interleaved_tail_k5_r8",
+                "research_k5_move10_swap360_751",
+                "research_k5_pair10_overlap19_switch_251",
             }
         )
     )
@@ -166,6 +172,26 @@ def test_causal_k5_strategies_have_exact_native_bindings_and_no_derived_aliases(
             "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
             "src/lottolab/strategies/adapters/base.py",
         },
+        "research_k5_move10_swap360_751": {
+            "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+            "src/lottolab/application/biglotto_consensus_k5.py",
+            "src/lottolab/application/biglotto_cross_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/application/biglotto_best_layout.py",
+            "src/lottolab/domain/era_scorer.py",
+            "src/lottolab/strategies/adapters/base.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        },
+        "research_k5_pair10_overlap19_switch_251": {
+            "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+            "src/lottolab/application/biglotto_rank30_k5.py",
+            "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+            "src/lottolab/application/biglotto_best_layout.py",
+            "src/lottolab/domain/prize_evaluation.py",
+            "src/lottolab/domain/era_scorer.py",
+            "src/lottolab/strategies/adapters/base.py",
+            "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+        },
     }.items():
         source_hashes = accounts[strategy_id]["implementation_fingerprint_source_sha256"]
         assert required_sources <= set(source_hashes)
@@ -180,6 +206,8 @@ def test_repeated_native_inventory_builds_include_all_explicit_k5_strategies() -
         "research_cwmc_consensus_borda10_ranked_k5_r6",
         "research_cwmc_rank30_interleaved_tail_k5_r6",
         "research_cwmc_borda10_interleaved_tail_k5_r8",
+        "research_k5_move10_swap360_751",
+        "research_k5_pair10_overlap19_switch_251",
     }
     first, _ = native_strategy_inventory(
         LotteryType.BIG_LOTTO, include_explicit_k5_research=True

@@ -113,6 +113,10 @@ from lottolab.strategies.adapters.biglotto_disjoint_repair import (
 from lottolab.strategies.adapters.biglotto_evolution_bounded import BigLottoBoundedEvolutionAdapter
 from lottolab.strategies.adapters.biglotto_evolution_causal import BigLottoCausalEvolutionAdapter
 from lottolab.strategies.adapters.biglotto_evolution_strict import BigLottoStrictEvolutionAdapter
+from lottolab.strategies.adapters.biglotto_move_pair10 import (
+    BigLottoMove10Swap360K5Adapter,
+    BigLottoPair10OverlapSwitchK5Adapter,
+)
 from lottolab.strategies.adapters.biglotto_quick_ml_pattern_bounds import (
     BigLottoQuickMlPatternBoundsAdapter,
 )
@@ -155,6 +159,8 @@ SELECTION_LAYOUT_EXCLUDED_STRATEGY_IDS = frozenset(
         ConsensusRankedSupplementK5,
         InterleavedRank30TailK5,
         BordaInterleavedTailK5,
+        BigLottoMove10Swap360K5Adapter,
+        BigLottoPair10OverlapSwitchK5Adapter,
     )
 )
 
@@ -302,6 +308,18 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_switch_r9"] = (
     "src/lottolab/domain/era_scorer.py",
     "src/lottolab/application/historical_replay_adapters.py",
 )
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["k5_move_pair10"] = (
+    "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+    "src/lottolab/application/biglotto_consensus_k5.py",
+    "src/lottolab/application/biglotto_cross_k5.py",
+    "src/lottolab/application/biglotto_wide_marginal_coverage.py",
+    "src/lottolab/application/biglotto_rank30_k5.py",
+    "src/lottolab/application/biglotto_best_layout.py",
+    "src/lottolab/domain/prize_evaluation.py",
+    "src/lottolab/domain/era_scorer.py",
+    "src/lottolab/strategies/adapters/base.py",
+    "src/lottolab/research/biglotto_conditional_cooccurrence_multi_ticket_candidate_batch_r1.py",
+)
 _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["spr3_source_parity"] = (
     "src/lottolab/strategies/adapters/biglotto_spr3_source_parity.py",
     "src/lottolab/application/strategy_descriptors/spr3_source_parity.py",
@@ -442,6 +460,7 @@ def _native_implementation_fingerprint(
         "bhy1",
         "ehg4",
         "k5_switch_r9",
+        "k5_move_pair10",
         "fixed_reference",
         "spr3_source_parity",
     ],

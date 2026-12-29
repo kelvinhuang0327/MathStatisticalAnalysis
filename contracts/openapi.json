@@ -8631,6 +8631,16 @@
               "maxLength": 128,
               "title": "Run Id"
             }
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Exact"
+            }
           }
         ],
         "responses": {
@@ -8694,6 +8704,16 @@
               "minLength": 1,
               "maxLength": 128,
               "title": "Run Id"
+            }
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Exact"
             }
           }
         ],
@@ -13452,13 +13472,27 @@
       "ExactRationalView": {
         "properties": {
           "numerator": {
-            "type": "string",
-            "pattern": "^-?(?:0|[1-9][0-9]*)$",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^-?(?:0|[1-9][0-9]*)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Numerator"
           },
           "denominator": {
-            "type": "string",
-            "pattern": "^[1-9][0-9]*$",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Denominator"
           },
           "decimal_18": {

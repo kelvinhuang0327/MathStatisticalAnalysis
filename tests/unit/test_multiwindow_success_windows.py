@@ -11,7 +11,7 @@ from fractions import Fraction
 from pathlib import Path
 from threading import Lock
 from time import sleep
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI
@@ -195,7 +195,21 @@ def test_api_exposes_lazy_200_404_and_503_routes() -> None:
     assert payload["family_size"] == 4
     assert payload["promotion_allowed"] is False
     assert payload["rows"][0]["status"] == "COMPLETE"
-    assert isinstance(payload["rows"][0]["null_portfolio_probability"]["numerator"], str)
+    assert payload["rows"][0]["null_portfolio_probability"]["numerator"] is None
+    assert payload["rows"][0]["null_portfolio_probability"]["denominator"] is None
+    assert isinstance(payload["rows"][0]["null_portfolio_probability"]["decimal_18"], str)
+
+    exact_response = client.get(
+        "/api/v1/t539-historical/runs/TEST_RUN/success-windows?exact=true"
+    )
+    assert exact_response.status_code == 200
+    exact_payload = exact_response.json()
+    assert isinstance(exact_payload["rows"][0]["null_portfolio_probability"]["numerator"], str)
+    assert isinstance(exact_payload["rows"][0]["null_portfolio_probability"]["denominator"], str)
+    assert exact_payload["rows"][0]["null_portfolio_probability"]["decimal_18"] == payload[
+        "rows"
+    ][0]["null_portfolio_probability"]["decimal_18"]
+    assert len(cast(bytes, response.content)) < 100_000
 
     assert (
         client.get("/api/v1/t539-historical/runs/UNKNOWN/success-windows").status_code == 404
@@ -205,6 +219,46 @@ def test_api_exposes_lazy_200_404_and_503_routes() -> None:
         .get("/api/v1/p638-historical/current-runs/TEST_RUN/success-windows")
         .status_code
         == 503
+    )
+
+
+def test_compact_and_exact_api_keep_tiny_and_missing_p_values_unambiguous() -> None:
+    tiny_source = _source(
+        "DAILY_539", 800, winning_positions=frozenset(range(800))
+    )
+    tiny_app = create_app(
+        t539_multiwindow_success_source_reader_factory=lambda: _FakeReader(tiny_source)
+    )
+    tiny_client = TestClient(tiny_app)
+    compact = tiny_client.get("/api/v1/t539-historical/runs/TEST_RUN/success-windows")
+    exact = tiny_client.get(
+        "/api/v1/t539-historical/runs/TEST_RUN/success-windows?exact=true"
+    )
+    assert compact.status_code == exact.status_code == 200
+    compact_rows = cast(dict[str, Any], compact.json())["rows"]
+    exact_rows = cast(dict[str, Any], exact.json())["rows"]
+    compact_row = next(row for row in compact_rows if row["window_kind"] == "FULL_HISTORY")
+    exact_row = next(row for row in exact_rows if row["window_kind"] == "FULL_HISTORY")
+    assert compact_row["raw_p_value"]["numerator"] is None
+    assert compact_row["raw_p_value"]["denominator"] is None
+    assert exact_row["raw_p_value"]["numerator"] != "0"
+    assert exact_row["raw_p_value"]["decimal_18"] == "0.000000000000000000"
+
+    empty_source = _source("DAILY_539", 0)
+    empty_app = create_app(
+        t539_multiwindow_success_source_reader_factory=lambda: _FakeReader(empty_source)
+    )
+    empty = TestClient(empty_app).get("/api/v1/t539-historical/runs/TEST_RUN/success-windows")
+    assert empty.status_code == 200
+    empty_rows = empty.json()["rows"]
+    assert all(row["raw_p_value"] is None for row in empty_rows)
+    assert all(
+        row["by_adjusted_p_value"] is None
+        or (
+            row["by_adjusted_p_value"]["numerator"] is None
+            and row["by_adjusted_p_value"]["denominator"] is None
+        )
+        for row in empty_rows
     )
 
 
@@ -269,7 +323,13 @@ def test_cached_and_uncached_response_bytes_match_and_concurrent_request_compute
     assert all(response.status_code == 200 for response in responses)
     assert all(response.content == baseline_body for response in responses)
     assert load_count == 1
-    assert len(tuple((tmp_path / "saved-results").glob("mwsw1-*.json"))) == 1
+    assert len(tuple((tmp_path / "saved-results").glob("mwsw2-*.json"))) == 1
+
+    exact_baseline = client.get(f"{path}?exact=true")
+    exact_cached = client.get(f"{path}?exact=true")
+    assert exact_baseline.status_code == exact_cached.status_code == 200
+    assert exact_baseline.content == exact_cached.content
+    assert isinstance(exact_baseline.json()["rows"][0]["raw_p_value"]["numerator"], str)
 
 
 def test_404_422_and_503_responses_are_not_saved(tmp_path: Path) -> None:
@@ -307,7 +367,7 @@ def test_404_422_and_503_responses_are_not_saved(tmp_path: Path) -> None:
     mode[0] = "unavailable"
     assert client.get(f"{base}/UNAVAILABLE/success-windows").status_code == 503
     assert client.get(f"{base}/{'x' * 129}/success-windows").status_code == 422
-    assert not cache_dir.exists() or not tuple(cache_dir.glob("mwsw1-*.json"))
+    assert not cache_dir.exists() or not tuple(cache_dir.glob("mwsw2-*.json"))
 
 
 def test_openapi_declares_both_success_window_paths_without_calling_factories() -> None:

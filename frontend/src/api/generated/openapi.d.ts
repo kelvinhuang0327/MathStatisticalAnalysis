@@ -2919,6 +2919,9 @@ export interface paths {
             "path": {
               "run_id": string
             }
+            "query": {
+              "exact"?: boolean
+            }
           }
           responses: {
                   200: {
@@ -2949,6 +2952,9 @@ export interface paths {
           parameters: {
             "path": {
               "run_id": string
+            }
+            "query": {
+              "exact"?: boolean
             }
           }
           responses: {
@@ -3696,8 +3702,8 @@ export interface components {
           "is_available": boolean
         }
     "ExactRationalView": {
-          "numerator": string
-          "denominator": string
+          "numerator": string | null
+          "denominator": string | null
           "decimal_18": string
         }
     "ForwardResultSource": {

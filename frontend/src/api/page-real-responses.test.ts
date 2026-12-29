@@ -160,9 +160,17 @@ describe('page loaders accept shared backend responses', () => {
   it('loads T539 multi-window success windows', async () => {
     const response = multiwindowSuccessWindows
     const result = await withBackendResponse(response, () =>
-      getT539MultiWindowSuccessWindows('SYNTHETIC_T539_RUN'),
+      getT539MultiWindowSuccessWindows('SYNTHETIC_T539_RUN', undefined, { exact: true }),
     )
     expect(result).toEqual(response)
+  })
+
+  it('accepts compact default multi-window rational values', async () => {
+    const compact = removeExactFractions(multiwindowSuccessWindows)
+    const result = await withBackendResponse(compact, () =>
+      getT539MultiWindowSuccessWindows('SYNTHETIC_T539_RUN'),
+    )
+    expect(result).toEqual(compact)
   })
 
   it('loads optimal replay portfolio rankings', async () => {
@@ -256,3 +264,15 @@ describe('page loaders accept shared backend responses', () => {
     expect(result).toEqual(response)
   })
 })
+
+function removeExactFractions(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(removeExactFractions)
+  if (typeof value !== 'object' || value === null) return value
+  const record = value as Record<string, unknown>
+  if (typeof record.decimal_18 === 'string') {
+    return { ...record, numerator: null, denominator: null }
+  }
+  return Object.fromEntries(
+    Object.entries(record).map(([key, item]) => [key, removeExactFractions(item)]),
+  )
+}

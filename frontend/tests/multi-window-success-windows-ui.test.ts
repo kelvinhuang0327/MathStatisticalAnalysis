@@ -254,8 +254,8 @@ describe('multi-window success windows API and UI', () => {
     await flushPromises()
 
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      '/api/v1/p638-historical/current-runs/run-one/success-windows',
-      '/api/v1/p638-historical/current-runs/run-two/success-windows',
+      '/api/v1/p638-historical/current-runs/run-one/success-windows?exact=true',
+      '/api/v1/p638-historical/current-runs/run-two/success-windows?exact=true',
     ])
     expect(wrapper.text()).toContain('selected-strategy')
     expect(wrapper.text()).not.toContain('old-strategy')

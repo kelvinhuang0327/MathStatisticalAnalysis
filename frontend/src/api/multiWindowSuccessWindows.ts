@@ -16,6 +16,10 @@ export type MultiWindowRequestErrorKind =
   | 'UNAVAILABLE'
   | 'MALFORMED_RESPONSE'
 
+export type MultiWindowSuccessWindowsRequestOptions = {
+  exact?: boolean
+}
+
 export class MultiWindowSuccessWindowsRequestError extends Error {
   readonly kind: MultiWindowRequestErrorKind
   readonly status: number
@@ -41,24 +45,28 @@ const T539_ENDPOINT = '/api/v1/t539-historical/runs'
 export function getP638MultiWindowSuccessWindows(
   runId: string,
   signal?: AbortSignal,
+  options: MultiWindowSuccessWindowsRequestOptions = {},
 ): Promise<P638MultiWindowSuccessWindowsResponse> {
   return requestMultiWindow<P638MultiWindowSuccessWindowsResponse>(
     `${P638_ENDPOINT}/${encodeURIComponent(runId)}/success-windows`,
     runId,
     'POWER_LOTTO',
     signal,
+    options.exact === true,
   )
 }
 
 export function getT539MultiWindowSuccessWindows(
   runId: string,
   signal?: AbortSignal,
+  options: MultiWindowSuccessWindowsRequestOptions = {},
 ): Promise<T539MultiWindowSuccessWindowsResponse> {
   return requestMultiWindow<T539MultiWindowSuccessWindowsResponse>(
     `${T539_ENDPOINT}/${encodeURIComponent(runId)}/success-windows`,
     runId,
     'DAILY_539',
     signal,
+    options.exact === true,
   )
 }
 
@@ -67,10 +75,12 @@ async function requestMultiWindow<T extends MultiWindowSuccessWindowsResponse>(
   runId: string,
   lotteryType: string,
   signal?: AbortSignal,
+  exact = false,
 ): Promise<T> {
+  const exactQuery = exact ? '?exact=true' : ''
   let response: Response
   try {
-    response = await fetch(endpoint, { method: 'GET', signal })
+    response = await fetch(`${endpoint}${exactQuery}`, { method: 'GET', signal })
   } catch (error: unknown) {
     if (isAbort(error)) throw error
     throw new MultiWindowSuccessWindowsRequestError(
@@ -238,12 +248,18 @@ function isStabilityDelta(value: unknown): boolean {
 function isExactRational(value: unknown): value is ExactRational {
   if (
     !isRecord(value) ||
+    typeof value.decimal_18 !== 'string' ||
+    !/^-?(?:0|[1-9][0-9]*)\.[0-9]{18}$/.test(value.decimal_18)
+  ) {
+    return false
+  }
+
+  if (value.numerator === null && value.denominator === null) return true
+  if (
     typeof value.numerator !== 'string' ||
     !/^-?(?:0|[1-9][0-9]*)$/.test(value.numerator) ||
     typeof value.denominator !== 'string' ||
-    !/^[1-9][0-9]*$/.test(value.denominator) ||
-    typeof value.decimal_18 !== 'string' ||
-    !/^-?(?:0|[1-9][0-9]*)\.[0-9]{18}$/.test(value.decimal_18)
+    !/^[1-9][0-9]*$/.test(value.denominator)
   ) {
     return false
   }
@@ -272,18 +288,33 @@ function renderExactDecimal18(numerator: bigint, denominator: bigint): string {
 
 function isProbabilityRational(value: unknown): value is ExactRational {
   if (!isExactRational(value)) return false
-  const numerator = BigInt(value.numerator)
-  return numerator >= 0n && numerator <= BigInt(value.denominator)
+  const numeratorText = value.numerator
+  const denominatorText = value.denominator
+  if (numeratorText === null || denominatorText === null) {
+    const decimal = Number(value.decimal_18)
+    return numeratorText === null && denominatorText === null && decimal >= 0 && decimal <= 1
+  }
+  const numerator = BigInt(numeratorText)
+  return numerator >= 0n && numerator <= BigInt(denominatorText)
 }
 
 function isNonNegativeRational(value: unknown): value is ExactRational {
-  return isExactRational(value) && BigInt(value.numerator) >= 0n
+  if (!isExactRational(value)) return false
+  return value.numerator === null
+    ? !value.decimal_18.startsWith('-')
+    : BigInt(value.numerator) >= 0n
 }
 
 function isRateDifference(value: unknown): value is ExactRational {
   if (!isExactRational(value)) return false
-  const numerator = BigInt(value.numerator)
-  const denominator = BigInt(value.denominator)
+  const numeratorText = value.numerator
+  const denominatorText = value.denominator
+  if (numeratorText === null || denominatorText === null) {
+    const decimal = Number(value.decimal_18)
+    return numeratorText === null && denominatorText === null && decimal >= -1 && decimal <= 1
+  }
+  const numerator = BigInt(numeratorText)
+  const denominator = BigInt(denominatorText)
   return numerator >= -denominator && numerator <= denominator
 }
 

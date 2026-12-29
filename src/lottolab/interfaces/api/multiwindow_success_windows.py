@@ -18,7 +18,7 @@ from functools import cache
 from pathlib import Path as FilePath
 from typing import Annotated
 
-from fastapi import APIRouter, Path
+from fastapi import APIRouter, Path, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -85,8 +85,8 @@ def _integer_text(value: int) -> str:
 class ExactRationalView(BaseModel):
     model_config = _FROZEN_RESPONSE
 
-    numerator: CanonicalSignedInteger
-    denominator: CanonicalPositiveInteger
+    numerator: CanonicalSignedInteger | None
+    denominator: CanonicalPositiveInteger | None
     decimal_18: str
 
     @classmethod
@@ -338,7 +338,9 @@ def create_multiwindow_success_windows_router(
         },
         operation_id="getT539HistoricalSuccessWindows",
     )
-    def get_t539_success_windows(run_id: RunId) -> MultiWindowSuccessWindowsResponse | JSONResponse:
+    def get_t539_success_windows(
+        run_id: RunId, exact: bool = Query(default=False)
+    ) -> MultiWindowSuccessWindowsResponse | JSONResponse:
         return _query(
             run_id=run_id,
             source_reader_factory=t539_source_reader_factory,
@@ -348,6 +350,7 @@ def create_multiwindow_success_windows_router(
             unavailable_code="T539_HISTORICAL_UNAVAILABLE",
             unavailable_message="T539 Historical Results are unavailable.",
             result_cache=selected_cache,
+            exact=exact,
         )
 
     @router.get(
@@ -360,7 +363,9 @@ def create_multiwindow_success_windows_router(
         },
         operation_id="getP638HistoricalCurrentSuccessWindows",
     )
-    def get_p638_success_windows(run_id: RunId) -> MultiWindowSuccessWindowsResponse | JSONResponse:
+    def get_p638_success_windows(
+        run_id: RunId, exact: bool = Query(default=False)
+    ) -> MultiWindowSuccessWindowsResponse | JSONResponse:
         return _query(
             run_id=run_id,
             source_reader_factory=p638_source_reader_factory,
@@ -370,6 +375,7 @@ def create_multiwindow_success_windows_router(
             unavailable_code="P638_HISTORICAL_UNAVAILABLE",
             unavailable_message="P638 Historical Results are unavailable.",
             result_cache=selected_cache,
+            exact=exact,
         )
 
     return router
@@ -385,6 +391,7 @@ def _query(
     unavailable_code: str,
     unavailable_message: str,
     result_cache: MultiWindowSuccessWindowsResultCache | None,
+    exact: bool,
 ) -> MultiWindowSuccessWindowsResponse | JSONResponse:
     if source_reader_factory is None:
         return _json_error(503, not_configured_code, not_configured_message)
@@ -409,13 +416,13 @@ def _query(
             return _json_error(503, unavailable_code, unavailable_message)
 
     if result_cache is None:
-        return query_source()
+        return _response_format(query_source(), exact=exact)
     cache_context = _result_cache_context(result_cache, source_reader, run_id)
     if cache_context is None:
-        return query_source()
+        return _response_format(query_source(), exact=exact)
     key, key_is_current = cache_context
     try:
-        return result_cache.get_or_compute(
+        response = result_cache.get_or_compute(
             key,
             compute=query_source,
             encode=lambda value: (
@@ -427,7 +434,63 @@ def _query(
             key_is_current=key_is_current,
         )
     except (OSError, TypeError, ValueError):
-        return query_source()
+        response = query_source()
+    return _response_format(response, exact=exact)
+
+
+def _response_format(
+    response: MultiWindowSuccessWindowsResponse | JSONResponse, *, exact: bool
+) -> MultiWindowSuccessWindowsResponse | JSONResponse:
+    """Keep the cache in the legacy exact shape and slim only the default HTTP view."""
+    if exact or isinstance(response, JSONResponse):
+        return response
+    return _without_exact_fractions(response)
+
+
+def _without_exact_fractions(
+    response: MultiWindowSuccessWindowsResponse,
+) -> MultiWindowSuccessWindowsResponse:
+    def compact(value: ExactRationalView | None) -> ExactRationalView | None:
+        if value is None:
+            return None
+        return value.model_copy(update={"numerator": None, "denominator": None})
+
+    null_contract = response.null_contract.model_copy(
+        update={
+            "single_ticket_any_prize_probability": compact(
+                response.null_contract.single_ticket_any_prize_probability
+            )
+        }
+    )
+    rows = [
+        row.model_copy(
+            update={
+                "observed_winning_target_rate": compact(row.observed_winning_target_rate),
+                "observed_ticket_winning_rate": compact(row.observed_ticket_winning_rate),
+                "null_single_ticket_probability": compact(row.null_single_ticket_probability),
+                "null_portfolio_probability": compact(row.null_portfolio_probability),
+                "expected_null_target_successes": compact(row.expected_null_target_successes),
+                "observed_minus_null_rate": compact(row.observed_minus_null_rate),
+                "lift_vs_null": compact(row.lift_vs_null),
+                "raw_p_value": compact(row.raw_p_value),
+                "by_adjusted_p_value": compact(row.by_adjusted_p_value),
+            }
+        )
+        for row in response.rows
+    ]
+    stability = [
+        item.model_copy(
+            update={
+                "delta_observed_winning_target_rate": compact(
+                    item.delta_observed_winning_target_rate
+                )
+            }
+        )
+        for item in response.stability
+    ]
+    return response.model_copy(
+        update={"null_contract": null_contract, "rows": rows, "stability": stability}
+    )
 
 
 def _result_cache_context(

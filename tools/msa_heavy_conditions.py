@@ -30,6 +30,7 @@ SPACE_CACHE_SECONDS = 30.0
 class ConditionResult:
     satisfied: bool
     missing: tuple[str, ...] = ()
+    impossible: bool = False
 
 
 @dataclass(frozen=True)
@@ -276,12 +277,45 @@ class ConditionChecker:
             return None
         return f"job {task_id}/{name} is not successfully finished (state={record.get('state')})"
 
-    def _check_custom(self, value: object) -> str | None:
+    def _check_job_finished(self, value: object) -> tuple[str | None, bool]:
+        if not isinstance(value, dict):
+            return "finished job condition is malformed", True
+        data = cast(dict[str, object], value)
+        task_id, name = data.get("task_id"), data.get("name")
+        if not isinstance(task_id, str) or not isinstance(name, str):
+            return "finished job condition is malformed", True
+        path = self.jobs_root / task_id / name / "job.json"
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return f"job {task_id}/{name} has no readable job.json", False
+        if not isinstance(record, dict):
+            return f"job {task_id}/{name} has an invalid job.json", True
+        record = cast(dict[str, Any], record)
+        state = record.get("state")
+        terminal_states = (
+            "succeeded",
+            "failed",
+            "interrupted",
+            "condition_impossible",
+            "disappeared",
+            "stopped",
+            "stopped_resources",
+            "time_limit",
+            "condition_timeout",
+        )
+        if state in terminal_states:
+            if state == "succeeded" and record.get("exit_code") == 0:
+                return None, False
+            return f"job {task_id}/{name} finished with state={state}", True
+        return f"job {task_id}/{name} is still running (state={state})", False
+
+    def _check_custom(self, value: object) -> tuple[str | None, bool]:
         if not isinstance(value, list):
-            return "custom check is malformed"
+            return "custom check is malformed", True
         values = cast(list[object], value)
         if not values or not all(isinstance(part, str) for part in values):
-            return "custom check is malformed"
+            return "custom check is malformed", True
         command = cast(list[str], values)
         try:
             validate_command(command, self.environment, "custom check")
@@ -296,15 +330,23 @@ class ConditionChecker:
                 timeout=CUSTOM_CHECK_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
-            return f"custom check {command[0]} timed out after 20 seconds"
+            return f"custom check {command[0]} timed out after 20 seconds", False
         except (OSError, ValueError) as exc:
-            return f"custom check {command[0]} failed: {type(exc).__name__}"
+            return f"custom check {command[0]} failed: {type(exc).__name__}", True
+        if result.returncode == 78:
+            detail = (result.stderr.strip() or result.stdout.strip())[:300]
+            suffix = f": {detail}" if detail else ""
+            return (
+                f"custom check {command[0]} declared condition impossible (exit 78){suffix}",
+                True,
+            )
         if result.returncode != 0:
-            return f"custom check {command[0]} exited {result.returncode}"
-        return None
+            return f"custom check {command[0]} exited {result.returncode}", False
+        return None, False
 
     def check(self, *, force_space: bool = False) -> ConditionResult:
         missing: list[str] = []
+        impossible = False
         free_gib = self.conditions.get("free_gib")
         if free_gib is not None:
             try:
@@ -333,6 +375,13 @@ class ConditionChecker:
             if reason is not None:
                 missing.append(reason)
 
+        job_finished = self.conditions.get("job_finished")
+        if job_finished is not None:
+            reason, is_impossible = self._check_job_finished(job_finished)
+            impossible = impossible or is_impossible
+            if reason is not None:
+                missing.append(reason)
+
         files = self.conditions.get("files", [])
         if isinstance(files, list):
             for raw_path in cast(list[object], files):
@@ -348,13 +397,14 @@ class ConditionChecker:
         checks = self.conditions.get("checks", [])
         if isinstance(checks, list):
             for command in cast(list[object], checks):
-                reason = self._check_custom(command)
+                reason, is_impossible = self._check_custom(command)
+                impossible = impossible or is_impossible
                 if reason is not None:
                     missing.append(reason)
         else:
             missing.append("custom checks are malformed")
 
-        return ConditionResult(not missing, tuple(missing))
+        return ConditionResult(not missing, tuple(missing), impossible)
 
 
 def load_job_checker(directory: Path, *, environment: Mapping[str, str]) -> ConditionChecker:
@@ -427,6 +477,7 @@ def write_result(path: Path, result: ConditionResult) -> None:
     payload: dict[str, object] = {
         "satisfied": result.satisfied,
         "missing": list(result.missing),
+        "impossible": result.impossible,
         "checked_at": time.time(),
     }
     payload = cast(dict[str, object], json.loads(json.dumps(payload)))

@@ -93,6 +93,14 @@ class ConditionWaitExpired(Exception):
         self.missing = missing
 
 
+class ConditionImpossible(Exception):
+    """A declared precondition can no longer become true."""
+
+    def __init__(self, missing: tuple[str, ...]) -> None:
+        super().__init__("; ".join(missing) or "condition is impossible")
+        self.missing = missing
+
+
 @dataclass
 class SlotLease:
     """An acquired slot; closing its descriptor releases the OS lock.
@@ -691,6 +699,13 @@ def wait_for_slot(
         )
         raise ConditionWaitExpired(result.missing)
 
+    def reject_impossible_condition(result: ConditionResult) -> None:
+        publish_condition(result)
+        _remove_waiter(selected_directory, waiter_path, waiter_descriptor)
+        reasons = "; ".join(result.missing) or "condition can never be met"
+        emit(f"CONDITION_IMPOSSIBLE label={label} reason={reasons}; command not run")
+        raise ConditionImpossible(result.missing)
+
     if condition_check is not None:
         check_started = clock()
         condition_result = check_conditions(False)
@@ -702,6 +717,8 @@ def wait_for_slot(
         last_condition_check = check_finished
         next_condition_check = check_finished + condition_poll_seconds
         publish_condition(condition_result)
+        if condition_result.impossible:
+            reject_impossible_condition(condition_result)
         if condition_expired(condition_result):
             expire_conditions(condition_result)
 
@@ -793,12 +810,16 @@ def wait_for_slot(
                 last_condition_check = check_finished
                 next_condition_check = check_finished + condition_poll_seconds
                 publish_condition(condition_result)
+                if condition_result.impossible:
+                    reject_impossible_condition(condition_result)
                 if condition_result != previous_result:
                     if condition_result.satisfied:
                         emit(f"CONDITIONS_MET label={label}; resuming original ticket")
                     else:
-                        reasons = "; ".join(condition_result.missing) or "condition check failed"
-                        emit(f"CONDITION_BLOCKED label={label} missing={reasons}")
+                        condition_reasons = "; ".join(condition_result.missing) or (
+                            "condition check failed"
+                        )
+                        emit(f"CONDITION_BLOCKED label={label} missing={condition_reasons}")
                 if condition_expired(condition_result):
                     expire_conditions(condition_result)
             if (
@@ -851,6 +872,22 @@ def wait_for_slot(
                 disk_wait_started = clock()
             elif not disk_blocked:
                 disk_wait_started = None
+            conditions_ok = condition_result is None or condition_result.satisfied
+            resource_state: dict[str, Any] = {
+                "memory_blocked": bool(memory_blocked),
+                "memory_percentage": memory.percentage,
+                "disk_pressure_blocked": bool(disk_blocked),
+                "slot_capacity_blocked": bool(
+                    lease is None
+                    and conditions_ok
+                    and not space_blocked
+                    and not memory_blocked
+                    and not disk_blocked
+                ),
+            }
+            if any(waiter_value.get(key) != value for key, value in resource_state.items()):
+                waiter_value.update(resource_state)
+                publish_eligibility()
             if (
                 eligible_waiting
                 and eligible_waiting[0][0] == waiter_path
@@ -870,14 +907,16 @@ def wait_for_slot(
                     last_condition_check = check_finished
                     next_condition_check = check_finished + condition_poll_seconds
                     publish_condition(condition_result)
+                    if condition_result.impossible:
+                        reject_impossible_condition(condition_result)
                     if condition_result != previous_result:
                         if condition_result.satisfied:
                             emit(f"CONDITIONS_MET label={label}; resuming original ticket")
                         else:
-                            reasons = "; ".join(condition_result.missing) or (
+                            condition_reasons = "; ".join(condition_result.missing) or (
                                 "condition check failed"
                             )
-                            emit(f"CONDITION_BLOCKED label={label} missing={reasons}")
+                            emit(f"CONDITION_BLOCKED label={label} missing={condition_reasons}")
                     if condition_expired(condition_result):
                         expire_conditions(condition_result)
                 if condition_result is not None and not condition_result.satisfied:
@@ -919,9 +958,25 @@ def wait_for_slot(
                                     acquired, space_reason = space_lease_try_acquire()
                                 except Exception as exc:
                                     acquired = False
-                                    space_reason = f"space lease failed: {type(exc).__name__}"
+                                    if isinstance(exc, ValueError):
+                                        space_reason = f"INVALID_PATH: {exc}"
+                                    else:
+                                        space_reason = f"space lease failed: {type(exc).__name__}"
                                 if not acquired:
                                     os.close(slot_descriptor)
+                                    permanent_space_error = space_reason in {
+                                        "DUPLICATE",
+                                        "APFS_CLONE_IN_PATH",
+                                    } or space_reason.startswith("INVALID_PATH")
+                                    if permanent_space_error:
+                                        _remove_waiter(
+                                            selected_directory, waiter_path, waiter_descriptor
+                                        )
+                                        emit(
+                                            f"SPACE_LEASE_REJECTED {label} {space_reason}; "
+                                            "remove duplicate, remove clone, or fix --path"
+                                        )
+                                        raise ConditionImpossible((space_reason,))
                                     space_blocked = True
                                     space_block_reason = space_reason
                                     next_space_check = clock() + space_poll_seconds
@@ -1062,7 +1117,21 @@ def wait_for_slot(
                 return None
             if elapsed >= next_report:
                 current = "; ".join(active) if active else "none"
-                emit(f"WAITING elapsed={elapsed:.0f}s active=[{current}]")
+                reasons: list[str] = []
+                if condition_result is not None and not condition_result.satisfied:
+                    reasons.append("conditions: " + "; ".join(condition_result.missing))
+                if space_blocked:
+                    reasons.append("space reservation: " + space_block_reason)
+                if disk_blocked:
+                    reasons.append("disk pressure")
+                if memory_blocked:
+                    reasons.append("low available memory")
+                if not reasons and lease is None:
+                    reasons.append("slot capacity")
+                emit(
+                    f"WAITING elapsed={elapsed:.0f}s reason={' | '.join(reasons)} "
+                    f"active=[{current}]"
+                )
                 next_report += report_seconds
             sleep_for = poll_seconds
             if wait_seconds is not None and not memory.is_low:
@@ -1100,6 +1169,27 @@ def status_lines(
             f"WAITING lane={value.get('lane', 'unknown')} ticket={ticket} "
             f"label={label} pid={pid}"
         )
+        reasons: list[str] = []
+        missing = value.get("condition_missing")
+        if isinstance(missing, list) and missing:
+            reasons.append(
+                "conditions=" + "; ".join(str(item) for item in cast(list[Any], missing))
+            )
+        if value.get("space_blocked"):
+            reasons.append("space=" + str(value["space_blocked"]))
+        if value.get("memory_blocked"):
+            reasons.append(f"memory={value.get('memory_percentage', 'low')}%")
+        if value.get("disk_pressure_blocked"):
+            reasons.append("disk pressure")
+        if value.get("slot_capacity_blocked"):
+            reasons.append("slot capacity")
+        disk_state = value.get("disk_swap_wait")
+        if isinstance(disk_state, dict):
+            disk_value = cast(dict[str, Any], disk_state)
+            reasons.append("disk=" + str(disk_value.get("reason", "pressure")))
+        if not reasons:
+            reasons.append("slot capacity")
+        lines.append(f"WAITING_REASON label={label} reason={' | '.join(reasons)}")
         disk_wait = value.get("disk_swap_wait")
         if isinstance(disk_wait, dict):
             disk_wait_value = cast(dict[str, Any], disk_wait)
@@ -1998,6 +2088,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             space_lease_release=release_space if space_lease_spec is not None else None,
             space_poll_seconds=space_poll_seconds,
         )
+    except ConditionImpossible:
+        release_space()
+        return 77
     except ConditionWaitExpired:
         release_space()
         return 76

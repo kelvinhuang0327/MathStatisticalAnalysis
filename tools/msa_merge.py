@@ -30,6 +30,7 @@ from contextlib import (
     closing,
     contextmanager,
     nullcontext,
+    redirect_stderr,
     suppress,
 )
 from dataclasses import replace as dataclass_replace
@@ -39,6 +40,8 @@ from stat import S_ISREG
 from typing import Any, Literal, NamedTuple, cast
 
 from fastapi.routing import APIRoute
+
+from tools import msa_merge_runtime
 
 if __package__:
     from .msa_main_freshness import check_main_freshness, check_official_tool_version
@@ -5529,6 +5532,8 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         )
     args = parser.parse_args(argv)
     if args.status:
+        from tools import msa_import_queue
+
         print(
             format_merge_status(
                 canonical_project_root()
@@ -5538,6 +5543,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 / "latest.json"
             )
         )
+        print(msa_import_queue.format_queue_status())
         return 0
     named_selection_mode = args.activate_single_version_cohorts or (
         args.chain_multi_version_cohorts and args.terminal_evidence_only
@@ -6296,6 +6302,18 @@ def _execution_result_message(status: MergeExecutionStatus, result: int) -> str:
     return f"{counts}; {reason}"
 
 
+def _execution_source_path(arguments: list[str], source_filename: str) -> str:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", type=Path)
+    try:
+        source = parser.parse_known_args(arguments)[0].source
+    except (SystemExit, AttributeError):
+        source = None
+    if source is not None:
+        return str(source.resolve())
+    return str(canonical_project_root() / source_filename)
+
+
 def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
     arguments = list(sys.argv[1:]) if argv is None else argv
     eligible, source_filename = _owner_execution_request(arguments)
@@ -6309,25 +6327,71 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         / "msa_merge_status"
         / "latest.json"
     )
-    execution = MergeExecutionStatus(status_path, source_filename)
+    execution = MergeExecutionStatus(
+        status_path, source_filename, _execution_source_path(arguments, source_filename)
+    )
+    try:
+        execution_guard = writer_lock(status_path)
+    except RuntimeError as exc:
+        try:
+            execution.finish(1, str(exc))
+        except Exception as record_error:
+            print(
+                f"msa_merge: could not record execution result: {record_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 1
     execution.safe_update("預覽中")
     try:
         prevent_idle_sleep(execution.pid)
     except Exception as exc:
         print(f"msa_merge: could not start caffeinate: {exc}", file=sys.stderr, flush=True)
     restore_status = execution.activate()
+    recorder = msa_merge_runtime.StderrRecorder(sys.stderr)
     try:
+        with redirect_stderr(recorder):
+            try:
+                result = _main_impl(argv, warn_stale_previews=warn_stale_previews)
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    code = 130
+                elif isinstance(exc, SystemExit):
+                    code = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
+                else:
+                    code = 1
+                reason = (
+                    "使用者以 Ctrl-C 中斷" if isinstance(exc, KeyboardInterrupt)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                try:
+                    execution.finish(code, reason or recorder.text)
+                except Exception as record_error:
+                    if not execution.status_write_failed:
+                        print(
+                            f"msa_merge: could not record execution result: {record_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                send_macos_notification(_execution_result_message(execution, code))
+                raise
+        failure_text = recorder.text
+        if result != 0 and not failure_text and execution.confirmation_rejected:
+            failure_text = "Owner 未輸入小寫 y"
         try:
-            result = _main_impl(argv, warn_stale_previews=warn_stale_previews)
-        except BaseException:
-            execution.safe_update("失敗")
-            send_macos_notification(_execution_result_message(execution, 1))
-            raise
-        execution.safe_update("完成" if result == 0 else "失敗")
+            execution.finish(result, failure_text)
+        except Exception as record_error:
+            if not execution.status_write_failed:
+                print(
+                    f"msa_merge: could not record execution result: {record_error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         send_macos_notification(_execution_result_message(execution, result))
         return result
     finally:
         restore_status()
+        execution_guard.close()
 
 
 _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001

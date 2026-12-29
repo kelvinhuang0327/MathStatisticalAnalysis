@@ -162,10 +162,21 @@ describe('page loaders accept shared backend responses', () => {
     const result = await withBackendResponse(response, () =>
       getT539MultiWindowSuccessWindows('SYNTHETIC_T539_RUN', undefined, { exact: true }),
     )
-    expect(result).toEqual(response)
+    expect(result).not.toHaveProperty('displayed_exact_rational_binary')
+    expect(result.rows[0]!.by_adjusted_p_value).toEqual({
+      numerator: '1',
+      denominator: '1',
+      decimal_18: '1.000000000000000000',
+    })
+    expect(result.rows[0]!.null_single_ticket_probability).toEqual({
+      numerator: '65621',
+      denominator: '575757',
+      decimal_18: '0.113973429762903447',
+    })
+    expect(result.rows.every((row) => !('by_adjusted_p_value_exact_ref' in row))).toBe(true)
   })
 
-  it('accepts compact default multi-window rational values', async () => {
+  it('accepts decimal-only multi-window rational values without exact references', async () => {
     const compact = removeExactFractions(multiwindowSuccessWindows)
     const result = await withBackendResponse(compact, () =>
       getT539MultiWindowSuccessWindows('SYNTHETIC_T539_RUN'),
@@ -273,6 +284,8 @@ function removeExactFractions(value: unknown): unknown {
     return { ...record, numerator: null, denominator: null }
   }
   return Object.fromEntries(
-    Object.entries(record).map(([key, item]) => [key, removeExactFractions(item)]),
+    Object.entries(record)
+      .filter(([key]) => key !== 'displayed_exact_rational_binary' && !key.endsWith('_exact_ref'))
+      .map(([key, item]) => [key, removeExactFractions(item)]),
   )
 }

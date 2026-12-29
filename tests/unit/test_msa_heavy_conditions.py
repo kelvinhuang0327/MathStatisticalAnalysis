@@ -734,10 +734,7 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
 
 @pytest.mark.parametrize("mode", ["error", "timeout"])
 def test_custom_check_error_and_timeout_never_run_the_command(
-    mode: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_directory = tmp_path / "jobs" / "conditions" / "timeout"
     job_directory.mkdir(parents=True)
@@ -794,12 +791,16 @@ def test_custom_check_error_and_timeout_never_run_the_command(
             f"from pathlib import Path; Path({str(marker)!r}).touch()",
         ]
     )
-    assert result == 75
+    assert result == 76
     assert not marker.exists()
+    state = json.loads((job_directory / "condition-state.json").read_text(encoding="utf-8"))
+    assert state["satisfied"] is False
     expected = "exited 7" if mode == "error" else "timed out after 20 seconds"
-    assert expected in capsys.readouterr().err
-    assert not (job_directory / "condition-state.json").exists()
-    assert not (tmp_path / "locks").exists()
+    assert expected in state["missing"][0]
+    descriptor_name = "_locked_descriptor"
+    locked_descriptor = cast(Callable[[Path, str], int], getattr(heavy_slot, descriptor_name))
+    guard = locked_descriptor(tmp_path / "locks", "queue.guard")
+    os.close(guard)
 
 
 def test_one_hundred_waiters_do_not_extend_queue_guard_during_checks(

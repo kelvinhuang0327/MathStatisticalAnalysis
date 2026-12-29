@@ -817,9 +817,12 @@ def _status_snapshot() -> dict[str, Any]:
         "recent_runs": runs[:10],
         "latest_result": latest,
     }
-    marker = merge._batch_integrity_marker(merge._registered_backfill_database())
-    if os.path.lexists(marker):
+    try:
         target = merge._registered_backfill_database()
+    except (OSError, RuntimeError, ValueError):
+        target = None
+    marker = merge._batch_integrity_marker(target) if target is not None else None
+    if target is not None and marker is not None and os.path.lexists(marker):
         recovery: dict[str, Any] = {
             "marker": str(marker),
             "written": None,

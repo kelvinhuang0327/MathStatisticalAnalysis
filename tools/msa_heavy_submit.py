@@ -47,6 +47,7 @@ TERMINAL = {
     "time_limit",
     "stopped_resources",
     "condition_timeout",
+    "condition_impossible",
 }
 RECOVERY_STATES = {"queued", "running", "waiting_resources"}
 RECOVERY_LOCK_NAME = ".reboot-recovery.lock"
@@ -623,6 +624,9 @@ def _submit(
             print("CONDITIONS_NOT_MET at submit:", file=sys.stderr)
             for reason in initial.missing:
                 print(f"  - {reason}", file=sys.stderr)
+                if initial.impossible:
+                    print("Not queued: a required condition can never be met.", file=sys.stderr)
+                    return 78
             if not wait_for_conditions:
                 print(
                     "Not queued. Add --wait-for-conditions to keep the FIFO ticket and wait.",
@@ -823,6 +827,28 @@ def _run(directory: Path) -> int:
                     )
                     _write(directory, record)
                 break
+            if code == 77 and record.get("conditions") is not None:
+                condition_state: dict[str, Any] | None = None
+                try:
+                    loaded: object = json.loads(
+                        (directory / "condition-state.json").read_text(encoding="utf-8")
+                    )
+                    if isinstance(loaded, dict):
+                        condition_state = cast(dict[str, Any], loaded)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+                with _locked(directory):
+                    record = _read(directory) or record
+                    record.update(
+                        state="condition_impossible",
+                        ended_at=_now(),
+                        exit_code=77,
+                        condition_impossible_reason=(
+                            condition_state.get("missing", []) if condition_state else []
+                        ),
+                    )
+                    _write(directory, record)
+                break
             if code != 75 or not record.get("resumable"):
                 break
             with _locked(directory):
@@ -1003,6 +1029,11 @@ def _parser() -> argparse.ArgumentParser:
             item.add_argument("--require-free-gib", type=float)
             item.add_argument("--require-main-current", action="store_true")
             item.add_argument("--require-job-success", metavar="TASK_ID/NAME")
+            item.add_argument(
+                "--require-job-finished",
+                metavar="TASK_ID/NAME",
+                help="wait for a job; stop if it finishes unsuccessfully",
+            )
             item.add_argument("--require-file", action="append", default=[], metavar="PATH")
             item.add_argument(
                 "--require-check",
@@ -1067,6 +1098,14 @@ def main(argv: list[str] | None = None) -> int:
                 if len(pair) != 2:
                     raise ValueError("--require-job-success must be TASK_ID/NAME")
                 conditions["job_success"] = {
+                    "task_id": _task_name(pair[0]),
+                    "name": _job_name(pair[1]),
+                }
+            if args.require_job_finished:
+                pair = args.require_job_finished.split("/", 1)
+                if len(pair) != 2:
+                    raise ValueError("--require-job-finished must be TASK_ID/NAME")
+                conditions["job_finished"] = {
                     "task_id": _task_name(pair[0]),
                     "name": _job_name(pair[1]),
                 }

@@ -3,17 +3,19 @@
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import pty
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tests.unit.test_msa_import_queue import (
@@ -303,14 +305,28 @@ def test_k2_batch_check_catches_fault_and_rolls_back_entire_batch(
         assert rollbacks[0]["reason"] == "queue item failure; restored entire batch"
 
 
-@pytest.mark.parametrize("crash_point", ["between_items", "during_final_check"])
+@pytest.mark.parametrize(
+    "crash_point", ["between_items", "during_final_check", "before_first_write"]
+)
 @pytest.mark.parametrize("recovery_outcome", ["pass", "fail"])
+@pytest.mark.parametrize(
+    "termination", ["SIGKILL", "SIGTERM", "SIGHUP", "SIGINT", "DOUBLE_SIGINT"]
+)
 def test_k3_sigkill_blocks_new_imports_and_complete_batch_check_recovers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     crash_point: str,
     recovery_outcome: str,
+    termination: str,
 ) -> None:
+    if crash_point != "before_first_write" and termination != "SIGKILL":
+        pytest.skip("signal variants are exercised at the zero-write crash point")
+    if (
+        crash_point == "before_first_write"
+        and recovery_outcome == "fail"
+        and termination != "SIGKILL"
+    ):
+        pytest.skip("failed-batch rollback requires an imported item")
     target, sources, _items = _prepare(tmp_path, monkeypatch)
     before_sha = _hash(target)
     source_hashes = {s: _hash(s) for s in sources}
@@ -400,6 +416,9 @@ with contextlib.ExitStack() as stack:
 
     def pause_merge(*args, **kwargs):
         global count
+        if {crash_point!r} == "before_first_write" and count == 0:
+            Path({str(ready_file)!r}).write_text("ready", encoding="utf-8")
+            time.sleep(60)
         rc = real_merge(*args, **kwargs)
         count += 1
         return rc
@@ -438,29 +457,71 @@ with contextlib.ExitStack() as stack:
         text=True,
     )
     try:
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 60.0
         while not ready_file.exists() and time.monotonic() < deadline:
             if proc.poll() is not None:
                 err = proc.stderr.read() if proc.stderr else ""
                 raise AssertionError(f"child exited early with {proc.returncode}: {err}")
             time.sleep(0.05)
         assert ready_file.exists(), "child did not reach crash point"
-        proc.kill()
+        if termination == "DOUBLE_SIGINT":
+            proc.send_signal(signal.SIGINT)
+            time.sleep(0.001)
+            proc.send_signal(signal.SIGINT)
+        else:
+            proc.send_signal(getattr(signal, termination))
         proc.wait(timeout=5)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
 
-    # Pending batch check marker must persist after SIGKILL.
+    # Forced kills leave the marker; handled signals run the queue's cleanup path.
     marker = merge._batch_integrity_marker(target)
-    assert marker.is_file()
+    if termination == "SIGKILL":
+        assert marker.is_file()
+    elif termination != "DOUBLE_SIGINT":
+        assert not marker.exists()
 
-    # Next import queue plan & run AND msa_merge must refuse and print complete-batch-check.
-    with pytest.raises(merge.PendingBatchIntegrityCheckError, match="complete-batch-check"):
+    if marker.exists():
+        # Read-only checks still refuse and retain the marker after SIGKILL.
+        with pytest.raises(merge.PendingBatchIntegrityCheckError, match="complete-batch-check"):
+            queue._plan(sources, target, clone_target=target)
+        with pytest.raises(merge.PendingBatchIntegrityCheckError, match="complete-batch-check"):
+            merge._check_recovery_needed(target)
+    else:
         queue._plan(sources, target, clone_target=target)
-    with pytest.raises(merge.PendingBatchIntegrityCheckError, match="complete-batch-check"):
         merge._check_recovery_needed(target)
+
+    if crash_point == "before_first_write":
+        monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+        monkeypatch.setattr(queue, "_low_battery", lambda: False)
+
+        def confirm_yes(*_args: object, **_kwargs: object) -> str:
+            return "y"
+
+        def ignore_notification(_message: str) -> None:
+            return None
+
+        monkeypatch.setattr(
+            queue,
+            "confirm_owner_write",
+            cast(Any, confirm_yes),
+        )
+        monkeypatch.setattr(
+            queue, "send_macos_notification", cast(Any, ignore_notification)
+        )
+
+        class Lease:
+            held = True
+
+            def release(self) -> None:
+                return None
+
+        assert queue._run([], target, target, space_lease=cast(Any, Lease())) == 0
+        assert not marker.exists()
+        assert _hash(target) == before_sha
+        return
 
     if recovery_outcome == "fail":
         _inject_orphan_fk(target)
@@ -479,6 +540,215 @@ with contextlib.ExitStack() as stack:
 
     # After recovery, normal recovery check passes again.
     merge._check_recovery_needed(target)
+
+
+def test_zero_write_batch_marker_is_recovered_after_full_hash_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _sources_list, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+    marker = queue._write_batch_marker(
+        target,
+        {
+            "run_id": "0" * 32,
+            "status": "PENDING_BATCH_CHECK",
+            "target": str(target),
+            "batch_before_sha256": before,
+            "batch_backup_path": str(items[0].backup_path),
+            "written_items": [],
+        },
+    )
+    assert queue._recover_zero_write_batch_marker(target)
+    assert _hash(target) == before
+    assert not marker.exists()
+
+
+def test_next_run_recovers_zero_write_marker_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, _sources_list, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+    marker = queue._write_batch_marker(
+        target,
+        {
+            "run_id": "3" * 32,
+            "status": "PENDING_BATCH_CHECK",
+            "target": str(target),
+            "batch_before_sha256": before,
+            "batch_backup_path": str(items[0].backup_path),
+            "planned_sources": [],
+            "written_items": [],
+        },
+    )
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_low_battery", lambda: False)
+    def confirm_yes(*_args: object, **_kwargs: object) -> str:
+        return "y"
+
+    def ignore_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(
+        queue, "confirm_owner_write", cast(Any, confirm_yes)
+    )
+    monkeypatch.setattr(
+        queue, "send_macos_notification", cast(Any, ignore_notification)
+    )
+
+    class Lease:
+        held = True
+
+        def release(self) -> None:
+            return None
+
+    assert queue._run([], target, target, space_lease=cast(Any, Lease())) == 0
+    assert not marker.exists()
+    assert _hash(target) == before
+    assert "解除殘留標記並繼續匯入" in capsys.readouterr().out
+
+
+def test_queue_lock_allows_only_one_run_to_remove_zero_write_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _sources_list, items = _prepare(tmp_path, monkeypatch)
+    marker = queue._write_batch_marker(
+        target,
+        {
+            "run_id": "4" * 32,
+            "status": "PENDING_BATCH_CHECK",
+            "target": str(target),
+            "batch_before_sha256": _hash(target),
+            "batch_backup_path": str(items[0].backup_path),
+            "planned_sources": [],
+            "written_items": [],
+        },
+    )
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_low_battery", lambda: False)
+
+    def confirm_yes(*_args: object, **_kwargs: object) -> str:
+        return "y"
+
+    def ignore_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(queue, "confirm_owner_write", cast(Any, confirm_yes))
+    monkeypatch.setattr(queue, "send_macos_notification", cast(Any, ignore_notification))
+
+    class Lease:
+        held = True
+
+        def release(self) -> None:
+            return None
+
+    lock = queue._state_path().with_name("queue.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert queue._run([], target, target, space_lease=cast(Any, Lease())) == 1
+        assert marker.exists()
+    finally:
+        os.close(lock_fd)
+    assert queue._run([], target, target, space_lease=cast(Any, Lease())) == 0
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("marker_state", ["zero", "written", "corrupt"])
+def test_status_describes_pending_batch_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    marker_state: str,
+) -> None:
+    target, _sources_list, items = _prepare(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge, "_registered_backfill_database", lambda: target)
+    monkeypatch.setattr(queue, "_state_path", lambda: tmp_path / "queue-state.json")
+    marker = merge._batch_integrity_marker(target)
+    if marker_state == "corrupt":
+        marker.write_text("[invalid", encoding="utf-8")
+    else:
+        queue._write_batch_marker(
+            target,
+            {
+                "run_id": "2" * 32,
+                "status": "PENDING_BATCH_CHECK",
+                "target": str(target),
+                "batch_before_sha256": _hash(target),
+                "batch_backup_path": str(items[0].backup_path),
+                "planned_sources": [str(source) for source in _sources_list],
+                "written_items": (
+                    [{"source": "already-written"}] if marker_state == "written" else []
+                ),
+            },
+        )
+    recovery = queue._status_snapshot()["batch_recovery"]
+    expected_written = None if marker_state == "corrupt" else marker_state == "written"
+    assert recovery["written"] is expected_written
+    assert recovery["blocks_import"] is (marker_state != "zero")
+    if marker_state == "corrupt":
+        assert "損壞或無法解析" in recovery["reason"]
+    elif marker_state == "written":
+        assert recovery["reason"] == "已有寫入，需先完成整批檢查"  # noqa: RUF001
+    else:
+        assert recovery["reason"].startswith("零寫入")
+        assert recovery["hash_matches"] is True
+    expected_command = "run --source" if marker_state == "zero" else "complete-batch-check"
+    assert expected_command in recovery["command"]
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_readonly_merge_check_distinguishes_zero_and_written_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written: bool
+) -> None:
+    target, _sources_list, items = _prepare(tmp_path, monkeypatch)
+    marker = queue._write_batch_marker(
+        target,
+        {
+            "run_id": "5" * 32,
+            "status": "PENDING_BATCH_CHECK",
+            "target": str(target),
+            "batch_before_sha256": _hash(target),
+            "batch_backup_path": str(items[0].backup_path),
+            "written_items": [{"source": "committed"}] if written else [],
+        },
+    )
+    expected = "已有寫入" if written else "零寫入"
+    with pytest.raises(merge.PendingBatchIntegrityCheckError, match=expected):
+        merge._check_batch_integrity_pending(target)
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("failure", ["written", "changed", "corrupt", "sidecar", "alive"])
+def test_zero_write_marker_recovery_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    target, _sources_list, items = _prepare(tmp_path, monkeypatch)
+    before = _hash(target)
+    run_id = "1" * 32
+    marker = queue._write_batch_marker(
+        target,
+        {
+            "run_id": run_id,
+            "status": "PENDING_BATCH_CHECK",
+            "target": str(target),
+            "batch_before_sha256": before,
+            "batch_backup_path": str(items[0].backup_path),
+            "written_items": [{"source": "already-written"}] if failure == "written" else [],
+        },
+    )
+    if failure == "changed":
+        target.write_bytes(target.read_bytes() + b"changed")
+    elif failure == "corrupt":
+        marker.write_text("{bad json", encoding="utf-8")
+    elif failure == "sidecar":
+        Path(f"{target}-wal").write_bytes(b"wal")
+    elif failure == "alive":
+        state = queue._new_run_state([])
+        state["run_id"] = run_id
+        queue._write_run_state(state)
+    with pytest.raises((ValueError, merge.PendingBatchIntegrityCheckError)):
+        queue._recover_zero_write_batch_marker(target)
+    assert marker.exists()
 
 
 def test_k4_single_file_merge_unchanged(
@@ -944,3 +1214,83 @@ def test_k5_deferred_per_item_fk_failure_triggers_rollback(
             batch_run_id=run_id,
         )
     assert _hash(target) == before
+
+
+def _import_one(monkeypatch: pytest.MonkeyPatch, source: Path, target: Path) -> None:
+    master, slave = pty.openpty()
+    os.write(master, b"y\n")
+    try:
+        with os.fdopen(slave, "r", encoding="utf-8") as terminal:
+            monkeypatch.setattr("sys.stdin", terminal)
+            code = merge.main(
+                [
+                    "--source",
+                    str(source),
+                    "--clone-target",
+                    str(target),
+                    "--and-activate-single-version-cohorts",
+                    "--execute",
+                ]
+            )
+    finally:
+        os.close(master)
+    assert code == 0
+
+
+def _prepare_with_old_backups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int = 1
+) -> tuple[Path, list[Path], list[queue.Item]]:
+    """Leave the backups of earlier imports in place, as every real batch finds them."""
+    target, sources, _ = _prepare(tmp_path, monkeypatch)
+    for source in sources[:count]:
+        _import_one(monkeypatch, source, target)
+    items, errors = queue._plan(sources[count:], target, clone_target=target)
+    assert not errors
+    assert len(items) == 3 - count
+    old_backups = list(items[0].initial_backup_paths)
+    assert len(old_backups) == count
+    return target, old_backups, items
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_batch_finishes_when_earlier_backups_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    target, old_backups, items = _prepare_with_old_backups(tmp_path, monkeypatch, count)
+    assert all(path.exists() for path in old_backups)
+
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 0
+
+    snapshot = queue._status_snapshot()
+    assert snapshot["status"] == "COMPLETED"
+    assert [entry["state"] for entry in snapshot["items"]] == ["完成"] * len(items)
+    assert not any(path.exists() for path in old_backups)
+    assert not os.path.lexists(merge._batch_integrity_marker(target))
+
+
+@pytest.mark.parametrize("change", ["modified", "extra"])
+def test_changed_backup_set_is_still_refused_and_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    target, (old_backup,), items = _prepare_with_old_backups(tmp_path, monkeypatch)
+    real_cleanup = queue._cleanup_older_backups
+    results: list[tuple[int, str, list[object] | None]] = []
+
+    def change_then_clean(
+        c_items: list[queue.Item], index: int, c_target: Path, c_clone: Path | None
+    ) -> tuple[int, str, list[object] | None]:
+        if change == "modified":
+            info = old_backup.stat()
+            os.utime(old_backup, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        else:
+            c_items[index].initial_backup_paths = ()
+        results.append(real_cleanup(c_items, index, c_target, c_clone))
+        return results[-1]
+
+    monkeypatch.setattr(queue, "_cleanup_older_backups", change_then_clean)
+
+    assert _run_with_answer(monkeypatch, target, items, b"y\n") == 1
+    assert len(results) == 1
+    assert results[0][0] != 0
+    assert "signature" not in results[0][1]
+    assert old_backup.exists()

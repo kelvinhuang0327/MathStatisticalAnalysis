@@ -125,3 +125,40 @@ def test_unreadable_registry_keeps_ranking_rows_and_reports_unavailable(
         "repaired_strategy_enabled": None,
     }
     assert "source_parity" not in cast(list[dict[str, object]], original["items"])[0]
+
+
+def test_source_parity_distinguishes_no_original_from_not_checked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "strategy_source_parity.json"
+    path.write_text(
+        '{"schema_version":1,"entries":['
+        '{"lottery_type":"BIG_LOTTO","strategy_id":"native-research",'
+        '"strategy_version":"v1","conclusion":"NO_ORIGINAL",'
+        '"compared_periods":0,"different_periods":null,"reason":"native research strategy",'
+        '"evidence_path":"evidence/no-original.json"}'
+        ']}',
+        encoding="utf-8",
+    )
+    registry = load_strategy_source_parity(path)
+    monkeypatch.setattr(api_module, "load_strategy_source_parity", lambda: registry)
+    response = api_module.add_source_parity(
+        {
+            "items": [
+                {"strategy_id": "native-research", "strategy_version": "v1"},
+                {"strategy_id": "unchecked", "strategy_version": "v1"},
+            ]
+        },
+        cast(api_module.SQLiteBackfillStore, _RepairStatusStore(frozenset())),
+        "BIG_LOTTO",
+    )
+    rows = cast(list[dict[str, object]], response["items"])
+
+    assert rows[0]["source_parity"] == {
+        "conclusion": "NO_ORIGINAL",
+        "compared_periods": 0,
+        "different_periods": None,
+        "repaired_strategy_id": None,
+        "repaired_strategy_enabled": None,
+    }
+    assert cast(dict[str, object], rows[1]["source_parity"])["conclusion"] == "NOT_CHECKED"

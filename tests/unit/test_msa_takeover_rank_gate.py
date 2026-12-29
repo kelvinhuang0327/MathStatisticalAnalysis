@@ -95,6 +95,19 @@ def test_leading_warmup_is_ignored_and_rankless_strategy_is_unaffected(
     gate.check_takeover_rank_loss(target, source)
 
 
+def test_all_warmup_cannot_replace_a_ranked_strategy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target.sqlite3"
+    source = tmp_path / "stage.sqlite3"
+    _db(target)
+    _stage(source, (("100", "NOT_ELIGIBLE", 0), ("101", "NOT_ELIGIBLE", 0)))
+    monkeypatch.setattr(gate, "_currently_ranked", _ranked_candidate)
+
+    with pytest.raises(ValueError, match="沒有可評估期"):
+        gate.check_takeover_rank_loss(target, source)
+
+
 def test_missing_target_strategy_is_unaffected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

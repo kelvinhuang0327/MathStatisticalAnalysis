@@ -78,6 +78,7 @@ def _stage_losses(
             (index for index, cell in enumerate(cells) if cell[2] != "NOT_ELIGIBLE"), None
         )
         if first_evaluated is None:
+            losses.append(RankLoss(*key, "沒有可評估期", tuple(cell[1] for cell in cells)))
             continue
         evaluated = cells[first_evaluated:]
         incomplete = tuple(cell[1] for cell in evaluated if cell[2] != "COMPLETE")

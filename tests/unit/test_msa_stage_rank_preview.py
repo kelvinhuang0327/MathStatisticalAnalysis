@@ -358,6 +358,20 @@ def test_full_rank_cache_is_invalidated_when_stage_changes(
     assert calls == 2
 
 
+def test_zero_rank_requires_each_strategy_name() -> None:
+    bad = (
+        msa_stage_full_rank.StageRank(("BIG_LOTTO", "a", "v1"), False, 2, ("缺期",), ("1",)),
+        msa_stage_full_rank.StageRank(("BIG_LOTTO", "b", "v1"), False, 2, ("缺期",), ("2",)),
+    )
+    with pytest.raises(ValueError, match="BIG_LOTTO\\|b\\|v1"):
+        msa_stage_full_rank.require_named_zero_rank_exceptions(bad, ("a",))
+    assert msa_stage_full_rank.require_named_zero_rank_exceptions(bad, ("a", "b")) == (
+        "BIG_LOTTO|a|v1", "BIG_LOTTO|b|v1"
+    )
+    mixed = (*bad, msa_stage_full_rank.StageRank(("BIG_LOTTO", "c", "v1"), True, 2, (), ()))
+    assert msa_stage_full_rank.require_named_zero_rank_exceptions(mixed, ()) == ()
+
+
 def test_multiple_execution_versions_are_undetermined(tmp_path: Path) -> None:
     database = tmp_path / "versions.sqlite3"
     _create_stage(database)

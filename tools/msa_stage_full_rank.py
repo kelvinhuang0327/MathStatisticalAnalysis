@@ -31,6 +31,35 @@ class StageRank:
     draw_ids: tuple[str, ...]
 
 
+def format_rank_report(results: tuple[StageRank, ...]) -> list[str]:
+    ranked = sum(item.ranked is True for item in results)
+    unknown = sum(item.ranked is None for item in results)
+    lines = [f"會有全期名次 {ranked}/{len(results)}; 無法判定 {unknown}"]
+    for item in results:
+        if item.ranked is not True:
+            label = "|".join(item.key)
+            reason = ", ".join(item.reasons) or "原因不明"
+            draws = ", ".join(item.draw_ids) or "無"
+            lines.append(f"  {label}: {reason}; 缺期 {draws}; 總期數 {item.total_periods}")
+    return lines
+
+
+def require_named_zero_rank_exceptions(
+    results: tuple[StageRank, ...], allowed: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Refuse a confirmed zero-ranked file unless each strategy is named."""
+    if not results or any(item.ranked is not False for item in results):
+        return ()
+    accepted: list[str] = []
+    for item in results:
+        label = "|".join(item.key)
+        unique_name = sum(other.key[1] == item.key[1] for other in results) == 1
+        if label not in allowed and not (unique_name and item.key[1] in allowed):
+            raise ValueError(f"全期名次為 0; 需逐一指定策略: {label}")
+        accepted.append(label)
+    return tuple(sorted(accepted))
+
+
 def _clean_revision() -> str | None:
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}

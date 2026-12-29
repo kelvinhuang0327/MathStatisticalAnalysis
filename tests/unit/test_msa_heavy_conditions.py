@@ -400,20 +400,89 @@ def test_waiter_rejects_permanent_space_lease_block_without_waiting(tmp_path: Pa
     assert not list((tmp_path / "queue").glob("wait-*.lock"))
 
 
-def _wait_for_waiter(directory: Path, label: str, *, eligible: bool | None = None) -> Path:
-    deadline = time.monotonic() + 3
+def _wait_for_waiter(
+    directory: Path,
+    label: str,
+    *,
+    eligible: bool | None = None,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    timeout: float = 3,
+) -> tuple[Path, dict[str, Any]]:
+    deadline = time.monotonic() + timeout
+    last_error = "no matching waiter file"
     while time.monotonic() < deadline:
         for path in directory.glob("wait-*.lock"):
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                raw = path.read_text(encoding="utf-8")
+                value = json.loads(raw)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                last_error = f"{path.name}: {type(exc).__name__}: {exc}"
                 continue
-            if value.get("label") == label and (
-                eligible is None or value.get("eligible", True) is eligible
-            ):
-                return path
+            if not isinstance(value, dict):
+                last_error = f"{path.name}: waiter snapshot is not an object"
+                continue
+            state = cast(dict[str, Any], value)
+            if state.get("label") != label:
+                continue
+            if eligible is not None and state.get("eligible", True) is not eligible:
+                continue
+            if predicate is not None and not predicate(state):
+                continue
+            return path, state
         time.sleep(0.002)
-    raise AssertionError(f"waiter {label!r} was not published with eligible={eligible!r}")
+    raise AssertionError(
+        f"waiter {label!r} was not published with eligible={eligible!r} "
+        f"and requested state before timeout: {last_error}"
+    )
+
+
+def test_wait_for_waiter_retries_empty_and_partial_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "wait-first.lock"
+    path.touch()
+    snapshots = iter(
+        [
+            "",
+            '{"label":"first","eligible":',
+            '{"label":"first","eligible":false,"slot_capacity_blocked":false}',
+        ]
+    )
+
+    def read_text(
+        _path: Path, encoding: str | None = None, errors: str | None = None
+    ) -> str:
+        del encoding, errors
+        return next(snapshots)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    resolved, state = _wait_for_waiter(tmp_path, "first", eligible=False, timeout=0.2)
+
+    assert resolved == path
+    assert state == {
+        "label": "first",
+        "eligible": False,
+        "slot_capacity_blocked": False,
+    }
+
+
+def test_wait_for_waiter_rejects_permanently_malformed_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "wait-first.lock"
+    path.touch()
+
+    def read_text(
+        _path: Path, encoding: str | None = None, errors: str | None = None
+    ) -> str:
+        del _path, encoding, errors
+        return "{"
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    with pytest.raises(AssertionError, match="JSONDecodeError"):
+        _wait_for_waiter(tmp_path, "first", timeout=0.01)
 
 
 def test_pre_slot_recheck_blocks_a_condition_that_changed_after_queue_check(
@@ -561,12 +630,12 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
             first_release,
             condition_file=condition_file,
         )
-        first_waiter = _wait_for_waiter(queue, "first", eligible=False)
-        first_state = json.loads(first_waiter.read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 1
-        while "slot_capacity_blocked" not in first_state and time.monotonic() < deadline:
-            time.sleep(0.002)
-            first_state = json.loads(first_waiter.read_text(encoding="utf-8"))
+        _, first_state = _wait_for_waiter(
+            queue,
+            "first",
+            eligible=False,
+            predicate=lambda value: "slot_capacity_blocked" in value,
+        )
         assert first_state["slot_capacity_blocked"] is False
         reason_line = next(
             line
@@ -578,12 +647,12 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
         second_process = _start_waiting_process(
             queue, "second", second_output, second_release
         )
-        second_waiter = _wait_for_waiter(queue, "second", eligible=True)
-        second_state = json.loads(second_waiter.read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 1
-        while "slot_capacity_blocked" not in second_state and time.monotonic() < deadline:
-            time.sleep(0.002)
-            second_state = json.loads(second_waiter.read_text(encoding="utf-8"))
+        _, second_state = _wait_for_waiter(
+            queue,
+            "second",
+            eligible=True,
+            predicate=lambda value: "slot_capacity_blocked" in value,
+        )
         assert second_state["slot_capacity_blocked"] is True
 
         release_one.touch()
@@ -621,15 +690,46 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
         release_three.touch()
         for release_path in (second_release, first_release, later_release):
             release_path.touch()
+        cleanup_errors: list[str] = []
         for process in (first_process, second_process, later_process):
             if process is not None:
-                process.wait(timeout=3)
-        child.wait(timeout=3)
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=3)
+                    cleanup_errors.append(f"terminated waiter process pid={process.pid}")
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=3)
+            cleanup_errors.append(f"terminated queue holder process pid={child.pid}")
         for process in (first_process, second_process, later_process, child):
             if process is not None and process.returncode != 0:
-                pytest.fail(
-                    process.stderr.read() if process.stderr is not None else "queue worker failed"
+                detail = (
+                    process.stderr.read()
+                    if process.stderr is not None
+                    else "queue worker failed"
                 )
+                cleanup_errors.append(
+                    f"child pid={process.pid} exit={process.returncode}: {detail}"
+                )
+        if cleanup_errors:
+            message = "subprocess cleanup findings: " + "; ".join(cleanup_errors)
+            active_error = sys.exception()
+            if active_error is not None:
+                active_error.add_note(message)
+            else:
+                pytest.fail(message)
 
 
 @pytest.mark.parametrize("mode", ["error", "timeout"])

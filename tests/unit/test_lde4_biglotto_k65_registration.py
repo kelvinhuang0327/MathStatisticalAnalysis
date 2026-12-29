@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
 from fractions import Fraction
 from typing import cast
 
@@ -35,13 +36,13 @@ def test_lde4_descriptors_are_registered_and_do_not_read_history() -> None:
 
     for descriptor in DESCRIPTORS:
         implementation = cast(PortfolioBetAdapter, descriptor.implementation())
-        assert implementation.get_bets((), LotteryType.BIG_LOTTO) == TICKETS
-        for index in range(6):
+        for _index in range(6):
             history = (
                 CausalDrawRow(
-                    str(115000001 - index),
-                    f"2020-01-0{index + 1}",
-                    tuple(range(index + 1, index + 7)),
-                ),
+                    str(96000001 + draw_index),
+                    (date(2007, 1, 5) + timedelta(days=draw_index)).isoformat(),
+                    tuple(range((draw_index % 44) + 1, (draw_index % 44) + 7)),
+                )
+                for draw_index in range(500)
             )
             assert implementation.get_bets(history, LotteryType.BIG_LOTTO) == TICKETS

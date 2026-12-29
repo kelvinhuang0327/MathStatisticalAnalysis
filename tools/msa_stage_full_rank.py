@@ -3,11 +3,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import sqlite3
+import subprocess
+import tempfile
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from tools import msa_stage_rank_preview as preview
@@ -25,15 +31,106 @@ class StageRank:
     draw_ids: tuple[str, ...]
 
 
-def inspect_stage(source: Path) -> tuple[StageRank, ...]:
+def _clean_revision() -> str | None:
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(name, None)
+    try:
+        status = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"],
+            cwd=root, env=env, capture_output=True, text=True, check=True, timeout=10,
+        )
+        if status.stdout:
+            return None
+        revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, env=env, capture_output=True,
+            text=True, check=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return revision if len(revision) == 40 else None
+
+
+def _file_identity(source: Path) -> tuple[int, int, int, int, int]:
+    stat = source.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _cache_file(source: Path, directory: Path, revision: str) -> Path:
+    data = json.loads(json.dumps([str(source), _file_identity(source), revision]))
+    digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return directory / f"{digest}.json"
+
+
+def _load_cache(path: Path) -> tuple[StageRank, ...] | None:
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return None
+        output: list[StageRank] = []
+        for raw_item in cast(list[object], raw):
+            if not isinstance(raw_item, dict):
+                return None
+            item = cast(dict[str, object], raw_item)
+            key = item["key"]
+            ranked = item["ranked"]
+            total = item["total_periods"]
+            reasons = item["reasons"]
+            draws = item["draw_ids"]
+            if (
+                not isinstance(key, list) or len(cast(list[object], key)) != 3
+                or any(not isinstance(value, str) for value in cast(list[object], key))
+                or (ranked is not None and type(ranked) is not bool)
+                or type(total) is not int or total < 0
+                or not isinstance(reasons, list)
+                or any(not isinstance(v, str) for v in cast(list[object], reasons))
+                or not isinstance(draws, list)
+                or any(not isinstance(v, str) for v in cast(list[object], draws))
+            ):
+                return None
+            typed_key = cast(list[str], key)
+            output.append(StageRank((typed_key[0], typed_key[1], typed_key[2]),
+                                    ranked, total,
+                                    tuple(cast(list[str], reasons)), tuple(cast(list[str], draws))))
+        return tuple(output)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_cache(path: Path, results: tuple[StageRank, ...]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = [
+        {"key": item.key, "ranked": item.ranked, "total_periods": item.total_periods,
+         "reasons": item.reasons, "draw_ids": item.draw_ids}
+        for item in results
+    ]
+    normalized = json.loads(json.dumps(data))
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    ) as f:
+        json.dump(normalized, f, ensure_ascii=False)
+        temporary = Path(f.name)
+    os.replace(temporary, path)
+
+
+def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple[StageRank, ...]:
     """Use the official stage preview as authority; retain shared loss diagnostics."""
     source = source.resolve(strict=True)
-    before = source.stat()
-    identity = (
-        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
-    )
+    identity = _file_identity(source)
     if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("stage has SQLite sidecars")
+    revision = _clean_revision() if cache_directory is not None else None
+    cache = _cache_file(source, cache_directory, revision) if cache_directory and revision else None
+    if cache is not None:
+        cached = _load_cache(cache)
+        if (
+            cached is not None and _file_identity(source) == identity
+            and not any(Path(str(source) + suffix).exists()
+                        for suffix in ("-wal", "-shm", "-journal"))
+            and _clean_revision() == revision
+        ):
+            return cached
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
         inventories = [
             (str(run), str(lottery), str(strategy), str(version))
@@ -102,11 +199,11 @@ def inspect_stage(source: Path) -> tuple[StageRank, ...]:
             StageRank(key, ranked, len(targets_by_key[key]), tuple(sorted(set(reasons))),
                       tuple(sorted(set(draws))))
         )
-    after = source.stat()
-    if identity != (
-        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
-    ):
+    if identity != _file_identity(source):
         raise ValueError("stage changed during ranking inspection")
     if any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("stage acquired SQLite sidecars during ranking inspection")
-    return tuple(output)
+    results = tuple(output)
+    if cache is not None and _clean_revision() == revision:
+        _save_cache(cache, results)
+    return results

@@ -327,6 +327,37 @@ def test_full_rank_inspection_rejects_a_changed_stage(
         msa_stage_full_rank.inspect_stage(database)
 
 
+def test_full_rank_cache_is_invalidated_when_stage_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "stage.sqlite3"
+    _create_stage(database)
+    draws = _draw_ids(200, 1)
+    with sqlite3.connect(database) as connection:
+        _add_run(
+            connection, run_id="one", lottery="BIG_LOTTO", strategy_id="one",
+            draw_ids=draws, statuses={draws[0]: "COMPLETE"},
+        )
+    original = preview.preview_database
+    calls = 0
+
+    def count_previews(path: Path, *, full_only: bool = False) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return original(path, full_only=full_only)
+
+    monkeypatch.setattr(msa_stage_full_rank, "_clean_revision", lambda: "a" * 40)
+    monkeypatch.setattr(preview, "preview_database", count_previews)
+    cache = tmp_path / "cache"
+    first = msa_stage_full_rank.inspect_stage(database, cache_directory=cache)
+    assert msa_stage_full_rank.inspect_stage(database, cache_directory=cache) == first
+    assert calls == 1
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE replay_backfill_strategy_inventory SET display_name='changed'")
+    assert msa_stage_full_rank.inspect_stage(database, cache_directory=cache) == first
+    assert calls == 2
+
+
 def test_multiple_execution_versions_are_undetermined(tmp_path: Path) -> None:
     database = tmp_path / "versions.sqlite3"
     _create_stage(database)

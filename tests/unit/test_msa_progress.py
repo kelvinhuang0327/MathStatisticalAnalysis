@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -1337,16 +1338,48 @@ def test_stale_checkout_allows_unrelated_change(tmp_path: Path) -> None:
     }
 
 
-def test_progress_cli_loads_input_checker_when_run_as_script() -> None:
+def test_progress_cli_loads_input_checker_when_run_as_script(tmp_path: Path) -> None:
+    child_env = dict(os.environ)
+    child_env.pop("PYTHONPATH", None)
     result = subprocess.run(
         [sys.executable, str(Path(progress.__file__).resolve()), "--help"],
         check=False,
         capture_output=True,
         text=True,
+        env=child_env,
+        cwd=tmp_path,
     )
 
     assert result.returncode == 0
     assert "usage:" in result.stdout
+    assert "ModuleNotFoundError" not in result.stderr
+
+
+def test_progress_entrypoint_loads_forecast_tools_package_in_child_process(
+    tmp_path: Path,
+) -> None:
+    script = Path(progress.__file__).resolve()
+    child_env = dict(os.environ)
+    child_env.pop("PYTHONPATH", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; "
+            "script = sys.argv[1]; sys.argv = [script, '--help']; "
+            "runpy.run_path(script, run_name='__main__')",
+            str(script),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=child_env,
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0
+    assert "usage:" in result.stdout
+    assert "ModuleNotFoundError" not in result.stderr
 
 
 def test_replacement_pairs_use_only_documented_suffixes() -> None:

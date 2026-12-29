@@ -234,6 +234,64 @@ def test_spr2_daily539_and_power_lotto_entries_are_valid_and_consistent() -> Non
 
 
 
+def test_spr3_biglotto_parity_corrections_and_source_repair_rows_are_registered() -> None:
+    registry = load_strategy_source_parity()
+    corrected_parents = {
+        "legacy_biglotto__cooccurrence_graph__25fa2e473092",
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2",
+        "legacy_biglotto__negative_selection_biglotto__98f860c52cc2__warmup_successor_v1",
+        "legacy_biglotto__frontend_bayesian_strategy__baa3045817fb",
+        "legacy_biglotto__frontend_deviation_strategy__3c895052122e",
+        "legacy_biglotto__frontend_frequency_strategy__2e3e8febb5f1",
+        "legacy_biglotto__frontend_odd_even_balance_strategy__5b7f125437d0",
+        "legacy_biglotto__frontend_sum_range_strategy__4941213e6c46",
+        "legacy_biglotto__frontend_zone_balance_strategy__6a016aa83b3e",
+    }
+    repair_ids = {
+        "legacy_biglotto__anti_consensus_strategy__a454ddd26cef__source_parity_v1",
+        "legacy_biglotto__anti_consensus_strategy__a454ddd26cef__source_parity_v1_layout",
+        "legacy_biglotto__backtest_apriori__2abb53765703__source_parity_v1",
+        "legacy_biglotto__backtest_apriori__2abb53765703__source_parity_v1_layout",
+        "legacy_biglotto__frontend_unified_ensemble_combined__8f1183a9d8a7__source_parity_v1",
+        "legacy_biglotto__frontend_auto_optimize_strategy__a121d28125c6__source_parity_v1",
+    }
+    by_id = {
+        entry.strategy_id: entry
+        for entry in registry.entries.values()
+        if entry.lottery_type == "BIG_LOTTO"
+    }
+
+    corrected_ids = {
+        strategy_id
+        for parent_id in corrected_parents
+        for strategy_id in (parent_id, f"{parent_id}_layout")
+    }
+    assert len(corrected_ids) == 18
+    for strategy_id in corrected_ids:
+        entry = by_id[strategy_id]
+        assert entry.conclusion == "SAME"
+        assert entry.compared_periods == 100
+        assert entry.different_periods == 0
+        assert "spr3-biglotto-port-errors-corrected-20261229" in entry.evidence_path
+
+    assert repair_ids <= by_id.keys()
+    for strategy_id in repair_ids:
+        entry = by_id[strategy_id]
+        assert entry.conclusion == "SAME"
+        assert entry.compared_periods == 100
+        assert entry.different_periods == 0
+    assert by_id[
+        "legacy_biglotto__anti_consensus_strategy__a454ddd26cef__source_parity_v1_layout"
+    ].inherited_from_strategy_id == (
+        "legacy_biglotto__anti_consensus_strategy__a454ddd26cef__source_parity_v1"
+    )
+    assert by_id[
+        "legacy_biglotto__backtest_apriori__2abb53765703__source_parity_v1_layout"
+    ].inherited_from_strategy_id == (
+        "legacy_biglotto__backtest_apriori__2abb53765703__source_parity_v1"
+    )
+
+
 def test_no_original_entry_and_layout_inheritance(tmp_path: Path) -> None:
     path = tmp_path / "strategy_source_parity.json"
     _write_registry(

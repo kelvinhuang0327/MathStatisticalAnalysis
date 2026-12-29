@@ -701,6 +701,28 @@ def test_status_describes_pending_batch_recovery(
     assert expected_command in recovery["command"]
 
 
+@pytest.mark.parametrize("written", [False, True])
+def test_readonly_merge_check_distinguishes_zero_and_written_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written: bool
+) -> None:
+    target, _sources_list, items = _prepare(tmp_path, monkeypatch)
+    marker = queue._write_batch_marker(
+        target,
+        {
+            "run_id": "5" * 32,
+            "status": "PENDING_BATCH_CHECK",
+            "target": str(target),
+            "batch_before_sha256": _hash(target),
+            "batch_backup_path": str(items[0].backup_path),
+            "written_items": [{"source": "committed"}] if written else [],
+        },
+    )
+    expected = "已有寫入" if written else "零寫入"
+    with pytest.raises(merge.PendingBatchIntegrityCheckError, match=expected):
+        merge._check_batch_integrity_pending(target)
+    assert marker.exists()
+
+
 @pytest.mark.parametrize("failure", ["written", "changed", "corrupt", "sidecar", "alive"])
 def test_zero_write_marker_recovery_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str

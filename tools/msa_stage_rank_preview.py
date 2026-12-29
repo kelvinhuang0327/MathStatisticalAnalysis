@@ -142,6 +142,7 @@ def _row_gaps(
     if not isinstance(raw_targets, list):
         return {}
     targets = [target for target in cast(list[object], raw_targets) if isinstance(target, str)]
+    target_set = set(targets)
     identity_fields = (
         "run_id",
         "strategy_id",
@@ -158,7 +159,7 @@ def _row_gaps(
     by_draw: dict[str, dict[str, Any]] = {}
     for cell in matching_cells:
         draw_id = cell["target_draw_id"]
-        if draw_id in targets:
+        if draw_id in target_set:
             by_draw[draw_id] = cell
 
     first_complete = next(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -282,8 +283,13 @@ def test_collect_never_opens_any_database_or_writes_formal_or_queue_paths(
             raise AssertionError(f"protected path was opened for writing: {path}")
         return original_open(path, mode, *args, **kwargs)
 
+    def denied_sqlite_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        del args, kwargs
+        raise AssertionError("SQLite connection was opened")
+
     monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
     monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(sqlite3, "connect", denied_sqlite_connect)
 
     report = evidence.collect(root, 38550, source, START, None)
 

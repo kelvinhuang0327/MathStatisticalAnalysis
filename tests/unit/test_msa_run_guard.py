@@ -1665,6 +1665,24 @@ def test_output_root_claim_has_atomic_concurrent_winner(
     assert not output_root.exists()
 
 
+@pytest.mark.parametrize("published", [True, False])
+def test_guard_refresh_rechecks_an_incomplete_owner_under_lock(
+    isolate_guard_root: Path, published: bool
+) -> None:
+    directory = isolate_guard_root / "concurrent"
+    directory.mkdir(parents=True)
+    owner = directory / "owner.json"
+    owner.write_text('{"code":', encoding="utf-8")
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+    assert scan.owner_paths() == ([], owner)
+    if published:
+        owner.write_text('{"code":"concurrent"}', encoding="utf-8")
+        assert scan.refresh_owner_paths() == ([directory], None)
+    else:
+        assert scan.refresh_owner_paths() == ([], owner)
+        assert scan.owner_error(directory) is not None
+
+
 def test_guard_scan_waits_for_publication_before_caching_ctime(
     isolate_guard_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

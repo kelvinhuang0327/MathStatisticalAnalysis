@@ -784,6 +784,23 @@ class _GuardScan:
     def refresh_claim_paths(self) -> None:
         """Discard claim lookups made before entering the registration lock."""
         self._claim_paths.clear()
+        # A concurrent mkdir can precede publication by longer than the bounded
+        # read retry. Revalidate failed reads under the lock. Keep every valid
+        # signature so replacement or disappearance is still a hard conflict.
+        for file, error in list(self._owner_errors.items()):
+            if error is not None:
+                del self._owners[file]
+                del self._owner_errors[file]
+                self._done.pop(file.parent, None)
+                self._released.pop(file.parent, None)
+
+    def output_conflict(self, component: str, ancestors: tuple[str, ...]) -> Path | None:
+        for root in self.roots:
+            for key in (*ancestors, component):
+                claims = self.component_claim_paths(root / key)
+                if claims:
+                    return claims[0]
+        return None
 
     def owner_paths(self) -> tuple[list[Path], Path | None]:
         """List one canonical owner per task, failing closed on uncertain entries."""
@@ -3031,15 +3048,12 @@ def _run_inner(args: _GuardArguments) -> int:
                     output_root_normalized,
                     output_root_ancestor_components,
                 ) = _output_root_identity(args.output_root, root.parent)
-                for guard_root in roots:
-                    for output_component in (
-                        *output_root_ancestor_components,
-                        output_root_component,
-                    ):
-                        claim_paths = scan.component_claim_paths(guard_root / output_component)
-                        if claim_paths:
-                            _print_duplicate(claim_paths[0])
-                            return 3
+                existing_output = scan.output_conflict(
+                    output_root_component, output_root_ancestor_components
+                )
+                if existing_output is not None:
+                    _print_duplicate(existing_output)
+                    return 3
                 (
                     validated_component,
                     validated_normalized,
@@ -3202,15 +3216,6 @@ def _run_inner(args: _GuardArguments) -> int:
                         return 3
 
         if output_root_component is not None:
-            for guard_root in roots:
-                for output_component in (
-                    *output_root_ancestor_components,
-                    output_root_component,
-                ):
-                    claim_paths = scan.component_claim_paths(guard_root / output_component)
-                    if claim_paths:
-                        _print_duplicate(claim_paths[0])
-                        return 3
             components.append(output_root_component)
 
         # A preview is never a reservation. Retain exclusive mkdir and rollback
@@ -3247,6 +3252,13 @@ def _run_inner(args: _GuardArguments) -> int:
                 key_descriptor = _registration_key_lock(root)
                 try:
                     fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+                    if output_root_component is not None:
+                        existing_output = _GuardScan(roots).output_conflict(
+                            output_root_component, output_root_ancestor_components
+                        )
+                        if existing_output is not None:
+                            _print_duplicate(existing_output)
+                            return 3
                     if args.pr is not None or branch_component is not None:
                         _, scan_error = scan.refresh_owner_paths()
                         if scan_error is not None:
@@ -3317,6 +3329,15 @@ def _run_inner(args: _GuardArguments) -> int:
         key_descriptor = _registration_key_lock(root)
         try:
             fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+            if output_root_component is not None:
+                # A competing writer may have finished since the initial scan.
+                # Check the actual output claim before consulting cached owners.
+                existing_output = _GuardScan(roots).output_conflict(
+                    output_root_component, output_root_ancestor_components
+                )
+                if existing_output is not None:
+                    _print_duplicate(existing_output)
+                    return 3
             if args.pr is not None or branch_component is not None:
                 _, scan_error = scan.refresh_owner_paths()
                 if scan_error is not None:

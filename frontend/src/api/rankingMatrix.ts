@@ -149,11 +149,12 @@ export async function getOfficialRankingStatus(
 export async function fetchPreviousOfficialRanking(
   lottery: LotteryType,
   window: RankingWindow,
+  signal?: AbortSignal,
 ): Promise<{ result: OfficialRankingResponse; generatedAt: string } | null> {
   if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') return null
   const query = new URLSearchParams({ lottery_type: lottery, window, include_excluded: 'true' })
   try {
-    const response = await fetch(`/api/v1/replay-backfill/official-ranking/previous?${query}`)
+    const response = await fetch(`/api/v1/replay-backfill/official-ranking/previous?${query}`, { signal })
     if (!response.ok) return null
     const payload = await response.json() as {
       available?: boolean

@@ -123,7 +123,8 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
   }, 1000)
   error.value = ''
   try {
-    const previous = await fetchPreviousOfficialRanking(selectedLottery, selectedWindow)
+    const previous = await fetchPreviousOfficialRanking(selectedLottery, selectedWindow, controller.signal)
+    if (current !== generation || controller.signal.aborted) return
     if (current === generation && previous) {
       const loaded = previous.generatedAt ? new Date(previous.generatedAt).toLocaleString() : '時間未知'
       showingPreviousResult.value = true

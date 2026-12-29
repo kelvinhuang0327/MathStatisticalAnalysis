@@ -1517,7 +1517,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     source_repo = args.source_repo.resolve()
     forbidden_roots = default_forbidden_roots(source_repo)
-    venv_root = Path(sys.executable).resolve().parent.parent
+    # On macOS, resolving sys.executable follows the venv's python symlink into
+    # the base interpreter and loses the venv's bin/python entry point.
+    venv_root = Path(sys.prefix)
     scenarios = (
         list(ALL_SCENARIOS)
         if not args.scenario or "all" in args.scenario

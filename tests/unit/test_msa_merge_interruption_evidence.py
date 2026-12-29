@@ -252,13 +252,62 @@ def test_collect_only_stats_formal_database_and_never_opens_it(
     )
 
 
+def test_collect_never_opens_any_database_or_writes_formal_or_queue_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root)
+    formal = root / "data/databases/replay-backfill.sqlite3"
+    backup = root / "data/databases/backups/replay-backfill.sqlite3.backup"
+    backup.parent.mkdir(parents=True)
+    backup.write_bytes(b"backup fixture")
+    queue = root / ".task-data/_scratch/msa-import-queue"
+    formal_directory = root / "data/databases"
+    source_stat = root / ".task-data/_scratch/msa_merge_status/latest.json"
+    queue_state = queue / "latest.json"
+    changelog = formal_directory / "MERGE_CHANGELOG.jsonl"
+    tracked = [source, formal, backup, source_stat, queue_state, changelog]
+    before_bytes = {path: path.read_bytes() for path in tracked}
+    before_entries = sorted(path.relative_to(root) for path in root.rglob("*"))
+    original_open = Path.open
+
+    def guarded_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> IO[Any]:
+        if path.suffix in {".sqlite3", ".db", ".backup"}:
+            raise AssertionError(f"SQLite or backup file was opened: {path}")
+        writing = any(flag in mode for flag in ("w", "a", "x", "+"))
+        if writing and (
+            path.is_relative_to(formal_directory) or path.is_relative_to(queue)
+        ):
+            raise AssertionError(f"protected path was opened for writing: {path}")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
+    monkeypatch.setattr(Path, "open", guarded_open)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    monkeypatch.setattr(Path, "open", original_open)
+    after_bytes = {path: path.read_bytes() for path in tracked}
+    after_entries = sorted(path.relative_to(root) for path in root.rglob("*"))
+    assert report["formal_database_opened"] is False
+    assert report["recovery_or_import_started"] is False
+    assert before_bytes == after_bytes
+    assert before_entries == after_entries
+
+
 def _write_complete_guard_fixture(root: Path, marker: dict[str, object] | None = None) -> Path:
     source = root / "stage.sqlite3"
     source.write_bytes(b"stage metadata only")
     merge_dir = root / ".task-data/_scratch/msa_merge_status"
     merge_dir.mkdir(parents=True)
     (merge_dir / "latest.json").write_text(
-        json.dumps(_status(stage="完成", result="success", exit_code=0)), encoding="utf-8"
+        json.dumps(
+            _status(
+                source_path=str(source), stage="完成", result="success", exit_code=0
+            )
+        ),
+        encoding="utf-8",
     )
     (merge_dir / "history.jsonl").write_text("", encoding="utf-8")
     queue_dir = root / ".task-data/_scratch/msa-import-queue"
@@ -282,6 +331,87 @@ def _absent_process_identity(
 ) -> str:
     del pid, source_path, expected_started_at
     return "ABSENT"
+
+
+def _matching_process_identity(
+    pid: int, source_path: Path, expected_started_at: str | None
+) -> str:
+    del pid, source_path, expected_started_at
+    return "MATCHES"
+
+
+def test_active_merge_requires_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root)
+    merge_latest = root / ".task-data/_scratch/msa_merge_status/latest.json"
+    merge_latest.write_text(
+        json.dumps(_status(source_path=str(source), stage="寫入中")), encoding="utf-8"
+    )
+    monkeypatch.setattr(evidence, "process_identity", _matching_process_identity)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    assert report["classification"] == "IN_PROGRESS"
+    assert report["global_read_guard"] == "WAIT"
+
+
+def test_missing_invocation_records_remain_unknown() -> None:
+    report = _classify()
+
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert "retained PID/source-bound status row" in cast(list[str], report["missing"])
+    assert "same-invocation terminal exit" in cast(list[str], report["missing"])
+
+
+def test_source_sha_mismatch_cannot_complete_invocation() -> None:
+    report = _classify(
+        merge=[_status(stage="完成", result="success", exit_code=0)],
+        changelog=[_changelog(source_sha256="d" * 64)],
+    )
+
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert report["same_invocation_changelog_records"] == []
+
+
+def test_contradictory_success_and_integrity_evidence_stays_unknown() -> None:
+    report = _classify(
+        merge=[_status(stage="完成", result="success", exit_code=0)],
+        changelog=[_changelog(integrity_check="failed")],
+    )
+
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert report["same_invocation_changelog_records"] == []
+
+
+def test_old_batch_record_cannot_complete_current_invocation() -> None:
+    old_batch = _changelog(run_id="older-run")
+    report = _classify(
+        merge=[_status(stage="完成", result="success", exit_code=0)],
+        changelog=[old_batch],
+    )
+
+    assert report["classification"] == "INTERRUPTED_UNKNOWN"
+    assert report["same_invocation_changelog_records"] == []
+
+
+def test_symlinked_latest_status_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    source = _write_complete_guard_fixture(root)
+    latest = root / ".task-data/_scratch/msa_merge_status/latest.json"
+    external = tmp_path / "external-status.json"
+    external.write_text(json.dumps(_status(source_path=str(source))), encoding="utf-8")
+    latest.unlink()
+    latest.symlink_to(external)
+    monkeypatch.setattr(evidence, "process_identity", _absent_process_identity)
+
+    report = evidence.collect(root, 38550, source, START, None)
+
+    assert report["diagnostic"]["global_read_guard_input_issues"]
+    assert report["global_read_guard"] == "UNKNOWN"
 
 
 @pytest.mark.parametrize(

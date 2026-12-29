@@ -571,6 +571,7 @@ def test_openapi_declares_one_get_with_strict_response_models(
         "predictive_gain",
         "structural_parent_id",
         "structural_variant_id",
+        "structural_comparison_note",
         "original_rate",
         "original_evaluated",
         "predictive_gain_ci_low",

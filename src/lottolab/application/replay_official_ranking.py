@@ -1911,7 +1911,6 @@ STRUCTURAL_PAIRING_FIELDS = (
     "structural_variant_id",
     "original_rate",
     "original_evaluated",
-    "structural_comparison_note",
 )
 
 

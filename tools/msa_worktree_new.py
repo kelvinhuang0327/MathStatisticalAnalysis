@@ -518,6 +518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except WorktreeCreationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    elapsed = perf_counter() - command_started
     print(
         f"CREATED={result.path} BASE={result.base_commit} "
         f"CLONED_FILES={result.cloned_files} CHECKED_OUT_FILES={result.checked_out_files} "
@@ -533,7 +534,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         private_bytes = measure_private_size(result.path).bytes
     except (ImportError, OSError, RuntimeError):
         private_bytes = None
-    elapsed = perf_counter() - command_started
     private_text = "unknown" if private_bytes is None else str(private_bytes)
     print(
         f"WORKTREE_FILES shared={result.cloned_files} written={result.checked_out_files} "

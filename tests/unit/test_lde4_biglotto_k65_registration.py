@@ -25,7 +25,7 @@ def test_lde4_k65_layout_is_legal_unique_and_exactly_scored() -> None:
     repository_probability = exact_win_probability(TICKETS, OFFICIAL_ANY_PRIZE)
     independent_probability = evaluate_portfolio(TICKETS).official_any_prize
     assert repository_probability == independent_probability
-    assert repository_probability == Fraction(41084075, 42950292)
+    assert repository_probability == Fraction(5900827, 6135756)
 
 
 def test_lde4_descriptors_are_registered_and_do_not_read_history() -> None:

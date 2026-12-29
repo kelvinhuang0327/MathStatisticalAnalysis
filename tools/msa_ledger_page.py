@@ -22,6 +22,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from datetime import time as datetime_time
 from pathlib import Path
 from typing import Any, TextIO, cast
 from urllib.parse import quote, urlsplit
@@ -1844,13 +1845,19 @@ def cleanup_refresh_due(cleanup: object, now: datetime) -> bool:
     if cleanup_obj is None:
         return True
     observed = _parse_time(cleanup_obj.get("observed_at"))
-    return observed is None or now.astimezone(UTC) - observed > FULL_SCAN_AGE
+    if observed is None:
+        return True
+    age = now.astimezone(UTC) - observed
+    return age < timedelta(0) or age > FULL_SCAN_AGE
 
 
 def cleanup_is_expired(cleanup: object, now: datetime) -> bool:
     cleanup_obj = _as_object(cleanup)
     observed = _parse_time(cleanup_obj.get("observed_at")) if cleanup_obj is not None else None
-    return observed is None or now.astimezone(UTC) - observed > STALE_SCAN_AGE
+    if observed is None:
+        return True
+    age = now.astimezone(UTC) - observed
+    return age < timedelta(0) or age > STALE_SCAN_AGE
 
 
 def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: bool) -> str:
@@ -1860,7 +1867,9 @@ def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: b
         freshness = "查不到（需要重新盤點）"
     else:
         age = now.astimezone(UTC) - observed
-        if age > STALE_SCAN_AGE:
+        if age < timedelta(0):
+            freshness = "時間無效（盤點時間在未來）"
+        elif age > STALE_SCAN_AGE:
             freshness = "過期（超過 36 小時）"
         elif age > FULL_SCAN_AGE:
             freshness = "待刷新（超過 20 小時）"
@@ -1870,6 +1879,32 @@ def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: b
     if cleanup_obj is not None and cleanup_obj.get("status") == "PARTIAL":
         prefix += "盤點部分完成。"
     return f"{prefix}{freshness}"
+
+
+def next_scheduled_update(now: datetime) -> datetime | None:
+    """Return the next known ledger schedule time in Asia/Taipei."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        return None
+    local_now = now.astimezone(TAIPEI)
+    daily_hours = (2, 6, 18, 20, 22)
+    for day_offset in range(8):
+        day = local_now.date() + timedelta(days=day_offset)
+        daytime_hours = range(9, 18) if day.weekday() < 5 else (9, 11, 13, 15, 17)
+        for hour in sorted((*daily_hours, *daytime_hours)):
+            scheduled = datetime.combine(day, datetime_time(hour=hour), tzinfo=TAIPEI)
+            if scheduled > local_now:
+                return scheduled
+    return None
+
+
+def schedule_notice(now: datetime) -> str:
+    scheduled = next_scheduled_update(now)
+    if scheduled is None:
+        return "排程時間無法判定；請依最新排程確認更新狀態。"
+    return (
+        f"下次排程：{scheduled.strftime('%m-%d %H:%M')} 台北時間；"
+        "逾預定時間 1 小時仍未更新，請查排程。"
+    )
 
 
 def evaluate_space_alerts(
@@ -2353,7 +2388,7 @@ def render_page(
         (
             f"更新時間：{current_minute.strftime('%Y-%m-%d %H:%M %Z')}；"
             f"可用空間：{_human_bytes(free_bytes)}（5 分鐘內快照）；"
-            "超過 2 小時未更新請查排程。"
+            f"{schedule_notice(now)}"
         ),
         (
             f"資料來源：run-guard={'部分讀取' if scan_issues else '已讀'}（{task_count} 個代號）；"
@@ -3186,11 +3221,19 @@ def update_page(
         previous = _load_state(state_stream)
         cleanup: object = previous.get("cleanup")
         refresh_failed = previous.get("refresh_failed") is True
+        cleanup_validation_now = effective_now
         if auto and cleanup_refresh_due(cleanup, effective_now) and cleanup_refresh is not None:
+            refresh_started = time.monotonic()
             try:
                 refreshed = cleanup_refresh(effective_now)
                 cleanup = refreshed
                 refresh_failed = False
+                refresh_elapsed = max(0.0, time.monotonic() - refresh_started)
+                cleanup_validation_now = (
+                    datetime.now(TAIPEI)
+                    if now is None
+                    else effective_now + timedelta(seconds=refresh_elapsed)
+                )
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
                 refresh_failed = True
 
@@ -3298,7 +3341,7 @@ def update_page(
             except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 preview_scan_failed = True
         items, plan_issue, list_statuses, omitted_items, main_lag = _load_plan_inventory(
-            cleanup, repo_root, scratch_root, effective_now
+            cleanup, repo_root, scratch_root, cleanup_validation_now
         )
         visible_cleanup = _visible_cleanup_summary(
             cleanup,

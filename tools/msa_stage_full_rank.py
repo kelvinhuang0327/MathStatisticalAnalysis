@@ -24,6 +24,12 @@ from tools import msa_takeover_rank_gate as gate
 Key = tuple[str, str, str]
 
 
+def _draw_sort_key(draw: str) -> tuple[int, int, str]:
+    if draw.isascii() and draw.isdigit():
+        return (0, int(draw), "")
+    return (1, 0, draw)
+
+
 @dataclass(frozen=True)
 class StageRank:
     key: Key
@@ -257,10 +263,14 @@ def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple
         for strategy in lottery["strategies"]:
             key = (lottery["lottery_type"], strategy["strategy_id"], strategy["strategy_version"])
             full = strategy["windows"]["FULL"]
+            gaps = [
+                gap for gap in full["gaps"]
+                if not (gap["type"] == "NOT_ELIGIBLE" and gap["position"] == "opening")
+            ]
             standings[key] = (
                 full["has_rank"],
-                [str(gap["type"]) for gap in full["gaps"]],
-                [str(draw) for gap in full["gaps"] for draw in gap["draw_ids"]],
+                [str(gap["type"]) for gap in gaps],
+                [str(draw) for gap in gaps for draw in gap["draw_ids"]],
             )
     output: list[StageRank] = []
     for key in ordered:
@@ -275,7 +285,7 @@ def inspect_stage(source: Path, *, cache_directory: Path | None = None) -> tuple
                 reasons.append("官方排行未列名")
         output.append(
             StageRank(key, ranked, len(targets_by_key[key]), tuple(sorted(set(reasons))),
-                      tuple(sorted(set(draws))))
+                      tuple(sorted(set(draws), key=_draw_sort_key)))
         )
     if identity != _file_identity(source):
         raise ValueError("stage changed during ranking inspection")

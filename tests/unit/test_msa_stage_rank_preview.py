@@ -301,6 +301,23 @@ def test_full_rank_inspection_reports_missing_periods(tmp_path: Path) -> None:
     assert draws[1] in result.draw_ids
 
 
+def test_full_rank_gap_details_exclude_legitimate_leading_warmup(tmp_path: Path) -> None:
+    database = tmp_path / "stage.sqlite3"
+    _create_stage(database)
+    draws = _draw_ids(200, 5)
+    with sqlite3.connect(database) as connection:
+        _add_run(
+            connection, run_id="warmup", lottery="BIG_LOTTO", strategy_id="warmup",
+            draw_ids=draws, statuses={draws[0]: "NOT_ELIGIBLE", draws[1]: "NOT_ELIGIBLE",
+                                     draws[2]: "COMPLETE", draws[3]: None,
+                                     draws[4]: "COMPLETE"},
+        )
+    (result,) = msa_stage_full_rank.inspect_stage(database)
+    assert result.ranked is False
+    assert result.draw_ids == (draws[3],)
+    assert "NOT_ELIGIBLE" not in result.reasons
+
+
 def test_full_rank_inspection_rejects_a_changed_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -37,7 +37,7 @@ def test_lde4_descriptors_are_registered_and_do_not_read_history() -> None:
     for descriptor in DESCRIPTORS:
         implementation = cast(PortfolioBetAdapter, descriptor.implementation())
         for _index in range(6):
-            history = (
+            history = tuple(
                 CausalDrawRow(
                     str(96000001 + draw_index),
                     (date(2007, 1, 5) + timedelta(days=draw_index)).isoformat(),

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { isB649RecordsWithheld } from '../../api/b649MultiTicketRecords'
 import EmptyState from '../../components/EmptyState.vue'
+import BigLottoWithheldLinks from '../../components/BigLottoWithheldLinks.vue'
 import ErrorState from '../../components/ErrorState.vue'
 import MetricCard from '../../components/MetricCard.vue'
 import SectionHeader from '../../components/SectionHeader.vue'
@@ -374,7 +375,7 @@ onBeforeUnmount(() => {
     </SectionHeader>
 
     <!-- Top Summary Metric Cards -->
-    <div class="metrics-overview">
+    <div v-if="!(state === 'unavailable' && currentGame === 'B649')" class="metrics-overview">
       <MetricCard
         label="Strategies Evaluated"
         :value="summaryMetrics.totalLoaded"
@@ -398,7 +399,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Query & Filter Area -->
-    <div class="query-panel">
+    <div v-if="!(state === 'unavailable' && currentGame === 'B649')" class="query-panel">
       <!-- Strategy Selection Row -->
       <div class="filter-row">
         <div class="filter-group filter-group--search">
@@ -568,7 +569,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- View Mode Switcher -->
-    <div class="view-mode-bar">
+    <div v-if="!(state === 'unavailable' && currentGame === 'B649')" class="view-mode-bar">
       <div class="tab-list" role="tablist" aria-label="Explorer View Modes">
         <button
           type="button"
@@ -625,13 +626,15 @@ onBeforeUnmount(() => {
         @retry="retry"
       />
 
-      <EmptyState
-        v-else-if="state === 'unavailable'"
+      <div v-else-if="state === 'unavailable'">
+        <EmptyState
         title="挑選期終點之後的成績不顯示"
         :description="errorMessage"
         role="status"
         data-testid="b649-withheld-notice"
-      />
+        />
+        <BigLottoWithheldLinks v-if="currentGame === 'B649'" :selection="{ window: selectedPeriodKey, tickets: selectedTicketCounts.length === 1 ? selectedTicketCounts[0] : null }" />
+      </div>
 
       <!-- Active View Modes -->
       <template v-else>

@@ -59,9 +59,13 @@ describe('NAV1 ranking entry and lazy page routes', () => {
     expect(drawDataGroup?.element.open).toBe(true)
     expect(historyGroup).toBeDefined()
     const unconnectedGroup = groups.at(-1)
-    expect(unconnectedGroup?.find('summary').text()).toBe('資料未接上')
+    expect(unconnectedGroup?.find('summary').text()).toBe('舊紀錄，目前不顯示')
     expect(unconnectedGroup?.element.open).toBe(false)
     expect(unconnectedGroup?.find('a[href="#/historical-success-windows"]').exists()).toBe(true)
+    for (const href of ['#/replay-overview', '#/b649-replay', '#/b649-multi-ticket-records', '#/b649-owner-ranking']) {
+      expect(unconnectedGroup?.find(`a[href="${href}"]`).exists()).toBe(true)
+    }
+    expect(historyGroup?.find('a[href="#/replay-overview"]').exists()).toBe(false)
 
     historyGroup!.element.open = true
     historyGroup!.element.dispatchEvent(new Event('toggle'))

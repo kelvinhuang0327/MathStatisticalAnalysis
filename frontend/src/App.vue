@@ -40,7 +40,7 @@ type Page =
   | 'replay-history'
   | 'ranking-matrix'
 
-type NavGroupId = 'history' | 'forecast' | 'draw-data' | 'strategy-research' | 'unconnected'
+type NavGroupId = 'history' | 'forecast' | 'draw-data' | 'strategy-research' | 'legacy-records'
 type NavLink = { label: string; href: string; routes: Page[] }
 type NavGroup = { id: NavGroupId; label: string; links: NavLink[] }
 
@@ -94,11 +94,7 @@ const navGroups: NavGroup[] = [
     label: '歷史回放',
     links: [
       { label: '最佳回放', href: '#/best-replay', routes: ['best-replay'] },
-      { label: '回放總覽', href: '#/replay-overview', routes: ['replay-overview', 'all-strategy-replay'] },
       { label: '回放紀錄', href: '#/replay-history', routes: ['replay-history'] },
-      { label: 'B649 歷史回放', href: '#/b649-replay', routes: ['b649-replay'] },
-      { label: 'B649 多注紀錄', href: '#/b649-multi-ticket-records', routes: ['b649-multi-ticket-records'] },
-      { label: 'B649 盤主排行', href: '#/b649-owner-ranking', routes: ['b649-owner-ranking'] },
       { label: 'P638 歷史回放', href: '#/p638-replay', routes: ['p638-replay'] },
       { label: 'P638 歷史重播', href: '#/p638-historical-replay', routes: ['p638-historical-replay'] },
       { label: 'P638 策略分析', href: '#/p638-strategy-analysis', routes: ['p638-strategy-analysis'] },
@@ -126,9 +122,13 @@ const navGroups: NavGroup[] = [
     ],
   },
   {
-    id: 'unconnected',
-    label: '資料未接上',
+    id: 'legacy-records',
+    label: '舊紀錄，目前不顯示',
     links: [
+      { label: '回放總覽（舊紀錄）', href: '#/replay-overview', routes: ['replay-overview', 'all-strategy-replay'] },
+      { label: 'B649 歷史回放（舊紀錄）', href: '#/b649-replay', routes: ['b649-replay'] },
+      { label: 'B649 多注紀錄（舊紀錄）', href: '#/b649-multi-ticket-records', routes: ['b649-multi-ticket-records'] },
+      { label: 'B649 盤主排行（舊紀錄）', href: '#/b649-owner-ranking', routes: ['b649-owner-ranking'] },
       { label: '歷史成功視窗', href: '#/historical-success-windows', routes: ['historical-success-windows'] },
     ],
   },
@@ -140,18 +140,18 @@ const pageNavGroup: Record<Page, NavGroupId | 'ranking'> = {
   history: 'draw-data',
   'draw-history': 'draw-data',
   'best-replay': 'history',
-  'replay-overview': 'history',
-  'all-strategy-replay': 'history',
+  'replay-overview': 'legacy-records',
+  'all-strategy-replay': 'legacy-records',
   'strategy-intelligence': 'strategy-research',
   strategies: 'strategy-research',
   'strategy-evidence': 'strategy-research',
-  'historical-success-windows': 'unconnected',
-  'b649-replay': 'history',
+  'historical-success-windows': 'legacy-records',
+  'b649-replay': 'legacy-records',
   'b649-current-forecast': 'forecast',
   'forward-results': 'forecast',
   'strategy-forecast-research': 'forecast',
-  'b649-multi-ticket-records': 'history',
-  'b649-owner-ranking': 'history',
+  'b649-multi-ticket-records': 'legacy-records',
+  'b649-owner-ranking': 'legacy-records',
   'p638-replay': 'history',
   'p638-historical-replay': 'history',
   'p638-strategy-analysis': 'history',
@@ -236,7 +236,7 @@ const activeNavSection = computed(() => {
   const p = currentPage.value
   if (p === 'data-operations' || p === 'data-center') return 'data-operations'
   if (p === 'history' || p === 'draw-history') return 'history'
-  if (p === 'historical-success-windows') return 'unconnected'
+  if (p === 'historical-success-windows') return 'legacy-records'
   if (p === 'best-replay' || p === 'ranking-matrix') return 'best-replay'
   if (p === 'replay-overview' || p === 'all-strategy-replay') return 'replay-overview'
   if (p === 'strategy-intelligence' || p === 'strategies' || p === 'strategy-evidence') return 'strategy-intelligence'
@@ -359,7 +359,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
         <template v-else-if="activeNavSection === 'replay-history'">
           Replay History provides access to stored replay records for historical review.
         </template>
-        <template v-else-if="activeNavSection === 'unconnected'">
+        <template v-else-if="activeNavSection === 'legacy-records'">
           此頁保留網址入口，等待歷史資料來源設定完成。
         </template>
         <template v-else>

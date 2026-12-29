@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import BigLottoWithheldLinks from '../../components/BigLottoWithheldLinks.vue'
 
 import {
   B649_HISTORY_WINDOWS,
@@ -265,7 +266,13 @@ onBeforeUnmount(() => {
       <button type="button" @click="loadSummary">Retry</button>
     </div>
 
-    <template v-else-if="summary">
+    <div v-else-if="summary && withheldNotice" class="records-state records-state--warning" role="status" data-testid="b649-withheld-notice">
+      <strong>挑選期終點之後的成績不顯示</strong>
+      <p>{{ withheldNotice }}</p>
+      <BigLottoWithheldLinks :selection="{ window: windowKind, tickets: prefixCount }" />
+    </div>
+
+    <template v-else-if="summary && !withheldNotice">
       <section class="research-progress" aria-labelledby="research-progress-title">
         <div class="research-progress__heading">
           <div>
@@ -390,16 +397,7 @@ onBeforeUnmount(() => {
         </div>
       </form>
 
-      <div
-        v-if="withheldNotice"
-        class="records-state records-state--warning"
-        role="status"
-        data-testid="b649-withheld-notice"
-      >
-        <strong>挑選期終點之後的成績不顯示</strong>
-        <p>{{ withheldNotice }}</p>
-      </div>
-      <div v-else-if="queryState === 'idle'" class="records-state" role="status">
+      <div v-if="queryState === 'idle'" class="records-state" role="status">
         No query submitted yet. The page does not automatically select rankings, latest data, or top strategies.
       </div>
       <div v-else-if="queryState === 'loading'" class="records-state" role="status" aria-live="polite">

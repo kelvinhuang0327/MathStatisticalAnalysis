@@ -130,11 +130,11 @@ export class B649RecordsRequestError extends Error {
 type B649SelectionEndFields = Pick<
   B649MultiTicketSummary,
   'selection_end_draw_id' | 'hidden_record_count'
->
+> & { records_available?: boolean }
 
 /** Explain why totals that reach past the selection end are not shown. */
 export function b649WithheldNotice(value: B649SelectionEndFields): string | null {
-  if (!(value.hidden_record_count > 0)) return null
+  if (value.records_available === true || !(value.hidden_record_count > 0)) return null
   return `大樂透成績只顯示到挑選期終點（第 ${value.selection_end_draw_id} 期）。這批紀錄只有整段加總，含有終點之後的期別，無法扣除，所以 ${value.hidden_record_count} 筆全部不顯示。`
 }
 

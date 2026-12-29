@@ -8,6 +8,7 @@ import MetricCard from '../../components/MetricCard.vue'
 import SectionHeader from '../../components/SectionHeader.vue'
 import SkeletonLoader from '../../components/SkeletonLoader.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
+import BigLottoWithheldLinks from '../../components/BigLottoWithheldLinks.vue'
 
 import ReplayOverviewMatrix from './ReplayOverviewMatrix.vue'
 import {
@@ -283,7 +284,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Main Dimension Selectors Control Panel -->
-    <div class="dimension-selectors-card">
+    <div v-if="!(state === 'unavailable' && selectedGame === 'B649')" class="dimension-selectors-card">
       <!-- Game Selector -->
       <div class="selector-group">
         <label class="selector-group__label">Game / 彩種</label>
@@ -429,6 +430,7 @@ onBeforeUnmount(() => {
         <p class="unavailable-card__reason">
           {{ (activeViewMode === 'matrix' ? matrixUnavailableReason : summary?.unavailableReason) ?? `No canonical ${selectedTicketCount}-ticket backtest evidence is recorded in ${selectedGame} upstream authority.` }}
         </p>
+        <BigLottoWithheldLinks v-if="selectedGame === 'B649' && state === 'unavailable'" :selection="{ window: selectedWindow, tickets: selectedTicketCount }" />
         <div class="unavailable-card__notes">
           <ul>
             <li><strong>Upstream Status:</strong> Multi-ticket replay records are only pinned and generated for B649 in the current canonical authority.</li>

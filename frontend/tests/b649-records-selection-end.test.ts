@@ -136,7 +136,39 @@ describe('B649 totals past the selection end', () => {
     const page = await mounted(component)
 
     expect(page.get('[data-testid="b649-withheld-notice"]').text()).toContain(NOTICE)
+    if (['multi-ticket records', 'owner ranking', 'replay explorer'].includes(_name)) {
+      expect(page.get('[data-testid="b649-withheld-links"]').text()).toContain('看大樂透正式排行')
+      expect(page.get('[data-testid="b649-withheld-links"]').text()).toContain('看大樂透逐期回放')
+    }
     expect(page.findAll('[role="alert"]')).toHaveLength(alerts)
+  })
+
+
+  it('renders query controls only when the backend marks the projection available', async () => {
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://localhost')
+      const payload = withheldResponse(url) as Record<string, unknown>
+      if (url.pathname.endsWith('/summary')) payload.records_available = true
+      return new Response(JSON.stringify(payload), { status: 200 })
+    })
+
+    const page = await mounted(B649MultiTicketRecordsPage)
+    expect(page.find('[data-testid="b649-withheld-links"]').exists()).toBe(false)
+    expect(page.find('form.records-query').exists()).toBe(true)
+  })
+
+  it('shows an endpoint error instead of the withheld state for HTTP 503', async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ message: 'unavailable' }), { status: 503 }))
+    const page = await mounted(B649MultiTicketRecordsPage)
+    expect(page.find('[data-testid="b649-withheld-notice"]').exists()).toBe(false)
+    expect(page.find('[role="alert"]').text()).toContain('could not be loaded')
+  })
+
+  it('shows a malformed-response error instead of treating the endpoint as withheld', async () => {
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ records_available: false }), { status: 200 }))
+    const page = await mounted(B649MultiTicketRecordsPage)
+    expect(page.find('[data-testid="b649-withheld-notice"]').exists()).toBe(false)
+    expect(page.find('[role="alert"]').text()).toContain('could not be loaded')
   })
 
   it('does not show the static owner annotations drawn from the later draws', async () => {
@@ -167,6 +199,7 @@ describe('B649 totals past the selection end', () => {
   it('explains the hidden totals in both replay overview views', async () => {
     const page = await mounted(ReplayOverviewPage)
     expect(page.get('[data-testid="evidence-unavailable-state"]').text()).toContain(NOTICE)
+    expect(page.get('[data-testid="b649-withheld-links"]').text()).toContain('看大樂透正式排行')
 
     const matrix = page.findAll('button').find((button) => /matrix/i.test(button.text()))
     await matrix?.trigger('click')

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import BigLottoWithheldLinks from '../../components/BigLottoWithheldLinks.vue'
 
 import {
   R2_BASELINE_SNAPSHOT,
@@ -266,6 +267,7 @@ onBeforeUnmount(() => {
     >
       <strong>挑選期終點之後的成績不顯示</strong>
       <p>{{ errorMessage }}</p>
+      <BigLottoWithheldLinks />
     </div>
     <div v-else-if="loadState === 'error'" class="records-state records-state--error" role="alert">
       <strong>B649 R2 ranking projection could not be loaded</strong>

@@ -285,21 +285,56 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
                     + ")",
                     page_ids,
                 ).fetchall()
-                source_rows = connection.execute(
-                    "SELECT run_id,source_identity,source_kind,source_locator,source_hash,"
-                    "artifact_only FROM replay_backfill_sources WHERE run_id IN ("
+                source_count_rows = connection.execute(
+                    "SELECT run_id,COUNT(*),SUM(CASE WHEN source_kind='CAUSAL_HISTORY' "
+                    "THEN 1 ELSE 0 END) FROM replay_backfill_sources WHERE run_id IN ("
                     + placeholders
-                    + ") ORDER BY run_id,source_identity",
+                    + ") GROUP BY run_id",
                     page_ids,
                 ).fetchall()
+                source_counts = {
+                    str(run_id): (int(count), int(causal_count or 0))
+                    for run_id, count, causal_count in source_count_rows
+                }
+                single_source_ids = [
+                    run_id for run_id in page_ids if source_counts.get(run_id, (0, 0))[0] == 1
+                ]
+                multi_source_ids = [
+                    run_id
+                    for run_id in page_ids
+                    if source_counts.get(run_id, (0, 0))[0] > 1
+                    and source_counts.get(run_id, (0, 0))[1] > 0
+                ]
+                chosen_sources: dict[str, tuple[object, ...]] = {}
+                if single_source_ids:
+                    single_placeholders = ",".join("?" for _ in single_source_ids)
+                    single_rows = connection.execute(
+                        "SELECT run_id,source_identity,source_kind,source_locator,source_hash,"
+                        "artifact_only FROM replay_backfill_sources WHERE run_id IN ("
+                        + single_placeholders
+                        + ") ORDER BY run_id,source_identity",
+                        single_source_ids,
+                    ).fetchall()
+                    chosen_sources.update({str(row[0]): tuple(row) for row in single_rows})
+                if multi_source_ids:
+                    multi_placeholders = ",".join("?" for _ in multi_source_ids)
+                    multi_rows = connection.execute(
+                        "SELECT source.run_id,source.source_identity,source.source_kind,"
+                        "source.source_locator,source.source_hash,source.artifact_only "
+                        "FROM replay_backfill_sources AS source JOIN ("
+                        "SELECT run_id,MIN(source_identity) AS source_identity "
+                        "FROM replay_backfill_sources WHERE run_id IN ("
+                        + multi_placeholders
+                        + ") AND source_kind!='CAUSAL_HISTORY' GROUP BY run_id"
+                        ") AS selected USING(run_id,source_identity)",
+                        multi_source_ids,
+                    ).fetchall()
+                    chosen_sources.update({str(row[0]): tuple(row) for row in multi_rows})
             rows_by_id: dict[str, tuple[object, ...]] = {
                 str(row[0]): tuple(row) for row in raw_rows
             }
             if any(run_id not in rows_by_id for run_id in page_ids):
                 raise ValueError("run listing snapshot changed")
-            sources_by_run: dict[str, list[tuple[object, ...]]] = {}
-            for row in source_rows:
-                sources_by_run.setdefault(str(row[0]), []).append(tuple(row))
 
             items: list[JsonObject] = []
             for run_id in page_ids:
@@ -310,17 +345,8 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
                 manifest = cast(JsonObject, manifest_value)
                 if manifest.get("run_id") not in (None, run_id):
                     raise ValueError("run manifest identity does not match stored run")
-                run_sources = sources_by_run.get(run_id, [])
-                source_count = len(run_sources)
-                causal_count = sum(1 for source in run_sources if source[2] == "CAUSAL_HISTORY")
-                chosen: tuple[object, ...] | None = None
-                if source_count == 1:
-                    chosen = run_sources[0]
-                elif source_count > 1 and causal_count > 0:
-                    chosen = next(
-                        (source for source in run_sources if source[2] != "CAUSAL_HISTORY"),
-                        None,
-                    )
+                source_count, causal_count = source_counts.get(run_id, (0, 0))
+                chosen = chosen_sources.get(run_id)
                 main_source: JsonObject | None = None
                 if chosen is not None:
                     main_source = {

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import signal
 import subprocess
@@ -41,10 +42,31 @@ RULES = {
     "POWER_LOTTO": (38, 6, 8, 114000065),
 }
 TIMEOUT_SECONDS = 120
+_watched_files: set[str] | None = None
 
 
 def _timeout(_signum: int, _frame: object) -> None:
     raise TimeoutError(f"over {TIMEOUT_SECONDS}s")
+
+
+def _audit_file_access(event: str, args: tuple[object, ...]) -> None:
+    if _watched_files is None:
+        return
+    if event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        raw_arg = cast(str | bytes | os.PathLike[str], args[0])
+        if isinstance(raw_arg, bytes):
+            raw_path = os.fsdecode(raw_arg)
+        elif isinstance(raw_arg, str):
+            raw_path = raw_arg
+        else:
+            raw_path = os.fspath(raw_arg)
+        if not raw_path.endswith((".py", ".pyc", ".so")):
+            _watched_files.add(str(Path(raw_path).expanduser().absolute()))
+    elif event in {"sqlite3.connect", "socket.connect", "subprocess.Popen"}:
+        _watched_files.add(f"{event}:{args[0] if args else ''}")
+
+
+sys.addaudithook(_audit_file_access)
 
 
 class MemoryStore:
@@ -169,6 +191,8 @@ def sample_targets(
     draws: tuple[ReplayDraw, ...],
     seed: int,
 ) -> list[int]:
+    if requires_weighted_subset_cohort(binding.strategy.strategy_id):
+        raise ValueError("strategy requires its pinned weighted-subset cohort CSV")
     positions = _eligible(lottery, binding, draws)
     third = len(positions) // 3
     if third < 2:
@@ -188,10 +212,12 @@ def run_strategy(
     mode: str,
     seed: int,
 ) -> JsonObject:
+    global _watched_files
     if requires_weighted_subset_cohort(binding.strategy.strategy_id):
         raise ValueError("strategy requires its pinned weighted-subset cohort CSV")
     worker_store = None if mode == "B" else _worker(LotteryType(lottery), binding, draws)
     cells: list[JsonObject] = []
+    _watched_files = set()
     started = time.monotonic()
     signal.signal(signal.SIGALRM, _timeout)
     signal.alarm(TIMEOUT_SECONDS)
@@ -207,7 +233,14 @@ def run_strategy(
                 raise TimeoutError(f"over {TIMEOUT_SECONDS}s")
     finally:
         signal.alarm(0)
-    return {"mode": mode, "cells": cells, "seconds": round(time.monotonic() - started, 2)}
+        watched_files = sorted(_watched_files)
+        _watched_files = None
+    return {
+        "mode": mode,
+        "cells": cells,
+        "files_read": watched_files,
+        "seconds": round(time.monotonic() - started, 2),
+    }
 
 
 def compare_modes(results: dict[str, JsonObject]) -> JsonObject:
@@ -415,7 +448,33 @@ def main() -> int:
         binding = by_id[sid]
         if not args.strategy and args.new_since is None and args.strategy_list is None:
             raise ValueError("no selected strategy")
-        targets = sample_targets(args.lottery, binding, draws, args.seed)
+        sample_failure = next(
+            (
+                saved_mode
+                for saved_mode in saved.get(sid, {}).values()
+                if saved_mode.get("phase") == "target_sampling"
+                and saved_mode.get("outcome") == "UNABLE_TO_CHECK"
+            ),
+            None,
+        )
+        sample_error: str | None = None
+        if sample_failure is None:
+            sample_started = time.monotonic()
+            signal.signal(signal.SIGALRM, _timeout)
+            signal.alarm(TIMEOUT_SECONDS)
+            try:
+                targets = sample_targets(args.lottery, binding, draws, args.seed)
+                sample_seconds = round(time.monotonic() - sample_started, 2)
+            except Exception as exc:
+                targets = []
+                sample_error = f"{type(exc).__name__}: {exc}"
+                sample_seconds = round(time.monotonic() - sample_started, 2)
+            finally:
+                signal.alarm(0)
+        else:
+            targets = []
+            sample_error = str(sample_failure.get("error", "target sampling failed"))
+            sample_seconds = float(sample_failure.get("sample_seconds", 0.0))
         for mode in modes:
             if (sid, mode) in completed:
                 continue
@@ -428,10 +487,24 @@ def main() -> int:
                 "post_endpoint_draws_read": 0,
             }
             try:
+                if sample_error is not None:
+                    row.update(
+                        outcome="UNABLE_TO_CHECK",
+                        phase="target_sampling",
+                        error=sample_error,
+                        sample_seconds=sample_seconds,
+                        periods_checked=0,
+                    )
+                    with args.output.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    saved.setdefault(sid, {})[mode] = row
+                    continue
                 if not targets:
                     raise ValueError("no eligible target periods available")
                 result = run_strategy(args.lottery, binding, draws, targets, mode, args.seed)
                 row.update(result)
+                row["sample_seconds"] = sample_seconds
+                row["periods_checked"] = len(result["cells"])
                 statuses = [cell["status"] for cell in result["cells"]]
                 if statuses and all(status == "NO_TICKETS" for status in statuses):
                     row["outcome"] = "NO_TICKETS"

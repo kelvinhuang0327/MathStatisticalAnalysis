@@ -35,6 +35,141 @@ class BackupArtifact:
 
 
 @dataclass(frozen=True)
+class FileIdentity:
+    """POSIX file identity proving a locked regular file was not modified."""
+
+    st_dev: int
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+    st_ctime_ns: int
+
+
+def file_identity(path: Path) -> FileIdentity:
+    """Capture regular-file identity without following symlinks."""
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"target is not a regular file: {path}")
+    return FileIdentity(
+        st_dev=metadata.st_dev,
+        st_ino=metadata.st_ino,
+        st_size=metadata.st_size,
+        st_mtime_ns=metadata.st_mtime_ns,
+        st_ctime_ns=metadata.st_ctime_ns,
+    )
+
+
+@dataclass(frozen=True)
+class WholeDbReadEvent:
+    phase: Literal["pre_confirmation", "post_confirmation"]
+    step: str
+    kind: Literal["sha256", "quick_check", "integrity_check"]
+    status: Literal["read", "skipped"]
+    proof: str
+
+
+class WholeDbReadTracker:
+    """Record whole-database reads and skipped reads with their proofs."""
+
+    def __init__(self) -> None:
+        self.events: list[WholeDbReadEvent] = []
+
+    def record_read(
+        self,
+        phase: Literal["pre_confirmation", "post_confirmation"],
+        step: str,
+        kind: Literal["sha256", "quick_check", "integrity_check"],
+        proof: str = "full_read",
+    ) -> None:
+        self.events.append(WholeDbReadEvent(phase, step, kind, "read", proof))
+
+    def record_skipped(
+        self,
+        phase: Literal["pre_confirmation", "post_confirmation"],
+        step: str,
+        kind: Literal["sha256", "quick_check", "integrity_check"],
+        proof: str,
+    ) -> None:
+        self.events.append(WholeDbReadEvent(phase, step, kind, "skipped", proof))
+
+    def read_count(
+        self, phase: Literal["pre_confirmation", "post_confirmation"] | None = None
+    ) -> int:
+        return sum(
+            1
+            for event in self.events
+            if event.status == "read" and (phase is None or event.phase == phase)
+        )
+
+    def skipped_count(
+        self, phase: Literal["pre_confirmation", "post_confirmation"] | None = None
+    ) -> int:
+        return sum(
+            1
+            for event in self.events
+            if event.status == "skipped" and (phase is None or event.phase == phase)
+        )
+
+    def format_summary(self) -> str:
+        pre_reads = self.read_count("pre_confirmation")
+        post_reads = self.read_count("post_confirmation")
+        total_reads = pre_reads + post_reads
+        total_skipped = self.skipped_count()
+        lines = [
+            f"Whole-DB read summary: total={total_reads} "
+            f"(pre_confirmation={pre_reads}, post_confirmation={post_reads}), "
+            f"skipped={total_skipped}"
+        ]
+        for event in self.events:
+            lines.append(
+                f"  [{event.phase}] {event.status} {event.kind} ({event.step}): {event.proof}"
+            )
+        return "\n".join(lines)
+
+
+FILE_IDENTITY_LOCK_PROOF = "file_identity(dev,ino,size,mtime_ns,ctime_ns)+writer_lock"
+
+
+def verify_file_unchanged(
+    path: Path,
+    *,
+    expected_sha256: str,
+    expected_identity: FileIdentity | None,
+    writer_lock_held: bool,
+    phase: Literal["pre_confirmation", "post_confirmation"],
+    step: str,
+    tracker: WholeDbReadTracker | None = None,
+    hash_file: Callable[[Path], str] | None = None,
+) -> bool:
+    """Prove path still has expected_sha256; fall back to full SHA-256 on any mismatch."""
+    hasher = hash_file or _sha256
+    if writer_lock_held and expected_identity is not None:
+        try:
+            current_identity = file_identity(path)
+        except (OSError, ValueError):
+            if tracker is not None:
+                tracker.record_skipped(phase, step, "sha256", "rejected_missing_or_nonregular")
+            return False
+        if (current_identity.st_dev, current_identity.st_ino) != (
+            expected_identity.st_dev,
+            expected_identity.st_ino,
+        ):
+            if tracker is not None:
+                tracker.record_skipped(phase, step, "sha256", "rejected_replaced_file")
+            return False
+        if current_identity == expected_identity:
+            if tracker is not None:
+                tracker.record_skipped(phase, step, "sha256", FILE_IDENTITY_LOCK_PROOF)
+            return True
+        if tracker is not None:
+            tracker.record_read(phase, step, "sha256", "fallback_after_identity_mismatch")
+        return hasher(path) == expected_sha256
+    if tracker is not None:
+        tracker.record_read(phase, step, "sha256", "full_hash_without_lock_or_identity")
+    return hasher(path) == expected_sha256
+
+
+@dataclass(frozen=True)
 class IntegrityEvidence:
     """A database integrity result bound to the exact bytes that were checked."""
 
@@ -52,18 +187,59 @@ def _integrity_evidence_digest(
 
 
 def verify_database_integrity(
-    target: Path, *, check: Literal["quick_check", "integrity_check"] = "quick_check"
+    target: Path,
+    *,
+    check: Literal["quick_check", "integrity_check"] = "quick_check",
+    writer_lock_held: bool = False,
+    known_sha256: str | None = None,
+    known_identity: FileIdentity | None = None,
+    tracker: WholeDbReadTracker | None = None,
+    phase: Literal["pre_confirmation", "post_confirmation"] = "pre_confirmation",
+    hash_file: Callable[[Path], str] | None = None,
 ) -> IntegrityEvidence:
     """Check one stable database snapshot and return tamper evident hash evidence."""
-    before = _sha256(target)
+    hasher = hash_file or _sha256
+    before_identity: FileIdentity | None
+    if known_sha256 is not None and known_identity is not None and writer_lock_held:
+        if not verify_file_unchanged(
+            target,
+            expected_sha256=known_sha256,
+            expected_identity=known_identity,
+            writer_lock_held=True,
+            phase=phase,
+            step=f"{check}_before",
+            tracker=tracker,
+            hash_file=hasher,
+        ):
+            raise ValueError("target changed before integrity check")
+        before = known_sha256
+        before_identity = known_identity
+    else:
+        before_identity = file_identity(target) if writer_lock_held else None
+        before = hasher(target)
+        if tracker is not None:
+            tracker.record_read(phase, f"{check}_before", "sha256", "initial_hash")
+        if before_identity is not None and file_identity(target) != before_identity:
+            raise ValueError("target changed during integrity check")
     with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("PRAGMA query_only=ON")
         rows = connection.execute(f"PRAGMA {check}").fetchall()
+    if tracker is not None:
+        tracker.record_read(phase, f"pragma_{check}", check, f"full_{check}")
     result = "ok" if rows == [("ok",)] else "failed"
-    after = _sha256(target)
+    unchanged = verify_file_unchanged(
+        target,
+        expected_sha256=before,
+        expected_identity=before_identity,
+        writer_lock_held=writer_lock_held,
+        phase=phase,
+        step=f"{check}_after",
+        tracker=tracker,
+        hash_file=hasher,
+    )
     if result != "ok":
         raise ValueError(f"target {check} failed")
-    if before != after:
+    if not unchanged:
         raise ValueError("target changed during integrity check")
     return IntegrityEvidence(
         database_sha256=before,
@@ -302,6 +478,10 @@ def create_backup(
     preserve_failed: bool = False,
     require_clone: bool = False,
     integrity_evidence: IntegrityEvidence | None = None,
+    expected_target_sha256: str | None = None,
+    expected_target_identity: FileIdentity | None = None,
+    writer_lock_held: bool = False,
+    tracker: WholeDbReadTracker | None = None,
 ) -> BackupArtifact:
     """Create a verified APFS clone, optionally falling back to one exact full copy."""
     if backup.parent.is_symlink():
@@ -312,7 +492,41 @@ def create_backup(
 
     usage = disk_usage or shutil.disk_usage
     clone = clonefile or _clonefile
-    original_sha256 = _sha256(target)
+    target_identity_before_clone: FileIdentity | None
+    if (
+        writer_lock_held
+        and expected_target_sha256 is not None
+        and expected_target_identity is not None
+    ):
+        if not verify_file_unchanged(
+            target,
+            expected_sha256=expected_target_sha256,
+            expected_identity=expected_target_identity,
+            writer_lock_held=True,
+            phase="post_confirmation",
+            step="backup_before_clone",
+            tracker=tracker,
+        ):
+            raise ValueError("target changed before backup")
+        original_sha256 = expected_target_sha256
+        target_identity_before_clone = expected_target_identity
+    else:
+        target_identity_before_clone = file_identity(target) if writer_lock_held else None
+        original_sha256 = _sha256(target)
+        if tracker is not None:
+            tracker.record_read(
+                "post_confirmation",
+                "backup_before_clone",
+                "sha256",
+                "full_hash_without_lock_or_identity",
+            )
+        if expected_target_sha256 is not None and original_sha256 != expected_target_sha256:
+            raise ValueError("target changed before backup")
+        if (
+            target_identity_before_clone is not None
+            and file_identity(target) != target_identity_before_clone
+        ):
+            raise ValueError("target changed before backup")
     clone_required = clone_space_requirement(workload_bytes)
 
     kind: Literal["apfs_clone", "full_copy"]
@@ -359,7 +573,26 @@ def create_backup(
             raise
 
     try:
-        if _sha256(target) != original_sha256 or _sha256(backup) != original_sha256:
+        target_unchanged = verify_file_unchanged(
+            target,
+            expected_sha256=original_sha256,
+            expected_identity=target_identity_before_clone,
+            writer_lock_held=writer_lock_held,
+            phase="post_confirmation",
+            step="backup_after_clone_target",
+            tracker=tracker,
+        )
+        if not target_unchanged:
+            raise ValueError("backup is not byte-identical to the original target")
+        backup_sha256 = _sha256(backup)
+        if tracker is not None:
+            tracker.record_read(
+                "post_confirmation",
+                "backup_after_clone_backup",
+                "sha256",
+                "verify_backup_bytes",
+            )
+        if backup_sha256 != original_sha256:
             raise ValueError("backup is not byte-identical to the original target")
         if not _valid_integrity_evidence(integrity_evidence, original_sha256):
             _quick_check(backup)

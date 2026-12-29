@@ -178,12 +178,20 @@ def _owner_sync_mocks(
                 document["writable_databases"] = []
                 (cwd / "data/databases/database-locations.json").write_text(json.dumps(document))
             return subprocess.CompletedProcess(command, remove_result)
+        raise AssertionError(f"unexpected subprocess command: {command}")
+
+    def execute(*_args: object, **_kwargs: object) -> tuple[int, Path | None]:
         events.append("sync")
         if interrupt_sync:
             raise KeyboardInterrupt
-        return subprocess.CompletedProcess(command, write_result)
+        if write_result > 0:
+            raise RuntimeError("simulated sync failure")
+        if write_result < 0:
+            return 0, None
+        return 1, Path("backup.sqlite3")
 
     monkeypatch.setattr(sync.subprocess, "run", run)
+    monkeypatch.setattr(sync, "execute_sync", execute)
     return events
 
 
@@ -200,9 +208,10 @@ def _owner_sync_mocks(
     [
         (0, 0, False, 0, ["open", "sync", "close"], 0, False),
         (1, 0, False, 0, ["open"], 1, False),
-        (0, 7, False, 0, ["open", "sync", "close"], 7, False),
+        (0, 7, False, 0, ["open", "sync", "close"], 1, False),
         (0, 0, True, 0, ["open", "sync", "close"], 130, False),
         (0, 0, False, 1, ["open", "sync", "close"], 1, True),
+        (0, -1, False, 0, ["open", "sync", "close"], 1, False),
     ],
 )
 def test_owner_sync_always_attempts_close_after_permission_opens(
@@ -410,6 +419,7 @@ def test_owner_sync_records_open_and_close_and_appends_only_preview_rows(
     monkeypatch.setattr(registry, "_stdin_is_interactive", cast(Any, lambda: True))
     monkeypatch.setattr(registry, "_read_terminal_confirmation", approve_prompt)
     monkeypatch.setattr(registry, "_tool_info", no_tool_info)
+    monkeypatch.setattr(sync, "confirm_interactively", approve_prompt)
     with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as connection:
         raw_before = connection.execute(
             "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
@@ -421,8 +431,19 @@ def test_owner_sync_records_open_and_close_and_appends_only_preview_rows(
     }
     calls: list[str] = []
     real_subprocess_run = subprocess.run
+    real_execute_sync = sync.execute_sync
 
-    def run(command: list[str], *, cwd: Path, check: bool) -> subprocess.CompletedProcess[str]:
+    def execute_sync(*args: object, **kwargs: object) -> tuple[int, Path | None]:
+        calls.append("sync")
+        return cast(Any, real_execute_sync)(*args, **kwargs)
+
+    def run(
+        command: list[str], *, cwd: Path, check: bool, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if kwargs:
+            return cast(Any, real_subprocess_run)(
+                command, cwd=cwd, check=check, **kwargs
+            )
         assert check is False
         if "add-writable" in command:
             calls.append("open")
@@ -434,24 +455,10 @@ def test_owner_sync_records_open_and_close_and_appends_only_preview_rows(
                 cwd, "lottolab.db", task_id="draw-sync-test", repository_root=cwd
             )
             return subprocess.CompletedProcess(command, 0)
-        calls.append("sync")
-        monkeypatch.setattr(sync.subprocess, "run", real_subprocess_run)
-        try:
-            count, backup = sync.execute_sync(
-                source,
-                target,
-                project / ".task-data" / "_scratch" / "draw-sync",
-                confirm=lambda _prompt: True,
-                source_name=sync.OFFICIAL_API_SOURCE_NAME,
-                source_sha256="c" * 64,
-            )
-        finally:
-            monkeypatch.setattr(sync.subprocess, "run", run)
-        assert count == len(source)
-        assert backup is not None
-        return subprocess.CompletedProcess(command, 0)
+        raise AssertionError(f"unexpected subprocess command: {command}")
 
     monkeypatch.setattr(sync.subprocess, "run", run)
+    monkeypatch.setattr(sync, "execute_sync", execute_sync)
 
     assert sync.owner_sync(project, target) == 0
     assert calls == ["open", "sync", "close"]

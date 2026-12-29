@@ -1449,7 +1449,6 @@ def owner_sync(project_root: Path, target: Path) -> int:
     ]
     add_command = [*command_base, "db-registry", "add-writable", target.name]
     remove_command = [*command_base, "db-registry", "remove-writable", target.name]
-    sync_command = [sys.executable, str(Path(__file__).resolve()), "--official", "--execute"]
     permission_attempted = False
     result = 1
     try:
@@ -1460,8 +1459,27 @@ def owner_sync(project_root: Path, target: Path) -> int:
             print("開啟權限未完成; 資料庫維持唯讀。")
             return added.returncode
         print("第二個 y: 確認正式開獎資料同步寫入。")
-        synced = subprocess.run(sync_command, cwd=project_root, check=False)
-        result = synced.returncode
+        current_source, current_sha256 = _official_sync_plan(
+            target,
+            as_of=datetime.now(ZoneInfo("Asia/Taipei")).date(),
+            fixture=None,
+        )
+        _report_official_sync(target, current_source)
+        count, backup = execute_sync(
+            current_source,
+            target,
+            project_root / ".task-data" / "_scratch" / "draw-sync",
+            confirm=confirm_interactively,
+            source_name=OFFICIAL_API_SOURCE_NAME,
+            source_sha256=current_sha256,
+        )
+        if current_source and backup is None:
+            print("同步確認未接受; 不寫入, 將關閉寫入權限。")
+            result = 1
+        else:
+            if backup is not None:
+                print(f"Appended {count} draws; backup: {backup}")
+            result = 0
     except KeyboardInterrupt:
         print("收到 Ctrl-C; 將進入關閉寫入權限步驟。", file=sys.stderr)
         result = 130

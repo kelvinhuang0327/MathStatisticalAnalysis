@@ -4,11 +4,34 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlsplit
+
+PR_CI_HISTORY_MAX_RECORDS = 512
+PR_CI_HISTORY_MAX_BYTES = 64 * 1024
+PR_CI_HISTORY_MAX_INPUT_RECORDS = 2048
+PR_CI_HISTORY_MAX_REPOSITORY_CHARS = 140
+PR_CI_HISTORY_TTL = timedelta(days=365)
+# Match the existing PR-detail cache freshness window. The observation time is
+# carried by the PR detail itself; reading a cached row never refreshes it.
+PR_CI_HISTORY_SOURCE_MAX_AGE = timedelta(hours=1)
+PR_CI_HISTORY_STATUSES: frozenset[str] = frozenset(
+    {"PASS", "FAIL", "CANCELLED", "SKIPPED", "PENDING", "MISSING"}
+)
+PR_CI_HISTORY_REASONS: dict[str, str] = {
+    "PASS": "CHECKS_SUCCESS",
+    "FAIL": "CHECK_FAILURE",
+    "CANCELLED": "CHECK_CANCELLED",
+    "SKIPPED": "CHECK_SKIPPED",
+    "PENDING": "CHECK_PENDING",
+    "MISSING": "NO_CHECKS",
+}
+_PR_CI_HISTORY_HEAD = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_PR_CI_HISTORY_REPOSITORY = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 
 
 def _time(value: object) -> datetime | None:
@@ -339,6 +362,172 @@ def _number(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _history_repository(pr: dict[str, Any]) -> str | None:
+    repository = _repository_slug(pr)
+    if (
+        repository is None
+        or len(repository) > PR_CI_HISTORY_MAX_REPOSITORY_CHARS
+        or _PR_CI_HISTORY_REPOSITORY.fullmatch(repository) is None
+    ):
+        return None
+    return repository
+
+
+def _pr_ci_history_identity(pr: dict[str, Any] | None) -> tuple[str, int, str] | None:
+    if pr is None or pr.get("state") != "MERGED":
+        return None
+    number = _number(pr.get("number"))
+    repository = _history_repository(pr)
+    head, error = _ci_head_assessment(pr, stale=False)
+    if number is None or repository is None or head is None or error is not None:
+        return None
+    normalized_head = head.casefold()
+    if _PR_CI_HISTORY_HEAD.fullmatch(normalized_head) is None:
+        return None
+    return repository, number, normalized_head
+
+
+def _history_key(record: dict[str, object]) -> tuple[str, int, str]:
+    return (
+        cast(str, record["repository"]),
+        cast(int, record["pr_number"]),
+        cast(str, record["head_oid"]),
+    )
+
+
+def _history_record(
+    value: object, *, now: datetime
+) -> tuple[dict[str, object] | None, datetime | None]:
+    if not isinstance(value, dict):
+        return None, None
+    raw_record = cast(dict[object, object], value)
+    if not all(isinstance(key, str) for key in raw_record):
+        return None, None
+    record_value = cast(dict[str, object], raw_record)
+    repository = record_value.get("repository")
+    number = _number(record_value.get("pr_number"))
+    head = record_value.get("head_oid")
+    status = record_value.get("status")
+    reason = record_value.get("reason")
+    observed_value = record_value.get("observed_at")
+    if (
+        not isinstance(repository, str)
+        or len(repository) > PR_CI_HISTORY_MAX_REPOSITORY_CHARS
+        or _PR_CI_HISTORY_REPOSITORY.fullmatch(repository) is None
+        or number is None
+        or not isinstance(head, str)
+        or _PR_CI_HISTORY_HEAD.fullmatch(head.casefold()) is None
+        or not isinstance(status, str)
+        or status not in PR_CI_HISTORY_STATUSES
+        or not isinstance(reason, str)
+        or reason != PR_CI_HISTORY_REASONS.get(status)
+        or record_value.get("source") != "DETAILED_MERGED_PR"
+    ):
+        return None, None
+    observed = _time(observed_value)
+    if observed is None or observed > now or now - observed > PR_CI_HISTORY_TTL:
+        return None, None
+    normalized: dict[str, object] = {
+        "repository": repository.casefold(),
+        "pr_number": number,
+        "head_oid": head.casefold(),
+        "status": status,
+        "reason": reason,
+        "observed_at": observed.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "source": "DETAILED_MERGED_PR",
+    }
+    return normalized, observed
+
+
+def _load_pr_ci_history(
+    previous: dict[str, Any], *, now: datetime
+) -> tuple[dict[tuple[str, int, str], dict[str, object]], int]:
+    raw = previous.get("pr_ci_history", [])
+    if raw is None:
+        return {}, 0
+    if not isinstance(raw, list):
+        return {}, 1
+    raw_records = cast(list[object], raw)
+    if len(raw_records) > PR_CI_HISTORY_MAX_INPUT_RECORDS:
+        return {}, len(raw_records)
+    grouped: dict[tuple[str, int, str], list[tuple[dict[str, object], datetime]]] = {}
+    rejected = 0
+    for value in raw_records:
+        record, observed = _history_record(value, now=now)
+        if record is None or observed is None:
+            rejected += 1
+            continue
+        grouped.setdefault(_history_key(record), []).append((record, observed))
+
+    result: dict[tuple[str, int, str], dict[str, object]] = {}
+    for key, candidates in grouped.items():
+        latest_time = max(observed for _record, observed in candidates)
+        latest = [record for record, observed in candidates if observed == latest_time]
+        if len({(record["status"], record["reason"]) for record in latest}) > 1:
+            rejected += len(candidates)
+            continue
+        result[key] = latest[-1]
+        rejected += len(candidates) - 1
+    return result, rejected
+
+
+def _new_pr_ci_history_record(
+    pr: dict[str, Any] | None,
+    *,
+    status: str,
+    reason: str,
+    now: datetime,
+) -> dict[str, object] | None:
+    identity = _pr_ci_history_identity(pr)
+    observed = _time(pr.get("prDetailObservedAt")) if pr is not None else None
+    if (
+        identity is None
+        or pr is None
+        or pr.get("prDetailsStatus") != "DETAILED"
+        or status not in PR_CI_HISTORY_STATUSES
+        or reason != PR_CI_HISTORY_REASONS.get(status)
+        or observed is None
+        or observed > now
+        or now - observed > PR_CI_HISTORY_SOURCE_MAX_AGE
+    ):
+        return None
+    repository, number, head = identity
+    return {
+        "repository": repository,
+        "pr_number": number,
+        "head_oid": head,
+        "status": status,
+        "reason": reason,
+        "observed_at": observed.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "source": "DETAILED_MERGED_PR",
+    }
+
+
+def _bounded_pr_ci_history(
+    records: dict[tuple[str, int, str], dict[str, object]],
+) -> tuple[list[dict[str, object]], int, int]:
+    ordered = sorted(
+        records.values(),
+        key=lambda record: (
+            cast(str, record["observed_at"]),
+            cast(str, record["repository"]),
+            cast(int, record["pr_number"]),
+            cast(str, record["head_oid"]),
+        ),
+    )
+    evicted = 0
+    while ordered:
+        payload = json.dumps(ordered, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if (
+            len(ordered) <= PR_CI_HISTORY_MAX_RECORDS
+            and len(payload.encode("utf-8")) <= PR_CI_HISTORY_MAX_BYTES
+        ):
+            return ordered, evicted, len(payload.encode("utf-8"))
+        ordered.pop(0)
+        evicted += 1
+    return [], evicted, 2
+
+
 def _delivery_hint(*, next_step: str, delivery_status: str, pr_ci: str) -> str | None:
     step = next_step.casefold()
     waits_for_ci = "ci" in step and any(word in step for word in ("等", "wait", "pending", "通過"))
@@ -359,6 +548,12 @@ def build_digest(
     """Summarize known task states without inferring formal or UI acceptance."""
     current = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
     by_number, ambiguous_numbers, by_branch, ambiguous_branches = _unique_pr_lookup(prs or [])
+    prior_pr_ci_history, rejected_prior_pr_ci_history = _load_pr_ci_history(previous, now=current)
+    prior_history_records, prior_history_evictions, _prior_history_bytes = _bounded_pr_ci_history(
+        prior_pr_ci_history
+    )
+    prior_pr_ci_history = {_history_key(record): record for record in prior_history_records}
+    pr_ci_history = dict(prior_pr_ci_history)
     rows: list[dict[str, Any]] = []
     alert_map: dict[str, str] = {}
     recent: list[dict[str, Any]] = []
@@ -434,6 +629,42 @@ def build_digest(
             stale=pr_stale or lineage_conflict,
             linked=linked or lineage_conflict,
         )
+        history_identity = _pr_ci_history_identity(effective_pr)
+        historical_pr_ci = (
+            prior_pr_ci_history.get(history_identity)
+            if pr_ci_reason == "SUMMARY_ONLY"
+            and not pr_stale
+            and not lineage_conflict
+            and history_identity is not None
+            else None
+        )
+        new_history_record = _new_pr_ci_history_record(
+            effective_pr,
+            status=pr_ci,
+            reason=pr_ci_reason,
+            now=current,
+        )
+        if new_history_record is not None and not pr_stale and not lineage_conflict:
+            history_key = _history_key(new_history_record)
+            previous_record = pr_ci_history.get(history_key)
+            new_observed = _time(new_history_record.get("observed_at"))
+            old_observed = _time(previous_record.get("observed_at")) if previous_record else None
+            if previous_record is None or (
+                new_observed is not None
+                and old_observed is not None
+                and new_observed > old_observed
+            ):
+                pr_ci_history[history_key] = new_history_record
+            elif (
+                new_observed is not None
+                and old_observed is not None
+                and new_observed == old_observed
+                and (new_history_record["status"], new_history_record["reason"])
+                != (previous_record["status"], previous_record["reason"])
+            ):
+                # The same supposedly observed snapshot cannot support two
+                # different conclusions. Remove it rather than choose a PASS.
+                pr_ci_history.pop(history_key, None)
         next_by = _text(chain.get("next_by"))
         next_step = _text(chain.get("next_step"), "UNKNOWN")
         row = {
@@ -460,6 +691,7 @@ def build_digest(
             "pr_ci": pr_ci,
             "pr_ci_reason": pr_ci_reason,
             "pr_ci_head_oid": _ci_head_oid(effective_pr, stale=pr_stale or lineage_conflict),
+            "historical_pr_ci": historical_pr_ci,
             "delivery_hint": _delivery_hint(
                 next_step=next_step,
                 delivery_status=delivery_status,
@@ -622,6 +854,32 @@ def build_digest(
         and row["next_step"] in {"", "UNKNOWN", "未填下一步"}
         for row in recent
     )
+    pr_ci_history_records, history_capacity_evictions, pr_ci_history_bytes = _bounded_pr_ci_history(
+        pr_ci_history
+    )
+    retained_pr_ci_history = {_history_key(record): record for record in pr_ci_history_records}
+    for row in rows:
+        historical = row.get("historical_pr_ci")
+        if (
+            isinstance(historical, dict)
+            and _history_key(cast(dict[str, object], historical)) not in retained_pr_ci_history
+        ):
+            row["historical_pr_ci"] = None
+    current_pr_ci_counts = dict(sorted(Counter(str(row["pr_ci"]) for row in recent).items()))
+    current_pr_ci_reason_counts = dict(
+        sorted(Counter(str(row["pr_ci_reason"]) for row in recent).items())
+    )
+    historical_pr_ci_rows = [row for row in recent if isinstance(row.get("historical_pr_ci"), dict)]
+    historical_pr_ci_counts = dict(
+        sorted(
+            Counter(
+                str(cast(dict[str, object], row["historical_pr_ci"])["status"])
+                for row in historical_pr_ci_rows
+            ).items()
+        )
+    )
+    summary_only_count = current_pr_ci_reason_counts.get("SUMMARY_ONLY", 0)
+    history_match_count = len(historical_pr_ci_rows)
     summary = {
         "window_days": 7,
         "chains": len(recent),
@@ -648,16 +906,50 @@ def build_digest(
         },
         "hold_reason_counts": hold_reason_counts,
         "hold_reason_breakdown": hold_reason_breakdown,
-        "pr_ci_counts": dict(sorted(Counter(str(row["pr_ci"]) for row in recent).items())),
-        "pr_ci_reason_counts": dict(
-            sorted(Counter(str(row["pr_ci_reason"]) for row in recent).items())
-        ),
+        "pr_ci_counts": current_pr_ci_counts,
+        "pr_ci_reason_counts": current_pr_ci_reason_counts,
+        "pr_ci_evidence": {
+            "denominator_chains": len(recent),
+            "current_status_counts": current_pr_ci_counts,
+            "historical_status_counts": historical_pr_ci_counts,
+            "history_matched_summary_only_chains": history_match_count,
+            "summary_only_chains": summary_only_count,
+            "no_linked_pr_chains": current_pr_ci_reason_counts.get("NO_LINKED_PR", 0),
+            "pr_unresolved_chains": current_pr_ci_reason_counts.get("PR_NOT_RESOLVED", 0),
+            "current_reason_buckets_mutually_exclusive": True,
+            "historical_counts_overlap_current_status_counts": True,
+            "summary_coverage_numerator": history_match_count,
+            "summary_coverage_denominator": summary_only_count,
+            "summary_coverage_rate": (
+                history_match_count / summary_only_count if summary_only_count else None
+            ),
+            "history_retained_records": len(pr_ci_history_records),
+            "history_rejected_prior_records": rejected_prior_pr_ci_history,
+            "history_capacity_evicted_records": (
+                prior_history_evictions + history_capacity_evictions
+            ),
+            "history_serialized_bytes": pr_ci_history_bytes,
+            "history_max_records": PR_CI_HISTORY_MAX_RECORDS,
+            "history_max_serialized_bytes": PR_CI_HISTORY_MAX_BYTES,
+            "history_max_input_records": PR_CI_HISTORY_MAX_INPUT_RECORDS,
+            "history_ttl_days": PR_CI_HISTORY_TTL.days,
+            "history_source_max_age_seconds": int(PR_CI_HISTORY_SOURCE_MAX_AGE.total_seconds()),
+            "completion_rate": {
+                "numerator": status_counts["COMPLETED"],
+                "denominator": len(recent),
+                "rate": status_counts["COMPLETED"] / len(recent) if recent else None,
+            },
+        },
     }
     return {
         "generated_at": current.isoformat(),
         "pr_snapshot": "STALE" if pr_stale or prs is None else "CURRENT",
         "alerts": new_alerts,
-        "state": {"initialized": True, "active_alert_keys": sorted(active_keys)},
+        "state": {
+            "initialized": True,
+            "active_alert_keys": sorted(active_keys),
+            "pr_ci_history": pr_ci_history_records,
+        },
         "handoff_7d": summary,
         "tasks": rows,
         "resources": resource_rows,

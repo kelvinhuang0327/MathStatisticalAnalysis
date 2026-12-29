@@ -9,7 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-TOOL = Path(__file__).parents[2] / "tools" / "msa_topic_claim.py"
+import pytest
+
+TOOL =Path(__file__).parents[2] / "tools" / "msa_topic_claim.py"
 
 
 def run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -366,6 +368,37 @@ def test_draft_code_is_read_as_data_and_open_lists_only_unregistered(tmp_path: P
         root, "--draft-root", str(tmp_path), "--run-guard-root", str(tmp_path), "list", "--open"
     )
     assert "SPL3" not in open_rows.stdout
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "開工 函式和 msa_start 放在同一段執行",
+        "開工 函式和 msa_start 那一行放在同一段執行 --goal 必填",
+        "續接時不重跑 msa_start again",
+        "結束時執行 msa_start --finish other-task-code --result 1 --goal x",
+        "範例 msa_start other-task-code --goal other-goal",
+        "msa_start cvr1-first-clone --goal first-clone --check-only",
+    ],
+)
+def test_prose_about_msa_start_does_not_hide_the_start_command(
+    tmp_path: Path, prose: str
+) -> None:
+    root = tmp_path / "claims"
+    claim_topic(root, "cvr1-first-clone", "first clone")
+    drafts = tmp_path / "next-round-20261228"
+    drafts.mkdir()
+    (drafts / "cvr1-first-clone.txt").write_text(
+        f"/fable-method\n{prose}\nmsa_start() (\n)\n"
+        "msa_start cvr1-first-clone --branch v2/cvr1 --goal first-clone\n",
+        encoding="utf-8",
+    )
+    options = ("--draft-root", str(tmp_path), "--run-guard-root", str(tmp_path), "list")
+    assert "cvr1-first-clone" in run(root, *options, "--open").stdout
+
+    add_execution(tmp_path, "cvr1-first-clone", "first clone", outcome="PARTIAL")
+    assert "run=部分完成 [cvr1-first-clone]" in run(root, *options).stdout
+    assert "cvr1-first-clone" not in run(root, *options, "--open").stdout
 
 
 def test_irf1_c2b_draft_alias_and_bfc1_exact_alias(tmp_path: Path) -> None:

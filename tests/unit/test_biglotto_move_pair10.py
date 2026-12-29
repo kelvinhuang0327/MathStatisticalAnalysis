@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 # pyright: reportPrivateUsage=false
+import json
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
 from lottolab.application.strategy_descriptors import strategy_descriptors
+from lottolab.application.strategy_parameter_sources import load_strategy_parameter_sources
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
 from lottolab.strategies.adapters.base import InvalidOutput
@@ -107,3 +110,43 @@ def test_move_pair10_descriptors_are_discoverable_once() -> None:
 
     assert ids.count(BigLottoMove10Swap360K5Adapter.strategy_id) == 1
     assert ids.count(BigLottoPair10OverlapSwitchK5Adapter.strategy_id) == 1
+
+
+def test_move_pair10_parameter_and_source_parity_registrations() -> None:
+    parameter_sources = load_strategy_parameter_sources()
+    assert parameter_sources.available
+    for adapter in (
+        BigLottoMove10Swap360K5Adapter,
+        BigLottoPair10OverlapSwitchK5Adapter,
+    ):
+        parameter_source = parameter_sources.resolve(
+            "BIG_LOTTO", adapter.strategy_id, adapter.strategy_version
+        )
+        assert parameter_source.category == "BACKTEST_SELECTED"
+        assert parameter_source.lookahead_status == "UNDETERMINED"
+
+    repository_root = Path(__file__).resolve().parents[2]
+    parity_document = json.loads(
+        (repository_root / "config" / "strategy_source_parity.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    parity_entries = {
+        entry["strategy_id"]: entry
+        for entry in parity_document["entries"]
+        if entry["strategy_id"]
+        in {
+            BigLottoMove10Swap360K5Adapter.strategy_id,
+            BigLottoPair10OverlapSwitchK5Adapter.strategy_id,
+        }
+    }
+    assert set(parity_entries) == {
+        BigLottoMove10Swap360K5Adapter.strategy_id,
+        BigLottoPair10OverlapSwitchK5Adapter.strategy_id,
+    }
+    assert all(
+        entry["conclusion"] == "SAME"
+        and entry["compared_periods"] == 1342
+        and entry["different_periods"] == 0
+        for entry in parity_entries.values()
+    )

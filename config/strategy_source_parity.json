@@ -4510,6 +4510,28 @@
       "strategy_version": "CWMC_POOL_V2+layout_v1"
     },
     {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_k5_move10_swap360_751",
+      "strategy_version": "K5MOVE10_SWAP360_V1",
+      "conclusion": "SAME",
+      "compared_periods": 1342,
+      "different_periods": 0,
+      "evidence_path": ".task-data/_scratch/K5STD11/acceptance/source_parity.json",
+      "repaired_strategy_id": null,
+      "reason": "標準回放使用官方截止 115000011 的 K5 來源，與前一棒 1,342 期票面逐票、逐期完全一致；未讀取挑選期終點後的資料。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_k5_pair10_overlap19_switch_251",
+      "strategy_version": "K5PAIR10_OVERLAP19_PRIOR251_V1",
+      "conclusion": "SAME",
+      "compared_periods": 1342,
+      "different_periods": 0,
+      "evidence_path": ".task-data/_scratch/K5STD11/acceptance/source_parity.json",
+      "repaired_strategy_id": null,
+      "reason": "標準回放使用官方截止 115000011 的 K5 來源，與前一棒 1,342 期票面逐票、逐期完全一致；未讀取挑選期終點後的資料。"
+    },
+    {
       "compared_periods": 20,
       "conclusion": "SAME",
       "different_periods": 0,

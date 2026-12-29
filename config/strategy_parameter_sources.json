@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "inventory": {
-    "current_executable_versions": 773,
+    "current_executable_versions": 775,
     "cau1_active_versions": 462,
-    "added_after_cau1": 312,
+    "added_after_cau1": 314,
     "removed_since_cau1": 1,
     "matched_versions": 461,
-    "research_group_count": 211,
+    "research_group_count": 213,
     "unproven_parameter_positions": 521,
     "source_repository": "/Users/kelvin/VibeCoding-WorkSpace/number-pattern-research",
     "source_repository_head": "5c4b1864766bd5077f08884af9b30fec4de1d8bb",
-    "unique_msa_files": 82,
+    "unique_msa_files": 83,
     "unique_d_source_paths": 65,
     "unique_source_first_add_commits": 8,
     "parameter_named_script_blobs": 347,
@@ -27,16 +27,16 @@
     "SOURCE_UNKNOWN": 592,
     "PENDING_AUDIT": 14,
     "PORTED_ONLY": 15,
-    "BACKTEST_SELECTED": 70,
+    "BACKTEST_SELECTED": 72,
     "RULES_OR_MATH": 82
   },
   "category_counts_by_lottery": {
     "BIG_LOTTO": {
       "SOURCE_UNKNOWN": 324,
+      "PENDING_AUDIT": 14,
       "PORTED_ONLY": 8,
-      "BACKTEST_SELECTED": 54,
-      "RULES_OR_MATH": 41,
-      "PENDING_AUDIT": 14
+      "BACKTEST_SELECTED": 56,
+      "RULES_OR_MATH": 41
     },
     "DAILY_539": {
       "SOURCE_UNKNOWN": 118,
@@ -92801,6 +92801,142 @@
       "special_source_checks": null,
       "reason": "正式庫匯入的歷史身分（僅 1 格），固定程式提交中沒有可執行版本",
       "layout_note": "任何 _layout 成員沿用原策略的參數來源與 lookahead 分類。"
+    },
+    {
+      "group_id": "PRV1-G212",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "UNDETERMINED",
+      "members": [
+        {
+          "lottery_type": "BIG_LOTTO",
+          "strategy_id": "research_k5_move10_swap360_751",
+          "strategy_version": "K5MOVE10_SWAP360_V1",
+          "layout_of": null
+        }
+      ],
+      "msa_positions": [
+        {
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 30
+        },
+        {
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 31
+        }
+      ],
+      "source_candidates": [],
+      "pinned_source_commits": [],
+      "investigated_locations": [
+        "固定參數位置：src/lottolab/strategies/adapters/biglotto_move_pair10.py:30, src/lottolab/strategies/adapters/biglotto_move_pair10.py:31",
+        "比較窗為 103000018–115000011；保留期沒有讀取或用於選參數。"
+      ],
+      "cau1_notes": [
+        "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。"
+      ],
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 30,
+          "quote": "_MOVE_LOOKBACK = 751"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 31,
+          "quote": "_MOVE_CANDIDATE_SWAPS = 360"
+        }
+      ],
+      "source_rationale_evidence": [],
+      "donor_evidence": [],
+      "d_parameter_audit": {
+        "group_id": "PRV1-G212",
+        "parameter_tokens": [
+          "751",
+          "360"
+        ],
+        "parameter_value_first_appearances": [],
+        "parameter_values_not_found": [],
+        "source_path_first_additions_checked": [],
+        "coverage": {
+          "selection_end_cutoff": 115000011,
+          "status": "BACKTEST_SELECTED; donor derivation not claimed"
+        }
+      },
+      "special_source_checks": null,
+      "reason": "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。",
+      "layout_note": "無自動衍生 layout 版本。",
+      "strategy_name": "大樂透 K5 Borda 排名池 360 次跨注互換"
+    },
+    {
+      "group_id": "PRV1-G213",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "UNDETERMINED",
+      "members": [
+        {
+          "lottery_type": "BIG_LOTTO",
+          "strategy_id": "research_k5_pair10_overlap19_switch_251",
+          "strategy_version": "K5PAIR10_OVERLAP19_PRIOR251_V1",
+          "layout_of": null
+        }
+      ],
+      "msa_positions": [
+        {
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 32
+        },
+        {
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 33
+        }
+      ],
+      "source_candidates": [],
+      "pinned_source_commits": [],
+      "investigated_locations": [
+        "固定參數位置：src/lottolab/strategies/adapters/biglotto_move_pair10.py:32, src/lottolab/strategies/adapters/biglotto_move_pair10.py:33",
+        "比較窗為 103000018–115000011；保留期沒有讀取或用於選參數。"
+      ],
+      "cau1_notes": [
+        "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。"
+      ],
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 32,
+          "quote": "_PAIR_LOOKBACK = 251"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 33,
+          "quote": "_PAIR_OVERLAP_CUTOFF = 19"
+        }
+      ],
+      "source_rationale_evidence": [],
+      "donor_evidence": [],
+      "d_parameter_audit": {
+        "group_id": "PRV1-G213",
+        "parameter_tokens": [
+          "251",
+          "19"
+        ],
+        "parameter_value_first_appearances": [],
+        "parameter_values_not_found": [],
+        "source_path_first_additions_checked": [],
+        "coverage": {
+          "selection_end_cutoff": 115000011,
+          "status": "BACKTEST_SELECTED; donor derivation not claimed"
+        }
+      },
+      "special_source_checks": null,
+      "reason": "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。",
+      "layout_note": "無自動衍生 layout 版本。",
+      "strategy_name": "大樂透 K5 Rank30 / 固定組 overlap19 條件切換"
     }
   ],
   "entries": [
@@ -111172,6 +111308,84 @@
       ],
       "layout_of": "research_cwmc_weighted_pool15_k5_r2",
       "layout_note": "結構版沿用原策略參數來源類別與前瞻判定；版型由數學搜尋決定。"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_k5_move10_swap360_751",
+      "strategy_version": "K5MOVE10_SWAP360_V1",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：用 103000018–115000011 回測比較後挑選，成績偏樂觀",
+      "reason": "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。",
+      "group_id": "PRV1-G212",
+      "strategy_name": "大樂透 K5 Borda 排名池 360 次跨注互換",
+      "audit": {
+        "cau1_class": "UNPROVEN",
+        "cau1_first_commit_date": "2026-12-29",
+        "cau1_note": "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。",
+        "cau1_evidence": [],
+        "src2": {
+          "rule": "RESEARCH_BACKTEST_SELECTED",
+          "evidence_commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "parent_key": null,
+          "selection_end": "115000011"
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 30,
+          "quote": "_MOVE_LOOKBACK = 751"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 31,
+          "quote": "_MOVE_CANDIDATE_SWAPS = 360"
+        }
+      ]
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "research_k5_pair10_overlap19_switch_251",
+      "strategy_version": "K5PAIR10_OVERLAP19_PRIOR251_V1",
+      "category": "BACKTEST_SELECTED",
+      "lookahead_status": "UNDETERMINED",
+      "display_text": "參數：用 103000018–115000011 回測比較後挑選，成績偏樂觀",
+      "reason": "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。",
+      "group_id": "PRV1-G213",
+      "strategy_name": "大樂透 K5 Rank30 / 固定組 overlap19 條件切換",
+      "audit": {
+        "cau1_class": "UNPROVEN",
+        "cau1_first_commit_date": "2026-12-29",
+        "cau1_note": "K5 參數由 103000018–115000011 的 1,342 期歷史研究固定；標準回放與研究票面全期一致，但參數沒有獨立保留期驗證。逐期出票只讀目標期前資料。",
+        "cau1_evidence": [],
+        "src2": {
+          "rule": "RESEARCH_BACKTEST_SELECTED",
+          "evidence_commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "parent_key": null,
+          "selection_end": "115000011"
+        }
+      },
+      "evidence": [
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 32,
+          "quote": "_PAIR_LOOKBACK = 251"
+        },
+        {
+          "repository": "MathStatisticalAnalysis",
+          "commit": "c7b63d4385ac313b44b0cabcb5ac00ecb9853bbd",
+          "path": "src/lottolab/strategies/adapters/biglotto_move_pair10.py",
+          "line": 33,
+          "quote": "_PAIR_OVERLAP_CUTOFF = 19"
+        }
+      ]
     },
     {
       "lottery_type": "DAILY_539",

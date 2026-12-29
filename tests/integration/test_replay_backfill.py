@@ -5,6 +5,8 @@ import json
 import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -678,6 +680,54 @@ def test_runs_api_pages_compact_source_summaries(tmp_path: Path) -> None:
     assert all("sources" not in item for item in summaries)
 
 
+def test_run_listing_index_cache_invalidates_after_database_change(tmp_path: Path) -> None:
+    database = _test_database_path(tmp_path, "run-listing-cache.sqlite3")
+    engine, _, writer = worker(tmp_path, store=SQLiteBackfillStore(database))
+    engine.execute(BackfillSelection(latest=1))
+    reader = ReplayHistoryPageStore(database, read_only=True)
+    assert reader.warm_run_listing_cache()
+    assert len(reader.run_listing_index(None)) == 1
+
+    manifest = {
+        "run_id": "synthetic-latest-run",
+        "lottery_type": "DAILY_539",
+        "status": "COMPLETED",
+    }
+    with sqlite3.connect(writer.database) as connection:
+        connection.execute(
+            "INSERT INTO replay_backfill_runs"
+            "(run_id,manifest_json,expected_cells,created_at) VALUES(?,?,1,?)",
+            (
+                "synthetic-latest-run",
+                json.dumps(manifest, ensure_ascii=False, separators=(",", ":")),
+                "9999-01-01T00:00:00+00:00",
+            ),
+        )
+
+    assert reader.run_listing_index(None)[0][0] == "synthetic-latest-run"
+    assert reader.run_listing_index("DAILY_539")[0][0] == "synthetic-latest-run"
+    page = reader.run_listing_page("DAILY_539", offset=0, limit=1)
+    assert page == [
+        {
+            "run_id": "synthetic-latest-run",
+            "lottery_type": "DAILY_539",
+            "created_at": "9999-01-01T00:00:00+00:00",
+            "execution_version": None,
+            "dataset_identity": None,
+            "source_identity": None,
+            "source_kind": None,
+            "source_locator": None,
+            "source_hash": None,
+            "source_count": 0,
+            "main_source": None,
+            "target_draw_count": None,
+            "expected_cell_count": 1,
+            "status": "COMPLETED",
+            "status_counts": None,
+        }
+    ]
+
+
 def test_unfiltered_prediction_page_matches_manifest_strategy_pages(tmp_path: Path) -> None:
     engine, _, store = worker(
         tmp_path,
@@ -719,6 +769,86 @@ def test_unfiltered_prediction_page_matches_manifest_strategy_pages(tmp_path: Pa
 
     assert unfiltered_payload["total_count"] == len(filtered_items)
     assert unfiltered_payload["items"] == filtered_items
+
+
+def test_history_prediction_page_handles_more_than_sqlite_variable_limit(
+    tmp_path: Path,
+) -> None:
+    database = _test_database_path(tmp_path, "prediction-large-manifest.sqlite3")
+    engine, _, writer = worker(tmp_path, store=SQLiteBackfillStore(database))
+    run_id = str(engine.execute(BackfillSelection(latest=3))["run_id"])
+    manifest_value = json.loads(json.dumps(writer.run_manifest(run_id)))
+    manifest = cast(dict[str, Any], manifest_value)
+    strategies = cast(list[dict[str, Any]], manifest["strategies"])
+    strategies.extend(
+        {"strategy_id": f"synthetic-strategy-{index}"} for index in range(1_100)
+    )
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+            (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")), run_id),
+        )
+
+    expected = SQLiteBackfillStore(database, read_only=True).prediction_page(
+        lottery_type="BIG_LOTTO",
+        run_id=run_id,
+        strategy_id=None,
+        from_date=None,
+        to_date=None,
+        period=None,
+        limit=50,
+    )
+    class LimitedVariableHistoryPageStore(ReplayHistoryPageStore):
+        @contextmanager
+        def _open_connection(
+            self,
+            database: Path,
+            *,
+            write: bool,
+            verify_schema: bool = True,
+        ) -> Generator[sqlite3.Connection]:
+            with super()._open_connection(
+                database, write=write, verify_schema=verify_schema
+            ) as connection:
+                connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+                yield connection
+
+    history_store = LimitedVariableHistoryPageStore(database, read_only=True)
+    actual = history_store.prediction_page(
+        lottery_type="BIG_LOTTO",
+        run_id=run_id,
+        strategy_id=None,
+        from_date=None,
+        to_date=None,
+        period=None,
+        limit=50,
+    )
+    assert actual == expected
+
+    strategies[0]["strategy_id"] = ""
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE replay_backfill_runs SET manifest_json=? WHERE run_id=?",
+            (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")), run_id),
+        )
+    legacy_expected = SQLiteBackfillStore(database, read_only=True).prediction_page(
+        lottery_type="BIG_LOTTO",
+        run_id=run_id,
+        strategy_id=None,
+        from_date=None,
+        to_date=None,
+        period=None,
+        limit=50,
+    )
+    assert history_store.prediction_page(
+        lottery_type="BIG_LOTTO",
+        run_id=run_id,
+        strategy_id=None,
+        from_date=None,
+        to_date=None,
+        period=None,
+        limit=50,
+    ) == legacy_expected
 
 
 def test_invalid_causal_history_count_rolls_back_cell_and_source_rows(tmp_path: Path) -> None:

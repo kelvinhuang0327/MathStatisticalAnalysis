@@ -1221,6 +1221,8 @@ def create_replay_backfill_router(
     read_only_preview_store: SQLiteBackfillStore | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/replay-backfill", tags=["replay-backfill"])
+    if isinstance(store, ReplayHistoryPageStore):
+        store.warm_run_listing_cache()
 
     @router.get(
         "/official-ranking",

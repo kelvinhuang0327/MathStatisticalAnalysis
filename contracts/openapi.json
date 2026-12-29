@@ -7678,7 +7678,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayBackfillRunListResponse"
+                }
               }
             }
           },
@@ -22180,6 +22182,190 @@
         ],
         "title": "ReplayBackfillResearchPortfolioQualificationView",
         "description": "Evidence-based uniqueness result; import qualification remains separate."
+      },
+      "ReplayBackfillRunListItemView": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id"
+          },
+          "lottery_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lottery Type"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "execution_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Version"
+          },
+          "dataset_identity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Identity"
+          },
+          "source_identity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Identity"
+          },
+          "source_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Kind"
+          },
+          "source_locator": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Locator"
+          },
+          "source_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Hash"
+          },
+          "source_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Source Count"
+          },
+          "main_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplayBackfillRunSourceView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_draw_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Draw Count"
+          },
+          "expected_cell_count": {
+            "type": "integer",
+            "title": "Expected Cell Count"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "status_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Counts"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "run_id",
+          "created_at",
+          "source_count",
+          "expected_cell_count",
+          "status"
+        ],
+        "title": "ReplayBackfillRunListItemView",
+        "description": "Compact source summary for one run in the paginated history list."
+      },
+      "ReplayBackfillRunListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReplayBackfillRunListItemView"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total Count"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "items",
+          "total_count"
+        ],
+        "title": "ReplayBackfillRunListResponse",
+        "description": "A page from the compact replay run history index."
       },
       "ReplayBackfillRunScopeView": {
         "properties": {

@@ -587,6 +587,38 @@ class ReplayBackfillRunSourceView(BaseModel):
     artifact_only: bool | None = None
 
 
+class ReplayBackfillRunListItemView(BaseModel):
+    """Compact source summary for one run in the paginated history list."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str
+    lottery_type: str | None = None
+    created_at: str
+    execution_version: str | None = None
+    dataset_identity: str | None = None
+    source_identity: str | None = None
+    source_kind: str | None = None
+    source_locator: str | None = None
+    source_hash: str | None = None
+    source_count: int = Field(ge=0)
+    main_source: ReplayBackfillRunSourceView | None = None
+    target_draw_count: int | None = Field(default=None, ge=0)
+    expected_cell_count: int
+    status: str
+    status_counts: dict[str, int] | None = None
+
+
+class ReplayBackfillRunListResponse(BaseModel):
+    """A page from the compact replay run history index."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    items: list[ReplayBackfillRunListItemView]
+    total_count: int = Field(ge=0)
+    next_cursor: str | None = None
+
+
 class ReplayBackfillRunScopeView(BaseModel):
     """Run summary and source facts for history scope."""
 
@@ -2597,7 +2629,7 @@ def create_replay_backfill_router(
 
     @router.get(
         "/runs",
-        response_model=None,
+        response_model=ReplayBackfillRunListResponse,
         responses={422: {"model": ApiValidationErrorResponse | ReplayBackfillErrorResponse}},
     )
     def runs(
@@ -2607,30 +2639,73 @@ def create_replay_backfill_router(
     ) -> JsonObject | JSONResponse:
         if store is None:
             return _error(503, "REPLAY_BACKFILL_NOT_CONFIGURED")
-        try:
-            rows = store.list_runs(
-                lottery_type=None if lottery_type is None else lottery_type.value
-            )
-        except Exception:
-            return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
-
-        filters: JsonObject = {"lottery_type": None if lottery_type is None else lottery_type.value}
-        checksum = hashlib.sha256(canonical_json(rows).encode()).hexdigest()
+        selected_lottery = None if lottery_type is None else lottery_type.value
+        legacy_rows: list[JsonObject] = []
+        if isinstance(store, ReplayHistoryPageStore):
+            try:
+                run_index = store.run_listing_index(selected_lottery)
+            except Exception:
+                return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+        else:
+            try:
+                legacy_rows = store.list_runs(lottery_type=selected_lottery)
+            except Exception:
+                return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+            run_index = [
+                (str(row.get("run_id", "")), str(row.get("created_at", "")))
+                for row in legacy_rows
+            ]
+        filters: JsonObject = {"lottery_type": selected_lottery}
+        checksum = hashlib.sha256(canonical_json(run_index).encode()).hexdigest()
         try:
             offset = _read_cursor(cursor, "runs", checksum, filters)
         except ValueError:
             return _error(422, "INVALID_CURSOR_OR_FILTER")
-        if offset > len(rows):
+        if offset > len(run_index):
             return _error(422, "INVALID_CURSOR_OR_FILTER")
 
-        page = rows[offset : offset + limit]
+        if isinstance(store, ReplayHistoryPageStore):
+            try:
+                page = store.run_listing_page(selected_lottery, offset=offset, limit=limit)
+            except Exception:
+                return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
+        else:
+            page: list[JsonObject] = []
+            for legacy_row in legacy_rows[offset : offset + limit]:
+                legacy_sources = legacy_row.get("sources")
+                sources: list[object] = (
+                    cast(list[object], legacy_sources)
+                    if isinstance(legacy_sources, list)
+                    else []
+                )
+                selected_source: object | None = sources[0] if len(sources) == 1 else None
+                if len(sources) != 1:
+                    for source in sources:
+                        if isinstance(source, dict):
+                            candidate = cast(dict[str, object], source)
+                            if candidate.get("source_kind") == "CAUSAL_HISTORY":
+                                continue
+                            selected_source = candidate
+                            break
+                main_source = (
+                    cast(JsonObject, selected_source)
+                    if isinstance(selected_source, dict)
+                    else None
+                )
+                page.append(
+                    {
+                        **{key: value for key, value in legacy_row.items() if key != "sources"},
+                        "source_count": len(sources),
+                        "main_source": main_source,
+                    }
+                )
         next_offset = offset + len(page)
         return {
             "items": page,
-            "total_count": len(rows),
+            "total_count": len(run_index),
             "next_cursor": (
                 _write_cursor("runs", checksum, filters, next_offset)
-                if next_offset < len(rows)
+                if next_offset < len(run_index)
                 else None
             ),
         }

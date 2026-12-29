@@ -2551,7 +2551,7 @@ export interface paths {
           responses: {
                   200: {
                           content: {
-                                    "application/json": unknown
+                                    "application/json": components['schemas']["ReplayBackfillRunListResponse"]
                                   }
                         }
                   422: {
@@ -5080,6 +5080,28 @@ export interface components {
           "reason_code": string | null
           "duplicate_groups": Array<components['schemas']["ReplayBackfillResearchPortfolioDuplicateGroupView"]>
           "import_qualification": "NOT_QUALIFIED" | "UNKNOWN"
+        }
+    "ReplayBackfillRunListItemView": {
+          "run_id": string
+          "lottery_type"?: string | null
+          "created_at": string
+          "execution_version"?: string | null
+          "dataset_identity"?: string | null
+          "source_identity"?: string | null
+          "source_kind"?: string | null
+          "source_locator"?: string | null
+          "source_hash"?: string | null
+          "source_count": number
+          "main_source"?: components['schemas']["ReplayBackfillRunSourceView"] | null
+          "target_draw_count"?: number | null
+          "expected_cell_count": number
+          "status": string
+          "status_counts"?: Record<string, number> | null
+        }
+    "ReplayBackfillRunListResponse": {
+          "items": Array<components['schemas']["ReplayBackfillRunListItemView"]>
+          "total_count": number
+          "next_cursor"?: string | null
         }
     "ReplayBackfillRunScopeView": {
           "run_id"?: string | null

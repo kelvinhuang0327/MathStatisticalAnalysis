@@ -1413,7 +1413,7 @@ it('shows CONFIRMED_FUTURE_PARAMETERS rows unranked while keeping metrics, filte
   expect(futureTr.get('[data-testid="comparison-rank"]').text()).toBe('不列名次：參數確認用到未來資料')
   expect(futureTr.text()).toContain('26.00%')
   expect(futureTr.text()).toContain('500')
-  expect(futureTr.get('[data-testid="parameter-source-reason"]').text()).toContain('Quick')
+  expect(futureTr.get('[data-testid="parameter-source-reason"]').text()).toContain('legacy_composite__quick_predict_5bet_ts3_markov_freqort@v0.1')
 
   const leaderTr = wrapper.get('[data-strategy-id="power_biglotto_high_prize_trend_7bet_layout"]')
   expect(leaderTr.get('[data-testid="comparison-rank"]').text()).toBe('第 1 名／共 2 個')

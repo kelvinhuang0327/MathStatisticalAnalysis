@@ -387,7 +387,6 @@ def test_k5_bindings_ignore_earlier_history_and_reject_target_or_future_rows() -
         "research_cwmc_consensus_borda10_ranked_k5_r6",
         "research_cwmc_rank30_interleaved_tail_k5_r6",
         "research_cwmc_borda10_interleaved_tail_k5_r8",
-        "research_cwmc_borda_ranked_tail_single_replacement_k5_r1",
     )
     full_history = _causal_history(800)
     recent_history = full_history[-751:]
@@ -458,6 +457,36 @@ def test_fused_tail_replacement_is_causal_and_returns_disjoint_k5() -> None:
     assert all(len(ticket.main_numbers) == 6 for ticket in tickets)
     assert len({number for ticket in tickets for number in ticket.main_numbers}) == 30
     assert len(range(21, 31)) * len(range(31, 36)) == 50
+
+
+def test_fused_tail_replacement_rejects_target_or_future_history_rows() -> None:
+    strategy = FusedTailSingleReplacementK5()
+    history = _replay_history(754)
+    target_date = history[-1].draw_date + timedelta(days=1)
+    target = ReplayDraw(
+        LotteryType.BIG_LOTTO,
+        "103000772",
+        target_date,
+        (1, 2, 3, 4, 5, 6),
+        7,
+    )
+
+    assert strategy.get_replay_tickets(history[-751:], target) == strategy.get_replay_tickets(
+        history, target
+    )
+
+    with pytest.raises(ValueError, match="strictly earlier"):
+        strategy.get_replay_tickets((*history, target), target)
+
+    future = ReplayDraw(
+        LotteryType.BIG_LOTTO,
+        "103000773",
+        target_date + timedelta(days=1),
+        (8, 9, 10, 11, 12, 13),
+        14,
+    )
+    with pytest.raises(ValueError, match="strictly earlier"):
+        strategy.get_replay_tickets((*history, future), target)
 
 
 def test_fused_tail_replacement_uses_special_rule_only_from_its_training_era() -> None:

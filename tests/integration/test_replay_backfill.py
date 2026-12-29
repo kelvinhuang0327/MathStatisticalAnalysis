@@ -678,6 +678,49 @@ def test_runs_api_pages_compact_source_summaries(tmp_path: Path) -> None:
     assert all("sources" not in item for item in summaries)
 
 
+def test_unfiltered_prediction_page_matches_manifest_strategy_pages(tmp_path: Path) -> None:
+    engine, _, store = worker(
+        tmp_path,
+        store=SQLiteBackfillStore(
+            _test_database_path(tmp_path, "prediction-manifest-filter.sqlite3")
+        ),
+    )
+    run_id = str(engine.execute(BackfillSelection(latest=3))["run_id"])
+    manifest = store.run_manifest(run_id)
+    strategy_ids = [
+        entry["strategy_id"] for entry in manifest["strategies"]
+    ]
+    app = FastAPI()
+    app.include_router(
+        create_replay_backfill_router(ReplayHistoryPageStore(store.database, read_only=True))
+    )
+    client = cast(httpx.Client, TestClient(app))
+
+    unfiltered = client.get(
+        "/api/v1/replay-backfill/predictions",
+        params={"lottery_type": "BIG_LOTTO", "run_id": run_id, "period": "ALL", "limit": 50},
+    )
+    assert unfiltered.status_code == 200
+    unfiltered_payload = unfiltered.json()
+    filtered_items: list[dict[str, Any]] = []
+    for selected_strategy_id in strategy_ids:
+        filtered = client.get(
+            "/api/v1/replay-backfill/predictions",
+            params={
+                "lottery_type": "BIG_LOTTO",
+                "run_id": run_id,
+                "strategy_id": selected_strategy_id,
+                "period": "ALL",
+                "limit": 50,
+            },
+        )
+        assert filtered.status_code == 200
+        filtered_items.extend(filtered.json()["items"])
+
+    assert unfiltered_payload["total_count"] == len(filtered_items)
+    assert unfiltered_payload["items"] == filtered_items
+
+
 def test_invalid_causal_history_count_rolls_back_cell_and_source_rows(tmp_path: Path) -> None:
     engine, _, store = worker(
         tmp_path, store=SQLiteBackfillStore(_test_database_path(tmp_path, "invalid-input.sqlite3"))

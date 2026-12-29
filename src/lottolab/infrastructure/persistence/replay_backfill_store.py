@@ -2418,6 +2418,27 @@ class SQLiteBackfillStore:
         if strategy_id is not None:
             clauses.append("c.strategy_id=?")
             params.append(strategy_id)
+        else:
+            # A run manifest already declares its complete strategy inventory. Using
+            # it here lets SQLite use replay_backfill_filter's lottery/strategy prefix
+            # instead of walking every cell linked to a large run before filtering by
+            # target draw. Keep the legacy query when the manifest has no valid list.
+            raw_strategies = manifest.get("strategies")
+            if type(raw_strategies) is list:
+                strategy_ids: list[str] = []
+                valid_inventory = True
+                for raw_strategy in cast(list[object], raw_strategies):
+                    strategy = _as_json_object(raw_strategy)
+                    raw_strategy_id = None if strategy is None else strategy.get("strategy_id")
+                    if type(raw_strategy_id) is not str or not raw_strategy_id:
+                        valid_inventory = False
+                        break
+                    if raw_strategy_id not in strategy_ids:
+                        strategy_ids.append(raw_strategy_id)
+                if valid_inventory and strategy_ids:
+                    strategy_placeholders = ",".join("?" for _ in strategy_ids)
+                    clauses.append(f"c.strategy_id IN ({strategy_placeholders})")
+                    params.extend(strategy_ids)
         if strategy_version is not None:
             clauses.append("c.strategy_version=?")
             params.append(strategy_version)

@@ -71,7 +71,7 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
     def run_listing_page(
         self, lottery_type: str | None, *, offset: int, limit: int
     ) -> list[JsonObject]:
-        """Load manifests and compact source summaries only for the requested page."""
+        """Load compact manifest fields and source summaries for the requested page."""
         where = ""
         parameters: tuple[object, ...] = ()
         if lottery_type is not None:
@@ -79,7 +79,20 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
             parameters = (lottery_type,)
         with self._connect() as connection:
             run_rows = connection.execute(
-                "SELECT run_id,manifest_json,expected_cells,created_at "
+                "SELECT run_id,json_extract(manifest_json,'$.run_id'),"
+                "json_extract(manifest_json,'$.lottery_type'),"
+                "json_extract(manifest_json,'$.execution_version'),"
+                "json_extract(manifest_json,'$.dataset_identity'),"
+                "json_extract(manifest_json,'$.source_identity'),"
+                "json_extract(manifest_json,'$.source_kind'),"
+                "json_extract(manifest_json,'$.source_locator'),"
+                "json_extract(manifest_json,'$.source_hash'),"
+                "json_extract(manifest_json,'$.target_draw_count'),"
+                "json_type(manifest_json,'$.target_draw_count'),"
+                "json_extract(manifest_json,'$.status'),"
+                "json_extract(manifest_json,'$.run_status'),"
+                "json_extract(manifest_json,'$.status_counts'),"
+                "expected_cells,created_at "
                 "FROM replay_backfill_runs "
                 + where
                 + "ORDER BY created_at DESC,run_id LIMIT ? OFFSET ?",
@@ -118,12 +131,26 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
                         main_sources[run_id] = tuple(source_row)
 
         items: list[JsonObject] = []
-        for run_id, manifest_json, expected_cells, created_at in run_rows:
-            manifest_value: object = json.loads(manifest_json)
-            if not isinstance(manifest_value, dict):
-                raise ValueError("run manifest is invalid")
-            manifest = cast(dict[str, object], manifest_value)
-            if manifest.get("run_id") not in (None, run_id):
+        for row in run_rows:
+            (
+                run_id,
+                manifest_run_id,
+                lottery_type_value,
+                execution_version,
+                dataset_identity,
+                manifest_source_identity,
+                manifest_source_kind,
+                manifest_source_locator,
+                manifest_source_hash,
+                raw_target_count,
+                raw_target_count_type,
+                raw_status,
+                raw_run_status,
+                raw_status_counts,
+                expected_cells,
+                created_at,
+            ) = row
+            if manifest_run_id not in (None, run_id):
                 raise ValueError("run manifest identity does not match stored run")
             source_count, causal_count = source_counts.get(str(run_id), (0, 0))
             chosen = main_sources.get(str(run_id))
@@ -136,46 +163,58 @@ class ReplayHistoryPageStore(SQLiteBackfillStore):
                     "source_hash": chosen[3],
                     "artifact_only": bool(chosen[4]),
                 }
-            status = manifest.get("status", manifest.get("run_status"))
-            status_counts = manifest.get("status_counts")
-            raw_target_count = manifest.get("target_draw_count")
+            status = (
+                raw_status
+                if isinstance(raw_status, str) and raw_status.strip()
+                else raw_run_status
+            )
+            status_counts_value: object = None
+            if isinstance(raw_status_counts, str):
+                try:
+                    status_counts_value = json.loads(raw_status_counts)
+                except json.JSONDecodeError:
+                    status_counts_value = None
             items.append(
                 {
                     "run_id": run_id,
-                    "lottery_type": manifest.get("lottery_type"),
+                    "lottery_type": lottery_type_value,
                     "created_at": created_at,
-                    "execution_version": manifest.get("execution_version"),
-                    "dataset_identity": manifest.get("dataset_identity"),
+                    "execution_version": execution_version,
+                    "dataset_identity": dataset_identity,
                     "source_identity": (
                         main_source.get("source_identity")
                         if main_source is not None
-                        else manifest.get("source_identity")
+                        else manifest_source_identity
                     ),
                     "source_kind": (
                         main_source.get("source_kind")
                         if main_source is not None
-                        else manifest.get("source_kind")
+                        else manifest_source_kind
                     ),
                     "source_locator": (
                         main_source.get("source_locator")
                         if main_source is not None
-                        else manifest.get("source_locator")
+                        else manifest_source_locator
                     ),
                     "source_hash": (
                         main_source.get("source_hash")
                         if main_source is not None
-                        else manifest.get("source_hash")
+                        else manifest_source_hash
                     ),
                     "source_count": source_count,
                     "main_source": main_source,
                     "target_draw_count": (
                         raw_target_count
-                        if type(raw_target_count) is int and raw_target_count >= 0
+                        if raw_target_count_type == "integer"
+                        and type(raw_target_count) is int
+                        and raw_target_count >= 0
                         else None
                     ),
                     "expected_cell_count": expected_cells,
                     "status": status if isinstance(status, str) and status.strip() else "UNKNOWN",
-                    "status_counts": status_counts if isinstance(status_counts, dict) else None,
+                    "status_counts": (
+                        status_counts_value if isinstance(status_counts_value, dict) else None
+                    ),
                 }
             )
         return items

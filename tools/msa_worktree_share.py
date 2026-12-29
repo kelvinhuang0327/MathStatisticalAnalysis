@@ -481,21 +481,28 @@ def run(*, execute: bool = False) -> int:
     except (OSError, subprocess.SubprocessError, ValueError):
         indexes_after = {}
     changed_indexes = [
-        path
-        for path, signature in indexes_before.items()
-        if indexes_after.get(path) != signature
+        path for path, signature in indexes_before.items() if indexes_after.get(path) != signature
     ]
+    paths_after = _worktrees()
+    new_paths = sorted(set(paths_after) - set(paths))
+    removed_paths = sorted(set(paths) - set(paths_after))
     print(
         "PREVIEW_OWN_WRITES=0 "
         f"indexes_checked={sum(value is not None for value in indexes_before.values())} "
         f"statuses_unchanged={status_checks} "
         f"concurrent_index_changes={len(changed_indexes)} "
-        f"concurrent_status_changes={len(status_changed)}"
+        f"concurrent_status_changes={len(status_changed)} "
+        f"concurrent_worktree_additions={len(new_paths)} "
+        f"concurrent_worktree_removals={len(removed_paths)}"
     )
     for path in changed_indexes:
         print(f"CONCURRENT_INDEX_CHANGE={path}")
     for path in status_changed:
         print(f"CONCURRENT_WORKTREE_STATUS_CHANGE={path}")
+    for path in new_paths:
+        print(f"CONCURRENT_WORKTREE_ADDED={path}")
+    for path in removed_paths:
+        print(f"CONCURRENT_WORKTREE_REMOVED={path}")
     preview_elapsed = time.monotonic() - preview_started
     print(f"PREVIEW_ELAPSED_SECONDS={preview_elapsed:.3f}")
     total = sum(item.estimate_bytes for item in previews)

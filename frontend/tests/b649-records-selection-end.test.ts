@@ -139,6 +139,7 @@ describe('B649 totals past the selection end', () => {
     if (['multi-ticket records', 'owner ranking', 'replay explorer'].includes(_name)) {
       expect(page.get('[data-testid="b649-withheld-links"]').text()).toContain('看大樂透正式排行')
       expect(page.get('[data-testid="b649-withheld-links"]').text()).toContain('看大樂透逐期回放')
+      if (_name === 'replay explorer') expect(page.find('.query-panel').exists()).toBe(false)
     }
     expect(page.findAll('[role="alert"]')).toHaveLength(alerts)
   })
@@ -162,6 +163,7 @@ describe('B649 totals past the selection end', () => {
     const page = await mounted(B649MultiTicketRecordsPage)
     expect(page.find('[data-testid="b649-withheld-notice"]').exists()).toBe(false)
     expect(page.find('[role="alert"]').text()).toContain('could not be loaded')
+    expect(page.find('[role="alert"]').text()).toContain('unavailable')
   })
 
   it('shows a malformed-response error instead of treating the endpoint as withheld', async () => {
@@ -169,6 +171,7 @@ describe('B649 totals past the selection end', () => {
     const page = await mounted(B649MultiTicketRecordsPage)
     expect(page.find('[data-testid="b649-withheld-notice"]').exists()).toBe(false)
     expect(page.find('[role="alert"]').text()).toContain('could not be loaded')
+    expect(page.find('[role="alert"]').text()).toContain('did not match the pinned B649 contract')
   })
 
   it('does not show the static owner annotations drawn from the later draws', async () => {

@@ -1361,13 +1361,25 @@ def test_progress_entrypoint_loads_forecast_tools_package_in_child_process(
     script = Path(progress.__file__).resolve()
     child_env = dict(os.environ)
     child_env.pop("PYTHONPATH", None)
+    child_code = (
+        "import json, runpy, sys, types; "
+        "script = sys.argv[1]; namespace = runpy.run_path(script, run_name='progress_cli'); "
+        "globals_ = namespace['main'].__globals__; "
+        "globals_['collect_report'] = lambda *_a, **_k: "
+        "{'strategy_source': {'commit': 'test-commit'}, 'source_freshness': {}}; "
+        "globals_['resolve_main_checkout_root'] = lambda root: root; "
+        "forecast = types.ModuleType('tools.msa_forecast_due'); "
+        "forecast.collect_progress_summary = lambda root: "
+        "{'lotteries': [{'lottery': 'BIG_LOTTO'}, {'lottery': 'DAILY_539'}, "
+        "{'lottery': 'POWER_LOTTO'}]}; "
+        "sys.modules['tools.msa_forecast_due'] = forecast; "
+        "raise SystemExit(namespace['main'](['--json']))"
+    )
     result = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import runpy, sys; "
-            "script = sys.argv[1]; sys.argv = [script, '--help']; "
-            "runpy.run_path(script, run_name='__main__')",
+            child_code,
             str(script),
         ],
         check=False,
@@ -1378,8 +1390,14 @@ def test_progress_entrypoint_loads_forecast_tools_package_in_child_process(
     )
 
     assert result.returncode == 0
-    assert "usage:" in result.stdout
-    assert "ModuleNotFoundError" not in result.stderr
+    report = json.loads(result.stdout)
+    assert report["forward_forecast"] == {
+        "lotteries": [
+            {"lottery": "BIG_LOTTO"},
+            {"lottery": "DAILY_539"},
+            {"lottery": "POWER_LOTTO"},
+        ]
+    }
 
 
 def test_replacement_pairs_use_only_documented_suffixes() -> None:

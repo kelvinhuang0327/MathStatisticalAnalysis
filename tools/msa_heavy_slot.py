@@ -875,8 +875,13 @@ def wait_for_slot(
             waiter_value["memory_blocked"] = bool(memory_blocked)
             waiter_value["memory_percentage"] = memory.percentage
             waiter_value["disk_pressure_blocked"] = bool(disk_blocked)
+            conditions_ok = condition_result is None or condition_result.satisfied
             waiter_value["slot_capacity_blocked"] = bool(
-                lease is None and not memory_blocked and not disk_blocked
+                lease is None
+                and conditions_ok
+                and not space_blocked
+                and not memory_blocked
+                and not disk_blocked
             )
             publish_eligibility()
             if (

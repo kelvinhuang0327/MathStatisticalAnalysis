@@ -561,11 +561,30 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
             first_release,
             condition_file=condition_file,
         )
-        _wait_for_waiter(queue, "first", eligible=False)
+        first_waiter = _wait_for_waiter(queue, "first", eligible=False)
+        first_state = json.loads(first_waiter.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 1
+        while "slot_capacity_blocked" not in first_state and time.monotonic() < deadline:
+            time.sleep(0.002)
+            first_state = json.loads(first_waiter.read_text(encoding="utf-8"))
+        assert first_state["slot_capacity_blocked"] is False
+        reason_line = next(
+            line
+            for line in heavy_slot.status_lines(directory=queue)
+            if line.startswith("WAITING_REASON label=first ")
+        )
+        assert "conditions=" in reason_line
+        assert "slot capacity" not in reason_line
         second_process = _start_waiting_process(
             queue, "second", second_output, second_release
         )
-        _wait_for_waiter(queue, "second", eligible=True)
+        second_waiter = _wait_for_waiter(queue, "second", eligible=True)
+        second_state = json.loads(second_waiter.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 1
+        while "slot_capacity_blocked" not in second_state and time.monotonic() < deadline:
+            time.sleep(0.002)
+            second_state = json.loads(second_waiter.read_text(encoding="utf-8"))
+        assert second_state["slot_capacity_blocked"] is True
 
         release_one.touch()
         deadline = time.monotonic() + 2

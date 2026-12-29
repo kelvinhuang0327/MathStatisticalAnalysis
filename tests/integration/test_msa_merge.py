@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
@@ -1323,6 +1324,102 @@ def test_merge_backup_readback_cleanup_and_log(
         ]
         == 2
     )
+
+
+def test_owner_status_wrapper_preserves_successful_import_output_and_data(
+    monkeypatch: pytest.MonkeyPatch, case: MergeCase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> FixedDateTime:
+            return cls(2026, 12, 28, 12, 0, 0, tzinfo=tz)
+
+    def table_snapshot(database: Path) -> tuple[tuple[str, tuple[tuple[object, ...], ...]], ...]:
+        with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as connection:
+            table_names = tuple(
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                )
+            )
+            return tuple(
+                (
+                    name,
+                    tuple(connection.execute(f'SELECT * FROM "{name}" ORDER BY rowid')),
+                )
+                for name in table_names
+            )
+
+    def run_wrapped() -> int:
+        master, slave = os.openpty()
+        try:
+            os.write(master, b"y\n")
+            with (
+                os.fdopen(slave, "r", encoding="utf-8") as terminal,
+                monkeypatch.context() as patch,
+            ):
+                patch.setattr(sys, "stdin", terminal)
+                return merge.main(["--source", str(case.source), "--execute"])
+        finally:
+            os.close(master)
+
+    def fixed_usage(_path: str | os.PathLike[str]) -> Any:
+        return SimpleNamespace(total=10_000_000_000, used=0, free=10_000_000_000)
+
+    monkeypatch.setattr(merge, "datetime", FixedDateTime)
+    monkeypatch.setattr(merge.uuid, "uuid4", lambda: merge.uuid.UUID(int=1))
+    monkeypatch.setattr(merge.shutil, "disk_usage", fixed_usage)
+    initial_target = case.target.read_bytes()
+    initial_source = case.source.read_bytes()
+    initial_manifest = case.manifest.read_bytes()
+    assert run_interactive(monkeypatch, case, "y", "--execute") == 0
+    baseline_output = capsys.readouterr().out
+    baseline_database_bytes = case.target.read_bytes()
+    baseline_changelog_bytes = (
+        case.database_dir / "MERGE_CHANGELOG.jsonl"
+    ).read_bytes()
+    baseline_tables = table_snapshot(case.target)
+    baseline_change = json.loads(
+        (case.database_dir / "MERGE_CHANGELOG.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+
+    case.target.write_bytes(initial_target)
+    case.source.write_bytes(initial_source)
+    case.manifest.write_bytes(initial_manifest)
+    (case.database_dir / "MERGE_CHANGELOG.jsonl").unlink()
+    shutil.rmtree(case.database_dir / "backups", ignore_errors=True)
+
+    def no_idle_sleep(_pid: int) -> bool:
+        return False
+
+    def no_notification(_message: str) -> None:
+        return None
+
+    monkeypatch.setattr(merge, "prevent_idle_sleep", no_idle_sleep)
+    monkeypatch.setattr(merge, "send_macos_notification", no_notification)
+    monkeypatch.setattr(merge.msa_merge_runtime, "send_macos_notification", no_notification)
+    monkeypatch.setattr(merge, "_owner_cli_execution", True)
+    assert run_wrapped() == 0
+    wrapped_output = capsys.readouterr().out
+    wrapped_tables = table_snapshot(case.target)
+    wrapped_database_bytes = case.target.read_bytes()
+    wrapped_changelog_bytes = (
+        case.database_dir / "MERGE_CHANGELOG.jsonl"
+    ).read_bytes()
+    wrapped_change = json.loads(
+        (case.database_dir / "MERGE_CHANGELOG.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
+
+    assert wrapped_output == baseline_output
+    assert wrapped_database_bytes == baseline_database_bytes
+    assert wrapped_changelog_bytes == baseline_changelog_bytes
+    assert wrapped_tables == baseline_tables
+    for key in ("recorded_at", "completed_at", "created_at", "run_uuid"):
+        baseline_change.pop(key, None)
+        wrapped_change.pop(key, None)
+    assert wrapped_change == baseline_change
 
 
 def test_occupied_lease_rejected_immediately(

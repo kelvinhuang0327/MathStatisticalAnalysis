@@ -29,7 +29,7 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -93,6 +93,8 @@ class ScenarioResult:
     elapsed_seconds: float
     peak_rss_bytes: int
     reason: str
+    sandbox_bytes: int = 0
+    space_reading: str = "real"
 
 
 @dataclass(frozen=True)
@@ -726,6 +728,7 @@ def run_in_pty(
     timeout_seconds: float = 180.0,
     on_prompt: Callable[[subprocess.Popen[bytes]], None] | None = None,
     on_after_first_write: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    test_free_space_bytes: int | None = None,
 ) -> PtyResult:
     """Run one command inside a PTY, answering only the explicit prompt."""
     validate_rehearsal_paths(
@@ -743,13 +746,16 @@ def run_in_pty(
     peak_rss_bytes = 0
     proc: subprocess.Popen[bytes] | None = None
     try:
+        env = _clean_env()
+        if test_free_space_bytes is not None:
+            env = test_space_environment(mini_root, test_free_space_bytes)
         proc = subprocess.Popen(
             list(command),
             stdin=slave,
             stdout=slave,
             stderr=slave,
             cwd=mini_root,
-            env=_clean_env(),
+            env=env,
             start_new_session=True,
             close_fds=True,
         )
@@ -820,6 +826,38 @@ def run_in_pty(
         answered_count=answered_count,
         after_first_write_fired=fired_after_first,
     )
+
+
+def test_space_environment(mini_root: Path, free_bytes: int) -> dict[str, str]:
+    """Override disk free-space reads only below this disposable mini project."""
+    if free_bytes <= 0:
+        raise ValueError("test free-space bytes must be positive")
+    root = mini_root.resolve(strict=True)
+    shim_dir = mini_root / ".task-data" / "_scratch" / "rehearsal-space-control"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    sitecustomize = shim_dir / "sitecustomize.py"
+    sitecustomize.write_text(
+        "from pathlib import Path\n"
+        "import shutil\n"
+        f"_MINI_ROOT = Path({str(root)!r})\n"
+        f"_TEST_FREE_BYTES = {free_bytes}\n"
+        "_REAL_DISK_USAGE = shutil.disk_usage\n"
+        "def _rehearsal_disk_usage(path):\n"
+        "    result = _REAL_DISK_USAGE(path)\n"
+        "    try:\n"
+        "        resolved = Path(path).resolve(strict=False)\n"
+        "        local = resolved == _MINI_ROOT or resolved.is_relative_to(_MINI_ROOT)\n"
+        "    except (OSError, RuntimeError):\n"
+        "        local = False\n"
+        "    if not local:\n"
+        "        return result\n"
+        "    return type(result)(result.total, result.used, _TEST_FREE_BYTES)\n"
+        "shutil.disk_usage = _rehearsal_disk_usage\n",
+        encoding="utf-8",
+    )
+    env = _clean_env()
+    env["PYTHONPATH"] = str(shim_dir)
+    return env
 
 
 class suppress_os_error:
@@ -923,7 +961,9 @@ def _reset_project_for_single_imports(project: MiniProject) -> None:
 
 
 def _run_happy_path(
-    project: MiniProject, forbidden_roots: Sequence[Path]
+    project: MiniProject,
+    forbidden_roots: Sequence[Path],
+    test_free_space_bytes: int | None = None,
 ) -> ScenarioResult:
     started = time.perf_counter()
     # 1. Direct msa_merge CLI startup check (catches MST1 without PYTHONPATH).
@@ -955,6 +995,7 @@ def _run_happy_path(
         prompt=QUEUE_PROMPT,
         answer=b"y\n",
         max_answers=1,
+        test_free_space_bytes=test_free_space_bytes,
     )
     if run.returncode != 0:
         return ScenarioResult(
@@ -1438,15 +1479,18 @@ def format_report(
     overall = "PASS" if results and all(r.status == "PASS" for r in results) else "FAIL"
     total_seconds = sum(r.elapsed_seconds for r in results)
     peak_mib = max((r.peak_rss_bytes for r in results), default=0) / MIB
+    sandbox_mib = max((r.sandbox_bytes for r in results), default=0) / MIB
     lines = [
         f"commit={commit} sandbox={sandbox_root} "
-        f"total_seconds={total_seconds:.2f} peak_rss_mib={peak_mib:.1f}",
-        "scenario | status | seconds | peak_rss_mib | reason",
+        f"total_seconds={total_seconds:.2f} peak_rss_mib={peak_mib:.1f} "
+        f"sandbox_mib={sandbox_mib:.1f}",
+        "scenario | status | seconds | peak_rss_mib | sandbox_mib | space_reading | reason",
     ]
     for res in results:
         lines.append(
             f"{res.scenario} | {res.status} | {res.elapsed_seconds:.2f} | "
-            f"{res.peak_rss_bytes / MIB:.1f} | {res.reason}"
+            f"{res.peak_rss_bytes / MIB:.1f} | {res.sandbox_bytes / MIB:.1f} | "
+            f"{res.space_reading} | {res.reason}"
         )
     lines.append(overall)
     return "\n".join(lines) + "\n"
@@ -1461,6 +1505,7 @@ def _run_scenario(
     overlay_patches: Sequence[Path],
     venv_root: Path,
     forbidden_roots: Sequence[Path],
+    test_free_space_bytes: int | None = None,
 ) -> ScenarioResult:
     project = build_mini_project(
         source_repo=source_repo,
@@ -1472,7 +1517,7 @@ def _run_scenario(
         forbidden_roots=forbidden_roots,
     )
     if name == "happy-path":
-        return _run_happy_path(project, forbidden_roots)
+        return _run_happy_path(project, forbidden_roots, test_free_space_bytes)
     if name == "interrupt-before-first":
         return _run_interrupt_before_first(project, forbidden_roots)
     if name == "interrupt-after-first":
@@ -1512,6 +1557,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--sandbox-root", type=Path, help="explicit disposable sandbox directory")
     parser.add_argument("--mini-root", type=Path, help="explicit mini project path (safety check)")
     parser.add_argument("--json-out", type=Path, help="write structured results JSON to path")
+    parser.add_argument(
+        "--test-available-space-gib",
+        type=float,
+        help="simulate free space only under the disposable happy-path mini project",
+    )
     parser.add_argument("--keep-work-dir", action="store_true", help="keep disposable sandbox dir")
     args = parser.parse_args(argv)
 
@@ -1525,6 +1575,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.scenario or "all" in args.scenario
         else list(dict.fromkeys(args.scenario))
     )
+    if args.test_available_space_gib is not None and args.test_available_space_gib <= 0:
+        parser.error("--test-available-space-gib must be positive")
+    if args.test_available_space_gib is not None and "happy-path" not in scenarios:
+        parser.error("--test-available-space-gib requires the happy-path scenario")
 
     owns_sandbox = False
     if args.sandbox_root is not None:
@@ -1555,6 +1609,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                     overlay_patches=[p.resolve() for p in args.overlay_patch],
                     venv_root=venv_root,
                     forbidden_roots=forbidden_roots,
+                    test_free_space_bytes=(
+                        int(args.test_available_space_gib * GIB)
+                        if scenario == "happy-path" and args.test_available_space_gib is not None
+                        else None
+                    ),
+                )
+                res = replace(
+                    res,
+                    sandbox_bytes=_directory_bytes(sandbox_root / scenario),
+                    space_reading=(
+                        f"test-only:{args.test_available_space_gib:g}GiB"
+                        if scenario == "happy-path" and args.test_available_space_gib is not None
+                        else "real"
+                    ),
                 )
             except RehearsalSafetyError:
                 raise

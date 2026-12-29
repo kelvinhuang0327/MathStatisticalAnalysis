@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import shutil
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -118,7 +122,7 @@ def test_format_report_ends_with_pass_or_fail(tmp_path: Path) -> None:
         results=[rehearsal.ScenarioResult("happy-path", "PASS", 1.25, 64 * 1024**2, "ok")],
     )
     assert ok_report.splitlines()[-1] == "PASS"
-    assert "happy-path | PASS | 1.25 | 64.0 | ok" in ok_report
+    assert "happy-path | PASS | 1.25 | 64.0 | 0.0 | real | ok" in ok_report
 
     fail_report = rehearsal.format_report(
         commit="a" * 40,
@@ -126,4 +130,39 @@ def test_format_report_ends_with_pass_or_fail(tmp_path: Path) -> None:
         results=[rehearsal.ScenarioResult("happy-path", "FAIL", 0.5, 0, "boom")],
     )
     assert fail_report.splitlines()[-1] == "FAIL"
-    assert "happy-path | FAIL | 0.50 | 0.0 | boom" in fail_report
+    assert "happy-path | FAIL | 0.50 | 0.0 | 0.0 | real | boom" in fail_report
+
+
+def test_test_space_environment_only_overrides_paths_inside_mini_project(
+    tmp_path: Path,
+) -> None:
+    sandbox = tmp_path / "sandbox"
+    mini = sandbox / "mini"
+    mini.mkdir(parents=True)
+    external = tmp_path / "external"
+    external.mkdir()
+    env = rehearsal.test_space_environment(mini, 8 * 1024**3)
+    script = (
+        "import json, shutil, sys; "
+        "print(json.dumps({'mini': shutil.disk_usage(sys.argv[1]).free, "
+        "'external': shutil.disk_usage(sys.argv[2]).free}))"
+    )
+    original_external_free = shutil.disk_usage(external).free
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(mini), str(external)],
+        cwd=mini,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    measured = json.loads(json.dumps(json.loads(result.stdout)))
+    assert measured["mini"] == 8 * 1024**3
+    assert measured["external"] == original_external_free
+
+
+def test_test_space_environment_rejects_nonpositive_values(tmp_path: Path) -> None:
+    mini = tmp_path / "mini"
+    mini.mkdir()
+    with pytest.raises(ValueError, match="must be positive"):
+        rehearsal.test_space_environment(mini, 0)

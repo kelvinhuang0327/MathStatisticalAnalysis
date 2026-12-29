@@ -80,7 +80,7 @@ def test_claims_load_from_standalone_snapshot_worker(tmp_path: Path) -> None:
                         "code": "synthetic-l4ps1",
                         "claimant": "test",
                         "goal": "standalone source import",
-                        "time": datetime.now(UTC).isoformat(),
+                        "time": "2026-01-01T00:00:00+00:00",
                     }
                 ]
             }
@@ -92,11 +92,18 @@ import importlib.util
 import json
 import pathlib
 import sys
+from datetime import UTC, datetime
+class FixedDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 1, 1, tzinfo=UTC)
+        return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
 spec = importlib.util.spec_from_file_location('snapshot', sys.argv[1])
 assert spec is not None and spec.loader is not None
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 tool.SCRATCH = pathlib.Path(sys.argv[2])
+tool.datetime = FixedDateTime
 print(json.dumps(tool.collect_claims()))
 """
 

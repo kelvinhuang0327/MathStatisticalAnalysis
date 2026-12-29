@@ -872,18 +872,22 @@ def wait_for_slot(
                 disk_wait_started = clock()
             elif not disk_blocked:
                 disk_wait_started = None
-            waiter_value["memory_blocked"] = bool(memory_blocked)
-            waiter_value["memory_percentage"] = memory.percentage
-            waiter_value["disk_pressure_blocked"] = bool(disk_blocked)
             conditions_ok = condition_result is None or condition_result.satisfied
-            waiter_value["slot_capacity_blocked"] = bool(
-                lease is None
-                and conditions_ok
-                and not space_blocked
-                and not memory_blocked
-                and not disk_blocked
-            )
-            publish_eligibility()
+            resource_state: dict[str, Any] = {
+                "memory_blocked": bool(memory_blocked),
+                "memory_percentage": memory.percentage,
+                "disk_pressure_blocked": bool(disk_blocked),
+                "slot_capacity_blocked": bool(
+                    lease is None
+                    and conditions_ok
+                    and not space_blocked
+                    and not memory_blocked
+                    and not disk_blocked
+                ),
+            }
+            if any(waiter_value.get(key) != value for key, value in resource_state.items()):
+                waiter_value.update(resource_state)
+                publish_eligibility()
             if (
                 eligible_waiting
                 and eligible_waiting[0][0] == waiter_path

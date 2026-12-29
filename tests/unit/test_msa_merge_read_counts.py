@@ -257,7 +257,7 @@ def test_k8_deferred_batch_changelog_does_not_skip_quick_check(
     target, source = _setup_formal(tmp_path, monkeypatch)
     _seed_changelog(
         target,
-        operation="import_queue_batch_item",
+        operation="merge_and_activate_single_version_cohorts",
         integrity_check="deferred",
         include_stage=False,
     )

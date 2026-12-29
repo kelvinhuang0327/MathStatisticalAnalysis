@@ -381,7 +381,9 @@ def test_contradictory_success_and_integrity_evidence_stays_unknown() -> None:
     )
 
     assert report["classification"] == "INTERRUPTED_UNKNOWN"
-    assert report["same_invocation_changelog_records"] == []
+    linked = cast(list[dict[str, object]], report["same_invocation_changelog_records"])
+    assert len(linked) == 1
+    assert linked[0]["integrity_check"] == "failed"
 
 
 def test_old_batch_record_cannot_complete_current_invocation() -> None:

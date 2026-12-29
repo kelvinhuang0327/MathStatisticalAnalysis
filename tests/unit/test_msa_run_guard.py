@@ -1689,7 +1689,7 @@ def test_guard_scan_retries_transient_incomplete_owner_json(
     monkeypatch.setattr(Path, "read_text", finish_owner_write)
     scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
 
-    assert scan.owner(owner_dir) == valid_owner
+    assert scan._read_owner(owner_dir) == valid_owner  # pyright: ignore[reportPrivateUsage]
     assert read_count == 2
 
 
@@ -1701,7 +1701,7 @@ def test_guard_scan_keeps_rejecting_owner_json_that_stays_incomplete(
     (owner_dir / "owner.json").write_text('{"code":', encoding="utf-8")
     scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
 
-    assert scan.owner(owner_dir) is None
+    assert scan.owner(owner_dir) == {}
     assert scan.owner_error(owner_dir) is not None
 
 

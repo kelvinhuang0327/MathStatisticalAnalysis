@@ -2797,3 +2797,551 @@ def test_holder_batch_requires_clear_low_level_and_sentinel_for_every_pair(
     assert sentinel == ([] if busy else paths)
     assert report["delete_list"] == ([] if busy else sorted(map(str, paths[:-2])))
     assert all(asset.exists() for asset in paths)
+
+
+def _formal_db_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, rows: int = 1
+) -> tuple[Path, Path, Path, Path]:
+    project_root, scratch_dir = _scratch_project(tmp_path, monkeypatch)
+    formal_dir = project_root / "data" / "databases"
+    formal_dir.mkdir(parents=True, exist_ok=True)
+    formal_db = formal_dir / "replay-backfill.sqlite3"
+    with sqlite3.connect(formal_db) as connection:
+        connection.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+        connection.executemany(
+            "INSERT INTO sample (value) VALUES (?)",
+            [(f"synthetic row {index:04d} " + ("x" * 120),) for index in range(rows)],
+        )
+    changelog_path = formal_dir / "MERGE_CHANGELOG.jsonl"
+    return project_root, scratch_dir, formal_db, changelog_path
+
+
+def _real_format_merge_changelog_entry(
+    target: Path, after_sha256: str, *, task_id: str = "synthetic-import"
+) -> dict[str, Any]:
+    return {
+        "activated_cohorts": 8,
+        "activation_skipped_cohorts": 1437,
+        "added_rows": {"replay_backfill_cells": 10},
+        "after_sha256": after_sha256,
+        "authorization": "interactive terminal confirmation",
+        "backup": str(target.parent / "backups" / "replay-backfill.sqlite3.bak.sqlite3"),
+        "backup_kind": "apfs_clone",
+        "before_sha256": "1" * 64,
+        "counts": {"added_total": 10, "schema_version": 2},
+        "manifest": str(target.parent / "stage" / "MERGE_PENDING.json"),
+        "manifest_sha256": "2" * 64,
+        "manifest_size": 1234,
+        "multi_version_cohorts_not_activated": 230,
+        "operation": "merge_and_activate_single_version_cohorts",
+        "overlap_summary": "no overlapping cell keys",
+        "run_ids": ["3" * 64],
+        "skipped_rows": {"replay_backfill_cells": 0},
+        "source_parity_allowed": [],
+        "source_parity_skipped": [],
+        "stage": str(target.parent / "stage" / "stage.sqlite3"),
+        "stage_sha256": "4" * 64,
+        "stage_size": 5678,
+        "target": str(target.resolve(strict=True)),
+        "task_id": task_id,
+        "time_utc": "2026-12-28T14:59:27.673877+00:00",
+    }
+
+
+def _spy_quick_check(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real_connect = sqlite3.connect
+
+    class _SpyConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = ()) -> sqlite3.Cursor:
+            if "quick_check" in sql.casefold():
+                calls.append(sql)
+            return super().execute(sql, parameters)
+
+    def _connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        kwargs.setdefault("factory", _SpyConnection)
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(guard.sqlite3, "connect", _connect)
+    return calls
+
+
+def _spy_sha256_file(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    hashed: list[Path] = []
+    real_sha256_file = guard._sha256_file  # pyright: ignore[reportPrivateUsage]
+
+    def _wrapped(path: Path) -> str:
+        hashed.append(path)
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(guard, "_sha256_file", _wrapped)
+    return hashed
+
+
+def _concurrent_post_import_worker(
+    source: Path,
+    scratch_dir: Path,
+    dest: Path,
+    verification_dir: Path,
+    barrier: Any,
+    results: Any,
+    hash_counter: Any,
+    expected_rows: int,
+) -> None:
+    real_sha256_file = guard._sha256_file  # pyright: ignore[reportPrivateUsage]
+
+    def _counting_sha256(path: Path) -> str:
+        with hash_counter.get_lock():
+            hash_counter.value += 1
+        return real_sha256_file(path)
+
+    guard._sha256_file = _counting_sha256  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage]
+    barrier.wait(timeout=10)
+    try:
+        result = guard._persistent_apfs_clone(  # pyright: ignore[reportPrivateUsage]
+            source,
+            dest,
+            holder="cvr1-concurrent-test",
+            purpose="k6",
+            clone_file=_copy_clone,
+            verification_dir=verification_dir,
+        )
+        with sqlite3.connect(f"{dest.as_uri()}?mode=ro&immutable=1", uri=True) as conn:
+            row_count = int(conn.execute("SELECT COUNT(*) FROM sample").fetchone()[0])
+        assert row_count == expected_rows
+        results.put((result["verification_mode"], row_count))
+    finally:
+        guard._sha256_file = real_sha256_file  # type: ignore[assignment]  # pyright: ignore[reportPrivateUsage]
+
+
+def test_post_import_changelog_reuses_real_format_and_propagates_to_subsequent_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir, formal_db, changelog_path = _formal_db_fixture(
+        tmp_path, monkeypatch
+    )
+    _allow_space(monkeypatch, free_bytes=10 * 1024**3)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    source_sha = _sha256(formal_db)
+    changelog_entry = _real_format_merge_changelog_entry(
+        formal_db, source_sha, task_id="ehl2-eight-layout-gaps"
+    )
+    changelog_path.write_text(json.dumps(changelog_entry) + "\n", encoding="utf-8")
+
+    quick_checks = _spy_quick_check(monkeypatch)
+    hashed_paths = _spy_sha256_file(monkeypatch)
+    first_dest = scratch_dir / "first.sqlite3"
+    first = guard._persistent_apfs_clone(  # pyright: ignore[reportPrivateUsage]
+        formal_db,
+        first_dest,
+        holder="cvr1-test",
+        purpose="first",
+        clone_file=_copy_clone,
+    )
+    assert first["verification_mode"] == "REUSED_IMPORT_CHECK"
+    assert first["verification_skipped_checks"] == ["clone_sha256", "quick_check"]
+    assert first["verification_clone_proof"] == "same_physical_blocks"
+    assert quick_checks == []
+    assert hashed_paths == [formal_db]
+    expected_summary = {
+        "changelog_path": str(changelog_path.resolve(strict=True)),
+        "entry_index": 1,
+        "operation": "merge_and_activate_single_version_cohorts",
+        "time_utc": changelog_entry["time_utc"],
+        "after_sha256": source_sha,
+        "integrity_check": "post_write_integrity_check",
+        "task_id": "ehl2-eight-layout-gaps",
+    }
+    assert first["verification_changelog_record"] == expected_summary
+
+    holder = json.loads(Path(f"{first_dest}.holder.json").read_text(encoding="utf-8"))
+    assert holder["verification_mode"] == "REUSED_IMPORT_CHECK"
+    assert holder["verification_skipped_checks"] == ["clone_sha256", "quick_check"]
+    assert holder["verification_clone_proof"] == "same_physical_blocks"
+    assert holder["verification_changelog_record"] == expected_summary
+
+    cache_path = next((project_root / ".task-data/_scratch/clone-source-verified").glob("*.json"))
+    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cache["quick_check"] == "skipped"
+    assert cache["integrity_check"] == "ok"
+    assert cache["skipped_checks"] == ["clone_sha256", "quick_check"]
+    assert cache["clone_proof"] == "same_physical_blocks"
+    assert cache["import_changelog_record"] == expected_summary
+    assert cache["record_sha256"] == guard._source_verification_digest(cache)  # pyright: ignore[reportPrivateUsage]
+
+    hashed_paths.clear()
+    second_dest = scratch_dir / "second.sqlite3"
+    second = guard._persistent_apfs_clone(  # pyright: ignore[reportPrivateUsage]
+        formal_db,
+        second_dest,
+        holder="cvr1-test",
+        purpose="second",
+        clone_file=_copy_clone,
+    )
+    assert second["verification_mode"] == "REUSED"
+    assert second["verification_skipped_checks"] == [
+        "source_sha256",
+        "clone_sha256",
+        "quick_check",
+    ]
+    assert second["verification_changelog_record"] == expected_summary
+    assert hashed_paths == []
+    assert quick_checks == []
+
+
+def test_post_import_changelog_reuses_queue_batch_integrity_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir, formal_db, changelog_path = _formal_db_fixture(tmp_path, monkeypatch)
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    source_sha = _sha256(formal_db)
+    deferred_entry = _real_format_merge_changelog_entry(formal_db, "a" * 64, task_id="item-1")
+    deferred_entry["integrity_check"] = "deferred"
+    deferred_entry["foreign_key_check"] = "inserted_rows_only"
+    deferred_entry["batch_integrity_check"] = "pending"
+    deferred_entry["batch_run_id"] = "batch-1"
+    batch_ok_entry = {
+        "time_utc": "2026-12-29T02:55:00+00:00",
+        "task_id": "batch-1",
+        "operation": "import_queue_batch_integrity_check",
+        "target": str(formal_db.resolve(strict=True)),
+        "before_sha256": source_sha,
+        "after_sha256": source_sha,
+        "batch_before_sha256": "1" * 64,
+        "batch_backup": str(formal_db.parent / "backups" / "batch.sqlite3"),
+        "latest_backup": str(formal_db.parent / "backups" / "latest.sqlite3"),
+        "integrity_check": "ok",
+        "foreign_key_check": "ok",
+        "batch_run_id": "batch-1",
+        "sources": [str(tmp_path / "stage.sqlite3")],
+    }
+    changelog_path.write_text(
+        json.dumps(deferred_entry) + "\n" + json.dumps(batch_ok_entry) + "\n",
+        encoding="utf-8",
+    )
+    quick_checks = _spy_quick_check(monkeypatch)
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        formal_db, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with clone:
+        assert clone.verification_mode == "REUSED_IMPORT_CHECK"
+        assert clone.verification_changelog_record is not None
+        assert clone.verification_changelog_record["entry_index"] == 2
+        assert clone.verification_changelog_record["operation"] == (
+            "import_queue_batch_integrity_check"
+        )
+        assert clone.verification_changelog_record["batch_run_id"] == "batch-1"
+        assert clone.verification_changelog_record["integrity_check"] == "ok"
+    assert quick_checks == []
+
+
+def test_post_import_changelog_falls_back_to_clone_sha256_without_physical_extents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir, formal_db, changelog_path = _formal_db_fixture(tmp_path, monkeypatch)
+    _allow_space(monkeypatch)
+
+    def _no_extents(_fd: int, _size: int) -> list[tuple[int, int]]:
+        raise OSError("extents unavailable")
+
+    monkeypatch.setattr(guard, "read_file_physical_extents", _no_extents)
+    changelog_path.write_text(
+        json.dumps(_real_format_merge_changelog_entry(formal_db, _sha256(formal_db))) + "\n",
+        encoding="utf-8",
+    )
+    quick_checks = _spy_quick_check(monkeypatch)
+    hashed_paths = _spy_sha256_file(monkeypatch)
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        formal_db, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with clone:
+        assert clone.verification_mode == "REUSED_IMPORT_CHECK"
+        assert clone.verification_clone_proof == "clone_sha256"
+        assert clone.verification_skipped_checks == ("quick_check",)
+    assert quick_checks == []
+    assert len(hashed_paths) == 2
+    assert hashed_paths[0] == formal_db
+
+
+def test_post_import_changelog_rejects_corrupted_clone_without_physical_extents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir, formal_db, changelog_path = _formal_db_fixture(tmp_path, monkeypatch)
+    _allow_space(monkeypatch)
+
+    def _no_extents(_fd: int, _size: int) -> list[tuple[int, int]]:
+        raise OSError("extents unavailable")
+
+    def _corrupt_clone(source_path: Path, destination: Path) -> None:
+        shutil.copyfile(source_path, destination)
+        with destination.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            last = stream.read(1)
+            stream.seek(-1, os.SEEK_END)
+            stream.write(bytes([last[0] ^ 1]))
+
+    monkeypatch.setattr(guard, "read_file_physical_extents", _no_extents)
+    changelog_path.write_text(
+        json.dumps(_real_format_merge_changelog_entry(formal_db, _sha256(formal_db))) + "\n",
+        encoding="utf-8",
+    )
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        formal_db, scratch_dir, min_reserve_bytes=1, clone_file=_corrupt_clone
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"), clone:
+        pytest.fail("corrupted clone must be rejected")
+
+
+def test_post_import_changelog_full_verify_always_runs_quick_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir, formal_db, changelog_path = _formal_db_fixture(
+        tmp_path, monkeypatch
+    )
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    changelog_path.write_text(
+        json.dumps(_real_format_merge_changelog_entry(formal_db, _sha256(formal_db))) + "\n",
+        encoding="utf-8",
+    )
+    quick_checks = _spy_quick_check(monkeypatch)
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        formal_db, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone, full_verify=True
+    )
+    with clone:
+        assert clone.verification_mode == "FULL"
+        assert clone.verification_skipped_checks == ()
+        assert clone.verification_changelog_record is None
+    assert len(quick_checks) == 1
+    cache_path = next((project_root / ".task-data/_scratch/clone-source-verified").glob("*.json"))
+    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cache["quick_check"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "hash_mismatch",
+        "deferred",
+        "batch_check_failed",
+        "pending_batch_marker_scratch",
+        "pending_batch_marker_sidecar",
+        "rollback_record",
+        "restore_operation",
+        "unknown_operation",
+        "plain_merge_missing_operation",
+        "activate_only_operation",
+        "truncated_no_newline",
+        "truncated_json",
+        "duplicate_json_keys",
+        "non_formal_source_tmp",
+        "non_formal_source_backup",
+    ],
+)
+def test_post_import_changelog_counterexamples_fall_back_to_full_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    project_root, scratch_dir, formal_db, changelog_path = _formal_db_fixture(
+        tmp_path, monkeypatch
+    )
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    source = formal_db
+    source_sha = _sha256(source)
+    entry = _real_format_merge_changelog_entry(source, source_sha)
+
+    if case == "hash_mismatch":
+        entry["after_sha256"] = "0" * 64
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    elif case == "deferred":
+        entry["integrity_check"] = "deferred"
+        entry["foreign_key_check"] = "inserted_rows_only"
+        entry["batch_integrity_check"] = "pending"
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    elif case == "batch_check_failed":
+        failed = {
+            "time_utc": "2026-12-29T02:55:00+00:00",
+            "operation": "import_queue_batch_integrity_check",
+            "target": str(source.resolve(strict=True)),
+            "before_sha256": source_sha,
+            "after_sha256": source_sha,
+            "integrity_check": "failed",
+            "foreign_key_check": "failed",
+        }
+        changelog_path.write_text(json.dumps(failed) + "\n", encoding="utf-8")
+    elif case == "pending_batch_marker_scratch":
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+        marker_dir = project_root / ".task-data" / "_scratch" / "msa-merge-batch-integrity"
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        (marker_dir / f".{source.name}.pending-batch-check.json").write_text(
+            '{"status":"PENDING_BATCH_CHECK"}\n', encoding="utf-8"
+        )
+    elif case == "pending_batch_marker_sidecar":
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+        (source.parent / f".{source.name}.pending-batch-check.json").write_text(
+            '{"status":"PENDING_BATCH_CHECK"}\n', encoding="utf-8"
+        )
+    elif case == "rollback_record":
+        rollback = {
+            "time_utc": "2026-12-29T02:55:00+00:00",
+            "operation": "import_queue_batch_rollback",
+            "target": str(source.resolve(strict=True)),
+            "before_sha256": "9" * 64,
+            "after_sha256": source_sha,
+            "restored_from_backup": str(source.parent / "backups" / "backup.sqlite3"),
+            "integrity_check": "failed",
+        }
+        changelog_path.write_text(json.dumps(rollback) + "\n", encoding="utf-8")
+    elif case == "restore_operation":
+        entry["operation"] = "restore_backup"
+        entry["restored_from_backup"] = str(source.parent / "backups" / "backup.sqlite3")
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    elif case == "unknown_operation":
+        entry["operation"] = "unknown_operation"
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    elif case == "plain_merge_missing_operation":
+        entry.pop("operation", None)
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    elif case == "activate_only_operation":
+        entry["operation"] = "activate_single_version_cohorts"
+        changelog_path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+    elif case == "truncated_no_newline":
+        changelog_path.write_text(json.dumps(entry), encoding="utf-8")
+    elif case == "truncated_json":
+        changelog_path.write_text('{"operation": "merge_and_activate', encoding="utf-8")
+    elif case == "duplicate_json_keys":
+        raw = json.dumps(entry)
+        raw = raw[:-1] + f', "after_sha256": "{source_sha}"}}'
+        changelog_path.write_text(raw + "\n", encoding="utf-8")
+    elif case in {"non_formal_source_tmp", "non_formal_source_backup"}:
+        if case == "non_formal_source_tmp":
+            source = tmp_path / "other" / "replay-backfill.sqlite3"
+        else:
+            source = project_root / "data" / "databases" / "backups" / "replay-backfill.sqlite3"
+        _make_database(source)
+        other_log = source.parent / "MERGE_CHANGELOG.jsonl"
+        other_log.write_text(
+            json.dumps(_real_format_merge_changelog_entry(source, _sha256(source))) + "\n",
+            encoding="utf-8",
+        )
+    else:  # pragma: no cover
+        raise AssertionError(case)
+
+    quick_checks = _spy_quick_check(monkeypatch)
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        source, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with clone:
+        assert clone.verification_mode == "FULL", f"case {case} must fall back to FULL"
+        assert clone.verification_skipped_checks == ()
+        assert clone.verification_changelog_record is None
+    assert len(quick_checks) == 1, f"case {case} must actually run PRAGMA quick_check"
+
+
+def test_post_import_changelog_corrupted_page_and_hash_mismatch_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir, formal_db, changelog_path = _formal_db_fixture(
+        tmp_path, monkeypatch, rows=200
+    )
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    original_sha = _sha256(formal_db)
+    changelog_path.write_text(
+        json.dumps(_real_format_merge_changelog_entry(formal_db, original_sha)) + "\n",
+        encoding="utf-8",
+    )
+    # Corrupt page 2 (bytes 4096..8192) while keeping the 100-byte SQLite header intact.
+    content = bytearray(formal_db.read_bytes())
+    assert len(content) >= 16384
+    for offset in range(4096, 8192):
+        content[offset] ^= 0xFF
+    formal_db.write_bytes(content)
+    assert _sha256(formal_db) != original_sha
+
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        formal_db, scratch_dir, min_reserve_bytes=1, clone_file=_copy_clone
+    )
+    with pytest.raises(ValueError, match="quick_check"), clone:
+        pytest.fail("corrupted database must fail full verification")
+    assert clone.clone_path is not None
+    assert not clone.clone_path.exists()
+    cache_dir = project_root / ".task-data/_scratch/clone-source-verified"
+    assert list(cache_dir.glob("*.json")) == []
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="fork required")
+def test_post_import_changelog_two_concurrent_processes_verify_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, scratch_dir, formal_db, changelog_path = _formal_db_fixture(
+        tmp_path, monkeypatch, rows=5
+    )
+    _allow_space(monkeypatch, free_bytes=10 * 1024**3)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    changelog_path.write_text(
+        json.dumps(_real_format_merge_changelog_entry(formal_db, _sha256(formal_db))) + "\n",
+        encoding="utf-8",
+    )
+    verification_dir = scratch_dir / "custom-verify"
+    verification_dir.mkdir()
+    context = multiprocessing.get_context("fork")
+    barrier = context.Barrier(2)
+    results = context.Queue()
+    hash_counter = context.Value("i", 0)
+    dests = [scratch_dir / "p1.sqlite3", scratch_dir / "p2.sqlite3"]
+    workers = [
+        context.Process(
+            target=_concurrent_post_import_worker,
+            args=(
+                formal_db,
+                scratch_dir,
+                dest,
+                verification_dir,
+                barrier,
+                results,
+                hash_counter,
+                5,
+            ),
+        )
+        for dest in dests
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+        assert worker.exitcode == 0
+    outcomes = [results.get(timeout=2) for _ in workers]
+    assert sorted(mode for mode, _ in outcomes) == ["REUSED", "REUSED_IMPORT_CHECK"]
+    assert all(count == 5 for _, count in outcomes)
+    assert hash_counter.value == 1
+    assert all(dest.is_file() for dest in dests)
+
+
+def test_verification_dir_override_writes_outside_default_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, scratch_dir, formal_db, changelog_path = _formal_db_fixture(
+        tmp_path, monkeypatch
+    )
+    _allow_space(monkeypatch)
+    monkeypatch.setattr(guard, "read_file_physical_extents", _synthetic_extent_reader)
+    changelog_path.write_text(
+        json.dumps(_real_format_merge_changelog_entry(formal_db, _sha256(formal_db))) + "\n",
+        encoding="utf-8",
+    )
+    custom_dir = scratch_dir / "isolated-verify"
+    custom_dir.mkdir()
+    clone = guard.TemporaryApfsReadonlyScratchDbClone(
+        formal_db,
+        scratch_dir,
+        min_reserve_bytes=1,
+        clone_file=_copy_clone,
+        verification_dir=custom_dir,
+    )
+    with clone:
+        assert clone.verification_mode == "REUSED_IMPORT_CHECK"
+    assert len(list(custom_dir.glob("*.json"))) == 1
+    default_dir = project_root / ".task-data/_scratch/clone-source-verified"
+    assert not default_dir.exists() or list(default_dir.glob("*.json")) == []

@@ -420,13 +420,18 @@ def _sha256_file(path: Path) -> str:
 
 
 def _source_verification_paths(
-    source: Path, *, create: bool = True
+    source: Path, *, create: bool = True, verification_dir: Path | None = None
 ) -> tuple[Path, Path]:
-    directory = _canonical_project_root() / ".task-data" / "_scratch" / "clone-source-verified"
-    if create:
-        directory.mkdir(parents=True, exist_ok=True)
-    if any(part.is_symlink() for part in (directory, *directory.parents)):
-        raise ValueError("source verification directory must not contain symlinks")
+    if verification_dir is None:
+        directory = (
+            _canonical_project_root() / ".task-data" / "_scratch" / "clone-source-verified"
+        )
+        if create:
+            directory.mkdir(parents=True, exist_ok=True)
+        if any(part.is_symlink() for part in (directory, *directory.parents)):
+            raise ValueError("source verification directory must not contain symlinks")
+    else:
+        directory = _validate_scratch_dir(verification_dir)
     key = hashlib.sha256(os.fsencode(str(source.resolve(strict=True)))).hexdigest()
     return directory / f"{key}.json", directory / f"{key}.lock"
 
@@ -532,16 +537,211 @@ def _write_source_verification(record_path: Path, value: dict[str, Any]) -> tupl
     return _atomic_write_json(record_path, value, replace=True)
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_IMPORT_INTEGRITY_OPERATIONS = frozenset(
+    {
+        "merge_and_activate_single_version_cohorts",
+        "import_queue_batch_integrity_check",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportChangelogCandidate:
+    changelog_path: Path
+    changelog_snapshot: FileSnapshot
+    entry_index: int
+    operation: str
+    after_sha256: str
+    time_utc: str
+    task_id: str | None
+    batch_run_id: str | None
+    integrity_basis: str
+
+
+def _json_object_no_duplicates(raw: bytes) -> dict[str, Any] | None:
+    def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    try:
+        parsed: Any = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicates)
+    except (UnicodeError, ValueError, json.JSONDecodeError):
+        return None
+    return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else None
+
+
+def _pending_batch_integrity_marker_exists(source: Path) -> bool:
+    try:
+        marker_dir = (
+            _canonical_project_root() / ".task-data" / "_scratch" / "msa-merge-batch-integrity"
+        )
+        if os.path.lexists(marker_dir) and (marker_dir.is_symlink() or not marker_dir.is_dir()):
+            return True
+        candidates = (
+            marker_dir / f".{source.name}.pending-batch-check.json",
+            source.parent / f".{source.name}.pending-batch-check.json",
+        )
+        return any(os.path.lexists(candidate) for candidate in candidates)
+    except (OSError, ValueError):
+        return True
+
+
+def _changelog_record_proves_whole_db_integrity(
+    record: dict[str, Any], resolved_source: Path
+) -> tuple[str, str, str, str | None, str | None, str] | None:
+    if record.get("target") != str(resolved_source):
+        return None
+    after_sha256 = record.get("after_sha256")
+    if not isinstance(after_sha256, str) or _SHA256_HEX_RE.fullmatch(after_sha256) is None:
+        return None
+    time_utc = record.get("time_utc")
+    if not isinstance(time_utc, str) or _aware_datetime(time_utc) is None:
+        return None
+    if "restored_from_backup" in record:
+        return None
+    operation = record.get("operation")
+    if not isinstance(operation, str):
+        return None
+
+    integrity_basis: str
+    if operation == "merge_and_activate_single_version_cohorts":
+        stage_sha256 = record.get("stage_sha256")
+        if not isinstance(stage_sha256, str) or _SHA256_HEX_RE.fullmatch(stage_sha256) is None:
+            return None
+        if "integrity_check" in record and record.get("integrity_check") != "ok":
+            return None
+        if "batch_integrity_check" in record and record.get("batch_integrity_check") != "ok":
+            return None
+        if "foreign_key_check" in record and record.get("foreign_key_check") != "ok":
+            return None
+        integrity_basis = (
+            "ok" if record.get("integrity_check") == "ok" else "post_write_integrity_check"
+        )
+    elif operation == "import_queue_batch_integrity_check":
+        if record.get("integrity_check") != "ok":
+            return None
+        if record.get("foreign_key_check") != "ok":
+            return None
+        if record.get("before_sha256") != after_sha256:
+            return None
+        integrity_basis = "ok"
+    else:
+        return None
+
+    raw_task_id = record.get("task_id")
+    if raw_task_id is not None and not isinstance(raw_task_id, str):
+        return None
+    raw_batch_run_id = record.get("batch_run_id")
+    if raw_batch_run_id is not None and not isinstance(raw_batch_run_id, str):
+        return None
+    return (operation, after_sha256, time_utc, raw_task_id, raw_batch_run_id, integrity_basis)
+
+
+def _import_changelog_candidate(source: Path) -> _ImportChangelogCandidate | None:
+    try:
+        source_meta = source.lstat()
+        if stat.S_ISLNK(source_meta.st_mode) or not stat.S_ISREG(source_meta.st_mode):
+            return None
+        if source.parent.is_symlink():
+            return None
+        formal_dir = (_canonical_project_root() / "data" / "databases").resolve(strict=True)
+        resolved_source = source.resolve(strict=True)
+        if resolved_source.parent != formal_dir:
+            return None
+        if _pending_batch_integrity_marker_exists(resolved_source):
+            return None
+        changelog_path = formal_dir / "MERGE_CHANGELOG.jsonl"
+        changelog_snapshot = _regular_snapshot(changelog_path)
+        raw = changelog_path.read_bytes()
+        if not raw or not raw.endswith(b"\n"):
+            return None
+        lines = raw.split(b"\n")[:-1]
+        if not lines or not lines[-1]:
+            return None
+        record = _json_object_no_duplicates(lines[-1])
+        if record is None:
+            return None
+        if _regular_snapshot(changelog_path) != changelog_snapshot:
+            return None
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+    proof = _changelog_record_proves_whole_db_integrity(record, resolved_source)
+    if proof is None:
+        return None
+    operation, after_sha256, time_utc, task_id, batch_run_id, integrity_basis = proof
+    return _ImportChangelogCandidate(
+        changelog_path=changelog_path,
+        changelog_snapshot=changelog_snapshot,
+        entry_index=len(lines),
+        operation=operation,
+        after_sha256=after_sha256,
+        time_utc=time_utc,
+        task_id=task_id,
+        batch_run_id=batch_run_id,
+        integrity_basis=integrity_basis,
+    )
+
+
+def _import_changelog_summary(candidate: _ImportChangelogCandidate) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "changelog_path": str(candidate.changelog_path),
+        "entry_index": candidate.entry_index,
+        "operation": candidate.operation,
+        "time_utc": candidate.time_utc,
+        "after_sha256": candidate.after_sha256,
+        "integrity_check": candidate.integrity_basis,
+    }
+    if candidate.task_id is not None:
+        summary["task_id"] = candidate.task_id
+    if candidate.batch_run_id is not None:
+        summary["batch_run_id"] = candidate.batch_run_id
+    return summary
+
+
+def _valid_cached_import_changelog_summary(summary: object, expected_sha256: str) -> bool:
+    if not isinstance(summary, dict):
+        return False
+    data = cast(dict[str, object], summary)
+    entry_index = data.get("entry_index")
+    time_utc = data.get("time_utc")
+    return (
+        isinstance(data.get("changelog_path"), str)
+        and bool(data.get("changelog_path"))
+        and isinstance(entry_index, int)
+        and not isinstance(entry_index, bool)
+        and entry_index >= 1
+        and data.get("operation") in _IMPORT_INTEGRITY_OPERATIONS
+        and data.get("after_sha256") == expected_sha256
+        and isinstance(time_utc, str)
+        and _aware_datetime(time_utc) is not None
+        and data.get("integrity_check") in {"ok", "post_write_integrity_check"}
+    )
+
+
 def _matches_verification(record: dict[str, Any], identity: dict[str, int | str]) -> bool:
     # A reboot renumbers st_dev. The inode, timestamps and shared physical blocks
     # still identify the source, so the device is not compared.
     if any(record.get(key) != value for key, value in identity.items() if key != "device"):
         return False
-    return (
-        isinstance(record.get("sha256"), str)
+    sha256 = record.get("sha256")
+    if not (
+        isinstance(sha256, str)
         and isinstance(record.get("verified_at"), str)
-        and record.get("quick_check") == "ok"
         and record.get("record_sha256") == _source_verification_digest(record)
+    ):
+        return False
+    if record.get("quick_check") == "ok":
+        return True
+    return (
+        record.get("quick_check") == "skipped"
+        and record.get("integrity_check") == "ok"
+        and _valid_cached_import_changelog_summary(record.get("import_changelog_record"), sha256)
     )
 
 
@@ -988,9 +1188,11 @@ class TemporaryApfsReadonlyScratchDbClone:
         owner_pid: int | None = None,
         full_verify: bool = False,
         allow_pre_import_backup: bool = False,
+        verification_dir: str | os.PathLike[str] | None = None,
     ) -> None:
         self.requested_source = Path(source_db)
         self.allow_pre_import_backup = allow_pre_import_backup
+        self.verification_dir = Path(verification_dir) if verification_dir is not None else None
         self.backup: PreImportBackup | None = None
         self._new_verification: tuple[Path, tuple[int, int]] | None = None
         self.source_db = Path(source_db)
@@ -1001,8 +1203,11 @@ class TemporaryApfsReadonlyScratchDbClone:
         self.purpose = purpose
         self.owner_pid = owner_pid
         self.full_verify = full_verify
-        self.verification_mode: Literal["FULL", "REUSED"] | None = None
+        self.verification_mode: Literal["FULL", "REUSED", "REUSED_IMPORT_CHECK"] | None = None
         self.verification_record_time: str | None = None
+        self.verification_skipped_checks: tuple[str, ...] = ()
+        self.verification_clone_proof: str | None = None
+        self.verification_changelog_record: dict[str, Any] | None = None
         self.clone_path: Path | None = None
         self._clone_identity: tuple[int, int] | None = None
         self._source_snapshot: tuple[int, int, int, int, int, int] | None = None
@@ -1129,12 +1334,70 @@ class TemporaryApfsReadonlyScratchDbClone:
             record["source_sha256"] = self.backup.sha256
         record["verification_mode"] = self.verification_mode
         record["verification_record_time"] = self.verification_record_time
+        record["verification_skipped_checks"] = list(self.verification_skipped_checks)
+        if self.verification_clone_proof is not None:
+            record["verification_clone_proof"] = self.verification_clone_proof
+        if self.verification_changelog_record is not None:
+            record["verification_changelog_record"] = self.verification_changelog_record
         self._holder_identity = _atomic_write_json(
             self._holder_path, record
         )
 
+    def _verify_clone_with_import_changelog(
+        self, candidate: _ImportChangelogCandidate
+    ) -> tuple[str, str, tuple[str, ...]] | None:
+        source_before = _sqlite_file_snapshot(self.source_db)
+        clone_before = _sqlite_file_snapshot(self.path)
+        if source_before is None or source_before != self._source_snapshot:
+            raise ValueError("SQLite source changed during APFS clone verification")
+        if clone_before is None:
+            raise ValueError("APFS clone is not a regular SQLite file")
+        source_size = source_before[2]
+        clone_size = clone_before[2]
+        if clone_size != source_size:
+            raise ValueError(
+                f"APFS clone size mismatch: source_bytes={source_size}, clone_bytes={clone_size}"
+            )
+        source_digest = _sha256_file(self.source_db)
+        if _sqlite_file_snapshot(self.source_db) != source_before:
+            raise ValueError("SQLite source changed during APFS clone verification")
+        if _sqlite_file_snapshot(self.path) != clone_before:
+            raise ValueError("APFS clone changed during verification")
+        if source_digest != candidate.after_sha256:
+            return None
+        try:
+            changelog_unchanged = (
+                _regular_snapshot(candidate.changelog_path) == candidate.changelog_snapshot
+            )
+        except (OSError, ValueError):
+            return None
+        if (
+            not changelog_unchanged
+            or _pending_batch_integrity_marker_exists(self.source_db)
+            or _active_merge_write_issue(self.source_db) is not None
+        ):
+            return None
+        if _same_physical_blocks(self.source_db, self.path, source_size):
+            clone_proof = "same_physical_blocks"
+            skipped: tuple[str, ...] = ("clone_sha256", "quick_check")
+        else:
+            clone_digest = _sha256_file(self.path)
+            if clone_digest != source_digest:
+                raise ValueError("APFS clone SHA-256 mismatch")
+            clone_proof = "clone_sha256"
+            skipped = ("quick_check",)
+        if not _read_clone_structure(self.path):
+            return None
+        if _sqlite_file_snapshot(self.source_db) != source_before:
+            raise ValueError("SQLite source changed during APFS clone verification")
+        if _sqlite_file_snapshot(self.path) != clone_before:
+            raise ValueError("APFS clone changed during verification")
+        return source_digest, clone_proof, skipped
+
     def _verify_clone(self) -> None:
-        record_path, lock_path = _source_verification_paths(self.source_db)
+        record_path, lock_path = _source_verification_paths(
+            self.source_db, verification_dir=self.verification_dir
+        )
         # Serialize backup verification without leaving a new lock file on rejection.
         lock_fd = os.open(record_path.parent, os.O_RDONLY) if self.backup else os.open(
             lock_path,
@@ -1160,6 +1423,9 @@ class TemporaryApfsReadonlyScratchDbClone:
                     raise
                 self._full_verify_clone()
                 self.verification_mode = "FULL"
+                self.verification_skipped_checks = ()
+                self.verification_clone_proof = "clone_sha256"
+                self.verification_changelog_record = None
                 self.verification_record_time = datetime.now(UTC).isoformat(
                     timespec="seconds"
                 ).replace("+00:00", "Z")
@@ -1174,12 +1440,61 @@ class TemporaryApfsReadonlyScratchDbClone:
                     self.backup.require_digest(record["sha256"])
                 self.verification_mode = "REUSED"
                 self.verification_record_time = str(record["verified_at"])
+                self.verification_skipped_checks = (
+                    "source_sha256",
+                    "clone_sha256",
+                    "quick_check",
+                )
+                self.verification_clone_proof = "same_physical_blocks"
+                raw_summary = record.get("import_changelog_record")
+                self.verification_changelog_record = (
+                    dict(cast(dict[str, Any], raw_summary))
+                    if isinstance(raw_summary, dict)
+                    else None
+                )
                 return
+
+            if not self.full_verify and self.backup is None:
+                candidate = _import_changelog_candidate(self.source_db)
+                if candidate is not None:
+                    reused_import = self._verify_clone_with_import_changelog(candidate)
+                    if reused_import is not None:
+                        source_digest, clone_proof, skipped = reused_import
+                        summary = _import_changelog_summary(candidate)
+                        self.verification_mode = "REUSED_IMPORT_CHECK"
+                        self.verification_record_time = datetime.now(UTC).isoformat(
+                            timespec="seconds"
+                        ).replace("+00:00", "Z")
+                        self.verification_skipped_checks = skipped
+                        self.verification_clone_proof = clone_proof
+                        self.verification_changelog_record = summary
+                        current_identity = _source_verification_identity(self.source_db)
+                        if current_identity != identity:
+                            raise ValueError(
+                                "SQLite source changed before verification record publication"
+                            )
+                        verification = {
+                            **identity,
+                            "sha256": source_digest,
+                            "quick_check": "skipped",
+                            "integrity_check": "ok",
+                            "skipped_checks": list(skipped),
+                            "clone_proof": clone_proof,
+                            "import_changelog_record": summary,
+                            "verified_at": self.verification_record_time,
+                        }
+                        verification["record_sha256"] = _source_verification_digest(verification)
+                        if locked:
+                            _write_source_verification(record_path, verification)
+                        return
 
             source_digest = self._full_verify_clone()
             if self.backup:
                 self.backup.validate()
             self.verification_mode = "FULL"
+            self.verification_skipped_checks = ()
+            self.verification_clone_proof = "clone_sha256"
+            self.verification_changelog_record = None
             self.verification_record_time = datetime.now(UTC).isoformat(
                 timespec="seconds"
             ).replace("+00:00", "Z")
@@ -1289,6 +1604,7 @@ def _persistent_apfs_clone(
     clone_file: CloneFile | None = None,
     full_verify: bool = False,
     allow_pre_import_backup: bool = False,
+    verification_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, object]:
     if not destination.is_absolute() or ".." in destination.parts:
         raise ValueError("dest must be an absolute path without parent traversal")
@@ -1309,6 +1625,7 @@ def _persistent_apfs_clone(
         owner_pid=owner_pid,
         full_verify=full_verify,
         allow_pre_import_backup=allow_pre_import_backup,
+        verification_dir=verification_dir,
     )
     clone_identity: tuple[int, int] | None = None
     holder_identity: tuple[int, int] | None = None
@@ -1372,14 +1689,20 @@ def _persistent_apfs_clone(
         raise
 
     record = json.loads(sidecar.read_text(encoding="utf-8"))
-    return {
+    result: dict[str, object] = {
         "path": str(destination),
         "holder_path": str(sidecar),
         "writer_lock_path": str(writer_lock),
         "verification_mode": context.verification_mode,
         "verification_record_time": context.verification_record_time,
+        "verification_skipped_checks": list(context.verification_skipped_checks),
         "holder": record,
     }
+    if context.verification_clone_proof is not None:
+        result["verification_clone_proof"] = context.verification_clone_proof
+    if context.verification_changelog_record is not None:
+        result["verification_changelog_record"] = context.verification_changelog_record
+    return result
 
 
 def _record_from_sidecar(sidecar: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -2487,6 +2810,7 @@ def _clone_cli(
     now: datetime | None = None,
     *,
     allow_pre_import_backup: bool = False,
+    verification_dir: Path | None = None,
     retry: Sequence[str] = (),
 ) -> int:
     try:
@@ -2511,6 +2835,8 @@ def _clone_cli(
             options["full_verify"] = True
         if allow_pre_import_backup:
             options["allow_pre_import_backup"] = True
+        if verification_dir is not None:
+            options["verification_dir"] = verification_dir
         result = _persistent_apfs_clone(
             source, destination, holder=holder, purpose=purpose, owner_pid=owner_pid, **options
         )
@@ -2886,6 +3212,12 @@ def main(argv: list[str] | None = None) -> int:
     clone_parser.add_argument("--purpose")
     clone_parser.add_argument("--owner-pid", type=_positive_pid)
     clone_parser.add_argument("--full-verify", action="store_true")
+    clone_parser.add_argument(
+        "--verification-dir",
+        type=Path,
+        default=None,
+        help="override clone-source-verified directory below .task-data/_scratch",
+    )
     for command in (check_parser, clone_parser):
         command.add_argument(
             "--allow-pre-import-backup", action="store_true",
@@ -2926,6 +3258,7 @@ def main(argv: list[str] | None = None) -> int:
             args.full_verify,
             retry=sys.argv[1:] if argv is None else argv,
             allow_pre_import_backup=args.allow_pre_import_backup,
+            verification_dir=args.verification_dir,
         )
     if args.command == "holders":
         if args.report_only and args.delete_list is not None:

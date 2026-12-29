@@ -724,16 +724,15 @@ async def _screenshot(
     session_id: str,
     destination: Path,
     redact: bool,
-    max_period: int | None,
     row_count: int,
 ) -> None:
-    if redact and max_period is not None:
+    if redact:
         await _evaluate(
             cdp,
             session_id,
             "(() => { document.body.innerHTML = "
-            f"'<main><p>已檢查 {row_count} 筆資料列, 頁面期號 {max_period}. "
-            "超過挑選期終點的開獎號碼與命中資料已遮蔽。</p></main>'; })()",
+            f"'<main><p>已檢查 {row_count} 筆資料列. "
+            "超過挑選期終點的期號、開獎號碼與命中資料已遮蔽。</p></main>'; })()",
         )
     response = await cdp.command(
         "Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True}, session_id
@@ -842,10 +841,10 @@ def _result_for_route(
     if result == "打不開" and reason == "沒有看見可見的真實資料列":
         reason = _no_visible_rows_reason(route, state)
     latest_note = "最新開獎或前瞻頁" if route in LATEST_ROUTES else ""
-    if snapshot.max_period is not None and snapshot.max_period > _cutoff(route):
+    over_cutoff = snapshot.max_period is not None and snapshot.max_period > _cutoff(route)
+    if over_cutoff:
         note_parts = [
-            "超過挑選期終點",
-            f"畫面元素={snapshot.max_period_element or '未辨識'}",
+            "畫面含超過挑選期終點的資料；期號與內容已遮蔽"  # noqa: RUF001
         ]
         if latest_note:
             note_parts.append(latest_note)
@@ -858,8 +857,8 @@ def _result_for_route(
         seconds=elapsed,
         data_rows=snapshot.data_rows,
         reason=reason,
-        max_period=snapshot.max_period,
-        max_period_element=snapshot.max_period_element,
+        max_period=None if over_cutoff else snapshot.max_period,
+        max_period_element=None if over_cutoff else snapshot.max_period_element,
         note=note,
         screenshot=screenshot,
         requests=tuple(state.requests.values()),
@@ -961,7 +960,6 @@ async def _inspect_routes(
                 session_id,
                 screenshot_path,
                 snapshot.max_period is not None and snapshot.max_period > _cutoff(route),
-                snapshot.max_period,
                 snapshot.data_rows,
             )
             result = _result_for_route(

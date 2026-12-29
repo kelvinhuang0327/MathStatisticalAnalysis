@@ -13,6 +13,14 @@ assert subject_spec is not None and subject_spec.loader is not None
 subject = importlib.util.module_from_spec(subject_spec)
 sys.modules[subject_spec.name] = subject
 subject_spec.loader.exec_module(subject)
+
+
+class _PageResultLike(Protocol):
+    max_period: int | None
+    max_period_element: str | None
+    note: str
+
+
 app_routes = cast(Callable[[Path], tuple[str, ...]], subject.__dict__["app_routes"])
 classify_page = cast(Callable[..., tuple[str, str]], subject.__dict__["classify_page"])
 cutoff_for_route = cast(Callable[[str], int], subject.__dict__["_cutoff"])
@@ -45,6 +53,10 @@ official_local_start_environment = cast(
     Callable[[Path, dict[str, str] | None], dict[str, str]],
     subject.__dict__.get("official_local_start_environment"),
 )
+result_for_route = cast(
+    Callable[..., _PageResultLike], subject.__dict__["_result_for_route"]
+)
+write_outputs = cast(Callable[[Path, tuple[object, ...]], None], subject.__dict__["_write_outputs"])
 
 
 class _RequestRecordLike(Protocol):
@@ -223,6 +235,35 @@ def test_extract_periods_uses_only_visibly_labelled_period_values() -> None:
         "T539_EXTEND_115000296_c159da43 id 895052122"
     ) == (114000065, 115000011, 115000102)
     assert extract_periods("T539_EXTEND_115000296_c159da43 id 895052122") == ()
+
+
+def test_page_output_redacts_period_and_content_after_the_cutoff(tmp_path: Path) -> None:
+    snapshot = subject.PageSnapshot(
+        data_rows=1,
+        source_not_configured=False,
+        alert_visible=False,
+        loading_visible=False,
+        max_period=115000012,
+        max_period_element="td.period",
+        cutoff_notice_visible=False,
+    )
+    result = result_for_route(
+        "b649-current-forecast",
+        page_state_type(route="b649-current-forecast"),
+        snapshot,
+        False,
+        None,
+        0.25,
+        str(tmp_path / "page.png"),
+    )
+
+    assert result.max_period is None
+    assert result.max_period_element is None
+    assert "115000012" not in result.note
+    write_outputs(tmp_path, (result,))
+    output = (tmp_path / "pages.csv").read_text(encoding="utf-8-sig")
+    assert "115000012" not in output
+    assert "期號與內容已遮蔽" in output
 
 
 def test_official_local_start_uses_default_b649_scheduler_health_path(tmp_path: Path) -> None:

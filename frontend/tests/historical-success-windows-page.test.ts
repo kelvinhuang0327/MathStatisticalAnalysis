@@ -428,9 +428,14 @@ describe('HistoricalSuccessWindowsPage', () => {
     )
     const unconfigured = mount(HistoricalSuccessWindowsPage)
     await flushPromises()
-    expect(unconfigured.text()).toContain('尚缺既有 Historical Results 資料庫')
-    expect(unconfigured.text()).toContain('LOTTOLAB_HISTORICAL_RESULTS_DB')
+    expect(unconfigured.get('[data-testid="source-not-configured"]').text()).toContain(
+      '這一塊目前沒有資料來源',
+    )
+    expect(unconfigured.text()).not.toContain('尚缺既有 Historical Results 資料庫')
     expect(unconfigured.text()).not.toContain('/secret')
+    expect(fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes('/api/v1/historical-results/runs'),
+    )).toHaveLength(1)
     unconfigured.unmount()
 
     fetchMock.mockResolvedValueOnce(apiResponse(makeRunPage({ items: [], total_count: 0 })))

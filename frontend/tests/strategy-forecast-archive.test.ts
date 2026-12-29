@@ -624,7 +624,8 @@ describe('FullStrategyBacktestArchive', () => {
     expect(wrapper.find('[data-testid="v2-board-stub"]').exists()).toBe(true)
 
     await toggle.trigger('click')
-    expect(wrapper.find('[data-testid="v2-board-stub"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="v2-board-stub"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="v2-board-stub"]').isVisible()).toBe(false)
     wrapper.unmount()
   })
 

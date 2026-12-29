@@ -18,8 +18,9 @@ import {
   type Sealed084NativeCell,
 } from './sealed084Research'
 import { SEALED_084_COMMON_COMPARISON_SOURCE } from './sealed084ComparisonEvidence'
+import UnavailableSourceNotice from '../shared/UnavailableSourceNotice.vue'
 
-type PanelState = 'loading' | 'ready' | 'source_unavailable' | 'error'
+type PanelState = 'loading' | 'ready' | 'source_unavailable' | 'not-configured' | 'error'
 
 const props = defineProps<{ enabled: boolean }>()
 const panelState = ref<PanelState>('loading')
@@ -28,6 +29,8 @@ const replayResponse = ref<B649Sealed084ReplayResponse | null>(null)
 const errorMessage = ref('')
 let requestController: AbortController | undefined
 let loadedOnce = false
+
+const sourceNotConfigured = computed(() => panelState.value === 'not-configured')
 
 const sourceReady = computed(() =>
   panelState.value === 'ready' &&
@@ -65,6 +68,7 @@ const unexpectedRowCount = computed(() => {
 })
 
 async function loadReplay(): Promise<void> {
+  if (sourceNotConfigured.value) return
   requestController?.abort()
   requestController = new AbortController()
   const controller = requestController
@@ -87,12 +91,13 @@ async function loadReplay(): Promise<void> {
     const unavailable = errors.some((error) =>
       error instanceof B649Sealed084RequestError && error.kind === 'SOURCE_UNAVAILABLE',
     )
+    const notConfigured = errors.some(isNotConfiguredError)
     errorMessage.value = unavailable
       ? '尚缺 SHA-256 核驗且符合截止期的 084 封存來源；請設定 LOTTOLAB_B649_SEALED084_SOURCE_ROOT。'
       : errors[0] instanceof Error
         ? errors[0].message
         : '084 封存研究來源狀態無法讀取。'
-    panelState.value = unavailable ? 'source_unavailable' : 'error'
+    panelState.value = notConfigured ? 'not-configured' : unavailable ? 'source_unavailable' : 'error'
     return
   }
 
@@ -103,6 +108,11 @@ async function loadReplay(): Promise<void> {
   }
 
   panelState.value = 'ready'
+}
+
+function isNotConfiguredError(error: unknown): boolean {
+  return error instanceof B649Sealed084RequestError &&
+    error.errorCode?.toUpperCase().includes('NOT_CONFIGURED') === true
 }
 
 function cellStatusLabel(cell: Sealed084NativeCell): string {
@@ -156,7 +166,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="sealed-084-panel" aria-labelledby="sealed-084-heading" data-testid="sealed-084-panel">
+  <UnavailableSourceNotice
+    v-if="sourceNotConfigured"
+    reason="尚未設定 084 封存研究資料來源。"
+  />
+  <section v-else class="sealed-084-panel" aria-labelledby="sealed-084-heading" data-testid="sealed-084-panel">
     <header class="sealed-084-panel__header">
       <div>
         <p class="sealed-084-panel__eyebrow">獨立研究回放 · BIG_LOTTO</p>

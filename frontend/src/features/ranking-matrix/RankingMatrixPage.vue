@@ -522,7 +522,10 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <Sealed084ResearchPanel v-if="selectedLottery === 'BIG_LOTTO'" :enabled="pageState !== 'loading'" />
+    <Sealed084ResearchPanel
+      v-show="selectedLottery === 'BIG_LOTTO'"
+      :enabled="selectedLottery === 'BIG_LOTTO' && pageState !== 'loading'"
+    />
 
     <StructuralExpectedMax
       :cells="structuralCells"

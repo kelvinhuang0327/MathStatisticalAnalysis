@@ -13,6 +13,7 @@ import {
   type HistoricalImportRunPage,
 } from '../../api/historicalImports'
 import DrawHistoryPage from '../draw-history/DrawHistoryPage.vue'
+import UnavailableSourceNotice from '../shared/UnavailableSourceNotice.vue'
 import { lotteryTypeDisplayLabel } from '../../utils/lotteryDisplayLabel'
 import { isOptionalIsoCalendarDate } from '../../utils/isoDate'
 
@@ -27,6 +28,7 @@ const ingestionMessage = ref('')
 const imports = ref<HistoricalImportRunPage | null>(null)
 const importsState = ref<State>('loading')
 const importsMessage = ref('')
+const importsRequested = ref(false)
 const runFilters = reactive({
   status: '',
   operationType: '',
@@ -150,6 +152,13 @@ async function loadHistoricalImports(): Promise<void> {
   }
 }
 
+function openImports(): void {
+  activeTab.value = 'imports'
+  if (importsRequested.value) return
+  importsRequested.value = true
+  void loadHistoricalImports()
+}
+
 function resetRunFilters(): void {
   runFilters.status = ''
   runFilters.operationType = ''
@@ -171,7 +180,6 @@ function isAbort(error: unknown): boolean {
 
 onMounted(() => {
   void loadIngestionRuns()
-  void loadHistoricalImports()
 })
 onBeforeUnmount(() => {
   unmounted = true
@@ -198,7 +206,7 @@ onBeforeUnmount(() => {
     <nav class="tab-list" aria-label="History sections">
       <button class="button" type="button" :aria-pressed="activeTab === 'draws'" @click="activeTab = 'draws'">Draw History</button>
       <button class="button" type="button" :aria-pressed="activeTab === 'ingestion'" @click="activeTab = 'ingestion'">Ingestion History</button>
-      <button class="button" type="button" :aria-pressed="activeTab === 'imports'" @click="activeTab = 'imports'">Historical Import Runs</button>
+      <button class="button" type="button" :aria-pressed="activeTab === 'imports'" @click="openImports">Historical Import Runs</button>
     </nav>
 
     <DrawHistoryPage v-if="activeTab === 'draws'" />
@@ -266,7 +274,10 @@ onBeforeUnmount(() => {
       <h2 id="historical-imports-title">Historical Import Runs</h2>
       <p class="page-intro">Metadata only. “Idempotent replay” means repeated import identity handling—not lottery replay.</p>
       <p v-if="importsState === 'loading'" class="state-panel">Loading historical imports…</p>
-      <div v-else-if="importsState === 'not-configured'" class="state-panel state-panel--warning"><p>Historical Results storage is not configured.</p><button class="button button--quiet" type="button" @click="loadHistoricalImports">Retry</button></div>
+      <UnavailableSourceNotice
+        v-else-if="importsState === 'not-configured'"
+        reason="尚未設定 Historical Results 資料庫。"
+      />
       <div v-else-if="importsState === 'error'" class="state-panel state-panel--error"><p>{{ importsMessage }}</p><button class="button button--quiet" type="button" @click="loadHistoricalImports">Retry</button></div>
       <p v-else-if="importsState === 'empty'" class="state-panel">No completed historical import runs are available.</p>
       <div v-else-if="imports" class="table-wrap">

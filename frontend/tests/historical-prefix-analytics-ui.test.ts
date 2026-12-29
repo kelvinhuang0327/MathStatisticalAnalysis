@@ -434,8 +434,14 @@ describe('Historical Prefix Analytics panel', () => {
     await wrapper.get('.prefix-analytics__toggle').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('SOURCE_NOT_CONFIGURED')
-    expect(wrapper.text()).toContain('PREFIX_SOURCE_NOT_CONFIGURED')
+    expect(wrapper.get('[data-testid="source-not-configured"]').text()).toContain(
+      '這一塊目前沒有資料來源',
+    )
+    expect(wrapper.text()).not.toContain('PREFIX_SOURCE_NOT_CONFIGURED')
+    expect(fetchMock.mock.calls.filter(([input]) => {
+      const url = new URL(String(input), 'http://localhost')
+      return url.pathname === RANKINGS_URL || url.pathname === STRATEGIES_URL
+    })).toHaveLength(2)
     wrapper.unmount()
   })
 

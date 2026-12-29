@@ -24,6 +24,7 @@ const errorMessage = ref('')
 const statusFilter = ref<FullStrategyArchiveStatusFilter>('ALL')
 const performanceFilter = ref<FullStrategyArchivePerformanceFilter>('ALL')
 const showV2ResearchBoard = ref(false)
+const hasOpenedV2ResearchBoard = ref(false)
 
 let requestController: AbortController | null = null
 let requestGeneration = 0
@@ -100,6 +101,11 @@ function windowStatus(record: B649MultiTicketRecord): string {
 function isPositiveDelta(record: B649MultiTicketRecord): boolean {
   const metrics = getFullStrategyArchiveMetrics(record)
   return metrics !== null && metrics.deltaSign > 0
+}
+
+function toggleV2ResearchBoard(): void {
+  showV2ResearchBoard.value = !showV2ResearchBoard.value
+  if (showV2ResearchBoard.value) hasOpenedV2ResearchBoard.value = true
 }
 
 onMounted(() => {
@@ -304,12 +310,12 @@ onBeforeUnmount(() => {
         class="archive-button"
         aria-label="V2 回測研究看板"
         :aria-expanded="showV2ResearchBoard"
-        @click="showV2ResearchBoard = !showV2ResearchBoard"
+        @click="toggleV2ResearchBoard"
       >
         {{ showV2ResearchBoard ? '收起 V2 回測研究看板' : '開啟 V2 回測研究看板' }}
       </button>
     </div>
-    <V2BacktestResearchBoard v-if="showV2ResearchBoard" />
+    <V2BacktestResearchBoard v-if="hasOpenedV2ResearchBoard" v-show="showV2ResearchBoard" />
   </section>
 </template>
 

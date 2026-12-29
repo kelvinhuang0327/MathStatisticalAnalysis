@@ -121,6 +121,28 @@ describe('084 independent research panel', () => {
     wrapper.unmount()
   })
 
+  it('collapses an explicitly not-configured source and does not retry either endpoint', async () => {
+    const fetchMock = installFetch(
+      { error_code: 'SOURCE_ROOT_NOT_CONFIGURED', message: 'not configured' },
+      { error_code: 'SOURCE_ROOT_NOT_CONFIGURED', message: 'not configured' },
+      503,
+      503,
+    )
+    const wrapper = mount(Sealed084ResearchPanel, { props: { enabled: true } })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="source-not-configured"]').text()).toContain(
+      '這一塊目前沒有資料來源',
+    )
+    expect(wrapper.find('[data-testid="sealed-084-panel"]').exists()).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await wrapper.setProps({ enabled: false })
+    await wrapper.setProps({ enabled: true })
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it('leaves a missing window blank with an explicit status', async () => {
     const payload = {
       ...sealed084ReplayFixture,

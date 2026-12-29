@@ -199,6 +199,9 @@ describe('History workspace', () => {
       .findAll('button')
       .map((button) => button.text())
     expect(tabs).toEqual(['Draw History', 'Ingestion History', 'Historical Import Runs'])
+    expect(fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes('/api/v1/historical-results/runs'),
+    )).toHaveLength(0)
 
     await wrapper
       .get('nav[aria-label="History sections"]')
@@ -220,12 +223,76 @@ describe('History workspace', () => {
       .findAll('button')[2]
       ?.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('Historical Results storage is not configured')
-    expect(wrapper.find('.state-panel--warning').exists()).toBe(true)
+    const sourceNotice = wrapper.get('[data-testid="source-not-configured"]')
+    expect(sourceNotice.element.tagName).toBe('DETAILS')
+    expect((sourceNotice.element as HTMLDetailsElement).open).toBe(false)
+    expect(sourceNotice.text()).toContain(
+      '這一塊目前沒有資料來源',
+    )
+    await sourceNotice.get('summary').trigger('click')
+    expect((sourceNotice.element as HTMLDetailsElement).open).toBe(true)
+    expect(sourceNotice.text()).toContain('尚未設定 Historical Results 資料庫')
+    expect(wrapper.text()).not.toContain('Historical Results storage is not configured')
+    expect(wrapper.find('.state-panel--warning').exists()).toBe(false)
     expect(wrapper.find('.state-panel--error').exists()).toBe(false)
+    expect(fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes('/api/v1/historical-results/runs'),
+    )).toHaveLength(1)
     expect(wrapper.text()).not.toContain('Run replay')
     expect(wrapper.text()).not.toContain('Delete')
     wrapper.unmount()
+  })
+
+  it('keeps historical import data visible and keeps other 5xx errors retryable', async () => {
+    const importPage = {
+      items: [{
+        run_id: 'import-run-1',
+        import_identity_sha256: 'a'.repeat(64),
+        source_kind: 'FIXTURE',
+        status: 'COMPLETED',
+        strategy_count: 1,
+        draw_count: 12,
+        portfolio_count: 1,
+        started_at: '2026-01-01T00:00:00Z',
+        completed_at: '2026-01-01T00:01:00Z',
+        is_idempotent_replay: false,
+      }],
+      total_count: 1,
+      limit: 50,
+      offset: 0,
+    }
+    fetchMock.mockImplementation((input) => {
+      const url = String(input)
+      if (url.includes('/api/v1/historical-results/runs')) return Promise.resolve(apiResponse(importPage))
+      return Promise.resolve(apiResponse({ error_code: 'TEST_NO_SOURCE' }, 503))
+    })
+    const available = mount(HistoryPage)
+    await flushPromises()
+    await available.get('nav[aria-label="History sections"]').findAll('button')[2]!.trigger('click')
+    await flushPromises()
+    expect(available.text()).toContain('import-run-1')
+    expect(available.find('[data-testid="source-not-configured"]').exists()).toBe(false)
+    available.unmount()
+
+    fetchMock.mockReset()
+    fetchMock.mockImplementation((input) => {
+      const url = String(input)
+      if (url.includes('/api/v1/historical-results/runs')) {
+        return Promise.resolve(apiResponse({
+          error_code: 'HISTORICAL_RESULTS_TEMPORARILY_UNAVAILABLE',
+          message: 'Temporary service failure',
+        }, 503))
+      }
+      return Promise.resolve(apiResponse({ error_code: 'TEST_NO_SOURCE' }, 503))
+    })
+    const unavailable = mount(HistoryPage)
+    await flushPromises()
+    await unavailable.get('nav[aria-label="History sections"]').findAll('button')[2]!.trigger('click')
+    await flushPromises()
+    expect(unavailable.get('.state-panel--error').text()).toContain('Temporary service failure')
+    expect(unavailable.find('[data-testid="source-not-configured"]').exists()).toBe(false)
+    expect(unavailable.find('.state-panel--error button').exists()).toBe(true)
+    unavailable.unmount()
   })
 
   it('renders a neutral fallback when a failed run has no error summary', async () => {
@@ -374,7 +441,7 @@ describe('History workspace', () => {
 
     wrapper.unmount()
 
-    expect(signals).toHaveLength(3)
+    expect(signals).toHaveLength(2)
     expect(signals.every((signal) => signal?.aborted)).toBe(true)
   })
 

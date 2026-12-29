@@ -427,14 +427,56 @@ describe('V2 backtest research board', () => {
     invalidWrapper.unmount()
 
     const unavailableFetch = vi.fn().mockResolvedValue(
-      jsonResponse({ error_code: 'B649_RESEARCH_BOARD_V2_NOT_CONFIGURED', message: 'not configured' }, 503),
+      jsonResponse({ error_code: 'B649_RESEARCH_BOARD_V2_UNAVAILABLE', message: 'temporarily unavailable' }, 503),
     )
     vi.stubGlobal('fetch', unavailableFetch)
     const unavailableWrapper = mount(V2BacktestResearchBoard)
     await flushPromises()
-    expect(unavailableWrapper.get('[aria-live="assertive"]').text()).toContain('尚缺經核驗的 B649 研究榜來源')
-    expect(unavailableWrapper.get('[aria-live="assertive"]').text()).toContain('LOTTOLAB_B649_RESEARCH_BOARD_V2_ROOT')
-    expect(unavailableWrapper.get('[aria-live="assertive"]').text()).not.toContain('not configured')
+    expect(unavailableWrapper.get('[aria-live="assertive"]').text()).toContain('服務不可用（HTTP 503）')
+    expect(unavailableWrapper.find('button').text()).toContain('重新讀取 V2 摘要')
     unavailableWrapper.unmount()
+
+    const notConfiguredFetch = vi.fn().mockResolvedValue(
+      jsonResponse({ error_code: 'B649_RESEARCH_BOARD_V2_NOT_CONFIGURED', message: 'not configured' }, 503),
+    )
+    vi.stubGlobal('fetch', notConfiguredFetch)
+    const notConfiguredWrapper = mount(V2BacktestResearchBoard)
+    await flushPromises()
+    expect(notConfiguredWrapper.get('[data-testid="source-not-configured"]').text()).toContain(
+      '這一塊目前沒有資料來源',
+    )
+    expect(notConfiguredWrapper.find('.v2-board').exists()).toBe(false)
+    expect(notConfiguredFetch).toHaveBeenCalledTimes(1)
+    notConfiguredWrapper.unmount()
+  })
+
+  it('collapses methods and rankings blocks when their explicit source is not configured', async () => {
+    const notConfiguredFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://localhost').pathname
+      if (path.endsWith('/summary')) return jsonResponse(summary())
+      return jsonResponse({ error_code: 'B649_RESEARCH_BOARD_V2_NOT_CONFIGURED', message: 'not configured' }, 503)
+    })
+    vi.stubGlobal('fetch', notConfiguredFetch)
+
+    const wrapper = mount(V2BacktestResearchBoard)
+    await flushPromises()
+    await flushPromises()
+    expect(notConfiguredFetch).toHaveBeenCalledTimes(3)
+
+    await wrapper.get('#v2-methods-tab').trigger('click')
+    await flushPromises()
+    const methodsNotice = wrapper.get('[data-testid="source-not-configured"]')
+    expect(methodsNotice.element.tagName).toBe('DETAILS')
+    expect((methodsNotice.element as HTMLDetailsElement).open).toBe(false)
+    expect(methodsNotice.text()).toContain('B649 Research Backtests V2 methods')
+
+    await wrapper.get('#v2-rankings-tab').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="source-not-configured"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="source-not-configured"]').text()).toContain(
+      'B649 Research Backtests V2 rankings',
+    )
+    expect(notConfiguredFetch).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
   })
 })

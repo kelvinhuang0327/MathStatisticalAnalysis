@@ -15,6 +15,7 @@ import {
   type HistoricalPrefixAnalyticsReplayResponse,
   type HistoricalPrefixAnalyticsStrategyIdentity,
 } from '../../api/historicalPrefixAnalytics'
+import UnavailableSourceNotice from '../shared/UnavailableSourceNotice.vue'
 
 type QueryState = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
@@ -33,6 +34,10 @@ const selectedStrategy = ref<HistoricalPrefixAnalyticsStrategyIdentity | null>(n
 const replayState = ref<QueryState>('idle')
 const replay = ref<HistoricalPrefixAnalyticsReplayResponse | null>(null)
 const replayError = ref<unknown>(null)
+
+const sourceNotConfigured = computed(() =>
+  [rankingsError.value, overviewError.value, replayError.value].some(isNotConfiguredError),
+)
 
 const hasStarted = ref(false)
 const canReplayPrevious = computed(() => (replay.value?.offset ?? 0) > 0)
@@ -64,7 +69,13 @@ function toggleOpen(): void {
   void loadOverview(overviewPrefixCount.value)
 }
 
+function isNotConfiguredError(error: unknown): boolean {
+  return error instanceof HistoricalPrefixAnalyticsRequestError &&
+    error.errorCode?.toUpperCase().includes('NOT_CONFIGURED') === true
+}
+
 async function loadRankings(): Promise<void> {
+  if (sourceNotConfigured.value) return
   const generation = ++rankingsGeneration
   rankingsController?.abort()
   const controller = new AbortController()
@@ -88,6 +99,7 @@ async function loadRankings(): Promise<void> {
 async function loadOverview(
   prefixCount: HistoricalPrefixAnalyticsOverviewPrefixCount,
 ): Promise<void> {
+  if (sourceNotConfigured.value) return
   const generation = ++overviewGeneration
   overviewController?.abort()
   const controller = new AbortController()
@@ -130,6 +142,7 @@ function replayControlsChanged(): void {
 }
 
 async function loadReplay(offset = 0): Promise<void> {
+  if (sourceNotConfigured.value) return
   const strategy = selectedStrategy.value
   if (strategy === null) return
 
@@ -222,7 +235,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="prefix-analytics" aria-labelledby="prefix-analytics-title">
+  <UnavailableSourceNotice
+    v-if="sourceNotConfigured"
+    reason="尚未設定 Historical Prefix Analytics 正式資料來源。"
+  />
+  <section v-else class="prefix-analytics" aria-labelledby="prefix-analytics-title">
     <p
       class="prefix-analytics__boundary"
       data-testid="prefix-analytics-provider-status"

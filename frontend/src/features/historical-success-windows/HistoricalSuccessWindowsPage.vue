@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import type { LotteryType } from '../../api/strategies'
 import { lotteryTypeDisplayLabel } from '../../utils/lotteryDisplayLabel'
+import UnavailableSourceNotice from '../shared/UnavailableSourceNotice.vue'
 import PrefixAnalyticsPanel from './PrefixAnalyticsPanel.vue'
 import {
   getHistoricalSuccessFeatureCohortDiagnostics,
@@ -1302,10 +1303,10 @@ onBeforeUnmount(() => {
       </div>
 
       <p v-if="runsState === 'loading'" class="research-state">Loading persisted run metadata…</p>
-      <div v-else-if="runsState === 'not-configured'" class="research-state research-state--notice">
-        <span>尚缺既有 Historical Results 資料庫；請設定 <code>LOTTOLAB_HISTORICAL_RESULTS_DB</code>。</span>
-        <button class="button button--quiet" type="button" @click="loadRuns()">Retry</button>
-      </div>
+      <UnavailableSourceNotice
+        v-else-if="runsState === 'not-configured'"
+        reason="尚未設定 Historical Results 資料庫。"
+      />
       <div v-else-if="runsState === 'empty'" class="research-state">
         <strong>No completed Historical Results runs are available.</strong>
         <button class="button button--quiet" type="button" @click="loadRuns()">Reload</button>

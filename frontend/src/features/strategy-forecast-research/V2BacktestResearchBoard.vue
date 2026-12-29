@@ -17,9 +17,10 @@ import {
   B649ResearchBacktestsRequestError,
   type B649ResearchBacktestRankingsQuery,
 } from '../../api/b649ResearchBacktests'
+import UnavailableSourceNotice from '../shared/UnavailableSourceNotice.vue'
 
 type BoardTab = 'methods' | 'rankings'
-type LoadState = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+type LoadState = 'idle' | 'loading' | 'ready' | 'empty' | 'error' | 'not-configured'
 
 interface RankingSelection {
   cohort: string
@@ -61,6 +62,7 @@ const methodsPage = ref<B649ResearchBacktestMethodsPage | null>(null)
 const methodsOffset = ref(0)
 const methodIdFilter = ref('')
 const methodStatusFilter = ref('ALL')
+const rankingsSourceNotConfigured = ref(false)
 
 let summaryController: AbortController | null = null
 let groupController: AbortController | null = null
@@ -109,6 +111,7 @@ const rankingsPreviousOffset = computed(() => Math.max(0, rankingsOffset.value -
 const rankingsNextOffset = computed(() => rankingsOffset.value + B649_RESEARCH_BACKTEST_PAGE_SIZE)
 
 async function loadSummary(): Promise<void> {
+  if (summaryState.value === 'not-configured') return
   summaryController?.abort()
   const controller = new AbortController()
   summaryController = controller
@@ -147,7 +150,7 @@ async function loadSummary(): Promise<void> {
     if (controller.signal.aborted || isAbortError(error) || generation !== summaryGeneration) return
     summary.value = null
     summaryError.value = errorMessage(error)
-    summaryState.value = 'error'
+    summaryState.value = isNotConfiguredError(error) ? 'not-configured' : 'error'
   } finally {
     if (summaryController === controller) summaryController = null
   }
@@ -155,7 +158,7 @@ async function loadSummary(): Promise<void> {
 
 async function loadMethods(): Promise<void> {
   const current = summary.value
-  if (!current) return
+  if (!current || methodsState.value === 'not-configured') return
   methodsController?.abort()
   const controller = new AbortController()
   methodsController = controller
@@ -191,13 +194,17 @@ async function loadMethods(): Promise<void> {
     if (controller.signal.aborted || isAbortError(error) || generation !== methodsGeneration) return
     methodsPage.value = null
     methodsError.value = errorMessage(error)
-    methodsState.value = 'error'
+    methodsState.value = isNotConfiguredError(error) ? 'not-configured' : 'error'
   } finally {
     if (methodsController === controller) methodsController = null
   }
 }
 
 async function loadComparisonGroups(selection: RankingSelection): Promise<void> {
+  if (rankingsSourceNotConfigured.value) {
+    groupState.value = 'not-configured'
+    return
+  }
   groupController?.abort()
   rankingsController?.abort()
   const controller = new AbortController()
@@ -289,13 +296,18 @@ async function loadComparisonGroups(selection: RankingSelection): Promise<void> 
     if (controller.signal.aborted || isAbortError(error) || generation !== groupGeneration) return
     comparisonGroups.value = []
     groupError.value = errorMessage(error)
-    groupState.value = 'error'
+    if (isNotConfiguredError(error)) rankingsSourceNotConfigured.value = true
+    groupState.value = rankingsSourceNotConfigured.value ? 'not-configured' : 'error'
   } finally {
     if (groupController === controller) groupController = null
   }
 }
 
 async function loadRankingPage(): Promise<void> {
+  if (rankingsSourceNotConfigured.value) {
+    rankingsState.value = 'not-configured'
+    return
+  }
   const selection = rankingSelection.value
   const group = selectedGroup.value
   if (!selection || !group) return
@@ -341,7 +353,8 @@ async function loadRankingPage(): Promise<void> {
     if (controller.signal.aborted || isAbortError(error) || generation !== rankingsGeneration) return
     rankingsPage.value = null
     rankingsError.value = errorMessage(error)
-    rankingsState.value = 'error'
+    if (isNotConfiguredError(error)) rankingsSourceNotConfigured.value = true
+    rankingsState.value = rankingsSourceNotConfigured.value ? 'not-configured' : 'error'
   } finally {
     if (rankingsController === controller) rankingsController = null
   }
@@ -362,11 +375,13 @@ function assertRankingPageSelection(
 }
 
 function retryMethods(): void {
-  void loadMethods()
+  if (methodsState.value !== 'not-configured') void loadMethods()
 }
 
 function retryRankings(): void {
-  if (rankingSelection.value) void loadComparisonGroups(rankingSelection.value)
+  if (!rankingsSourceNotConfigured.value && rankingSelection.value) {
+    void loadComparisonGroups(rankingSelection.value)
+  }
 }
 
 function formatRate(value: string | null | undefined): string {
@@ -428,6 +443,11 @@ function errorMessage(error: unknown): string {
   return '未知查詢錯誤。'
 }
 
+function isNotConfiguredError(error: unknown): boolean {
+  return error instanceof B649ResearchBacktestsRequestError &&
+    error.errorCode?.toUpperCase().includes('NOT_CONFIGURED') === true
+}
+
 function isAbortError(error: unknown): error is DOMException {
   return error instanceof Error && error.name === 'AbortError'
 }
@@ -476,7 +496,7 @@ watch(
       methodsOffset.value = 0
       return
     }
-    if (summary.value) void loadMethods()
+    if (summary.value && methodsState.value !== 'not-configured') void loadMethods()
   },
 )
 
@@ -493,7 +513,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="v2-board" aria-labelledby="v2-board-title">
+  <UnavailableSourceNotice
+    v-if="summaryState === 'not-configured'"
+    reason="尚未設定 B649 Research Backtests V2 來源。"
+  />
+  <section v-else class="v2-board" aria-labelledby="v2-board-title">
     <div class="v2-heading">
       <div>
         <p class="v2-eyebrow">唯讀研究資料 · V2</p>
@@ -565,7 +589,7 @@ onBeforeUnmount(() => {
         role="tabpanel"
         aria-labelledby="v2-methods-tab"
       >
-        <div class="v2-controls">
+        <div v-if="methodsState !== 'not-configured'" class="v2-controls">
           <label>
             <span>Method ID（完全相符）</span>
             <input
@@ -592,6 +616,10 @@ onBeforeUnmount(() => {
         <p v-if="methodsState === 'loading'" class="v2-state" role="status">
           正在讀取 methods 第 {{ Math.floor(methodsOffset / B649_RESEARCH_BACKTEST_PAGE_SIZE) + 1 }} 頁…
         </p>
+        <UnavailableSourceNotice
+          v-else-if="methodsState === 'not-configured'"
+          reason="尚未設定 B649 Research Backtests V2 methods 來源。"
+        />
         <div v-else-if="methodsState === 'error'" class="v2-state v2-state--error" role="group" aria-live="assertive">
           <strong>{{ errorKind(methodsError) }}</strong>
           <span>{{ methodsError }}</span>
@@ -709,7 +737,7 @@ onBeforeUnmount(() => {
         role="tabpanel"
         aria-labelledby="v2-rankings-tab"
       >
-        <div class="v2-controls v2-ranking-controls">
+        <div v-if="!rankingsSourceNotConfigured" class="v2-controls v2-ranking-controls">
           <label>
             <span>歷史 cohort</span>
             <select v-model="selectedCohort" aria-label="V2 歷史 cohort">
@@ -748,6 +776,10 @@ onBeforeUnmount(() => {
         <p v-if="groupState === 'loading'" class="v2-state" role="status">
           正在逐頁讀取此 cohort／K／窗口／獎項口徑的比較群組目錄…
         </p>
+        <UnavailableSourceNotice
+          v-else-if="groupState === 'not-configured'"
+          reason="尚未設定 B649 Research Backtests V2 rankings 來源。"
+        />
         <div v-else-if="groupState === 'error'" class="v2-state v2-state--error" role="group" aria-live="assertive">
           <strong>{{ errorKind(groupError) }}</strong>
           <span>{{ groupError }}</span>
@@ -756,11 +788,11 @@ onBeforeUnmount(() => {
         <p v-else-if="groupState === 'empty'" class="v2-state" role="status">
           此組 cohort、K、窗口及獎項口徑沒有排名資料，因此沒有可比較群組。
         </p>
-        <p v-else-if="groupState === 'ready' && !selectedGroupKey" class="v2-state" role="status">
+        <p v-else-if="groupState === 'ready' && !selectedGroupKey && !rankingsSourceNotConfigured" class="v2-state" role="status">
           找到 {{ comparisonGroups.length }} 個不同比較群組。請選定一個 draw set 與有效分母後再查看排名。
         </p>
 
-        <p v-if="selectedGroup" class="v2-selected-group" aria-live="polite">
+        <p v-if="selectedGroup && !rankingsSourceNotConfigured" class="v2-selected-group" aria-live="polite">
           單一群組：{{ selectedGroup.targetDrawSetIdentity }} · {{ selectedGroup.lotteryType }} ·
           有效分母 {{ selectedGroup.eligibleDraws }}。名次保留 API 原始值與順序。
         </p>
@@ -768,6 +800,10 @@ onBeforeUnmount(() => {
         <p v-if="rankingsState === 'loading'" class="v2-state" role="status">
           正在讀取所選比較群組的歷史排名…
         </p>
+        <UnavailableSourceNotice
+          v-else-if="rankingsState === 'not-configured'"
+          reason="尚未設定 B649 Research Backtests V2 rankings 來源。"
+        />
         <div v-else-if="rankingsState === 'error'" class="v2-state v2-state--error" role="group" aria-live="assertive">
           <strong>{{ errorKind(rankingsError) }}</strong>
           <span>{{ rankingsError }}</span>

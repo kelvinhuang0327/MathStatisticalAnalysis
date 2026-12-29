@@ -4028,3 +4028,41 @@ def test_finish_clone_release_is_owner_scoped_and_failure_is_nonfatal(
     assert attempted == [(own, "finished-task")]
     assert "OWNED_CLONES_PENDING=1" in output
     assert "CLONE_RELEASE_RESULT=" in output and "exit=2" in output
+
+
+def test_finish_releases_only_owned_clone_and_succeeds_when_release_fails(
+    tmp_path: Path,
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = "finish-clone-release-e2e"
+    registered = _run_guard(code, "--goal", "synthetic finish clone release")
+    assert registered.returncode == 0
+
+    own_clone = tmp_path / "owned.sqlite3"
+    other_clone = tmp_path / "other.sqlite3"
+    own_sidecar = Path(f"{own_clone}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    other_sidecar = Path(f"{other_clone}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    own_sidecar.write_text(json.dumps({"holder": code}), encoding="utf-8")
+    other_sidecar.write_text(json.dumps({"holder": "unrelated-task"}), encoding="utf-8")
+    attempted: list[tuple[Path, str]] = []
+
+    def failed(clone: Path, holder: str, *, keep: bool) -> int:
+        assert keep is False
+        attempted.append((clone, holder))
+        return 2
+
+    monkeypatch.setattr(msa_scratch_clone_guard, "_release_cli", failed)
+    monkeypatch.setattr(
+        sys, "argv", ["msa_start", "--finish", code, "--result", "951"]
+    )
+    with pytest.raises(SystemExit) as finished:
+        run_guard_module.main()
+    output = capsys.readouterr().out
+    assert finished.value.code == 0
+    assert attempted == [(own_clone, code)]
+    assert "FINISHED=" in output
+    assert "OWNED_CLONES_PENDING=1" in output
+    assert "CLONE_RELEASE_RESULT=" in output and "exit=2" in output
+    assert own_sidecar.exists() and other_sidecar.exists()

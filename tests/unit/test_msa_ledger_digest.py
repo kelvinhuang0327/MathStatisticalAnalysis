@@ -1,8 +1,45 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from tools.msa_ledger_digest import build_digest
+from tools.msa_ledger_digest import (
+    PR_CI_HISTORY_MAX_BYTES,
+    PR_CI_HISTORY_MAX_RECORDS,
+    build_digest,
+)
+
+
+def _merged_ci_pr(
+    number: int,
+    head: str,
+    observed_at: datetime,
+    *,
+    repository: str = "owner/repo",
+    status: str = "PASS",
+) -> dict[str, object]:
+    check_status, conclusion = {
+        "PASS": ("COMPLETED", "SUCCESS"),
+        "FAIL": ("COMPLETED", "FAILURE"),
+        "CANCELLED": ("COMPLETED", "CANCELLED"),
+        "SKIPPED": ("COMPLETED", "SKIPPED"),
+        "PENDING": ("IN_PROGRESS", None),
+    }.get(status, ("COMPLETED", "SUCCESS"))
+    return {
+        "number": number,
+        "repository": repository,
+        "state": "MERGED",
+        "url": f"https://github.com/{repository}/pull/{number}",
+        "headRefOid": head,
+        "prDetailsStatus": "DETAILED",
+        "prDetailObservedAt": observed_at.isoformat(),
+        "statusCheckRollup": (
+            []
+            if status == "MISSING"
+            else [{"status": check_status, "conclusion": conclusion, "headRefOid": head}]
+        ),
+    }
 
 
 def test_digest_baselines_alerts_and_keeps_acceptance_layers_separate() -> None:
@@ -473,6 +510,267 @@ def test_replacement_requires_reciprocal_unique_same_repo_non_stale_evidence() -
     stale = replacement_status([old, successor], stale=True)
     assert stale["replacement_status"] == "UNKNOWN"
     assert stale["effective_pr"] is None
+
+
+def test_merged_ci_history_is_shown_as_historical_not_current_on_summary_only() -> None:
+    now = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    observed = now - timedelta(minutes=8)
+    head = "a" * 40
+    chain = {
+        "code": "merged-task",
+        "status": "COMPLETED",
+        "pr": 1245,
+        "last_activity": now.isoformat(),
+    }
+    detailed = _merged_ci_pr(1245, head, observed)
+    first = build_digest([chain], [detailed], [], now=now, previous={}, pr_stale=False)
+    assert first["tasks"][0]["pr_ci"] == "PASS"
+    assert first["state"]["pr_ci_history"][0]["observed_at"] == "2026-12-29T15:52:00Z"
+
+    summary = dict(detailed, prDetailsStatus="SUMMARY")
+    summary.pop("statusCheckRollup")
+    summary.pop("prDetailObservedAt")
+    second_now = now + timedelta(minutes=5)
+    second = build_digest(
+        [chain], [summary], [], now=second_now, previous=first["state"], pr_stale=False
+    )
+    row = second["tasks"][0]
+    evidence = second["handoff_7d"]["pr_ci_evidence"]
+    assert row["pr_ci"] == "UNKNOWN"
+    assert row["pr_ci_reason"] == "SUMMARY_ONLY"
+    assert row["historical_pr_ci"]["status"] == "PASS"
+    assert row["historical_pr_ci"]["head_oid"] == head
+    assert row["historical_pr_ci"]["observed_at"] == "2026-12-29T15:52:00Z"
+    assert evidence["current_status_counts"] == {"UNKNOWN": 1}
+    assert evidence["historical_status_counts"] == {"PASS": 1}
+    assert evidence["summary_only_chains"] == 1
+    assert evidence["history_matched_summary_only_chains"] == 1
+    assert evidence["summary_coverage_numerator"] == 1
+    assert evidence["summary_coverage_denominator"] == 1
+    assert second["handoff_7d"]["completion_rate"] == first["handoff_7d"]["completion_rate"]
+
+
+def test_merged_ci_history_does_not_cross_repo_pr_head_or_replacement_identity() -> None:
+    now = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    history = build_digest(
+        [{"code": "old", "status": "COMPLETED", "pr": 1047}],
+        [_merged_ci_pr(1047, "a" * 40, now - timedelta(minutes=5))],
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )["state"]
+
+    mismatches: list[tuple[int, str, str, dict[str, object]]] = [
+        (1047, "owner/repo", "b" * 40, {}),
+        (1047, "other/repo", "a" * 40, {}),
+        (1048, "owner/repo", "a" * 40, {}),
+        (1047, "owner/repo", "short", {}),
+        (1047, "owner/repo", "a" * 40, {"checksHeadOid": "b" * 40}),
+    ]
+    for pr_number, repository, head, extra in mismatches:
+        summary = {
+            "number": pr_number,
+            "repository": repository,
+            "state": "MERGED",
+            "headRefOid": head,
+            "prDetailsStatus": "SUMMARY",
+            **extra,
+        }
+        row = build_digest(
+            [{"code": "same", "status": "COMPLETED", "pr": pr_number}],
+            [summary],
+            [],
+            now=now + timedelta(minutes=1),
+            previous=history,
+            pr_stale=False,
+        )["tasks"][0]
+        assert row["pr_ci"] == "UNKNOWN"
+        assert row["historical_pr_ci"] is None
+
+    ambiguous = _merged_ci_pr(1047, "a" * 40, now, status="PASS")
+    duplicate = dict(ambiguous, headRefOid="b" * 40)
+    ambiguous_row = build_digest(
+        [{"code": "ambiguous", "status": "COMPLETED", "pr": 1047}],
+        [ambiguous, duplicate],
+        [],
+        now=now,
+        previous=history,
+        pr_stale=False,
+    )["tasks"][0]
+    assert ambiguous_row["pr_ci"] == "UNKNOWN"
+    assert ambiguous_row["historical_pr_ci"] is None
+
+    old = {
+        "number": 1047,
+        "repository": "owner/repo",
+        "url": "https://github.com/owner/repo/pull/1047",
+        "state": "CLOSED",
+        "body": "Superseded by #1053",
+    }
+    successor = {
+        "number": 1053,
+        "repository": "owner/repo",
+        "url": "https://github.com/owner/repo/pull/1053",
+        "state": "MERGED",
+        "headRefOid": "c" * 40,
+        "prDetailsStatus": "SUMMARY",
+        "body": "Supersedes #1047",
+    }
+    replacement_row = build_digest(
+        [{"code": "replacement", "status": "COMPLETED", "pr": 1047}],
+        [old, successor],
+        [],
+        now=now + timedelta(minutes=1),
+        previous=history,
+        pr_stale=False,
+    )["tasks"][0]
+    assert replacement_row["effective_pr"] == 1053
+    assert replacement_row["pr_ci_reason"] == "SUMMARY_ONLY"
+    assert replacement_row["historical_pr_ci"] is None
+
+
+def test_same_head_new_failure_replaces_prior_pass_and_terminal_states_stay_distinct() -> None:
+    now = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    head = "d" * 40
+    chain = {"code": "merged", "status": "COMPLETED", "pr": 1249}
+    first = build_digest(
+        [chain],
+        [_merged_ci_pr(1249, head, now - timedelta(minutes=10), status="PASS")],
+        [],
+        now=now,
+        previous={},
+        pr_stale=False,
+    )
+    failure = build_digest(
+        [chain],
+        [_merged_ci_pr(1249, head, now - timedelta(minutes=1), status="FAIL")],
+        [],
+        now=now,
+        previous=first["state"],
+        pr_stale=False,
+    )
+    assert failure["tasks"][0]["pr_ci"] == "FAIL"
+    assert failure["tasks"][0]["pr_ci_reason"] == "CHECK_FAILURE"
+    assert failure["tasks"][0]["historical_pr_ci"] is None
+    assert failure["state"]["pr_ci_history"][0]["status"] == "FAIL"
+
+    summary = dict(_merged_ci_pr(1249, head, now, status="PASS"), prDetailsStatus="SUMMARY")
+    summary.pop("statusCheckRollup")
+    summary.pop("prDetailObservedAt")
+    later = build_digest(
+        [chain],
+        [summary],
+        [],
+        now=now + timedelta(minutes=2),
+        previous=failure["state"],
+        pr_stale=False,
+    )
+    assert later["tasks"][0]["pr_ci"] == "UNKNOWN"
+    assert later["tasks"][0]["historical_pr_ci"]["status"] == "FAIL"
+
+    expected = {
+        "CANCELLED": "CANCELLED",
+        "SKIPPED": "SKIPPED",
+        "PENDING": "PENDING",
+        "MISSING": "MISSING",
+    }
+    for source_status, expected_status in expected.items():
+        result = build_digest(
+            [{"code": source_status, "status": "COMPLETED", "pr": 1252}],
+            [_merged_ci_pr(1252, head, now, status=source_status)],
+            [],
+            now=now,
+            previous={},
+            pr_stale=False,
+        )
+        assert result["tasks"][0]["pr_ci"] == expected_status
+        assert result["state"]["pr_ci_history"][0]["status"] == expected_status
+
+
+def test_pr_ci_history_compatibility_expiry_corruption_and_recomputable_counts() -> None:
+    now = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    expired: dict[str, object] = {
+        "repository": "owner/repo",
+        "pr_number": 1,
+        "head_oid": "a" * 40,
+        "status": "PASS",
+        "reason": "CHECKS_SUCCESS",
+        "observed_at": (now - timedelta(days=366)).isoformat(),
+        "source": "DETAILED_MERGED_PR",
+    }
+    malformed = dict(expired, pr_number=2, head_oid="short", observed_at=now.isoformat())
+    future = dict(expired, pr_number=3, observed_at=(now + timedelta(minutes=1)).isoformat())
+    conflicting_pass = dict(expired, pr_number=4, observed_at=now.isoformat())
+    conflicting_fail = dict(
+        conflicting_pass,
+        status="FAIL",
+        reason="CHECK_FAILURE",
+    )
+    previous: dict[str, Any] = {
+        "initialized": True,
+        "active_alert_keys": ["pr:1:ci-failed"],
+        "pr_ci_history": [expired, malformed, future, conflicting_pass, conflicting_fail],
+    }
+    result = build_digest([], None, [], now=now, previous=previous, pr_stale=True)
+    evidence = result["handoff_7d"]["pr_ci_evidence"]
+    assert result["state"]["active_alert_keys"] == ["pr:1:ci-failed"]
+    assert result["state"]["pr_ci_history"] == []
+    assert evidence["history_retained_records"] == 0
+    assert evidence["history_rejected_prior_records"] == 5
+    assert evidence["summary_coverage_numerator"] == 0
+    assert evidence["summary_coverage_denominator"] == 0
+    assert evidence["summary_coverage_rate"] is None
+    assert result["handoff_7d"]["completion_rate"] == {
+        "numerator": 0,
+        "denominator": 0,
+        "rate": None,
+    }
+
+    legacy_state: dict[str, Any] = {"initialized": True, "active_alert_keys": []}
+    legacy = build_digest([], None, [], now=now, previous=legacy_state, pr_stale=True)
+    assert legacy["state"]["pr_ci_history"] == []
+    corrupt_state = dict(legacy_state, pr_ci_history="not-a-list")
+    corrupt = build_digest([], None, [], now=now, previous=corrupt_state, pr_stale=True)
+    assert corrupt["state"]["pr_ci_history"] == []
+    assert corrupt["handoff_7d"]["pr_ci_evidence"]["history_rejected_prior_records"] == 1
+
+
+def test_pr_ci_history_has_deterministic_record_and_byte_bounds() -> None:
+    now = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    records: list[dict[str, object]] = []
+    for index in range(PR_CI_HISTORY_MAX_RECORDS):
+        repository = f"{'o' * 39}/{'r' * 96}{index:04d}"
+        records.append(
+            {
+                "repository": repository,
+                "pr_number": index + 1,
+                "head_oid": f"{index:040x}",
+                "status": "PASS",
+                "reason": "CHECKS_SUCCESS",
+                "observed_at": (now - timedelta(seconds=index)).isoformat(),
+                "source": "DETAILED_MERGED_PR",
+            }
+        )
+    previous: dict[str, Any] = {
+        "initialized": True,
+        "active_alert_keys": [],
+        "pr_ci_history": records,
+    }
+    first = build_digest([], None, [], now=now, previous=previous, pr_stale=False)
+    second = build_digest([], None, [], now=now, previous=previous, pr_stale=False)
+    state_records = first["state"]["pr_ci_history"]
+    serialized = json.dumps(
+        state_records, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    evidence = first["handoff_7d"]["pr_ci_evidence"]
+    assert first["state"] == second["state"]
+    assert evidence == second["handoff_7d"]["pr_ci_evidence"]
+    assert len(state_records) <= PR_CI_HISTORY_MAX_RECORDS
+    assert len(serialized.encode("utf-8")) <= PR_CI_HISTORY_MAX_BYTES
+    assert evidence["history_retained_records"] == len(state_records)
+    assert evidence["history_capacity_evicted_records"] == len(records) - len(state_records)
+    assert evidence["history_capacity_evicted_records"] > 0
 
 
 def test_ci_states_are_distinct_and_bound_to_the_current_head() -> None:

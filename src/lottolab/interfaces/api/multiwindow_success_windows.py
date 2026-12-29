@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
+import zlib
 from collections.abc import Callable
+from contextlib import suppress
 from decimal import (
     MAX_EMAX,
     MAX_PREC,
@@ -16,10 +20,11 @@ from decimal import (
 )
 from functools import cache
 from pathlib import Path as FilePath
+from tempfile import NamedTemporaryFile
 from typing import Annotated
 
 from fastapi import APIRouter, Path, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from lottolab.application.holdout.promotion import load_selection_ends
@@ -194,6 +199,21 @@ class MultiWindowRowView(BaseModel):
     lift_vs_null: ExactRationalView | None
     raw_p_value: ExactRationalView | None
     by_adjusted_p_value: ExactRationalView | None
+    observed_winning_target_rate_exact_ref: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    observed_ticket_winning_rate_exact_ref: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    null_single_ticket_probability_exact_ref: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    null_portfolio_probability_exact_ref: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    by_adjusted_p_value_exact_ref: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evidence_status: str
 
     @classmethod
@@ -283,6 +303,9 @@ class MultiWindowSuccessWindowsResponse(BaseModel):
     family_size: int
     rows: list[MultiWindowRowView]
     stability: list[StabilityDeltaView]
+    displayed_exact_rational_binary: list[tuple[str, str]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     source_authority: str
 
     @classmethod
@@ -340,7 +363,7 @@ def create_multiwindow_success_windows_router(
     )
     def get_t539_success_windows(
         run_id: RunId, exact: bool = Query(default=False)
-    ) -> MultiWindowSuccessWindowsResponse | JSONResponse:
+    ) -> MultiWindowSuccessWindowsResponse | JSONResponse | Response:
         return _query(
             run_id=run_id,
             source_reader_factory=t539_source_reader_factory,
@@ -365,7 +388,7 @@ def create_multiwindow_success_windows_router(
     )
     def get_p638_success_windows(
         run_id: RunId, exact: bool = Query(default=False)
-    ) -> MultiWindowSuccessWindowsResponse | JSONResponse:
+    ) -> MultiWindowSuccessWindowsResponse | JSONResponse | Response:
         return _query(
             run_id=run_id,
             source_reader_factory=p638_source_reader_factory,
@@ -392,7 +415,7 @@ def _query(
     unavailable_message: str,
     result_cache: MultiWindowSuccessWindowsResultCache | None,
     exact: bool,
-) -> MultiWindowSuccessWindowsResponse | JSONResponse:
+) -> MultiWindowSuccessWindowsResponse | JSONResponse | Response:
     if source_reader_factory is None:
         return _json_error(503, not_configured_code, not_configured_message)
     try:
@@ -421,6 +444,10 @@ def _query(
     if cache_context is None:
         return _response_format(query_source(), exact=exact)
     key, key_is_current = cache_context
+    if not exact:
+        compact_body = _read_compact_response_cache(result_cache, key, key_is_current)
+        if compact_body is not None:
+            return _gzip_response(compact_body)
     try:
         response = result_cache.get_or_compute(
             key,
@@ -435,21 +462,122 @@ def _query(
         )
     except (OSError, TypeError, ValueError):
         response = query_source()
+    if isinstance(response, MultiWindowSuccessWindowsResponse):
+        compact_body = _compact_response_bytes(response)
+        _write_compact_response_cache(result_cache, key, compact_body)
+        return response if exact else _gzip_response(compact_body)
     return _response_format(response, exact=exact)
 
 
 def _response_format(
     response: MultiWindowSuccessWindowsResponse | JSONResponse, *, exact: bool
-) -> MultiWindowSuccessWindowsResponse | JSONResponse:
-    """Keep the cache in the legacy exact shape and slim only the default HTTP view."""
+) -> MultiWindowSuccessWindowsResponse | JSONResponse | Response:
+    """Keep exact responses byte-stable and pack only displayed fractions by default."""
     if exact or isinstance(response, JSONResponse):
         return response
-    return _without_exact_fractions(response)
+    return _gzip_response(_compact_response_bytes(response))
+
+
+def _compact_response_bytes(response: MultiWindowSuccessWindowsResponse) -> bytes:
+    compact = _without_exact_fractions(response)
+    return gzip.compress(compact.model_dump_json().encode("utf-8"), mtime=0)
+
+
+def _gzip_response(content: bytes) -> Response:
+    return Response(
+        content=content,
+        media_type="application/json",
+        headers={"Content-Encoding": "gzip"},
+    )
+
+
+_COMPACT_RESPONSE_CACHE_PREFIX = "mwsw-compact1-"
+_MAX_COMPACT_RESPONSE_CACHE_BYTES = 1_000_000
+
+
+def _compact_response_cache_path(
+    result_cache: MultiWindowSuccessWindowsResultCache, key: str
+) -> FilePath:
+    return result_cache.directory / f"{_COMPACT_RESPONSE_CACHE_PREFIX}{key}.gz"
+
+
+def _read_compact_response_cache(
+    result_cache: MultiWindowSuccessWindowsResultCache,
+    key: str,
+    key_is_current: Callable[[], bool],
+) -> bytes | None:
+    path = _compact_response_cache_path(result_cache, key)
+    try:
+        if path.stat().st_size > _MAX_COMPACT_RESPONSE_CACHE_BYTES:
+            path.unlink()
+            return None
+        content = path.read_bytes()
+        gzip.decompress(content)
+        if key_is_current():
+            return content
+        path.unlink()
+    except FileNotFoundError:
+        return None
+    except (EOFError, OSError, zlib.error):
+        with suppress(OSError):
+            path.unlink()
+    return None
+
+
+def _write_compact_response_cache(
+    result_cache: MultiWindowSuccessWindowsResultCache, key: str, content: bytes
+) -> None:
+    if len(content) > _MAX_COMPACT_RESPONSE_CACHE_BYTES:
+        return
+    temporary: FilePath | None = None
+    try:
+        result_cache.directory.mkdir(parents=True, exist_ok=True)
+        path = _compact_response_cache_path(result_cache, key)
+        with NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{_COMPACT_RESPONSE_CACHE_PREFIX}{key}.",
+            suffix=".tmp",
+            dir=result_cache.directory,
+            delete=False,
+        ) as stream:
+            temporary = FilePath(stream.name)
+            temporary_path = temporary
+            stream.write(content)
+            stream.flush()
+        temporary_path.replace(path)
+    except OSError:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink()
 
 
 def _without_exact_fractions(
     response: MultiWindowSuccessWindowsResponse,
 ) -> MultiWindowSuccessWindowsResponse:
+    exact_pairs: dict[tuple[str, str], int] = {}
+    exact_binary: list[tuple[str, str]] = []
+
+    def exact_ref(value: ExactRationalView | None) -> int | None:
+        if value is None or value.numerator is None or value.denominator is None:
+            return None
+        pair = (value.numerator, value.denominator)
+        if pair not in exact_pairs:
+            exact_pairs[pair] = len(exact_binary)
+            exact_binary.append(
+                (
+                    base64.b64encode(_unsigned_integer_bytes(pair[0])).decode("ascii"),
+                    base64.b64encode(_unsigned_integer_bytes(pair[1])).decode("ascii"),
+                )
+            )
+        return exact_pairs[pair]
+
+    for row in response.rows:
+        exact_ref(row.observed_winning_target_rate)
+        exact_ref(row.observed_ticket_winning_rate)
+        exact_ref(row.null_single_ticket_probability)
+        exact_ref(row.null_portfolio_probability)
+        exact_ref(row.by_adjusted_p_value)
+
     def compact(value: ExactRationalView | None) -> ExactRationalView | None:
         if value is None:
             return None
@@ -474,6 +602,17 @@ def _without_exact_fractions(
                 "lift_vs_null": compact(row.lift_vs_null),
                 "raw_p_value": compact(row.raw_p_value),
                 "by_adjusted_p_value": compact(row.by_adjusted_p_value),
+                "observed_winning_target_rate_exact_ref": exact_ref(
+                    row.observed_winning_target_rate
+                ),
+                "observed_ticket_winning_rate_exact_ref": exact_ref(
+                    row.observed_ticket_winning_rate
+                ),
+                "null_single_ticket_probability_exact_ref": exact_ref(
+                    row.null_single_ticket_probability
+                ),
+                "null_portfolio_probability_exact_ref": exact_ref(row.null_portfolio_probability),
+                "by_adjusted_p_value_exact_ref": exact_ref(row.by_adjusted_p_value),
             }
         )
         for row in response.rows
@@ -489,8 +628,26 @@ def _without_exact_fractions(
         for item in response.stability
     ]
     return response.model_copy(
-        update={"null_contract": null_contract, "rows": rows, "stability": stability}
+        update={
+            "null_contract": null_contract,
+            "rows": rows,
+            "stability": stability,
+            "displayed_exact_rational_binary": exact_binary,
+        }
     )
+
+
+def _unsigned_integer_bytes(value: str) -> bytes:
+    """Encode a canonical decimal integer without Python's string digit limit."""
+    if value == "0":
+        return b"\x00"
+    if not value or value.startswith("-") or not value.isascii() or not value.isdigit():
+        raise ValueError("exact p-value integer is not a canonical unsigned decimal")
+    number = 0
+    for offset in range(0, len(value), 9):
+        chunk = value[offset : offset + 9]
+        number = number * (10 ** len(chunk)) + int(chunk)
+    return number.to_bytes(max(1, (number.bit_length() + 7) // 8), "big")
 
 
 def _result_cache_context(

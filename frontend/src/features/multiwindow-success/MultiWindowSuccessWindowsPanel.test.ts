@@ -9,7 +9,7 @@ import MultiWindowSuccessWindowsPanel from './MultiWindowSuccessWindowsPanel.vue
 describe('MultiWindowSuccessWindowsPanel', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('requests exact fractions and exposes a tiny adjusted p-value magnitude without changing its text', async () => {
+  it('requests compact fractions and preserves a tiny adjusted p-value magnitude', async () => {
     const response = structuredClone(multiwindowSuccessWindows)
     response.rows[0]!.by_adjusted_p_value = {
       numerator: '1',
@@ -31,7 +31,7 @@ describe('MultiWindowSuccessWindowsPanel', () => {
 
     const adjustedPValue = wrapper.find('tbody tr:first-child td:nth-child(6)')
     expect(fetchMock).toHaveBeenCalledWith(
-      '/api/v1/t539-historical/runs/SYNTHETIC_T539_RUN/success-windows?exact=true',
+      '/api/v1/t539-historical/runs/SYNTHETIC_T539_RUN/success-windows',
       expect.objectContaining({ method: 'GET' }),
     )
     expect(adjustedPValue.text()).toBe(`0.000000000000000000 (1/${`1${'0'.repeat(30)}`})`)

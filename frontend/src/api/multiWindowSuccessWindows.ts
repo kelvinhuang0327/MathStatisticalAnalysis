@@ -91,8 +91,78 @@ async function requestMultiWindow<T extends MultiWindowSuccessWindowsResponse>(
 
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) throw requestError(response.status, payload)
-  if (!isMultiWindowResponse(payload, runId, lotteryType)) throw malformedResponse()
-  return payload as T
+  const restoredPayload = restoreCompactExactRationals(payload)
+  if (!isMultiWindowResponse(restoredPayload, runId, lotteryType)) throw malformedResponse()
+  return restoredPayload as T
+}
+
+function restoreCompactExactRationals(value: unknown): unknown {
+  if (!isRecord(value) || !Array.isArray(value.displayed_exact_rational_binary)) return value
+  if (!Array.isArray(value.rows)) throw malformedResponse()
+
+  const dictionary = value.displayed_exact_rational_binary
+  const usedReferences = new Set<number>()
+  const exactFields = [
+    ['observed_winning_target_rate', 'observed_winning_target_rate_exact_ref'],
+    ['observed_ticket_winning_rate', 'observed_ticket_winning_rate_exact_ref'],
+    ['null_single_ticket_probability', 'null_single_ticket_probability_exact_ref'],
+    ['null_portfolio_probability', 'null_portfolio_probability_exact_ref'],
+    ['by_adjusted_p_value', 'by_adjusted_p_value_exact_ref'],
+  ] as const
+  for (const rowValue of value.rows) {
+    if (!isRecord(rowValue)) throw malformedResponse()
+    for (const [fieldName, referenceName] of exactFields) {
+      const reference = rowValue[referenceName]
+      if (reference === null || reference === undefined) continue
+      if (typeof reference !== 'number' || !Number.isInteger(reference) || reference < 0) {
+        throw malformedResponse()
+      }
+      const exactPair: unknown = dictionary[reference]
+      if (
+        !Array.isArray(exactPair) ||
+        exactPair.length !== 2 ||
+        typeof exactPair[0] !== 'string' ||
+        typeof exactPair[1] !== 'string'
+      ) {
+        throw malformedResponse()
+      }
+      const rational = rowValue[fieldName]
+      if (
+        !isRecord(rational) ||
+        rational.numerator !== null ||
+        rational.denominator !== null
+      ) {
+        throw malformedResponse()
+      }
+      rowValue[fieldName] = {
+        ...rational,
+        numerator: decodeUnsignedInteger(exactPair[0]),
+        denominator: decodeUnsignedInteger(exactPair[1]),
+      }
+      usedReferences.add(reference)
+      delete rowValue[referenceName]
+    }
+  }
+  if (usedReferences.size !== dictionary.length) throw malformedResponse()
+  delete value.displayed_exact_rational_binary
+  return value
+}
+
+function decodeUnsignedInteger(value: string): string {
+  let binary: string
+  try {
+    binary = atob(value)
+  } catch {
+    throw malformedResponse()
+  }
+  if (!binary.length || (binary.length > 1 && binary.charCodeAt(0) === 0) || btoa(binary) !== value) {
+    throw malformedResponse()
+  }
+  let hex = ''
+  for (let index = 0; index < binary.length; index += 1) {
+    hex += binary.charCodeAt(index).toString(16).padStart(2, '0')
+  }
+  return BigInt(`0x${hex}`).toString(10)
 }
 
 function requestError(status: number, payload: unknown): MultiWindowSuccessWindowsRequestError {

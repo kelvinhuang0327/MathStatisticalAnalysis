@@ -59,8 +59,8 @@ async function load(): Promise<void> {
   try {
     const response =
       lottery === 'P638'
-        ? await getP638MultiWindowSuccessWindows(runId, currentController.signal, { exact: true })
-        : await getT539MultiWindowSuccessWindows(runId, currentController.signal, { exact: true })
+        ? await getP638MultiWindowSuccessWindows(runId, currentController.signal)
+        : await getT539MultiWindowSuccessWindows(runId, currentController.signal)
     if (currentGeneration !== generation || props.runId !== runId || props.lottery !== lottery) return
     result.value = response
     state.value = response.rows.length ? 'ready' : 'empty'

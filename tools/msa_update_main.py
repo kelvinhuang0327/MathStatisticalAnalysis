@@ -897,37 +897,35 @@ def _print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
     manager = msa_delete.DeleteManager(runtime, msa_delete._capture_execution_guard(runtime))
     manager._batch_cache_enabled = True
     manager._superseded_batch = list(candidates)
-    manager.prepare_recent_conversation_paths([str(path) for path in candidates])
     manager._collect_protections()
     manager._processes_using_worktree(candidates[0])
     setup_seconds = time.monotonic() - preview_started - discovery_seconds
     allowed: list[Path] = []
     estimated_bytes: dict[Path, int | None] = {}
     blocked: dict[str, int] = {}
+    process_snapshot = manager._worktree_process_assessments
+    recent_candidates: list[Path] = []
+    for path in candidates:
+        if process_snapshot is not None and process_snapshot.get(path.resolve()):
+            blocked["程序使用中"] = blocked.get("程序使用中", 0) + 1
+        else:
+            recent_candidates.append(path)
+    manager.prepare_recent_conversation_paths([str(path) for path in recent_candidates])
 
     def assess(path: Path) -> Any:
         return msa_delete.assess_recent_use(manager, str(path))
 
     with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
-        assessments = list(executor.map(assess, candidates))
+        assessments = list(executor.map(assess, recent_candidates))
     recent_seconds = time.monotonic() - preview_started - discovery_seconds - setup_seconds
     idle: list[Path] = []
-    for path, assessment in zip(candidates, assessments, strict=True):
+    for path, assessment in zip(recent_candidates, assessments, strict=True):
         manager.cache_recent_use_assessment(str(path), assessment)
         if assessment.recent or assessment.error:
             category = "24 小時內使用" if assessment.recent else "無法確認近期使用狀態"
             blocked[category] = blocked.get(category, 0) + 1
         else:
             idle.append(path)
-    process_snapshot = manager._worktree_process_assessments
-    if process_snapshot is not None:
-        without_active_processes: list[Path] = []
-        for path in idle:
-            if process_snapshot.get(path.resolve()):
-                blocked["程序使用中"] = blocked.get("程序使用中", 0) + 1
-            else:
-                without_active_processes.append(path)
-        idle = without_active_processes
     with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
         decisions = list(executor.map(manager.evaluate, (str(path) for path in idle)))
     decision_seconds = (
@@ -1072,13 +1070,24 @@ def _remove_merged_locked(
     def judge(item: tuple[Path, Any]) -> Any:
         return manager.evaluate(str(item[0]))
 
-    # These scans only read, and none of them removes anything, so they run
-    # side by side. The recheck after the confirmation stays one at a time.
+    # These scans only read, and none of them removes anything. Collect the
+    # process inventory once, then avoid recent-use and size scans for blocked
+    # worktrees. The recheck after the confirmation stays one at a time.
+    manager._collect_protections()
+    manager._processes_using_worktree(candidates[0])
+    process_snapshot = manager._worktree_process_assessments
+    recent_candidates: list[tuple[Path, str]] = []
+    for path, name in zip(candidates, names, strict=True):
+        if process_snapshot is not None and process_snapshot.get(path.resolve()):
+            blocked += 1
+            blocked_reasons["程序使用中"] = blocked_reasons.get("程序使用中", 0) + 1
+        else:
+            recent_candidates.append((path, name))
     with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
-        manager.prepare_recent_conversation_paths(names)
-        assessments = executor.map(assess, names)
+        manager.prepare_recent_conversation_paths([name for _, name in recent_candidates])
+        assessments = executor.map(assess, (name for _, name in recent_candidates))
         idle: list[Path] = []
-        for path, name, assessment in zip(candidates, names, assessments, strict=True):
+        for (path, name), assessment in zip(recent_candidates, assessments, strict=True):
             manager.cache_recent_use_assessment(name, assessment)
             # Recently used ones are certain to be blocked: do not measure them.
             if assessment.recent or assessment.error:
@@ -1087,19 +1096,6 @@ def _remove_merged_locked(
                 blocked_reasons[category] = blocked_reasons.get(category, 0) + 1
             else:
                 idle.append(path)
-        manager._collect_protections()
-        if idle:
-            manager._processes_using_worktree(idle[0])
-            process_snapshot = manager._worktree_process_assessments
-            if process_snapshot is not None:
-                without_active_processes: list[Path] = []
-                for path in idle:
-                    if process_snapshot.get(path.resolve()):
-                        blocked += 1
-                        blocked_reasons["程序使用中"] = blocked_reasons.get("程序使用中", 0) + 1
-                    else:
-                        without_active_processes.append(path)
-                idle = without_active_processes
         ranked = _ranked_by_private_size(msa_delete, idle)
         for start in range(0, len(ranked), REMOVE_SCAN_WORKERS):
             if len(targets) >= limit:

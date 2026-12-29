@@ -240,8 +240,10 @@ class OfficialRankingRow(BaseModel):
     )
     structural_comparison_note: str | None = Field(
         default=None,
-        description="Evidence note when a structural comparison uses different dataset identities.",
+        exclude_if=lambda value: value is None,
+        description="Draw evidence note: matched.",
     )
+
     predictive_gain_ci_low: float | None = Field(
         default=None,
         description="95% exact (Clopper-Pearson) lower bound of the predictive gain. Display only.",
@@ -1276,7 +1278,20 @@ def create_replay_backfill_router(
                 include_excluded,
                 lambda: ranking_response(selected_store, lottery_type, window, include_excluded),
             )
-            return add_source_parity(cached_response, selected_store, lottery_type.value)
+            response = add_source_parity(cached_response, selected_store, lottery_type.value)
+            for rows_key in ("items", "excluded_items"):
+                rows = response.get(rows_key)
+                if isinstance(rows, list):
+                    ranking_rows = cast(list[JsonObject], rows)
+                    response[rows_key] = [
+                        {
+                            key: value
+                            for key, value in row.items()
+                            if key != "structural_comparison_note" or value is not None
+                        }
+                        for row in ranking_rows
+                    ]
+            return response
         except Exception:
             return _error(503, "REPLAY_BACKFILL_UNAVAILABLE")
 

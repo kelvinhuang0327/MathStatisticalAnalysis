@@ -31,6 +31,7 @@ if not __package__:
 from lottolab.application.holdout.promotion import DrawReadMode, draw_upper_bound
 from lottolab.interfaces.cli.power_status import parse_pmset_battery_output
 from tools import msa_backup_retention as backup_retention
+from tools import msa_import_queue_takeover as queue_takeover
 from tools import msa_merge as merge
 from tools.msa_merge_lineage_decisions import (
     _RUN_LINKS_COHORT_SQL,
@@ -94,6 +95,7 @@ class Item:
     initial_backup_unknown: int = 0
     retained_backup_signature: list[object] | None = None
     expected_target_identity: dict[str, Any] | None = None
+    take_over_lineage: bool = False
 
 
 class _QueueSpaceLease:
@@ -307,7 +309,13 @@ def _check_source_paths(sources: list[Path]) -> None:
         )
 
 
-def _inventory(sources: list[Path], target: Path) -> list[Item]:
+def _inventory(
+    sources: list[Path],
+    target: Path,
+    *,
+    clone_target: Path | None = None,
+    take_over_sources: frozenset[Path] = frozenset(),
+) -> list[Item]:
     items: list[Item] = []
     seen_sources: set[Path] = set()
     seen_strategies: set[tuple[str, str]] = set()
@@ -327,7 +335,22 @@ def _inventory(sources: list[Path], target: Path) -> list[Item]:
         )
         merge._verify_store_commit(manifest["store_commit"])
         merge._check_target(target, source)
-        if merge._activated_holds(target, source):
+        take_over_lineage = source in take_over_sources
+        if take_over_lineage:
+            merge._verify_takeover_selection_bounds(source)
+            takeover = merge._plan_takeover(
+                target,
+                source,
+                merge._takeover_evidence_directory(
+                    merge.canonical_project_root(), target, clone_target
+                ),
+            )
+            merge._guard_takeover_source_parity_plan(
+                takeover,
+                merge._source_parity_registry_snapshot()[0],
+                allow_names=(),
+            )
+        elif merge._activated_holds(target, source):
             raise ValueError(f"{source}: import would hold previously activated cohorts")
         initial = estimate_stage(
             source, target, floor_bytes=clone_space_requirement(source.stat().st_size)
@@ -337,7 +360,16 @@ def _inventory(sources: list[Path], target: Path) -> list[Item]:
         estimate = estimate_space(
             initial.stage_bytes, initial.cells, initial.tickets, floor_bytes=initial.floor_bytes
         )
-        items.append(Item(source, estimate, strategies, stage_sha256, manifest_sha256))
+        items.append(
+            Item(
+                source,
+                estimate,
+                strategies,
+                stage_sha256,
+                manifest_sha256,
+                take_over_lineage=take_over_lineage,
+            )
+        )
         print(f"SOURCE_CHECK_OK {source}", flush=True)
     items.sort(key=lambda item: (item.estimate.required_bytes, str(item.source)))
     for index, item in enumerate(items):
@@ -517,6 +549,7 @@ def _plan(
     *,
     clone_target: Path | None = None,
     space_lease: _QueueSpaceLease | None = None,
+    take_over_sources: frozenset[Path] = frozenset(),
 ) -> tuple[list[Item], list[str]]:
     merge._check_batch_integrity_pending(target)
     _check_source_paths(sources)
@@ -537,7 +570,17 @@ def _plan(
     initial_backup_paths = tuple(row.path for row in initial_backup_rows)
     initial_backup_reclaim = sum(row.private_bytes or 0 for row in initial_backup_rows)
     initial_backup_unknown = sum(row.private_bytes is None for row in initial_backup_rows)
-    items = _inventory(sources, target)
+    normalized_takeover = frozenset(merge._resolve_stage_source(path) for path in take_over_sources)
+    if not normalized_takeover.issubset(
+        frozenset(merge._resolve_stage_source(path) for path in sources)
+    ):
+        raise ValueError("every --take-over-lineage-source must also be listed with --source")
+    items = _inventory(
+        sources,
+        target,
+        clone_target=clone_target,
+        take_over_sources=normalized_takeover,
+    )
     for item in items:
         item.backup_path = _planned_backup_path(target, clone_target)
         item.backup_plan_signature = backup_signature
@@ -550,7 +593,7 @@ def _plan(
         space_lease.acquire(max_item.estimate, _queue_lease_paths(items, target))
     for item in items:
         item.projected_activation = _project_activation(item, target)
-        item.approval = json.loads(json.dumps({
+        approval: dict[str, Any] = {
             "source": str(item.source),
             "stage_sha256": item.stage_sha256,
             "manifest_sha256": item.manifest_sha256,
@@ -558,7 +601,19 @@ def _plan(
             "tickets": item.estimate.tickets,
             "activation": item.projected_activation,
             "backup_path": str(item.backup_path),
-        }, sort_keys=True))
+        }
+        if item.take_over_lineage:
+            approval["take_over_lineage"] = True
+            approval["takeover_preview"] = merge._format_takeover(
+                merge._plan_takeover(
+                    target,
+                    item.source,
+                    merge._takeover_evidence_directory(
+                        merge.canonical_project_root(), target, clone_target
+                    ),
+                )
+            )
+        item.approval = json.loads(json.dumps(approval, sort_keys=True))
     errors = _space(
         items,
         target,
@@ -1430,19 +1485,30 @@ def _run(
                     # Hand off space reservation to msa_merge so queue and merge
                     # leases never double-count the same import.
                     active_lease.release()
-                    code = merge._merge_and_activate_single_version_cohorts(
-                        item.source,
-                        execute=True,
-                        clone_target=clone_target,
-                        allow_identical_overlap=False,
-                        accept_activated_holds=False,
-                        confirmation=confirm,
-                        backup_path=item.backup_path,
-                        defer_full_integrity_check=True,
-                        defer_source_cleanup=True,
-                        batch_run_id=str(state["run_id"]),
-                        batch_record_observer=observed_batch_record.append,
-                    )
+                    if item.take_over_lineage:
+                        code = queue_takeover.merge_takeover_item(
+                            item.source,
+                            target,
+                            clone_target=clone_target,
+                            backup_path=item.backup_path,
+                            expected_approval=item.approval,
+                            batch_run_id=str(state["run_id"]),
+                            batch_record_observer=observed_batch_record.append,
+                        )
+                    else:
+                        code = merge._merge_and_activate_single_version_cohorts(
+                            item.source,
+                            execute=True,
+                            clone_target=clone_target,
+                            allow_identical_overlap=False,
+                            accept_activated_holds=False,
+                            confirmation=confirm,
+                            backup_path=item.backup_path,
+                            defer_full_integrity_check=True,
+                            defer_source_cleanup=True,
+                            batch_run_id=str(state["run_id"]),
+                            batch_record_observer=observed_batch_record.append,
+                        )
                     if code:
                         raise ValueError(f"import failed for {item.source} (exit {code})")
                     item_record: dict[str, Any] = (
@@ -1726,6 +1792,14 @@ def main(argv: list[str] | None = None) -> int:
         "action", choices=("plan", "run", "status", "complete-batch-check")
     )
     parser.add_argument("--source", action="append", type=Path, default=[])
+    parser.add_argument(
+        "--take-over-lineage-source",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="STAGE",
+        help="Mark one listed --source stage as a lineage takeover; repeatable.",
+    )
     parser.add_argument("--clone-target", type=Path)
     parser.add_argument(
         "--space-wait-max-minutes", type=float, default=SPACE_WAIT_MAX_MINUTES
@@ -1845,6 +1919,7 @@ def main(argv: list[str] | None = None) -> int:
                 target,
                 clone_target=args.clone_target,
                 space_lease=queue_lease,
+                take_over_sources=frozenset(args.take_over_lineage_source),
             )
             if run_state is not None:
                 run_state["items"] = [

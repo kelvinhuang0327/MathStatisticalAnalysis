@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 from tests.msa_tool_version_support import stub_official_tool_version
-from tools import msa_merge, msa_merge_lineage_takeover, msa_space_lease
+from tools import msa_import_queue, msa_merge, msa_merge_lineage_takeover, msa_space_lease
 from tools.msa_ranking_acceptance import ranking_items
 
 from lottolab.application.historical_replay_adapters import (
@@ -375,6 +375,122 @@ def test_takeover_accepts_multiple_disjoint_runs(
     )["lineage_takeover"]
     assert len(lineage_takeover["runs"]) == 2
     assert sum(len(run["superseded"]) for run in lineage_takeover["runs"]) == 2
+
+
+def test_import_queue_mixes_plain_and_lineage_takeover_sources(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def no_check(*_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+    def no_state_write(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def use_clone(path: Path, _root: Path) -> Path:
+        return path
+
+    def connected_power() -> bool:
+        return False
+
+    def prevent_sleep(_pid: int) -> bool:
+        return True
+
+    def confirm_yes(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        return "y"
+
+    monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
+    monkeypatch.setattr(msa_import_queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(msa_import_queue, "_low_battery", connected_power)
+    monkeypatch.setattr(msa_import_queue, "prevent_idle_sleep", prevent_sleep)
+    monkeypatch.setattr(msa_import_queue, "confirm_owner_write", confirm_yes)
+    monkeypatch.setattr(sys, "stdin", _Terminal("y\n"))
+    monkeypatch.setattr(msa_import_queue.merge, "check_official_tool_version", no_check)
+    monkeypatch.setattr(msa_import_queue.merge, "check_main_freshness", no_check)
+    monkeypatch.setattr(
+        msa_import_queue.backup_retention, "check_official_tool_version", no_check
+    )
+    monkeypatch.setattr(
+        msa_import_queue.backup_retention, "check_main_freshness", no_check
+    )
+    monkeypatch.setattr(msa_import_queue, "_write_state", no_state_write)
+    monkeypatch.setattr(msa_import_queue, "_write_run_state", no_state_write)
+    monkeypatch.setattr(msa_import_queue.merge, "_validated_clone_target", use_clone)
+
+    ordinary = _stage(world.root / "ordinary", "exec-other", (OTHER,))
+    takeover_stage = _stage(world.root / "takeover", "exec-b")
+    clone = world.root / ".task-data" / "_scratch" / "clone.sqlite3"
+    clone.parent.mkdir(parents=True)
+    shutil.copyfile(world.target, clone)
+    (clone.parent / "clone-merge-changelog.jsonl").touch()
+    before = _sha256(clone)
+    args = [
+        "run",
+        "--clone-target",
+        str(clone),
+        "--source",
+        str(ordinary),
+        "--source",
+        str(takeover_stage),
+        "--take-over-lineage-source",
+        str(takeover_stage),
+    ]
+    assert msa_import_queue.main(args) == 0
+    output = capsys.readouterr().out
+    assert "Lineage takeover recorded: 2 cohorts across 1 runs" in output
+    assert "BATCH_INTEGRITY_OK: verified 2 written source(s)" in output
+    assert _effective(clone) == {
+        "alpha": ("RESOLVED", "exec-b"),
+        "beta": ("RESOLVED", "exec-b"),
+        "other": ("RESOLVED", "exec-other"),
+    }
+    assert _sha256(clone) != before
+
+
+@pytest.mark.parametrize("failure", ("rank-loss", "mid-run-hole", "duplicate-strategy"))
+def test_import_queue_rejects_invalid_takeover_before_confirmation(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def use_clone(path: Path, _root: Path) -> Path:
+        return path
+
+    clone = world.root / ".task-data" / "_scratch" / "clone.sqlite3"
+    clone.parent.mkdir(parents=True)
+    shutil.copyfile(world.target, clone)
+    (clone.parent / "clone-merge-changelog.jsonl").touch()
+    ordinary = _stage(world.root / "ordinary", "exec-other", (OTHER,))
+    if failure == "mid-run-hole":
+        takeover_stage = _stage(
+            world.root / "takeover", "exec-b", tamper=_remove_cell("114000004")
+        )
+    else:
+        takeover_stage = _stage(world.root / "takeover", "exec-b")
+    sources = [ordinary, takeover_stage]
+    if failure == "duplicate-strategy":
+        duplicate = _stage(world.root / "duplicate", "exec-c", (ALPHA,))
+        sources.append(duplicate)
+        monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
+    elif failure == "rank-loss":
+        monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _raise_rank_gate)
+    else:
+        monkeypatch.setattr(msa_merge, "check_takeover_rank_loss", _noop_rank_gate)
+    monkeypatch.setattr(msa_import_queue.merge, "_validated_clone_target", use_clone)
+    before = _sha256(clone)
+    args = ["plan", "--clone-target", str(clone)]
+    for source in sources:
+        args.extend(("--source", str(source)))
+    args.extend(("--take-over-lineage-source", str(takeover_stage)))
+    if failure == "duplicate-strategy":
+        args.extend(("--take-over-lineage-source", str(sources[-1])))
+    assert msa_import_queue.main(args) == 1
+    output = capsys.readouterr()
+    assert "Continue?" not in output.out
+    assert _sha256(clone) == before
 
 
 def test_takeover_scans_each_lottery_once_for_five_runs(

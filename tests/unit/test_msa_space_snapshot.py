@@ -223,10 +223,17 @@ def test_scratch_attribution_separates_private_logical_volume_and_merge_pending(
     assert result["known_path_private_delta_bytes"] == result["root_private_delta_bytes"]
     assert result["root_reconciliation_status"] == "PASS"
     assert result["unclassified_private_delta_bytes"] == 0
+    assert result["duplicate_plan_rows"] == 0
     reasons = {(row["category"], row["reason"]): row for row in result["reason_totals"]}
-    assert reasons[("SCRATCH_REFERENCED", "MERGE_PENDING retained")]["private_delta_bytes"] == -100
+    merge_pending = reasons[("SCRATCH_REFERENCED", "MERGE_PENDING retained")]
+    assert merge_pending["path_count"] == 1
+    assert merge_pending["private_delta_bytes"] == -100
     assert reasons[("SCRATCH_CLONE", "clone source retained")]["private_delta_bytes"] == 0
     assert reasons[("SCRATCH_ACTIVE", "active work retained")]["private_delta_bytes"] == 250
+    assert (
+        result["classified_private_delta_bytes"] + result["unclassified_private_delta_bytes"]
+        == result["known_path_private_delta_bytes"]
+    )
     assert result["cleanup_permission"] is False
 
 
@@ -365,6 +372,13 @@ def test_scratch_attribution_conflicting_plan_reasons_are_unknown() -> None:
     assert result["unknown_reason_count"] == 1
     assert result["unclassified_private_delta_bytes"] == 20
     assert result["duplicate_plan_rows"] == 1
+    assert result["known_path_private_delta_bytes"] == (
+        result["classified_private_delta_bytes"] + result["unclassified_private_delta_bytes"]
+    )
+    assert (
+        sum(row["private_delta_bytes"] for row in result["reason_totals"])
+        == result["classified_private_delta_bytes"]
+    )
 
 
 def test_scratch_attribution_cli_reports_malformed_json_unknown(

@@ -11,10 +11,13 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -52,6 +55,7 @@ from tools.msa_merge_space import (
     estimate_space,
     estimate_stage,
     lease_root,
+    read_stage_counts,
     reserved_by_others,
 )
 
@@ -90,6 +94,7 @@ class Item:
     backup_path: Path | None = None
     backup_plan_signature: list[list[object]] | None = None
     initial_backup_paths: tuple[Path, ...] = ()
+    initial_backup_identities: tuple[list[object], ...] = ()
     initial_backup_reclaim_bytes: int = 0
     initial_backup_unknown: int = 0
     retained_backup_signature: list[object] | None = None
@@ -110,10 +115,13 @@ class _QueueSpaceLease:
         self.paths: tuple[Path, ...] = ()
 
     def acquire(self, estimate: SpaceEstimate, paths: Sequence[Path]) -> tuple[bool, str]:
-        if self.held:
-            self.release()
         need_gib = _lease_need_gib(estimate)
         unique_paths = tuple(dict.fromkeys(paths))
+        if self.held and self.need_gib is not None and need_gib <= self.need_gib:
+            self.paths = tuple(dict.fromkeys((*self.paths, *unique_paths)))
+            return True, ""
+        if self.held:
+            self.release()
         arguments = [
             "acquire",
             "--code",
@@ -154,6 +162,129 @@ def _queue_lease_paths(items: Sequence[Item], target: Path) -> list[Path]:
         if item.backup_path is not None:
             paths.append(item.backup_path)
     return paths
+
+
+def _early_batch_estimate(sources: Sequence[Path], target: Path) -> SpaceEstimate:
+    """Conservatively estimate the entire queue using only source files and counts."""
+    del target  # Preflight must not inspect the formal database, even for its size.
+    estimates: list[SpaceEstimate] = []
+    for source in sources:
+        stage_bytes = source.stat().st_size
+        cells, tickets = read_stage_counts(source)
+        estimates.append(
+            estimate_space(
+                stage_bytes,
+                cells,
+                tickets,
+                floor_bytes=clone_space_requirement(stage_bytes),
+            )
+        )
+    if not estimates:
+        raise ValueError("an import queue must contain at least one source")
+    return estimate_space(
+        sum(item.stage_bytes for item in estimates),
+        sum(item.cells for item in estimates),
+        sum(item.tickets for item in estimates),
+        # The downstream per-item gate accounts for retained backups and each
+        # item's write peak. Summing those peaks makes this early gate an upper bound.
+        floor_bytes=sum(item.required_bytes for item in estimates),
+        target_bytes=None,
+    )
+
+
+def _start_preflight_watch(
+    target: Path, estimate: SpaceEstimate, started: float
+) -> tuple[threading.Event, threading.Thread]:
+    """Report progress and live free space while the full preflight is running."""
+    stopped = threading.Event()
+
+    def report() -> None:
+        while not stopped.wait(60):
+            try:
+                free = shutil.disk_usage(target.parent).free
+                enough = free >= estimate.required_bytes
+                elapsed = int(time.monotonic() - started)
+                print(
+                    "PREFLIGHT_PROGRESS step=full database and source checks "
+                    f"elapsed_seconds={elapsed} free_bytes={free} "
+                    f"batch_required_bytes={estimate.required_bytes} "
+                    f"enough={'yes' if enough else 'no; warning only'}",
+                    flush=True,
+                )
+            except OSError as exc:
+                print(f"PREFLIGHT_PROGRESS space check unavailable: {exc}", flush=True)
+
+    thread = threading.Thread(target=report, name="import-queue-preflight-watch", daemon=True)
+    thread.start()
+    return stopped, thread
+
+
+def _acquire_queue_lock(
+    sources: Sequence[Path] = (),
+) -> tuple[int | None, dict[str, Any] | None]:
+    """Atomically reserve the queue before any target-wide preflight begins."""
+    lock_path = _state_path().with_name("queue.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        candidates = [
+            run for run in _read_run_states()
+            if run.get("observed_phase") in _ACTIVE_PHASES
+        ]
+        if candidates:
+            return None, candidates[0]
+        try:
+            value: Any = json.loads(lock_path.read_text(encoding="utf-8"))
+            if isinstance(value, dict):
+                metadata = cast(dict[str, Any], value)
+                if isinstance(metadata.get("pid"), int):
+                    return None, metadata
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        return None, None
+    metadata = {
+        "pid": os.getpid(),
+        "pid_start": _process_start_token(os.getpid()),
+        "phase": "PREFLIGHT",
+        "phase_label": _phase_label("PREFLIGHT"),
+        "sources": [str(source) for source in sources],
+    }
+    payload = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+    os.ftruncate(fd, 0)
+    os.write(fd, payload)
+    os.fsync(fd)
+    return fd, None
+
+
+def _release_queue_lock(fd: int | None) -> None:
+    if fd is not None:
+        os.close(fd)
+
+
+def _print_lock_conflict(run: dict[str, Any] | None, sources: Sequence[Path]) -> None:
+    if run is None:
+        print("another import queue is running; return to the original window", file=sys.stderr)
+        return
+    run_sources = run.get("sources")
+    if isinstance(run_sources, list):
+        own = sorted(str(path) for path in cast(list[Any], run_sources))
+        same_batch = True
+    else:
+        own = []
+        same_batch = False
+    current = sorted(str(path) for path in sources)
+    same_batch = same_batch and own == current
+    print(
+        "another import queue is running: "
+        f"PID {run.get('pid')} started {run.get('pid_start')} "
+        f"phase={run.get('phase_label', run.get('phase'))}; "
+        f"{'same batch' if same_batch else 'different batch'}; "
+        "return to the original window",
+        file=sys.stderr,
+    )
 
 
 def _target_identity(target: Path) -> dict[str, Any]:
@@ -544,6 +675,7 @@ def _plan(
         row for row in backup_plan.rows if row.action in {"KEEP", "DELETE"}
     )
     initial_backup_paths = tuple(row.path for row in initial_backup_rows)
+    initial_backup_identities = tuple(_row_identity(row) for row in initial_backup_rows)
     initial_backup_reclaim = sum(row.private_bytes or 0 for row in initial_backup_rows)
     initial_backup_unknown = sum(row.private_bytes is None for row in initial_backup_rows)
     items = _inventory(sources, target)
@@ -551,12 +683,24 @@ def _plan(
         item.backup_path = _planned_backup_path(target, clone_target)
         item.backup_plan_signature = backup_signature
         item.initial_backup_paths = initial_backup_paths
+        item.initial_backup_identities = initial_backup_identities
         item.initial_backup_reclaim_bytes = initial_backup_reclaim
         item.initial_backup_unknown = initial_backup_unknown
         item.expected_target_identity = target_identity
     if space_lease is not None and items:
-        max_item = max(items, key=lambda item: item.estimate.required_bytes)
-        space_lease.acquire(max_item.estimate, _queue_lease_paths(items, target))
+        exact = estimate_space(
+            sum(item.estimate.stage_bytes for item in items),
+            sum(item.estimate.cells for item in items),
+            sum(item.estimate.tickets for item in items),
+            floor_bytes=sum(item.estimate.required_bytes for item in items),
+        )
+        print(
+            "EXACT_SPACE_ESTIMATE "
+            f"sources={len(items)} cells={exact.cells} tickets={exact.tickets} "
+            f"required={exact.required_bytes} ({exact.required_bytes / GIB:.3f} GiB)",
+            flush=True,
+        )
+        space_lease.acquire(exact, _queue_lease_paths(items, target))
     for item in items:
         item.projected_activation = _project_activation(item, target)
         item.approval = json.loads(json.dumps({
@@ -611,6 +755,75 @@ def _run_state_path(run_id: str) -> Path:
     if not re.fullmatch(r"[0-9a-f]{32}", run_id):
         raise ValueError("invalid import queue run id")
     return _state_path().with_name("runs") / run_id / "state.json"
+
+
+def _load_run_state(run_id: str) -> dict[str, Any]:
+    path = _run_state_path(run_id)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"run state is missing or unsafe: {run_id}")
+    value: Any = json.loads(path.read_text(encoding="utf-8"))
+    state = cast(dict[str, Any], value) if isinstance(value, dict) else {}
+    if not isinstance(value, dict) or state.get("run_id") != run_id:
+        raise ValueError("run state is damaged or has the wrong identity")
+    return state
+
+
+def _stop_run(run_id: str) -> int:
+    """Ask an unstarted queue to interrupt itself and verify its cleanup."""
+    try:
+        state = _load_run_state(run_id)
+        phase = state.get("phase")
+        if phase == "RUNNING":
+            print(
+                "stop refused: the import has started writing; use the recovery flow",
+                file=sys.stderr,
+            )
+            return 1
+        if phase not in {"PREFLIGHT", "WAITING_OWNER", "WAITING_SPACE"}:
+            print(f"stop refused: run is not stoppable (phase={phase})", file=sys.stderr)
+            return 1
+        pid = state.get("pid")
+        token = state.get("pid_start")
+        if not isinstance(pid, int) or not isinstance(token, str):
+            raise ValueError("run state has no reliable PID/start-time identity")
+        if not _process_is_alive(pid) or _process_start_token(pid) != token:
+            print("stop refused: run process is no longer the recorded process", file=sys.stderr)
+            return 1
+        if not _visible_terminal():
+            print("stop requires a visible interactive terminal", file=sys.stderr)
+            return 1
+        if confirm_owner_write(
+            "Stop this pre-write import run? [y/N] ",
+            notification_message="請回終端機確認停止尚未寫入的匯入佇列。",
+        ) != "y":
+            print("Cancelled")
+            return 1
+        state = _load_run_state(run_id)
+        if state.get("phase") == "RUNNING":
+            print(
+                "stop refused: run entered RUNNING while waiting for confirmation",
+                file=sys.stderr,
+            )
+            return 1
+        if state.get("phase") not in {"PREFLIGHT", "WAITING_OWNER", "WAITING_SPACE"}:
+            print(f"stop refused: run phase changed to {state.get('phase')}", file=sys.stderr)
+            return 1
+        if _process_start_token(pid) != token:
+            print("stop refused: process identity changed", file=sys.stderr)
+            return 1
+        os.kill(pid, signal.SIGINT)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            state = _load_run_state(run_id)
+            if state.get("phase") not in {"PREFLIGHT", "WAITING_OWNER", "WAITING_SPACE", "RUNNING"}:
+                print(f"STOP_CLEANUP_OK run_id={run_id} phase={state.get('phase')}")
+                return 0
+        print("stop requested, but cleanup has not completed; inspect status", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        print(f"stop failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
 def _process_start_token(pid: int) -> str | None:
@@ -842,6 +1055,75 @@ def _status_snapshot() -> dict[str, Any]:
         "recent_runs": runs[:10],
         "latest_result": latest,
     }
+    try:
+        target = merge._registered_backfill_database()
+    except (OSError, RuntimeError, ValueError):
+        target = None
+    marker = merge._batch_integrity_marker(target) if target is not None else None
+    if target is not None and marker is not None and os.path.lexists(marker):
+        recovery: dict[str, Any] = {
+            "marker": str(marker),
+            "written": None,
+            "blocks_import": True,
+            "command": merge._batch_check_recovery_command(target),
+        }
+        try:
+            data = _read_batch_marker(target)
+            written = bool(data["written_items"])
+            recovery["written"] = written
+            recovery["reason"] = (
+                "已有寫入，需先完成整批檢查" if written else  # noqa: RUF001
+                "零寫入，待下次 run 核對正式庫 SHA-256 後自動解除"  # noqa: RUF001
+            )
+            if not written:
+                sidecars = any(
+                    Path(f"{target}{suffix}").exists()
+                    for suffix in ("-wal", "-shm", "-journal")
+                )
+                prior_state = _load_or_init_run_state(str(data["run_id"]), None)
+                prior_alive = False
+                if prior_state is not None:
+                    pid = prior_state.get("pid")
+                    pid_start = prior_state.get("pid_start")
+                    if isinstance(pid, int) and pid > 0:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            pass
+                        except PermissionError:
+                            prior_alive = True
+                        else:
+                            token = _process_start_token(pid)
+                            prior_alive = (
+                                not isinstance(pid_start, str)
+                                or token is None
+                                or token == pid_start
+                            )
+                same_hash = merge._sha256(target) == data["batch_before_sha256"]
+                recovery["blocks_import"] = sidecars or prior_alive or not same_hash
+                recovery["hash_matches"] = same_hash
+                recovery["sqlite_sidecars"] = sidecars
+                recovery["original_process_alive"] = prior_alive
+                if not recovery["blocks_import"]:
+                    sources = data.get("planned_sources")
+                    if isinstance(sources, list) and all(
+                        isinstance(source, str) for source in cast(list[object], sources)
+                    ):
+                        run_command = [
+                            str(merge.canonical_project_root() / ".venv/bin/python"),
+                            "-B",
+                            "tools/msa_import_queue.py",
+                            "run",
+                        ]
+                        for source in cast(list[str], sources):
+                            run_command.extend(["--source", source])
+                        recovery["command"] = (
+                            f"cd {shlex.quote(str(merge.canonical_project_root()))} && "
+                            f"{shlex.join(run_command)}"
+                        )
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            recovery["reason"] = f"標記損壞或無法解析：{type(exc).__name__}"  # noqa: RUF001
+        snapshot["batch_recovery"] = recovery
     if latest_error is not None:
         snapshot["latest_result_error"] = latest_error
     return snapshot
@@ -1080,6 +1362,48 @@ def _remove_batch_marker(target: Path) -> None:
             raise ValueError(f"refusing to remove symlink batch marker: {marker}")
         marker.unlink()
         _sync_dir_best_effort(marker.parent)
+
+
+def _recover_zero_write_batch_marker(target: Path) -> bool:
+    """Remove a provably untouched batch marker while both write locks are held."""
+    marker = merge._batch_integrity_marker(target)
+    if not os.path.lexists(marker):
+        return False
+    data = _read_batch_marker(target)
+    if data["written_items"]:
+        raise merge.PendingBatchIntegrityCheckError(
+            "待整批檢查標記已有寫入，拒絕新匯入；請先執行 complete-batch-check"  # noqa: RUF001
+        )
+    if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise merge.PendingBatchIntegrityCheckError(
+            "零寫入標記仍有 SQLite 附屬檔，拒絕新匯入；請先執行 --recover-check"  # noqa: RUF001
+        )
+    prior_state = _load_or_init_run_state(str(data["run_id"]), None)
+    if prior_state is not None:
+        pid = prior_state.get("pid")
+        pid_start = prior_state.get("pid_start")
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                raise merge.PendingBatchIntegrityCheckError(
+                    "原匯入程序仍可能存活，拒絕自動解除待整批檢查標記"  # noqa: RUF001
+                ) from None
+            else:
+                token = _process_start_token(pid)
+                if not isinstance(pid_start, str) or token is None or token == pid_start:
+                    raise merge.PendingBatchIntegrityCheckError(
+                        "原匯入程序仍在執行，拒絕自動解除待整批檢查標記"  # noqa: RUF001
+                    )
+    if merge._sha256(target) != data["batch_before_sha256"]:
+        raise merge.PendingBatchIntegrityCheckError(
+            "零寫入標記的正式庫 SHA-256 已改變，拒絕自動解除；請人工檢查"  # noqa: RUF001
+        )
+    _remove_batch_marker(target)
+    print("已核對零寫入且正式庫 SHA-256 未變；解除殘留標記並繼續匯入。", flush=True)  # noqa: RUF001
+    return True
 
 
 def _cleanup_evidence_files(written_items: list[dict[str, Any]]) -> None:
@@ -1321,8 +1645,8 @@ def _run(
     space_lease: _QueueSpaceLease | None = None,
     space_wait_max_minutes: float = SPACE_WAIT_MAX_MINUTES,
     space_wait_poll_seconds: float = SPACE_WAIT_POLL_SECONDS,
+    queue_lock_fd: int | None = None,
 ) -> int:
-    merge._check_batch_integrity_pending(target)
     if run_state is None:
         run_state = _new_run_state([item.source for item in items])
     run_state["items"] = [
@@ -1377,19 +1701,29 @@ def _run(
             run_state["reason"] = "Owner declined the import list"
             _write_run_state(run_state)
             return 1
-        lock_path = _state_path().with_name("queue.lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(lock_fd)
-            run_state["phase"] = "LOCK_CONFLICT"
-            run_state["reason"] = "another import queue is running"
-            _write_run_state(run_state)
-            print("another import queue is running", file=sys.stderr)
-            return 1
+        lock_fd = queue_lock_fd
+        owns_lock = lock_fd is None
+        if lock_fd is None:
+            lock_fd, conflict = _acquire_queue_lock([item.source for item in items])
+            if lock_fd is None:
+                run_state["phase"] = "LOCK_CONFLICT"
+                run_state["reason"] = "another import queue is running"
+                _write_run_state(run_state)
+                _print_lock_conflict(conflict, [item.source for item in items])
+                return 1
         state = run_state
+        try:
+            with merge._acquire_writer_lock(target):
+                _recover_zero_write_batch_marker(target)
+                merge._check_batch_integrity_pending(target)
+        except BaseException as exc:
+            state["phase"] = "FAILED"
+            state["reason"] = f"{type(exc).__name__}: {exc}"
+            _write_run_state(state)
+            _write_state(state)
+            print(state["reason"], file=sys.stderr)
+            os.close(lock_fd)
+            return 1
         state["phase"] = "RUNNING"
         state["reason"] = None
         result = 1
@@ -1613,7 +1947,8 @@ def _run(
                 _write_state(state)
                 _write_state(state, summary=True)
             finally:
-                os.close(lock_fd)
+                if owns_lock:
+                    os.close(lock_fd)
         return result
     finally:
         if owned_lease:
@@ -1642,11 +1977,8 @@ def _cleanup_older_backups(
     expected_paths = expected_delete | expected_kept
     expected_existing: dict[str, list[object]] = {}
     if index == 0:
-        for signature in item.backup_plan_signature:
-            if len(signature) != 10 or not isinstance(signature[1], str):
-                return 1, "invalid initial backup signature", None
-            path = signature[1]
-            expected_existing[path] = [path, *signature[2:]]
+        for identity in item.initial_backup_identities:
+            expected_existing[str(identity[0])] = identity
     for previous in items[:index]:
         if previous.backup_path is None or previous.retained_backup_signature is None:
             return 1, "missing prior queue backup", None
@@ -1750,11 +2082,12 @@ def _backup_boundary_error(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("plan", "run", "status", "complete-batch-check")
+        "action", choices=("plan", "run", "status", "stop", "complete-batch-check")
     )
     parser.add_argument("--source", action="append", type=Path, default=[])
     parser.add_argument("--allow-zero-rank-strategy", action="append", default=[], metavar="NAME")
     parser.add_argument("--clone-target", type=Path)
+    parser.add_argument("--run-id")
     parser.add_argument(
         "--space-wait-max-minutes", type=float, default=SPACE_WAIT_MAX_MINUTES
     )
@@ -1765,6 +2098,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "status":
         print(json.dumps(_status_snapshot(), ensure_ascii=False, indent=2))
         return 0
+    if args.action == "stop":
+        if not args.run_id:
+            parser.error("stop requires --run-id")
+        return _stop_run(args.run_id)
     if args.action == "complete-batch-check":
         try:
             official_tool = merge.canonical_project_root() / "tools" / "msa_import_queue.py"
@@ -1807,14 +2144,22 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.source) < 2:
         parser.error("at least two --source paths are required")
     completed = False
-    run_state = _new_run_state(args.source) if args.action == "run" else None
+    run_state: dict[str, Any] | None = None
+    queue_lock_fd: int | None = None
     queue_lease = (
         _QueueSpaceLease(lease_root(merge.canonical_project_root()))
         if args.action == "run"
         else None
     )
+    if args.action == "run":
+        queue_lock_fd, conflict = _acquire_queue_lock(args.source)
+        if queue_lock_fd is None:
+            _print_lock_conflict(conflict, args.source)
+            return 1
+        run_state = _new_run_state(args.source)
     try:
         with merge._interrupt_to_exception():
+            early_estimate: SpaceEstimate | None = None
             if args.action == "run":
                 if not _visible_terminal():
                     if run_state is not None:
@@ -1868,13 +2213,45 @@ def main(argv: list[str] | None = None) -> int:
                     args.clone_target, merge.canonical_project_root()
                 )
             )
-            items, errors = _plan(
-                args.source,
-                target,
-                clone_target=args.clone_target,
-                space_lease=queue_lease,
-                allow_zero_rank_strategies=tuple(args.allow_zero_rank_strategy),
-            )
+            if args.action == "run":
+                if run_state is None:
+                    raise RuntimeError("run state was not initialized")
+                run_state["target"] = str(target)
+                queue_lease = _QueueSpaceLease(
+                    lease_root(merge.canonical_project_root())
+                )
+                _check_source_paths(args.source)
+                early_estimate = _early_batch_estimate(args.source, target)
+                early_paths = [target.parent, Path(f"{target}-journal")]
+                print(
+                    "EARLY_SPACE_ESTIMATE "
+                    f"sources={len(args.source)} cells={early_estimate.cells} "
+                    f"tickets={early_estimate.tickets} required={early_estimate.required_bytes} "
+                    f"({early_estimate.required_bytes / GIB:.3f} GiB)",
+                    flush=True,
+                )
+                acquired, lease_output = queue_lease.acquire(early_estimate, early_paths)
+                if not acquired:
+                    run_state["phase"] = "PREFLIGHT_FAILED"
+                    run_state["reason"] = "insufficient space before full database check"
+                    _write_run_state(run_state)
+                    print(lease_output, file=sys.stderr)
+                    return 1
+            watcher: tuple[threading.Event, threading.Thread] | None = None
+            if early_estimate is not None:
+                watcher = _start_preflight_watch(target, early_estimate, time.monotonic())
+            try:
+                items, errors = _plan(
+                    args.source,
+                    target,
+                    clone_target=args.clone_target,
+                    space_lease=queue_lease,
+                    allow_zero_rank_strategies=tuple(args.allow_zero_rank_strategy),
+                )
+            finally:
+                if watcher is not None:
+                    watcher[0].set()
+                    watcher[1].join(timeout=2)
             if run_state is not None:
                 run_state["items"] = [
                     {"source": str(item.source), "backup": str(item.backup_path), "state": "未開始"}
@@ -1896,6 +2273,7 @@ def main(argv: list[str] | None = None) -> int:
                     space_lease=queue_lease,
                     space_wait_max_minutes=args.space_wait_max_minutes,
                     space_wait_poll_seconds=args.space_wait_poll_seconds,
+                    queue_lock_fd=queue_lock_fd,
                 )
                 if args.action == "run" else 0
             )
@@ -1917,6 +2295,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if queue_lease is not None:
             queue_lease.release()
+        _release_queue_lock(queue_lock_fd)
         if args.action == "run":
             send_macos_notification(
                 "匯入佇列完成。" if completed else "匯入佇列已停止, 請查看狀態。"

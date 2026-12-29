@@ -408,6 +408,7 @@ def _check_batch_integrity_pending(
             f"目標資料庫處於待整批檢查狀態（標記檔異常：{batch_marker}）；"  # noqa: RUF001
             f"拒絕所有新匯入。唯一補檢查指令：{command}"  # noqa: RUF001
         )
+    write_state = "標記未提供有效 written_items"
     try:
         raw: object = json.loads(batch_marker.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
@@ -416,6 +417,9 @@ def _check_batch_integrity_pending(
         run_id = data.get("run_id")
         marker_target = data.get("target")
         status = data.get("status")
+        written_items = data.get("written_items")
+        if isinstance(written_items, list):
+            write_state = "已有寫入" if written_items else "零寫入 (待 run 核對 SHA-256)"
         if (
             allowed_batch_run_id is not None
             and status == "PENDING_BATCH_CHECK"
@@ -431,7 +435,7 @@ def _check_batch_integrity_pending(
             f"拒絕所有新匯入。唯一補檢查指令：{command}"  # noqa: RUF001
         ) from exc
     raise PendingBatchIntegrityCheckError(
-        f"目標資料庫處於待整批檢查狀態（標記：{batch_marker}）；"  # noqa: RUF001
+        f"目標資料庫處於待整批檢查狀態（{write_state}；標記：{batch_marker}）；"  # noqa: RUF001
         f"拒絕所有新匯入。唯一補檢查指令：{command}"  # noqa: RUF001
     )
 

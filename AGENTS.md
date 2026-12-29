@@ -18,7 +18,8 @@
 ## 工作方式
 
 - 規劃前先執行 `/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/.venv/bin/python -B /Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis/tools/msa_planner_snapshot.py`。
-- 規劃出稿前先用 `tools/msa_topic_claim.py` 原子認領題目，不必讀完整份 README。
+- 規劃出稿前先用 `tools/msa_topic_claim.py` 原子認領題目；認領會比對近似目標、執行中登記與 PR／前一棒重疊，不必讀完整份 README。
+- 出稿前用 `tools/msa_topic_claim.py list --open` 查看現成稿件。
 - 新策略優先用 `src/lottolab/application/strategy_descriptors/` 登記。
 - 一個需求開一個對話，從頭做到尾：找位置、實作、跑聚焦測試、回報；有程式或文件變更時開 PR。未完成結案要用 `--next` 留一句下一步；需要 Owner 接手時加 `--next-by owner`。不拆 Planner／Worker 卡，不寫派工帳本、收據或授權句。工具自動產生的唯讀彙整頁不算派工帳本，不得手動填寫。
 - 純資料任務（回放、建暫存庫、入庫準備）不開 PR、不推空提交；交付物是 .task-data/_scratch 下的暫存 DB、驗收結果，以及給 Owner 執行的 tools/msa_merge.py 指令。
@@ -29,6 +30,7 @@
 - 正式匯入預檢的相依檔若經 `tools/msa_main_freshness.py --since <提交>` 回報「沒變」，即使 main 前進，預檢仍有效，不必只因 main 前進重跑。
 - 匯入期間的唯讀驗收可在 `msa_scratch_clone_guard.py` 的 `clone`、`check` 或 `msa_acceptance_on_clone.py` 加上 `--allow-pre-import-backup`，使用已核對的匯入前備份；需要匯入後結果的工作仍要等匯入完成。
 - 查匯入進度用 `tools/msa_merge.py --status`。
+- 查現在能否唯讀正式回測庫用 `.venv/bin/python -B tools/msa_formal_read_state.py`；列出匯入等待後可接續任務用 `--resumable`。
 - 要進 main 一律開 PR，由 Owner 審過後合併。對話不能自己合併 PR、不能 push 到 main、不能開 auto-merge。
 - PR 沒有衝突就不要更新分支，也不要再併 main；每次更新都會讓進行中的 CI 作廢。
 - 推送被拒或遠端 PR 分支有新提交時，先跑 `tools/msa_branch_adopt.py`；只有 main 合併就接上續做，不結案、不等 Owner。

@@ -233,6 +233,7 @@ def inspect_stage(
         ]
         keys = {(lottery, strategy, version) for _, lottery, strategy, version in inventories}
         targets_by_run: dict[tuple[str, str], set[str]] = defaultdict(set)
+        visibly_incomplete: set[Key] = set()
         for lottery in {key[0] for key in keys}:
             bound = draw_upper_bound(lottery, DrawReadMode.EXPERIMENT)
             if bound is None:
@@ -245,6 +246,16 @@ def inspect_stage(
             ).fetchone()
             if outside is not None:
                 raise ValueError(f"stage exceeds selection boundary: {lottery}")
+            # The strategy index permits each lookup to stop at its first
+            # non-complete cell, avoiding a full-table DISTINCT scan.
+            visibly_incomplete.update(
+                key for key in keys if key[0] == lottery and connection.execute(
+                    "SELECT 1 FROM replay_backfill_cells WHERE lottery_type=? "
+                    "AND strategy_id=? AND strategy_version=? "
+                    "AND execution_status NOT IN ('COMPLETE','NOT_ELIGIBLE') LIMIT 1",
+                    key,
+                ).fetchone() is not None
+            )
             for run_id, draw_id in connection.execute(
                 "SELECT run_id,target_draw_id FROM replay_backfill_targets "
                 "WHERE lottery_type=? AND target_draw_id<>'' "
@@ -258,10 +269,14 @@ def inspect_stage(
             targets_by_key[(lottery, strategy, version)].update(targets_by_run[(run, lottery)])
 
     ordered = sorted(keys)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        pending_losses = pool.submit(_shared_losses, source, ordered)
+    parallel_losses: dict[Key, list[gate.RankLoss]] | None = None
+    if keys and keys <= visibly_incomplete:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending_losses = pool.submit(_shared_losses, source, ordered)
+            result = preview.preview_database(source, full_only=True)
+            parallel_losses = pending_losses.result()
+    else:
         result = preview.preview_database(source, full_only=True)
-        losses = pending_losses.result()
     standings: dict[Key, tuple[bool | None, list[str], list[str]]] = {}
     for lottery in result["lotteries"]:
         for strategy in lottery["strategies"]:
@@ -276,6 +291,9 @@ def inspect_stage(
                 [str(gap["type"]) for gap in gaps],
                 [str(draw) for gap in gaps for draw in gap["draw_ids"]],
             )
+    losses = parallel_losses if parallel_losses is not None else _shared_losses(
+        source, [key for key in ordered if standings.get(key, (None, [], []))[0] is not True]
+    )
     output: list[StageRank] = []
     for key in ordered:
         ranked, reasons, draws = standings.get(key, (None, ["官方預覽無法判定"], []))

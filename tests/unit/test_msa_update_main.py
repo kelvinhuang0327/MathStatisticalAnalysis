@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import pty
 import select
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TextIO
@@ -44,7 +46,9 @@ def git(*args: str, cwd: Path) -> str:
     return result.stdout.strip()
 
 
-def init_repo(tmp_path: Path) -> tuple[Path, Path]:
+def init_repo(
+    tmp_path: Path, extra_files: dict[str, str] | None = None
+) -> tuple[Path, Path]:
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
     primary = tmp_path / "primary"
@@ -58,6 +62,10 @@ def init_repo(tmp_path: Path) -> tuple[Path, Path]:
     )
     (seed / "tools" / "protected_paths.txt").write_text("", encoding="utf-8")
     (seed / "tracked.txt").write_text("base\n", encoding="utf-8")
+    for name, content in (extra_files or {}).items():
+        target = seed / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
     git("config", "user.name", "synthetic", cwd=seed)
     git("config", "user.email", "synthetic@example.invalid", cwd=seed)
     git("add", ".", cwd=seed)
@@ -893,3 +901,292 @@ def test_process_files_are_compared_with_pending_update(tmp_path: Path) -> None:
     assert "本次更新未改動" in compared[0].reason
     assert compared[1].category == "在用主 checkout 的程式"
     assert "tools/changed.py" in compared[1].reason
+
+
+QUEUE_COMMAND = "python -B tools/msa_import_queue.py run --source a.db --source b.db"
+MERGE_COMMAND = "python -B tools/msa_merge.py --source a.db --execute"
+START = "Tue Dec 29 03:04:00 2020"
+LATE_MODULE = "src/lottolab/infrastructure/persistence/project_database_paths.py"
+INVENTORY = "src/lottolab/application/native_replay_inventory.py"
+PROMPT = "Continue with fast-forward? [y/N]"
+
+
+def import_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str = QUEUE_COMMAND,
+    *,
+    workers: int = 0,
+) -> tuple[Path, Path]:
+    primary, seed = init_repo(
+        tmp_path,
+        {
+            ".gitignore": ".task-data/\n",
+            "tools/msa_merge.py": "from lottolab.application import native_replay_inventory\n",
+            "tools/msa_main_freshness.py": "",
+            "tools/msa_import_queue.py": "",
+            "tools/msa_delete.py": "",
+            "tools/msa_scratch_clone_guard.py": "",
+            "tools/msa_backup_retention.py": (
+                "def runtime():\n"
+                "    from lottolab.infrastructure.persistence import project_database_paths\n"
+            ),
+            "config/holdout_boundaries.json": "{}",
+            "config/strategy_source_parity.json": "{}",
+            INVENTORY: "",
+            LATE_MODULE: "",
+        },
+    )
+    commands = {69852: command, **{pid: "python worker.py" for pid in range(10, 10 + workers)}}
+    real_run = msa_update_main._run  # pyright: ignore[reportPrivateUsage]
+
+    def run(args: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+        if args[0] == "git":
+            return real_run(args, cwd=cwd)
+        if args[0] == "lsof":
+            lines = [f"p{pid}\nn{primary}" for pid in commands]
+        elif args[:2] == ["ps", "eww"]:
+            lines = [f"{pid} PYTHONPATH=" for pid in commands]
+        elif args[:2] == ["ps", "-axo"]:
+            lines = [f"{os.getpid()} python"]
+            for pid, cmd in commands.items():
+                value = {"pid=,comm=": "python", "pid=,args=": cmd, "pid=,etime=": "04:00"}
+                lines.append(f"{pid} {value[args[2]]}")
+        else:
+            raise AssertionError(args)
+        return subprocess.CompletedProcess(args, 0, "\n".join(lines), "")
+
+    monkeypatch.setattr(msa_update_main, "_run", run)
+
+    def started(_pid: int) -> str:
+        return START
+
+    def notify(_text: str) -> None:
+        pass
+
+    monkeypatch.setattr(msa_update_main, "_process_start_token", started)
+    monkeypatch.setattr(msa_update_main, "send_macos_notification", notify)
+    return primary, seed
+
+
+def queue_state(primary: Path, phase: str, *, written: bool = False) -> Path:
+    run_id = "a" * 32
+    file = primary / ".task-data/_scratch/msa-import-queue/runs" / run_id / "state.json"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    current = (2 if written else 1) if phase in {"RUNNING", "WAITING_SPACE"} else None
+    items = [{"state": "未開始"}, {"state": "未開始"}]
+    if written:
+        items[0]["state"] = "已寫入，待整批檢查"  # noqa: RUF001
+    if current:
+        items[current - 1]["state"] = "進行中" if phase == "RUNNING" else "等空間"
+    file.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "pid": 69852,
+                "pid_start": START,
+                "phase": phase,
+                "current_item": current,
+                "total_items": 2,
+                "items": [] if phase == "PREFLIGHT" else items,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return file
+
+
+def incident(primary: Path, seed: Path) -> None:
+    queue_state(primary, "WAITING_OWNER")
+    advance_origin(seed, {INVENTORY: "# changed"}, message="inventory")
+    advance_origin(
+        seed,
+        {
+            "src/lottolab/application/strategy_descriptors/__init__.py": "# changed",
+            "src/lottolab/application/strategy_descriptors/spr3_source_parity.py": "",
+            "src/lottolab/strategies/adapters/biglotto_spr3_source_parity.py": "",
+        },
+        message="descriptors",
+    )
+    advance_origin(
+        seed,
+        {
+            "frontend/src/api/__fixtures__/replay-backfill-strategies.json": "[]",
+            "tests/integration/test_replay_strategy_inventory_api.py": "",
+            "tests/snapshots/replay_strategy_inventory_identities.jsonl": "",
+            "tests/unit/test_biglotto_layout_replay.py": "",
+            "tests/unit/test_biglotto_spr3_source_parity.py": "",
+        },
+        message="fixtures",
+    )
+
+
+def test_import_incident(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    primary, seed = import_repo(tmp_path, monkeypatch, workers=11)
+    incident(primary, seed)
+    output = InteractiveStringIO()
+    assert run_update(primary, InteractiveStringIO("y\n"), output) == 1
+    rendered = output.getvalue()
+    assert rendered.startswith("正式匯入 PID 69852 階段 WAITING_OWNER")
+    assert "04:00" in rendered and "已寫入 否" in rendered and "共 2 份" in rendered
+    assert rendered.count("先停止匯入再更新") == 1
+    assert "可以更新" not in rendered and "等匯入結束" not in rendered
+    assert "msa_import_queue.py (PID 69852)" in rendered
+    assert INVENTORY in rendered and "pid=69852 type=python" not in rendered
+    assert PROMPT not in rendered
+
+
+@pytest.mark.parametrize("phase", ["PREFLIGHT", "WAITING_OWNER", "WAITING_SPACE", "RUNNING"])
+@pytest.mark.parametrize("changed", [True, False])
+def test_import_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, changed: bool
+) -> None:
+    primary, seed = import_repo(tmp_path, monkeypatch)
+    file = queue_state(primary, phase)
+    original = file.read_bytes()
+    before = git("rev-parse", "HEAD", cwd=primary)
+    advance_origin(seed, {INVENTORY if changed else "src/unrelated.py": "# new"}, message="new")
+    output = InteractiveStringIO()
+    rc = run_update(primary, InteractiveStringIO("y\n"), output, ("--no-reclaim-hint",))
+    rendered = output.getvalue()
+    assert rendered.startswith(f"正式匯入 PID 69852 階段 {phase}")
+    if changed:
+        assert rc == 1 and PROMPT not in rendered
+        assert ("等匯入結束" if phase == "RUNNING" else "先停止匯入再更新") in rendered
+        assert git("rev-parse", "HEAD", cwd=primary) == before
+    else:
+        assert rc == 0 and rendered.count(PROMPT) == 1
+        assert "可以更新" in rendered and "不更新" in rendered and "清舊備份" in rendered
+        assert git("rev-parse", "HEAD", cwd=primary) == git("rev-parse", "HEAD", cwd=seed)
+    assert file.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["corrupt", "missing", "reuse", "dependencies"])
+def test_unverifiable_import_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    primary, seed = import_repo(tmp_path, monkeypatch)
+    if failure != "missing":
+        file = queue_state(primary, "WAITING_OWNER")
+        if failure == "corrupt":
+            file.write_text("{", encoding="utf-8")
+        if failure == "reuse":
+
+            def reused(_pid: int) -> str:
+                return "new"
+
+            monkeypatch.setattr(msa_update_main, "_process_start_token", reused)
+        if failure == "dependencies":
+            from tools import msa_main_freshness
+
+            def unresolved(_root: str) -> None:
+                return None
+
+            monkeypatch.setattr(msa_main_freshness, "merge_dependency_paths", unresolved)
+    advance_origin(seed, {"docs/a.md": "ok"}, message="unrelated")
+    output = InteractiveStringIO()
+    assert run_update(primary, InteractiveStringIO("y\n"), output) == 1
+    assert PROMPT not in output.getvalue() and "等匯入結束" in output.getvalue()
+    if failure == "reuse":
+        assert "正式匯入 PID" not in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "filename", [LATE_MODULE, "tools/msa_backup_retention.py", "tools/msa_scratch_clone_guard.py"]
+)
+def test_import_runtime_dependency_after_first_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    primary, seed = import_repo(tmp_path, monkeypatch)
+    queue_state(primary, "WAITING_SPACE", written=True)
+    advance_origin(seed, {filename: "# change"}, message="late")
+    output = InteractiveStringIO()
+    assert run_update(primary, InteractiveStringIO("y\n"), output) == 1
+    rendered = output.getvalue()
+    assert "2/2" in rendered and "已寫入 是" in rendered
+    assert filename in rendered and "等匯入結束" in rendered and PROMPT not in rendered
+
+
+@pytest.mark.parametrize("stage", ["預覽中", "等 y", "寫入中", "reuse"])
+def test_single_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    primary, seed = import_repo(tmp_path, monkeypatch, MERGE_COMMAND)
+    file = primary / ".task-data/_scratch/msa_merge_status/latest.json"
+    file.parent.mkdir(parents=True)
+    file.write_text(
+        json.dumps(
+            {
+                "pid": 69852,
+                "stage": "等 y" if stage == "reuse" else stage,
+                "entered_at": "2019-01-01T00:00:00Z"
+                if stage == "reuse"
+                else "2020-12-29T03:05:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    advance_origin(seed, {LATE_MODULE: "# change"}, message="late")
+    output = InteractiveStringIO()
+    assert run_update(primary, InteractiveStringIO("y\n"), output) == 1
+    rendered = output.getvalue()
+    assert PROMPT not in rendered
+    if stage == "reuse":
+        assert "正式匯入 PID" not in rendered
+    else:
+        assert rendered.startswith(f"正式匯入 PID 69852 階段 {stage} 進度 1/1")
+        assert ("等匯入結束" if stage == "寫入中" else "先停止匯入再更新") in rendered
+
+
+@pytest.mark.parametrize("change", ["phase", "main", "both", "corrupt"])
+def test_import_recheck(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    primary, seed = import_repo(tmp_path, monkeypatch)
+    file = queue_state(primary, "WAITING_OWNER")
+    advance_origin(seed, {"docs/a.md": "ok"}, message="unrelated")
+    before = git("rev-parse", "HEAD", cwd=primary)
+
+    class ChangingInput(InteractiveStringIO):
+        def readline(self, size: int = -1, /) -> str:
+            if self.tell() == 0:
+                if change in {"phase", "both"}:
+                    queue_state(primary, "RUNNING")
+                if change in {"main", "both"}:
+                    advance_origin(seed, {LATE_MODULE: "# new"}, message="late")
+                if change == "corrupt":
+                    file.write_text("{", encoding="utf-8")
+            return super().readline(size)
+
+    output = InteractiveStringIO()
+    assert run_update(primary, ChangingInput("y\nn\n"), output) == 1
+    rendered = output.getvalue()
+    assert "可以更新" in rendered
+    assert rendered.count(PROMPT) == (2 if change == "phase" else 1)
+    if change in {"phase", "both"}:
+        assert "RUNNING" in rendered
+    if change != "phase":
+        assert ("先停止匯入再更新" if change == "main" else "等匯入結束") in rendered
+    assert git("rev-parse", "HEAD", cwd=primary) == before
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python tools/msa_import_queue.py plan --source a.db",
+        "python tools/msa_import_queue.py run --clone-target=test.db",
+        "python tools/msa_merge.py --status",
+        "python tools/msa_merge.py --execute --clone-target test.db",
+        "python worker.py tools/msa_import_queue.py run",
+    ],
+)
+def test_non_import_entrypoints(tmp_path: Path, command: str) -> None:
+    identify = msa_update_main._import_tool  # pyright: ignore[reportPrivateUsage]
+    assert identify(command, tmp_path, tmp_path) == ""
+
+
+def test_safe_import_still_requires_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    primary, seed = import_repo(tmp_path, monkeypatch)
+    queue_state(primary, "WAITING_OWNER")
+    advance_origin(seed, {"docs/a.md": "ok"}, message="unrelated")
+    before = git("rev-parse", "HEAD", cwd=primary)
+    output = InteractiveStringIO()
+    assert run_update(primary, InteractiveStringIO("n\n"), output) == 1
+    assert PROMPT in output.getvalue() and "可以更新" in output.getvalue()
+    assert git("rev-parse", "HEAD", cwd=primary) == before

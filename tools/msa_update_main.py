@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import select
@@ -13,10 +14,10 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REMOVE_LIMIT = 25
@@ -114,6 +115,38 @@ class ProcessAssessment:
     files: tuple[str, ...] = ()
     legacy_blocked: bool = False
     elapsed: str = ""
+    import_tool: str = ""
+
+
+def _import_tool(command: str, cwd: Path | None, root: Path) -> str:
+    """Only recognize the Python entry point, never a script mentioned as data."""
+    if "msa_import_queue" not in command and "msa_merge" not in command:
+        return ""
+    script, module, detail = _script_and_module(command, cwd or root)
+    if detail == "cannot parse process command":
+        return ""
+    tokens = shlex.split(command)
+    if any(
+        arg.split("=")[0] in {"--clone-target", "--check", "--status", "--help"} for arg in tokens
+    ):
+        return ""
+    for name in ("msa_import_queue", "msa_merge"):
+        if module == f"tools.{name}" and cwd == root:
+            args = tokens[tokens.index("-m") + 2 :]
+        elif script == root / "tools" / f"{name}.py":
+            entry = next(
+                (i for i, arg in enumerate(tokens) if Path(arg).name == f"{name}.py"), None
+            )
+            if entry is None:
+                return ""
+            args = tokens[entry + 1 :]
+        else:
+            continue
+        if name == "msa_import_queue" and args[:1] == ["run"]:
+            return name
+        if name == "msa_merge" and "--execute" in args:
+            return name
+    return ""
 
 
 def _process_environment_value(output: str) -> str | None:
@@ -477,7 +510,10 @@ def inspect_processes_by_checkout(
                 pythonpath,
                 block_working_directory=True,
             )
-            assessment = replace(assessment, elapsed=elapsed)
+            assessment = replace(
+                assessment, elapsed=elapsed,
+                import_tool=_import_tool(command_line, cwd, root) if kind == "python" else "",
+            )
             legacy_blocked = (cwd is not None and _is_inside(cwd, root)) or (
                 str(root) in command_line
             )
@@ -674,19 +710,21 @@ def _can_fast_forward(main_checkout: Path) -> bool:
     return False
 
 
-def _pending_update(main_checkout: Path) -> tuple[int, list[str]] | None:
+def _pending_update(main_checkout: Path, target: str) -> tuple[int, list[str]] | None:
     commit_count = int(
-        _git_output(["rev-list", "--count", "HEAD..refs/remotes/origin/main"], main_checkout)
+        _git_output(["rev-list", "--count", f"HEAD..{target}"], main_checkout)
     )
     if commit_count == 0:
         return None
     changed_files = _git_output(
-        ["diff", "--name-only", "HEAD", "refs/remotes/origin/main"], main_checkout
+        ["diff", "--name-only", "HEAD", target], main_checkout
     ).splitlines()
     return commit_count, changed_files
 
 
-def _print_pending_update(pending_update: tuple[int, list[str]], stdout: TextIO) -> None:
+def _print_pending_update(
+    pending_update: tuple[int, list[str]], stdout: TextIO, *, warn_processes: bool = True
+) -> None:
     commit_count, changed_files = pending_update
     category_files: dict[str, list[str]] = {
         "src/": [],
@@ -720,6 +758,8 @@ def _print_pending_update(pending_update: tuple[int, list[str]], stdout: TextIO)
         if len(filenames) > 20:
             print(f"    ... and {len(filenames) - 20} more", file=stdout)
 
+    if not warn_processes:
+        return
     src_count = len(category_files["src/"])
     if src_count:
         print(
@@ -1183,25 +1223,197 @@ def _read_confirmation_line(stdin: TextIO, timeout_seconds: int) -> str | None:
     return stdin.readline()
 
 
+@dataclass(frozen=True)
+class ImportStatus:
+    pid: int
+    tool: str
+    started: str
+    phase: str
+    progress: str
+    written: str
+    elapsed: str = field(compare=False)
+
+    @property
+    def must_wait(self) -> bool:
+        return self.phase in {"RUNNING", "寫入中"} or self.written != "否"
+
+
+def _process_start_token(pid: int) -> str:
+    # Same lstart format, locale and time zone as msa_import_queue._process_start_token.
+    result = subprocess.run(
+        ["ps", "-p", str(pid), "-o", "lstart="],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+    )
+    if result.returncode or not result.stdout.strip():
+        raise ValueError("無法核對程序啟動時間")
+    return result.stdout.strip()
+
+
+def _read_status(file: Path) -> dict[str, Any]:
+    value = json.loads(file.read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or type(cast(dict[str, Any], value).get("pid")) is not int:
+        raise ValueError("匯入狀態格式錯誤")
+    return cast(dict[str, Any], value)
+
+
+def _queue_status(runs: Path, pid: int, started: str) -> tuple[str, str, str]:
+    # latest.json is not written until RUNNING. Several preflights can coexist.
+    matches: list[dict[str, Any]] = []
+    for directory in runs.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{32}", directory.name):
+            continue
+        state = _read_status(directory / "state.json")
+        if state["pid"] != pid or state.get("pid_start") != started:
+            continue
+        if state.get("run_id") != directory.name:
+            raise ValueError("匯入批次不符")
+        matches.append(state)
+    if len(matches) != 1:
+        raise ValueError("找不到唯一符合 PID 和啟動時間的狀態")
+    state = matches[0]
+    phase, total, current = state.get("phase"), state.get("total_items"), state.get("current_item")
+    if phase not in ("PREFLIGHT", "WAITING_OWNER", "WAITING_SPACE", "RUNNING"):
+        raise ValueError("無法確認匯入階段")
+    if (
+        type(total) is not int
+        or total < 1
+        or (current is not None and (type(current) is not int or not 1 <= current <= total))
+    ):
+        raise ValueError("匯入份數錯誤")
+    items = state.get("items")
+    if not isinstance(items, list):
+        raise ValueError("匯入項目格式錯誤")
+    entries = cast(list[Any], items)
+    if len(entries) != total and not (phase == "PREFLIGHT" and not entries):
+        raise ValueError("匯入項目不完整")
+    written = "否"
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("無法判斷寫入狀態")
+        label = cast(dict[str, Any], item).get("state")
+        if label in ("完成", "已寫入，待整批檢查"):  # noqa: RUF001
+            written = "是"
+        elif label == "進行中":
+            if written == "否":
+                written = "進行中 (尚未確認)"
+        elif label not in ("等空間", "未開始"):
+            raise ValueError("無法判斷寫入狀態")
+    if phase in {"PREFLIGHT", "WAITING_OWNER"} and (current is not None or written != "否"):
+        raise ValueError("匯入階段與寫入狀態不符")
+    if phase == "WAITING_SPACE" and current is None:
+        raise ValueError("等待空間的份數不明")
+    if current is not None and current > 1 and written != "是":
+        raise ValueError("無法核實先前寫入狀態")
+    progress = f"{current}/{total}" if current else f"尚未開始 (共 {total} 份)"
+    return phase, progress, written
+
+
+def _import_status(root: Path, process: ProcessAssessment) -> ImportStatus:
+    scratch = root / ".task-data" / "_scratch"
+    pid = process.pid
+    started = _process_start_token(pid)
+    if process.import_tool == "msa_import_queue":
+        phase, progress, written = _queue_status(scratch / "msa-import-queue/runs", pid, started)
+    else:
+        # Single merges record stage entry, not pid_start. A newer process
+        # cannot own a status written before it started.
+        state = _read_status(scratch / "msa_merge_status/latest.json")
+        entered = datetime.fromisoformat(state["entered_at"])
+        birth = datetime.strptime(started, "%a %b %d %H:%M:%S %Y").replace(tzinfo=UTC)
+        if state["pid"] != pid or entered < birth or entered > datetime.now(UTC):
+            raise ValueError("單檔狀態與程序啟動時間不符")
+        phase = state.get("stage")
+        if phase not in ("預覽中", "等 y", "寫入中"):
+            raise ValueError("無法確認單檔匯入階段")
+        progress = "1/1"
+        written = "進行中 (尚未確認)" if phase == "寫入中" else "否"
+    return ImportStatus(
+        pid, process.import_tool, started, phase, progress, written, process.elapsed
+    )
+
+
+def _import_dependencies(root: Path, *, queue: bool) -> tuple[frozenset[str], bool]:
+    if __package__:
+        from . import msa_main_freshness as freshness
+    else:
+        import msa_main_freshness as freshness
+    merge = freshness.merge_dependency_paths(str(root))
+    # Retention imports msa_delete. Its other imports (including the late
+    # project_database_paths import) and the queue's are in these two closures.
+    delete = freshness.tool_dependency_paths(str(root), "msa_delete")
+    if not merge or not delete:
+        raise ValueError("無法列出匯入相依檔")
+    # _post_merge_reclaim_hint launches both tools in fresh interpreters.
+    required = {
+        "tools/msa_backup_retention.py",
+        "tools/msa_scratch_clone_guard.py",
+        "src/lottolab/infrastructure/persistence/project_database_paths.py",
+    }
+    if queue:
+        required.add("tools/msa_import_queue.py")
+    if not all((root / name).is_file() for name in required):
+        raise ValueError("匯入相依檔不完整")
+    # strategy_descriptors uses iter_modules/import_module, including new files.
+    dependencies = (
+        merge
+        | delete
+        | required
+        | {
+            "src/lottolab/application/strategy_descriptors",
+            "src/lottolab/strategies/adapters",
+        }
+    )
+    return dependencies, "msa_backup_retention" in freshness.UNRELATED_ADVANCE_TOOL_LABELS
+
+
+def _check_imports(
+    root: Path, imports: list[ImportStatus], before: str, target: str, stdout: TextIO
+) -> bool:
+    queue = any(item.tool == "msa_import_queue" for item in imports)
+    try:
+        deps, permits_stale = _import_dependencies(root, queue=queue)
+        result = _git(
+            ["diff", "--no-renames", "--name-only", "-z", before, target, "--", *sorted(deps)], root
+        )
+        if result.returncode:
+            raise ValueError("無法比對匯入相依檔")
+        changed = [name for name in result.stdout.split("\0") if name]
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        print(f"等匯入結束。無法確認相依檔 ({exc})", file=stdout)
+        return False
+    if changed:
+        if any(item.must_wait for item in imports):
+            print("等匯入結束。已進入寫入流程。", file=stdout)
+        else:
+            windows = "、".join(f"{item.tool}.py (PID {item.pid})" for item in imports)
+            print(f"先停止匯入再更新。請回到 {windows} 的終端機取消匯入。", file=stdout)
+        print("匯入相依檔有變: " + "、".join(changed), file=stdout)
+        return False
+    print("可以更新。匯入相依檔沒變。", file=stdout)
+    if queue:
+        if permits_stale:
+            print("不更新也不會因本次 main 前進而停在清舊備份。", file=stdout)
+        else:
+            print("不更新時清舊備份會因 main 落後而停止 (freshness 退出 2)。", file=stdout)
+    else:
+        print("單檔匯入只預覽舊備份。不更新不會停在清舊備份。", file=stdout)
+    return True
+
+
 def _confirm_idle_processes(
     main_checkout: Path,
     stdin: TextIO,
     stdout: TextIO,
     *,
+    assessments: list[ProcessAssessment],
+    pending_update: tuple[int, list[str]],
+    has_import: bool,
     confirmation_timeout_seconds: int = DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
 ) -> bool:
-    assessments = inspect_processes(main_checkout)
-    try:
-        pending_update = _pending_update(main_checkout)
-    except ValueError as exc:
-        print(
-            f"refusing fast-forward: cannot inspect pending update files: {exc}; "
-            "no changes were made",
-            file=sys.stderr,
-        )
-        return False
-    if pending_update is None:
-        return True
     changed_files = pending_update[1]
     assessments = compare_process_files(assessments, main_checkout, changed_files)
     blockers = [item for item in assessments if item.category != "只用到虛擬環境或資料夾路徑"]
@@ -1225,10 +1437,10 @@ def _confirm_idle_processes(
             f"  pid={item.pid} type={item.kind} 類別={item.category} 理由={item.reason}",
             file=stdout,
         )
-    if not blockers:
+    if not blockers and not has_import:
         return True
     print("Processes using the main checkout:", file=stdout)
-    _print_pending_update(pending_update, stdout)
+    _print_pending_update(pending_update, stdout, warn_processes=bool(blockers))
     if not stdin.isatty() or not stdout.isatty():
         print(
             "refusing fast-forward: an interactive terminal is required to continue",
@@ -1379,83 +1591,80 @@ def main(
     if not _can_fast_forward(main_checkout):
         return 1
     before = _git_output(["rev-parse", "HEAD"], main_checkout)
-    fetched = _git(["fetch", "origin"], main_checkout)
-    if fetched.returncode != 0:
-        print(
-            f"refusing fast-forward: git fetch origin failed: {fetched.stderr.strip()}",
-            file=sys.stderr,
-        )
-        return 1
-    if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
-        return 1
-    try:
-        remote_after_fetch = _git_output(
-            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
-        )
-        pending_update = _pending_update(main_checkout)
-    except ValueError as exc:
-        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
-        return 1
-    if pending_update is None:
-        print(f"已是最新: HEAD={before} origin/main={remote_after_fetch}", file=output_stream)
-        _after_update(
-            main_checkout,
-            remove_limit=remove_limit,
-            no_reclaim_hint=no_reclaim_hint,
-            stdin=input_stream,
-            stdout=output_stream,
-        )
-        return 0
+    approved: tuple[str, list[ImportStatus]] | None = None
+    while True:
+        fetched = _git(["fetch", "origin"], main_checkout)
+        if fetched.returncode != 0:
+            print(
+                f"refusing fast-forward: git fetch origin failed: {fetched.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return 1
+        if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
+            return 1
+        try:
+            target = _git_output(
+                ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
+            )
+            pending_update = _pending_update(main_checkout, target)
+        except ValueError as exc:
+            print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
+            return 1
+        if pending_update is None:
+            print(f"已是最新: HEAD={before} origin/main={target}", file=output_stream)
+            _after_update(
+                main_checkout,
+                remove_limit=remove_limit,
+                no_reclaim_hint=no_reclaim_hint,
+                stdin=input_stream,
+                stdout=output_stream,
+            )
+            return 0
 
-    if not _confirm_idle_processes(
-        main_checkout,
-        input_stream,
-        output_stream,
-        confirmation_timeout_seconds=confirmation_timeout_seconds,
-    ):
-        return 1
-    if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
-        return 1
-
-    fetched_again = _git(["fetch", "origin"], main_checkout)
-    if fetched_again.returncode != 0:
-        print(
-            f"refusing fast-forward: git fetch origin failed: {fetched_again.stderr.strip()}",
-            file=sys.stderr,
-        )
-        return 1
-    if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
-        return 1
-    try:
-        latest_remote = _git_output(
-            ["rev-parse", "--verify", "refs/remotes/origin/main"], main_checkout
-        )
-        latest_pending_update = _pending_update(main_checkout)
-    except ValueError as exc:
-        print(f"refusing fast-forward: {exc}; no changes were made", file=sys.stderr)
-        return 1
-    if latest_pending_update is None:
-        print(f"已是最新: HEAD={before} origin/main={latest_remote}", file=output_stream)
-        _after_update(
-            main_checkout,
-            remove_limit=remove_limit,
-            no_reclaim_hint=no_reclaim_hint,
-            stdin=input_stream,
-            stdout=output_stream,
-        )
-        return 0
-    if latest_remote != remote_after_fetch:
+        assessments = inspect_processes(main_checkout)
+        imports: list[ImportStatus] = []
+        for process in sorted(assessments, key=lambda item: item.pid):
+            if not process.import_tool:
+                continue
+            try:
+                imports.append(_import_status(main_checkout, process))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                print(
+                    f"PID {process.pid} {process.import_tool}.py 階段無法核實 ({exc})。"
+                    "等匯入結束。",
+                    file=output_stream,
+                )
+                return 1
+        # Re-read the process identity and phase after every confirmation.
+        # Bind approval to the exact commit, never a moving remote ref.
+        if approved == (target, imports):
+            if _git_output(["rev-parse", "HEAD"], main_checkout) != before:
+                print("主 checkout 的 HEAD 已改變。請重新執行更新。", file=sys.stderr)
+                return 1
+            break
+        for item in imports:
+            print(
+                f"正式匯入 PID {item.pid} 階段 {item.phase} 進度 {item.progress} "
+                f"已執行 {item.elapsed} 已寫入 {item.written} ({item.tool}.py)",
+                file=output_stream,
+            )
+        if imports and not _check_imports(main_checkout, imports, before, target, output_stream):
+            return 1
         if not _confirm_idle_processes(
             main_checkout,
             input_stream,
             output_stream,
+            assessments=[item for item in assessments if not item.import_tool],
+            pending_update=pending_update,
+            has_import=bool(imports),
             confirmation_timeout_seconds=confirmation_timeout_seconds,
         ):
             return 1
         if not _clean_checkout(main_checkout) or not _can_fast_forward(main_checkout):
             return 1
+        approved = target, imports
 
-    merged = _git(["merge", "--ff-only", "origin/main"], main_checkout)
+    merged = _git(["merge", "--ff-only", target], main_checkout)
     if merged.returncode != 0:
         print(
             f"fast-forward failed: {merged.stderr.strip() or merged.stdout.strip()}",

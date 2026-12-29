@@ -371,9 +371,10 @@ def test_k3_second_source_interruption_restores_batch_start_and_keeps_sources(
     def interrupt_second(*args: object, **kwargs: object) -> int:
         nonlocal calls
         calls += 1
+        result = original(*args, **kwargs)  # type: ignore[arg-type]
         if calls == 2:
-            raise KeyboardInterrupt("injected second-source interruption")
-        return original(*args, **kwargs)  # type: ignore[arg-type]
+            raise KeyboardInterrupt("injected interruption after second-source write")
+        return result
 
     monkeypatch.setattr(merge, "_merge_and_activate_single_version_cohorts", interrupt_second)
     with _tty_stdin(monkeypatch):

@@ -448,17 +448,44 @@ def main() -> int:
         binding = by_id[sid]
         if not args.strategy and args.new_since is None and args.strategy_list is None:
             raise ValueError("no selected strategy")
-        sample_failure = next(
+        if all((sid, mode) in completed for mode in modes):
+            continue
+        saved_modes = saved.get(sid, {})
+        sample_record = next(
             (
                 saved_mode
-                for saved_mode in saved.get(sid, {}).values()
+                for saved_mode in saved_modes.values()
                 if saved_mode.get("phase") == "target_sampling"
-                and saved_mode.get("outcome") == "UNABLE_TO_CHECK"
             ),
             None,
         )
         sample_error: str | None = None
-        if sample_failure is None:
+        targets: list[int] = []
+        sample_seconds = 0.0
+        prior_targets: list[str] | None = None
+        if sample_record is not None:
+            sample_error = str(sample_record.get("error", "target sampling failed"))
+            sample_seconds = float(sample_record.get("sample_seconds", 0.0))
+        else:
+            prior_targets = next(
+                (
+                    cast(list[str], prior["targets"])
+                    for prior in saved_modes.values()
+                    if isinstance(prior.get("targets"), list)
+                ),
+                None,
+            )
+        if sample_record is None and prior_targets is not None:
+            position_by_draw = {draw.draw_number: index for index, draw in enumerate(draws)}
+            targets = [
+                position_by_draw[number]
+                for number in prior_targets
+                if number in position_by_draw
+            ]
+            sample_seconds = float(
+                next((prior.get("sample_seconds", 0.0) for prior in saved_modes.values()), 0.0)
+            )
+        elif sample_record is None:
             sample_started = time.monotonic()
             signal.signal(signal.SIGALRM, _timeout)
             signal.alarm(TIMEOUT_SECONDS)
@@ -471,10 +498,6 @@ def main() -> int:
                 sample_seconds = round(time.monotonic() - sample_started, 2)
             finally:
                 signal.alarm(0)
-        else:
-            targets = []
-            sample_error = str(sample_failure.get("error", "target sampling failed"))
-            sample_seconds = float(sample_failure.get("sample_seconds", 0.0))
         for mode in modes:
             if (sid, mode) in completed:
                 continue

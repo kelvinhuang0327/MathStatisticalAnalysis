@@ -53,22 +53,24 @@ def _stage_losses(
     with closing(_readonly(source)) as connection:
         rows = connection.execute(
             "SELECT c.lottery_type,c.strategy_id,c.strategy_version,c.target_draw_id,"
-            "c.execution_status,COUNT(t.ticket_position) AS ticket_count "
-            "FROM replay_backfill_cells AS c LEFT JOIN replay_backfill_tickets AS t "
-            "ON t.cell_identity=c.cell_identity "
+            "c.execution_status,(SELECT COUNT(t.ticket_position) "
+            "FROM replay_backfill_tickets AS t WHERE t.cell_identity=c.cell_identity) "
+            "AS ticket_count FROM replay_backfill_cells AS c "
             f"WHERE ({predicates}) AND c.target_draw_id<>'' "
-            "AND c.target_draw_id NOT GLOB '*[^0-9]*' "
-            "GROUP BY c.lottery_type,c.strategy_id,c.strategy_version,"
-            "c.target_draw_id,c.execution_status",
+            "AND c.target_draw_id NOT GLOB '*[^0-9]*'",
             parameters,
         ).fetchall()
 
-    cohorts: dict[tuple[str, str, str], list[tuple[int, str, str, int]]] = defaultdict(list)
+    grouped: dict[tuple[tuple[str, str, str], str, str], int] = defaultdict(int)
     for row in rows:
         key = (str(row["lottery_type"]), str(row["strategy_id"]), str(row["strategy_version"]))
+        grouped[(key, str(row["target_draw_id"]), str(row["execution_status"]))] += int(
+            row["ticket_count"]
+        )
+    cohorts: dict[tuple[str, str, str], list[tuple[int, str, str, int]]] = defaultdict(list)
+    for (key, draw, status), ticket_count in sorted(grouped.items()):
         cohorts[key].append(
-            (int(row["target_draw_id"]), str(row["target_draw_id"]),
-             str(row["execution_status"]), int(row["ticket_count"]))
+            (int(draw), draw, status, ticket_count)
         )
 
     losses: list[RankLoss] = []

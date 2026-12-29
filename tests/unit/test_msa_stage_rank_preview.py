@@ -352,10 +352,14 @@ def test_full_rank_cache_is_invalidated_when_stage_changes(
     first = msa_stage_full_rank.inspect_stage(database, cache_directory=cache)
     assert msa_stage_full_rank.inspect_stage(database, cache_directory=cache) == first
     assert calls == 1
+    cache_file = next(cache.glob("*.json"))
+    cache_file.write_text("[]", encoding="utf-8")
+    assert msa_stage_full_rank.inspect_stage(database, cache_directory=cache) == first
+    assert calls == 2
     with sqlite3.connect(database) as connection:
         connection.execute("UPDATE replay_backfill_strategy_inventory SET display_name='changed'")
     assert msa_stage_full_rank.inspect_stage(database, cache_directory=cache) == first
-    assert calls == 2
+    assert calls == 3
 
 
 def test_zero_rank_requires_each_strategy_name() -> None:

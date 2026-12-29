@@ -106,6 +106,19 @@ def test_all_warmup_can_be_reported_without_changing_takeover_checks(tmp_path: P
     ]
 
 
+def test_ticket_counts_for_duplicate_groups_are_combined(tmp_path: Path) -> None:
+    source = tmp_path / "stage.sqlite3"
+    _stage(source, (("100", "COMPLETE", 1), ("101", "COMPLETE", 2)))
+    with sqlite3.connect(source) as connection:
+        connection.execute(
+            "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?)",
+            ("duplicate", "BIG_LOTTO", "candidate", "v1", "100", "COMPLETE"),
+        )
+        connection.execute("INSERT INTO replay_backfill_tickets VALUES(?,?)", ("duplicate", 0))
+    keys = {("BIG_LOTTO", "candidate", "v1")}
+    assert gate._stage_losses(source, keys) == ()
+
+
 def test_missing_target_strategy_is_unaffected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

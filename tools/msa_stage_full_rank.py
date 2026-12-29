@@ -112,10 +112,17 @@ def _cache_file(source: Path, directory: Path, revision: str) -> Path:
 def _load_cache(path: Path) -> tuple[StageRank, ...] | None:
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, list):
+        if not isinstance(raw, dict):
+            return None
+        document = cast(dict[str, object], raw)
+        rows = document.get("rows")
+        if document.get("version") != 1 or not isinstance(rows, list):
+            return None
+        payload = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if document.get("sha256") != hashlib.sha256(payload.encode()).hexdigest():
             return None
         output: list[StageRank] = []
-        for raw_item in cast(list[object], raw):
+        for raw_item in cast(list[object], rows):
             if not isinstance(raw_item, dict):
                 return None
             item = cast(dict[str, object], raw_item)
@@ -152,10 +159,13 @@ def _save_cache(path: Path, results: tuple[StageRank, ...]) -> None:
         for item in results
     ]
     normalized = json.loads(json.dumps(data))
+    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    document = {"version": 1, "rows": normalized,
+                "sha256": hashlib.sha256(payload.encode()).hexdigest()}
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, delete=False
     ) as f:
-        json.dump(normalized, f, ensure_ascii=False)
+        json.dump(document, f, ensure_ascii=False)
         temporary = Path(f.name)
     os.replace(temporary, path)
 

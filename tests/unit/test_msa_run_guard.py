@@ -1616,9 +1616,14 @@ def test_output_root_is_not_claimed_by_check_only(isolate_guard_root: Path, tmp_
     assert not output_root.exists()
 
 
+@pytest.mark.parametrize(
+    "iteration", range(int(os.environ.get("MSA_K8_RACE_ITERATIONS", "200")))
+)
 def test_output_root_claim_has_atomic_concurrent_winner(
+    iteration: int,
     isolate_guard_root: Path, tmp_path: Path
 ) -> None:
+    del iteration
     output_root = tmp_path / "race-output"
     results = _run_guards_concurrently(
         (
@@ -1659,6 +1664,45 @@ def test_output_root_claim_has_atomic_concurrent_winner(
         assert not (isolate_guard_root / "branch-codex__race-b").exists()
         assert not (isolate_guard_root / "goal-second-unrelated-target").exists()
     assert not output_root.exists()
+
+
+def test_guard_scan_retries_transient_incomplete_owner_json(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_dir = isolate_guard_root / "transient-owner"
+    owner_dir.mkdir(parents=True)
+    owner_path = owner_dir / "owner.json"
+    owner_path.write_text('{"code":', encoding="utf-8")
+    valid_owner = {"code": "transient-owner", "branch": "codex/transient-owner"}
+    original_read_text = Path.read_text
+    read_count = 0
+
+    def finish_owner_write(path: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal read_count
+        if path == owner_path:
+            read_count += 1
+            if read_count == 1:
+                owner_path.write_text(json.dumps(valid_owner), encoding="utf-8")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", finish_owner_write)
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+
+    assert scan.owner(owner_dir) == valid_owner
+    assert read_count == 2
+
+
+def test_guard_scan_keeps_rejecting_owner_json_that_stays_incomplete(
+    isolate_guard_root: Path,
+) -> None:
+    owner_dir = isolate_guard_root / "persistently-incomplete-owner"
+    owner_dir.mkdir(parents=True)
+    (owner_dir / "owner.json").write_text('{"code":', encoding="utf-8")
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+
+    assert scan.owner(owner_dir) is None
+    assert scan.owner_error(owner_dir) is not None
 
 
 @pytest.mark.parametrize(

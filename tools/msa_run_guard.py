@@ -64,6 +64,8 @@ TERMINAL_STATUSES = frozenset((*FINISH_OUTCOMES, "ABORTED"))
 TERMINAL_RECORD_NAMES = ("verification.json", "result.json")
 ATTEMPT_DETAIL_MAX_CHARS = 300
 GIB_BYTES = 1024**3
+OWNER_READ_ATTEMPTS = 5
+OWNER_READ_RETRY_DELAY_SECONDS = 0.01
 LARGE_FILE_BYTES = 100 * 1024**2
 LARGE_FILE_SCAN_TIMEOUT_SECONDS = 10.0
 LARGE_FILE_SCAN_MAX_ITEMS = 50_000
@@ -676,11 +678,21 @@ class _GuardScan:
     def _read_owner(self, path: Path) -> dict[str, object] | None:
         owner_path = path / "owner.json"
         if owner_path not in self._owners:
-            try:
-                loaded: object = json.loads(owner_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            loaded: object | None = None
+            read_error: OSError | UnicodeDecodeError | json.JSONDecodeError | None = None
+            for attempt in range(OWNER_READ_ATTEMPTS):
+                try:
+                    loaded = json.loads(owner_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    read_error = exc
+                    if attempt + 1 < OWNER_READ_ATTEMPTS:
+                        time.sleep(OWNER_READ_RETRY_DELAY_SECONDS)
+                else:
+                    read_error = None
+                    break
+            if read_error is not None:
                 self._owners[owner_path] = None
-                self._owner_errors[owner_path] = str(exc)
+                self._owner_errors[owner_path] = str(read_error)
             else:
                 if isinstance(loaded, dict):
                     self._owners[owner_path] = cast(dict[str, object], loaded)
@@ -866,6 +878,27 @@ def _rollback_empty_directories(paths: list[Path]) -> None:
         with contextlib.suppress(OSError):
             # Never remove contents added by another process or partial metadata.
             os.rmdir(path)
+
+
+def _write_owner_metadata(directory: Path, owner: dict[str, object]) -> None:
+    """Publish a complete owner record without exposing a partial JSON file."""
+    owner_path = directory / "owner.json"
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".owner.json-", suffix=".tmp", dir=directory
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as owner_file:
+            json.dump(owner, owner_file, ensure_ascii=False, sort_keys=True)
+            owner_file.write("\n")
+            owner_file.flush()
+            os.fsync(owner_file.fileno())
+        # A hard link publishes the finished inode atomically and fails if an
+        # unexpected owner.json already exists, preserving the old x-open rule.
+        os.link(temporary_path, owner_path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temporary_path.unlink()
 
 
 def _print_existing(path: Path) -> None:
@@ -2051,9 +2084,7 @@ def _create_claims(
     owner_json = json.loads(json.dumps(owner, ensure_ascii=False))
     for index, directory in enumerate(claim_locations):
         try:
-            with (directory / "owner.json").open("x", encoding="utf-8") as owner_file:
-                json.dump(owner_json, owner_file, ensure_ascii=False, sort_keys=True)
-                owner_file.write("\n")
+            _write_owner_metadata(directory, owner_json)
         except OSError as exc:
             _rollback_empty_directories(created[index:])
             print(f"ERROR=cannot write owner metadata in {directory}: {exc}", file=sys.stderr)

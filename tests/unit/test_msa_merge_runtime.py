@@ -96,6 +96,7 @@ def test_confirmation_sends_reminder_until_input_then_stops(
 ) -> None:
     sent: list[str] = []
     prompts: list[str] = []
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", sent.append)
     status = msa_merge_runtime.MergeExecutionStatus(tmp_path / "latest.json", "stage.sqlite3")
     restore = status.activate()
@@ -128,6 +129,7 @@ def test_confirmation_sends_reminder_until_input_then_stops(
 def test_confirmation_keeps_the_existing_exact_y_rule(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str
 ) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", _ignore_notification)
     monkeypatch.setattr("builtins.input", lambda _prompt="": answer)
     status = msa_merge_runtime.MergeExecutionStatus(tmp_path / f"{answer or 'enter'}.json", "x.db")

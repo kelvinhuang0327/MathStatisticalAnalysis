@@ -13056,8 +13056,15 @@ def _native_engine_evidence(
         for binding in bindings:
             strategy = binding.strategy
             key = _identity_key(lottery_type, strategy.strategy_id, strategy.strategy_version)
-            if key not in items or isinstance(
-                binding.implementation, (SelectionLedgerReplay, NativeSourceReplay)
+            is_native_k5_research = (
+                lottery_type is LotteryType.BIG_LOTTO
+                and strategy.strategy_id.startswith("research_")
+                and strategy.native_ticket_count == 5
+            )
+            if (
+                key not in items
+                or is_native_k5_research
+                or isinstance(binding.implementation, (SelectionLedgerReplay, NativeSourceReplay))
             ):
                 implementation = binding.implementation
                 _add_replay_binding_item(
@@ -13070,6 +13077,13 @@ def _native_engine_evidence(
                         f"{type(implementation).__module__}.{type(implementation).__qualname__}"
                     ),
                 )
+                if is_native_k5_research:
+                    item = items[key]
+                    item.replay_data_status = ReplayDataStatus.RECONSTRUCTABLE
+                    item.reconstruction_reason = (
+                        "The exact native K5 Backfill binding rebuilds a five-ticket portfolio "
+                        "from strictly prior Big Lotto draws."
+                    )
                 if isinstance(binding.implementation, SelectionLedgerReplay):
                     items[key].replay_data_status = ReplayDataStatus.REBUILDABLE
                     items[

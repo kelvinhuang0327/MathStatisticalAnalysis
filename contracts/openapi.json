@@ -8631,6 +8631,16 @@
               "maxLength": 128,
               "title": "Run Id"
             }
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Exact"
+            }
           }
         ],
         "responses": {
@@ -8694,6 +8704,16 @@
               "minLength": 1,
               "maxLength": 128,
               "title": "Run Id"
+            }
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Exact"
             }
           }
         ],
@@ -13452,13 +13472,27 @@
       "ExactRationalView": {
         "properties": {
           "numerator": {
-            "type": "string",
-            "pattern": "^-?(?:0|[1-9][0-9]*)$",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^-?(?:0|[1-9][0-9]*)$"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Numerator"
           },
           "denominator": {
-            "type": "string",
-            "pattern": "^[1-9][0-9]*$",
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*$"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Denominator"
           },
           "decimal_18": {
@@ -18701,6 +18735,61 @@
               }
             ]
           },
+          "observed_winning_target_rate_exact_ref": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed Winning Target Rate Exact Ref"
+          },
+          "observed_ticket_winning_rate_exact_ref": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed Ticket Winning Rate Exact Ref"
+          },
+          "null_single_ticket_probability_exact_ref": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Null Single Ticket Probability Exact Ref"
+          },
+          "null_portfolio_probability_exact_ref": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Null Portfolio Probability Exact Ref"
+          },
+          "by_adjusted_p_value_exact_ref": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "By Adjusted P Value Exact Ref"
+          },
           "evidence_status": {
             "type": "string",
             "title": "Evidence Status"
@@ -18830,6 +18919,30 @@
             },
             "type": "array",
             "title": "Stability"
+          },
+          "displayed_exact_rational_binary": {
+            "anyOf": [
+              {
+                "items": {
+                  "prefixItems": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "type": "array",
+                  "maxItems": 2,
+                  "minItems": 2
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Displayed Exact Rational Binary"
           },
           "source_authority": {
             "type": "string",

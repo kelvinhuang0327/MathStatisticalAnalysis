@@ -16,17 +16,23 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lottolab.application.t539_historical import (
+    T539RankingPage,
     T539ReplayQuery,
     t539_strategy_set_fingerprint,
+)
+from lottolab.infrastructure.persistence.multiwindow_success_windows_result_cache import (
+    MultiWindowSuccessWindowsResultCache,
 )
 from lottolab.infrastructure.persistence.project_database_paths import default_legacy_database_path
 from lottolab.infrastructure.persistence.t539_historical_repositories import (
     SQLiteT539HistoricalQueryRepository,
 )
 from lottolab.interfaces.api.app import create_app
+from lottolab.interfaces.api.t539_historical import create_t539_historical_router
 
 RUN_ID = "T539_TEST_RUN"
 
@@ -596,6 +602,37 @@ class TestT539HistoricalApi:
         missing_run = client.get("/api/v1/t539-historical/runs/nope/rankings")
         assert missing_run.status_code == 404
         assert missing_run.json()["error_code"] == "T539_RUN_NOT_FOUND"
+
+    def test_rankings_api_uses_validated_persistent_cache(
+        self, fixture_database: Path, tmp_path: Path
+    ) -> None:
+        class CountingRepository(SQLiteT539HistoricalQueryRepository):
+            query_count = 0
+
+            def list_rankings(self, run_id: str) -> T539RankingPage | None:
+                self.query_count += 1
+                return super().list_rankings(run_id)
+
+        repository = CountingRepository(fixture_database)
+        cache = MultiWindowSuccessWindowsResultCache(
+            tmp_path / "t539-cache", program_digest=lambda: "fixture-program"
+        )
+        app = FastAPI()
+        app.include_router(
+            create_t539_historical_router(
+                lambda: repository, result_cache=cache, cache_enabled=True
+            )
+        )
+        client: Any = TestClient(app)
+        path = f"/api/v1/t539-historical/runs/{RUN_ID}/rankings"
+
+        first = client.get(path)
+        second = client.get(path)
+
+        assert first.status_code == second.status_code == 200
+        assert first.json() == second.json()
+        assert repository.query_count == 1
+        assert len(tuple((tmp_path / "t539-cache").glob("mwsw2-*.json"))) == 1
 
 
 # ---------------------------------------------------------------------------

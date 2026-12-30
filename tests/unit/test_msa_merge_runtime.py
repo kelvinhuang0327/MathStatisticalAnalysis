@@ -124,6 +124,55 @@ def test_confirmation_sends_reminder_until_input_then_stops(
     assert json.loads((tmp_path / "latest.json").read_text())["stage"] == "寫入中"
 
 
+@pytest.mark.parametrize("stdin_kind", ["closed", "none", "regular_file"])
+def test_confirmation_skips_terminal_clear_for_unavailable_stdin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdin_kind: str
+) -> None:
+    if stdin_kind == "closed":
+        stdin = io.TextIOWrapper(io.BytesIO())
+        stdin.close()
+    elif stdin_kind == "none":
+        stdin = None
+    else:
+        stdin_path = tmp_path / "stdin.txt"
+        stdin_path.write_text("not a terminal\n", encoding="utf-8")
+        stdin = stdin_path.open(encoding="utf-8")
+
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    try:
+        assert not msa_merge_runtime.stdin_is_interactive()
+        assert (
+            msa_merge_runtime.confirm_owner_write("Continue? ", notification_message="x")
+            == "n"
+        )
+    finally:
+        if stdin is not None and not stdin.closed:
+            stdin.close()
+
+
+def test_confirmation_with_closed_stdin_never_accepts_without_real_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stdin = io.TextIOWrapper(io.BytesIO())
+    stdin.close()
+    original_stdin = sys.stdin
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdin", stdin)
+        with pytest.raises(ValueError, match="I/O operation on closed file") as error:
+            msa_merge_runtime.confirm_owner_write("Continue? [y/N] ", notification_message="x")
+
+    assert error.traceback[-1].name == "confirm_owner_write"
+    assert sys.stdin is original_stdin
+
+
+def test_confirmation_terminal_probe_recognizes_a_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", _InteractiveTerminal())
+    assert msa_merge_runtime.stdin_is_interactive()
+
+
 @pytest.mark.parametrize("answer", ["n", "", "Y"])
 def test_confirmation_keeps_the_existing_exact_y_rule(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str
@@ -816,3 +865,9 @@ def test_merge_has_no_direct_confirmation_input_calls() -> None:
     source = Path(msa_merge.__file__).read_text(encoding="utf-8")
     assert "input(" not in source
     assert source.count("confirm_owner_write(") == 11
+
+
+def test_merge_terminal_gates_use_safe_stdin_probe() -> None:
+    source = Path(msa_merge.__file__).read_text(encoding="utf-8")
+    assert "sys.stdin.isatty()" not in source
+    assert source.count("msa_merge_runtime.stdin_is_interactive()") == 11

@@ -2489,7 +2489,7 @@ def _recover_promotion(target: Path, lease: Path, log: Path, *, execute: bool) -
         if plan.action == "none":
             print(f"Next: preview tools/msa_delete.py {_promotion_recovery_marker(target)}")
         return 0
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         raise ValueError("interactive terminal confirmation is required")
     require_project_database_write_ready(target)
     if confirm_owner_write(
@@ -2587,7 +2587,7 @@ def _install_lineage_schema(*, check_only: bool, clone_target: Path | None = Non
         "Space requirement: available >= (0 bytes * 2) + 2 GiB = "
         f"{clone_space_requirement(0)} bytes"
     )
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     if confirm_owner_write(
@@ -2991,7 +2991,7 @@ def _activate_single_version_cohorts(
     _announce_pre_confirmation_check()
     with _timed_step("pre-confirmation quick_check"):
         integrity_evidence = verify_database_integrity(target)
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     if confirm_owner_write(
@@ -3186,7 +3186,7 @@ def _activate_explicit_run(
         raise ValueError(
             f"insufficient clone-backup space: available {available}, required {required}"
         )
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     if confirm_owner_write(
@@ -3451,7 +3451,7 @@ def _commit_lineage_plan[LineagePlan](
             f"insufficient clone-backup space: available {available_space}, "
             f"required {required_space} bytes"
         )
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     if confirm_owner_write(
@@ -3922,7 +3922,7 @@ def _chain_multi_version_cohorts(
             f"insufficient clone-backup space: available {available_space}, "
             f"required {required_space} bytes"
         )
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     if confirm_owner_write(
@@ -4913,7 +4913,7 @@ def _merge_and_activate_single_version_cohorts_impl(
     if not execute:
         print("Preview only; no database or evidence files were written.")
         return 0
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
 
@@ -5650,7 +5650,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         if args.check:
             parser.error("--clean-stale-previews cannot be combined with --check")
         if args.execute:
-            if not sys.stdin.isatty():
+            if not msa_merge_runtime.stdin_is_interactive():
                 print("interactive terminal confirmation is required", file=sys.stderr)
                 return 1
             freshness_status = check_main_freshness("msa_merge", argv)
@@ -5712,7 +5712,10 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
     plain_merge = (
         args.source is not None and not args.check and not args.and_activate_single_version_cohorts
     )
-    if (plain_merge or (args.clear_stale_lease and args.execute)) and not sys.stdin.isatty():
+    if (
+        (plain_merge or (args.clear_stale_lease and args.execute))
+        and not msa_merge_runtime.stdin_is_interactive()
+    ):
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     # Argument and terminal rejections above write nothing, so they run before
@@ -5829,7 +5832,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         except Exception as exc:
             print(f"msa_merge: {exc}", file=sys.stderr)
             return 1
-    if not sys.stdin.isatty():
+    if not msa_merge_runtime.stdin_is_interactive():
         print("interactive terminal confirmation is required", file=sys.stderr)
         return 1
     assert args.source is not None
@@ -6285,7 +6288,7 @@ def _owner_execution_request(arguments: list[str]) -> tuple[bool, str]:
         and not args.check
         and not args.status
         and _owner_cli_execution
-        and sys.stdin.isatty()
+        and msa_merge_runtime.stdin_is_interactive()
     )
     source_filename = args.source.name if args.source is not None else "lottolab.db"
     return eligible, source_filename

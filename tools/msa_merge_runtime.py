@@ -294,16 +294,32 @@ def _remind_until_input(
         send_macos_notification(message)
 
 
+def _stream_is_interactive(stream: TextIO | None) -> bool:
+    """Return whether a live stream is a terminal, failing closed on bad stdin."""
+    if stream is None:
+        return False
+    try:
+        return stream.isatty()
+    except (OSError, ValueError):
+        return False
+
+
+def stdin_is_interactive() -> bool:
+    """Check the process stdin without crashing when it is absent or closed."""
+    return _stream_is_interactive(getattr(sys, "stdin", None))
+
+
 def _discard_input_typed_before_prompt() -> None:
     """Drop keys typed before the prompt; only an answer to the visible prompt counts.
 
     A terminal that cannot be cleared raises, so an unseen answer never approves a write.
     """
-    if not sys.stdin.isatty():
+    stdin = getattr(sys, "stdin", None)
+    if stdin is None or not _stream_is_interactive(stdin):
         return
     try:
-        descriptor = sys.stdin.fileno()
-    except io.UnsupportedOperation:
+        descriptor = stdin.fileno()
+    except (io.UnsupportedOperation, OSError, ValueError):
         return
     answered_early = bool(select.select([descriptor], [], [], 0)[0])
     termios.tcflush(descriptor, termios.TCIFLUSH)

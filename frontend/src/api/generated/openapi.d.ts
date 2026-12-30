@@ -2919,6 +2919,9 @@ export interface paths {
             "path": {
               "run_id": string
             }
+            "query": {
+              "exact"?: boolean
+            }
           }
           responses: {
                   200: {
@@ -2949,6 +2952,9 @@ export interface paths {
           parameters: {
             "path": {
               "run_id": string
+            }
+            "query": {
+              "exact"?: boolean
             }
           }
           responses: {
@@ -3696,8 +3702,8 @@ export interface components {
           "is_available": boolean
         }
     "ExactRationalView": {
-          "numerator": string
-          "denominator": string
+          "numerator": string | null
+          "denominator": string | null
           "decimal_18": string
         }
     "ForwardResultSource": {
@@ -4580,6 +4586,11 @@ export interface components {
           "lift_vs_null": components['schemas']["ExactRationalView"] | null
           "raw_p_value": components['schemas']["ExactRationalView"] | null
           "by_adjusted_p_value": components['schemas']["ExactRationalView"] | null
+          "observed_winning_target_rate_exact_ref"?: number | null
+          "observed_ticket_winning_rate_exact_ref"?: number | null
+          "null_single_ticket_probability_exact_ref"?: number | null
+          "null_portfolio_probability_exact_ref"?: number | null
+          "by_adjusted_p_value_exact_ref"?: number | null
           "evidence_status": string
         }
     "MultiWindowSuccessWindowsResponse": {
@@ -4603,6 +4614,7 @@ export interface components {
           "family_size": number
           "rows": Array<components['schemas']["MultiWindowRowView"]>
           "stability": Array<components['schemas']["StabilityDeltaView"]>
+          "displayed_exact_rational_binary"?: Array<Array<unknown>> | null
           "source_authority": string
         }
     "NormalizedDrawPreviewView": {

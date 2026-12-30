@@ -200,6 +200,72 @@ describe('multi-window success windows API and UI', () => {
     await expect(getP638MultiWindowSuccessWindows('exact-edges')).resolves.toEqual(payload)
   })
 
+  it('restores every displayed exact fraction from the compact response', async () => {
+    const payload = response('packed-adjusted-p', 'DAILY_539')
+    const row = payload.rows[0]
+    if (!row) throw new Error('fixture row is missing')
+    row.observed_winning_target_rate = exact(
+      null as unknown as string,
+      null as unknown as string,
+      '0.333333333333333333',
+    )
+    row.observed_winning_target_rate_exact_ref = 0
+    row.observed_ticket_winning_rate = exact(
+      null as unknown as string,
+      null as unknown as string,
+      '0.125000000000000000',
+    )
+    row.observed_ticket_winning_rate_exact_ref = 1
+    row.null_single_ticket_probability = exact(
+      null as unknown as string,
+      null as unknown as string,
+      '0.010000000000000000',
+    )
+    row.null_single_ticket_probability_exact_ref = 2
+    row.null_portfolio_probability = exact(
+      null as unknown as string,
+      null as unknown as string,
+      '0.080000000000000000',
+    )
+    row.null_portfolio_probability_exact_ref = 3
+    row.by_adjusted_p_value = exact(
+      null as unknown as string,
+      null as unknown as string,
+      '0.333333333333333333',
+    )
+    row.by_adjusted_p_value_exact_ref = 0
+    payload.displayed_exact_rational_binary = [
+      ['AQ==', 'Aw=='],
+      ['AQ==', 'CA=='],
+      ['AQ==', 'ZA=='],
+      ['Ag==', 'GQ=='],
+    ]
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(apiResponse(payload)))
+
+    const restored = await getT539MultiWindowSuccessWindows('packed-adjusted-p')
+
+    expect(restored.rows[0]?.observed_winning_target_rate).toEqual(
+      exact('1', '3', '0.333333333333333333'),
+    )
+    expect(restored.rows[0]?.observed_ticket_winning_rate).toEqual(
+      exact('1', '8', '0.125000000000000000'),
+    )
+    expect(restored.rows[0]?.null_single_ticket_probability).toEqual(
+      exact('1', '100', '0.010000000000000000'),
+    )
+    expect(restored.rows[0]?.null_portfolio_probability).toEqual(
+      exact('2', '25', '0.080000000000000000'),
+    )
+    expect(restored.rows[0]?.by_adjusted_p_value).toEqual(
+      exact('1', '3', '0.333333333333333333'),
+    )
+    expect(restored.rows[0]).not.toHaveProperty('by_adjusted_p_value_exact_ref')
+    expect(restored).not.toHaveProperty('displayed_exact_rational_binary')
+    expect(String(vi.mocked(fetch).mock.calls[0]?.[0])).toBe(
+      '/api/v1/t539-historical/runs/packed-adjusted-p/success-windows',
+    )
+  })
+
   it('uses each generated-contract GET endpoint and retains its exact rational strings', async () => {
     const fetchMock = vi
       .fn<typeof fetch>()

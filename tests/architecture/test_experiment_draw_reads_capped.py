@@ -73,6 +73,9 @@ _OTHER_CONTRACTS = (
     "tools/msa_sync_draws.py:_official_draws_from_database:draws",
     "tools/msa_sync_draws.py:_report_official_sync:draws",
     "tools/msa_sync_draws.py:_stored_official_draws:draws",
+    # Owner sync/status reports the actual latest stored period; these values
+    # do not feed strategy, replay, or ranking decisions.
+    "tools/msa_sync_draws.py:database_latest_by_game:draws",
     # Operational scheduling and prospective predictions have their own cutoffs.
     "tools/b649_goalc_local_scheduler.py:_validate_ranking_cutoff:draws",
     # WKN1 reports settlement status from lottery, issue ID and date only. Its
@@ -351,6 +354,32 @@ def test_no_new_uncapped_experiment_queries() -> None:
                 reads.extend(_ReaderScan(path.relative_to(_ROOT).as_posix()).scan(source))
     unexpected = _unexpected(reads)
     assert not unexpected, "Uncapped experiment SQL:\n" + "\n".join(unexpected)
+
+
+def test_database_latest_reader_is_only_used_for_owner_sync_and_status() -> None:
+    source = (_ROOT / "tools/msa_sync_draws.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    scopes: list[str] = []
+    call_scopes: list[str] = []
+
+    class Calls(ast.NodeVisitor):
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            scopes.append(node.name)
+            self.generic_visit(node)
+            scopes.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Name) and node.func.id == "database_latest_by_game":
+                call_scopes.append(scopes[-1] if scopes else "<module>")
+            self.generic_visit(node)
+
+    Calls().visit(tree)
+
+    assert Counter(call_scopes) == Counter(
+        {"owner_sync": 2, "_owner_status": 1}
+    )
 
 
 @pytest.mark.parametrize(

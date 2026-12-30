@@ -4,6 +4,12 @@
 Payloads are compared without printing their contents. Cells past the configured
 draw endpoints are refused before their payloads are read. A proof is never a
 deletion command.
+
+Dataset, lottery, strategy, draw, date, status, retry count and tickets must match.
+Cells with the same cell_identity need byte-identical payload_json and the same
+result_identity. Cells with a different cell_identity may differ only in the keys
+cell_identity, result_identity, execution_version and engine_version. Only a full
+proof from the current version lets msa_delete.py preview the old stage.
 """
 
 from __future__ import annotations

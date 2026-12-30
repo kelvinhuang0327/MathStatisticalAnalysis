@@ -18,7 +18,7 @@ from lottolab.infrastructure.persistence.official_ranking_result_cache import (
 
 _JsonObject = dict[str, object]
 _Result = TypeVar("_Result")
-_CACHE_PREFIX = "mwsw1-"
+_CACHE_PREFIX = "mwsw2-"
 _MAX_CACHE_BYTES = 50 * 1024 * 1024
 
 

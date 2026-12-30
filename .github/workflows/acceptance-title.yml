@@ -22,9 +22,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The merge commit and its parents: HEAD^1 is the current main.
+          fetch-depth: 2
       - name: Reject titles marked as incomplete
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 -B tools/ci_acceptance_title.py
+      - name: Reject growth of an over-limit AGENTS.md
+        if: ${{ !cancelled() }}
+        run: python3 -B tools/ci_agents_md_growth.py

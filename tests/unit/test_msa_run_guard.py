@@ -2246,8 +2246,10 @@ def test_finish_without_next_step_records_null_and_warns_only_when_unfinished(
         assert "WARN=NEXT_STEP_MISSING" not in finished.stdout
     else:
         assert "WARN=NEXT_STEP_MISSING" in finished.stdout
-        assert "EXAMPLE=msa_start --finish" in finished.stdout
-        assert "--next '補上明確的下一步' --next-by agent" in finished.stdout
+        assert "ACTION=NEXT_STEP_MISSING: DONE 已寫入" in finished.stdout
+        assert "重跑 --finish 只會回傳 ALREADY_DONE" in finished.stdout
+        assert "請保留既有 DONE" in finished.stdout
+        assert "未來未完成結案請在首次 --finish 加上 --next 與 --next-by" in finished.stdout
 
 
 @pytest.mark.parametrize(

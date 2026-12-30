@@ -13056,10 +13056,13 @@ def _native_engine_evidence(
         for binding in bindings:
             strategy = binding.strategy
             key = _identity_key(lottery_type, strategy.strategy_id, strategy.strategy_version)
+            existing_item = items.get(key)
             is_native_k5_research = (
                 lottery_type is LotteryType.BIG_LOTTO
                 and strategy.strategy_id.startswith("research_")
                 and strategy.native_ticket_count == 5
+                and existing_item is not None
+                and existing_item.lifecycle_status is ReplayLifecycleStatus.CODE_ONLY
                 and (lottery_type, strategy.strategy_id, strategy.strategy_version)
                 not in _DIRECT_CODE_BINDING_IDENTITIES
             )

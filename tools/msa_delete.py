@@ -802,9 +802,15 @@ class DeleteManager:
             self._worktree_process_assessments = msa_update_main.inspect_processes_by_checkout(
                 targets
             )
+        if self._batch_cache_enabled:
+            aliases = self._aliases_for_batch_path(path)
+            lexical = _lexical_absolute(path)
+            lookup_path = next((alias for alias in aliases if alias != lexical), lexical)
+        else:
+            lookup_path = path.resolve()
         return [
             item
-            for item in self._worktree_process_assessments.get(path.resolve(), [])
+            for item in self._worktree_process_assessments.get(lookup_path, [])
             if item.category != "只用到虛擬環境或資料夾路徑"
         ]
 

@@ -2992,6 +2992,29 @@ def test_batch_preview_reuses_one_process_inventory(
     assert calls == [(first, second)]
 
 
+def test_batch_process_lookup_uses_cached_resolved_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    lexical = tmp_path / "linked-worktree"
+    resolved = tmp_path / "actual-worktree"
+    assessment = msa_delete.msa_update_main.ProcessAssessment(
+        42, "python", "不明", "test process"
+    )
+    manager._batch_path_aliases[lexical] = {lexical, resolved}  # pyright: ignore[reportPrivateUsage]
+    manager._worktree_process_assessments = {  # pyright: ignore[reportPrivateUsage]
+        resolved: [assessment]
+    }
+
+    def fail_if_resolved(_path: Path, strict: bool = False) -> Path:
+        raise AssertionError(f"unexpected resolve call (strict={strict})")
+
+    monkeypatch.setattr(Path, "resolve", fail_if_resolved)
+
+    assert manager._processes_using_worktree(lexical) == [assessment]  # pyright: ignore[reportPrivateUsage]
+
+
 def test_batch_path_aliases_reuse_only_within_one_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

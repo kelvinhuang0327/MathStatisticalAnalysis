@@ -379,9 +379,11 @@ def test_long_integers_are_written_digit_for_digit() -> None:
     numerator, denominator = 10**9_000 + 7, 3**20_000
     view = ExactRationalView.from_value(ExactRational(-numerator, denominator))
     assert view.numerator == "-1" + "0" * 8_999 + "7"
+    denominator_text = view.denominator
+    assert denominator_text is not None
     digits = 0
-    for start in range(0, len(view.denominator), 4_000):
-        chunk = view.denominator[start : start + 4_000]
+    for start in range(0, len(denominator_text), 4_000):
+        chunk = denominator_text[start : start + 4_000]
         digits = digits * 10 ** len(chunk) + int(chunk)
     assert digits == denominator
     assert ExactRationalView.from_value(ExactRational(0, 1)).numerator == "0"

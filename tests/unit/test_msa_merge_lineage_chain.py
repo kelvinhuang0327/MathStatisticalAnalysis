@@ -825,7 +825,11 @@ def test_install_lineage_schema_then_chain_mode_preview_succeeds(
     monkeypatch.setattr(
         merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
     )
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr("sys.stdin", Terminal())
 
     def approve_input(_prompt: object = "") -> str:
         return "y"

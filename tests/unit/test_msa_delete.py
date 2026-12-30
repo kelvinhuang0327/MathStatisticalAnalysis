@@ -2544,7 +2544,8 @@ def test_recent_use_scan_stops_after_first_recent_worktree_file(
     worktree.mkdir()
     recent_file = worktree / "recent-file.txt"
     recent_file.write_text("recent\n", encoding="utf-8")
-    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+    now_ns = 4_000_000_000_000_000_000
+    _set_mtime(recent_file, now_ns - 2 * 60 * 60 * 1_000_000_000)
 
     def one_recent_file_then_fail(
         root: str | os.PathLike[str], onerror: Callable[[OSError], None] | None = None

@@ -28,9 +28,10 @@ from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 if __package__:
-    from . import msa_run_guard, msa_task_owner
+    from . import msa_duplicate_state, msa_run_guard, msa_task_owner
     from .msa_stale_clones import lsof_status
 else:
+    import msa_duplicate_state  # type: ignore[no-redef]
     import msa_run_guard  # type: ignore[no-redef]
     import msa_task_owner  # type: ignore[no-redef]
     from msa_stale_clones import lsof_status
@@ -1602,6 +1603,73 @@ def _run_guard_liveness_evidence(
     return [], None
 
 
+def _finished_task_evidence(
+    holder: str,
+    root: Path,
+    now: datetime,
+    *,
+    chat_roots: msa_duplicate_state.ChatRoots | None = None,
+    own_conversation: str | None = None,
+) -> tuple[bool, list[str], str | None]:
+    """Use the duplicate-state judge as the sole task lifecycle classifier."""
+    try:
+        current_root = msa_run_guard._scratch_root(now)  # pyright: ignore[reportPrivateUsage]
+        roots = msa_run_guard._guard_roots(  # pyright: ignore[reportPrivateUsage]
+            now, current_root
+        )
+        msa_run_guard._validate_roots(roots)  # pyright: ignore[reportPrivateUsage]
+        if chat_roots is None:
+            home = Path.home()
+            chat_roots = msa_duplicate_state.ChatRoots(
+                Path(
+                    os.environ.get(msa_run_guard.CODEX_SESSIONS_ROOT_ENV)
+                    or home / ".codex" / "sessions"
+                ),
+                Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "projects",
+                Path(
+                    os.environ.get("ANTIGRAVITY_BRAIN_ROOT")
+                    or home / ".gemini" / "antigravity" / "brain"
+                ),
+            )
+        verdict = msa_duplicate_state.judge(
+            holder,
+            current_root=current_root,
+            chat_roots=chat_roots,
+            now=now,
+            own_conversation=own_conversation,
+        )
+    except (OSError, RuntimeError, ValueError, OverflowError) as exc:
+        return False, [], f"task state unreadable; retained: {exc}"
+    evidence = [f"msa_duplicate_state={verdict.state}", *verdict.evidence]
+    if verdict.jobs:
+        evidence.append("background jobs=" + ",".join(verdict.jobs))
+    finished = verdict.state in {"MERGED", "INTERRUPTED", "COMPLETED", "RELEASED"}
+    if verdict.jobs:
+        finished = False
+    return finished, evidence, None
+
+
+def _apply_finished_task_judgment(
+    status: str,
+    evidence: list[LivenessEvidence],
+    holder: str | None,
+    root: Path,
+    now: datetime,
+) -> tuple[str, str, list[str]]:
+    """Drop only the stale run-guard hold after the shared judge says terminal."""
+    original = status
+    if status != "ACTIVE" or holder is None or not evidence:
+        return status, original, []
+    if any(item.get("source") != "run_guard" for item in evidence):
+        return status, original, ["protected by live process or space reservation"]
+    finished, basis, error = _finished_task_evidence(holder, root, now)
+    if error is not None:
+        return status, original, [error]
+    if finished:
+        return "ORPHAN", original, basis
+    return status, original, basis
+
+
 def _space_lease_liveness_evidence(
     holder: str,
     root: Path,
@@ -1889,6 +1957,7 @@ def _scan_holders_report_only(
         clone_path = Path(str(sidecar)[: -len(_HOLDER_SUFFIX)])
         record, record_error = _record_from_sidecar(sidecar)
         lifecycle_status = "UNKNOWN"
+        old_lifecycle_status = lifecycle_status
         liveness_evidence: list[LivenessEvidence] = []
         errors = [record_error] if record_error is not None else []
         holder_value: str | None = None
@@ -1919,12 +1988,25 @@ def _scan_holders_report_only(
                     owner_snapshot=owner_snapshot,
                 )
                 lifecycle_status = liveness.status
+                old_lifecycle_status = lifecycle_status
                 liveness_evidence = list(liveness.evidence)
                 errors.extend(liveness.errors)
                 owner_code = liveness.owner_code
                 owner_match = liveness.owner_match
+                lifecycle_status, old_lifecycle_status, task_evidence = (
+                    _apply_finished_task_judgment(
+                        lifecycle_status,
+                        liveness_evidence,
+                        holder_value,
+                        root,
+                        now,
+                    )
+                )
+                errors.extend(task_evidence)
             except Exception as exc:
                 errors.append(f"holder liveness check failed: {exc}")
+        else:
+            old_lifecycle_status = lifecycle_status
 
         items.append(
             {
@@ -1939,6 +2021,8 @@ def _scan_holders_report_only(
                 "owner_match": owner_match,
                 "status": lifecycle_status,
                 "lifecycle_status": lifecycle_status,
+                "old_lifecycle_status": old_lifecycle_status,
+                "lifecycle_basis": errors.copy(),
                 "liveness_evidence": liveness_evidence,
                 "version_status": "UNKNOWN",
                 "source_version": source_version,
@@ -1986,6 +2070,7 @@ def _scan_holders_report_only(
     for item in items:
         lifecycle_status = str(item["lifecycle_status"])
         status_counts[lifecycle_status] += 1
+    group_blockers = _version_group_blockers(items)
     version_counts = {"CURRENT_VERSION": 0, "OLD_VERSION": 0, "UNKNOWN": len(items)}
     return {
         "scan_root": str(root),
@@ -1996,6 +2081,7 @@ def _scan_holders_report_only(
         "status_counts": status_counts,
         "version_counts": version_counts,
         "groups": [],
+        "group_blockers": group_blockers,
         "items": items,
         "output_list_path": None,
         "delete_list_path": None,
@@ -2109,6 +2195,16 @@ def scan_holders(
             errors.extend(liveness.errors)
             owner_code = liveness.owner_code
             owner_match = liveness.owner_match
+            lifecycle_status, old_lifecycle_status, task_evidence = (
+                _apply_finished_task_judgment(
+                    lifecycle_status,
+                    list(liveness.evidence),
+                    holder_value,
+                    guard_root,
+                    observed_now,
+                )
+            )
+            errors.extend(task_evidence)
             if clone_exists:
                 try:
                     source_path = Path(str(record["source_path"]))
@@ -2129,6 +2225,8 @@ def scan_holders(
                     errors.append(f"version could not be checked: {exc}")
             else:
                 errors.append("clone path is missing or not a regular file/directory")
+        else:
+            old_lifecycle_status = lifecycle_status
 
         status = lifecycle_status
         delete_assets: list[Path] = []
@@ -2190,6 +2288,8 @@ def scan_holders(
             "owner_match": owner_match,
             "status": status,
             "lifecycle_status": lifecycle_status,
+            "old_lifecycle_status": old_lifecycle_status,
+            "lifecycle_basis": errors.copy(),
             "liveness_evidence": liveness_evidence,
             "version_status": version_status,
             "source_version": version,
@@ -2323,6 +2423,15 @@ def scan_holders(
                     clone_path=candidate.clone_path,
                     registrations=owner_snapshot,
                 )
+                current_lifecycle, _previous_lifecycle, _task_basis = (
+                    _apply_finished_task_judgment(
+                        current_lifecycle,
+                        _current_evidence,
+                        str(current_record["holder"]),
+                        guard_root,
+                        observed_now,
+                    )
+                )
                 if current_lifecycle != candidate.lifecycle_status:
                     reasons.append(
                         "holder 狀態在觀察前後不同; 整組保留: "
@@ -2423,22 +2532,59 @@ def scan_holders(
         "status_counts": status_counts,
         "version_counts": version_counts,
         "groups": [grouped[key] for key in sorted(grouped)],
+        "group_blockers": _version_group_blockers(items),
         "items": items,
         "delete_list_path": str(list_path),
         "delete_list": delete_assets,
     }
 
 
+def _version_group_blockers(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[object, object], list[dict[str, Any]]] = {}
+    for item in items:
+        version_value: object = item.get("source_version")
+        if not isinstance(version_value, dict):
+            key: tuple[object, object] = ("UNKNOWN", item.get("path"))
+        else:
+            version = cast(dict[str, Any], version_value)
+            key = (version.get("change_counter"), version.get("page_count"))
+        grouped.setdefault(key, []).append(item)
+    result: list[dict[str, Any]] = []
+    for key, members in sorted(grouped.items(), key=lambda pair: str(pair[0])):
+        blockers = [
+            {
+                "path": item.get("path"),
+                "holder": item.get("holder"),
+                "reason": "; ".join(str(value) for value in item.get("errors", []))
+                or str(item.get("status")),
+            }
+            for item in members
+            if item.get("delete_candidate") is not True
+        ]
+        result.append(
+            {
+                "change_counter": key[0],
+                "page_count": key[1],
+                "clone_count": len(members),
+                "blockers": blockers,
+                "reclaim_bytes": None,
+                "measurement": "NOT_MEASURED",
+            }
+        )
+    return result
+
+
 def _holders_table(report: dict[str, Any]) -> str:
     rows = [
-        "STATUS      VERSION        HOLDER                         PID       SIZE_BYTES  PATH",
-        "----------  -------------  -----------------------------  --------  ----------  ----",
+        "OLD->NEW       VERSION        HOLDER                         PID       SIZE_BYTES  PATH",
+        "-------------  -------------  -----------------------------  --------  ----------  ----",
     ]
     items = cast(list[dict[str, Any]], report["items"])
     for item_value in items:
         holder_value = cast(str | None, item_value["holder"])
         pid_value = cast(int | None, item_value["pid"])
         status_value = cast(str, item_value["status"])
+        old_status = cast(str, item_value.get("old_lifecycle_status", status_value))
         version_value = item_value["source_version"]
         if isinstance(version_value, dict):
             version_dict = cast(dict[str, Any], version_value)
@@ -2454,8 +2600,13 @@ def _holders_table(report: dict[str, Any]) -> str:
         holder = (holder_value or "-")[:29]
         pid = str(pid_value or "-")
         rows.append(
-            f"{status_value:10}  {version:13}  {holder:29}  {pid:8}  {size_bytes:10}  {path}"
+            f"{old_status + '->' + status_value:13}  {version:13}  {holder:29}  "
+            f"{pid:8}  {size_bytes:10}  {path}"
         )
+        basis = item_value.get("lifecycle_basis")
+        if isinstance(basis, list) and basis:
+            values = cast(list[object], basis)
+            rows.append("  BASIS " + "; ".join(str(value) for value in values))
     if report.get("report_only") is True:
         rows.append("OUTPUT_LIST none (report-only; no file created)")
         rows.append("DELETE_CANDIDATES 0")
@@ -2464,6 +2615,8 @@ def _holders_table(report: dict[str, Any]) -> str:
         delete_list_path = cast(str, report["delete_list_path"])
         delete_list = cast(list[str], report["delete_list"])
         rows.append(f"DELETE_LIST {delete_list_path} ({len(delete_list)} paths)")
+    rows.append("VERSION_GROUP_RECLAIM physical extent measurement: NOT MEASURED")
+    rows.append("VERSION_GROUP_BLOCKERS: " + str(report.get("group_blockers", [])))
     return "\n".join(rows)
 
 

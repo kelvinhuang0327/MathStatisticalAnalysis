@@ -64,6 +64,8 @@ TERMINAL_STATUSES = frozenset((*FINISH_OUTCOMES, "ABORTED"))
 TERMINAL_RECORD_NAMES = ("verification.json", "result.json")
 ATTEMPT_DETAIL_MAX_CHARS = 300
 GIB_BYTES = 1024**3
+OWNER_READ_ATTEMPTS = 5
+OWNER_READ_RETRY_DELAY_SECONDS = 0.01
 LARGE_FILE_BYTES = 100 * 1024**2
 LARGE_FILE_SCAN_TIMEOUT_SECONDS = 10.0
 LARGE_FILE_SCAN_MAX_ITEMS = 50_000
@@ -676,30 +678,32 @@ class _GuardScan:
     def _read_owner(self, path: Path) -> dict[str, object] | None:
         owner_path = path / "owner.json"
         if owner_path not in self._owners:
-            try:
-                loaded: object = json.loads(owner_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._owners[owner_path] = None
-                self._owner_errors[owner_path] = str(exc)
-            else:
-                if isinstance(loaded, dict):
-                    self._owners[owner_path] = cast(dict[str, object], loaded)
-                    self._owner_errors[owner_path] = None
-                else:
-                    self._owners[owner_path] = None
-                    self._owner_errors[owner_path] = "owner metadata is not an object"
-            if self._owner_errors[owner_path] is None:
+            for attempt in range(OWNER_READ_ATTEMPTS):
                 try:
+                    loaded: object = json.loads(owner_path.read_text(encoding="utf-8"))
                     metadata = owner_path.stat(follow_symlinks=False)
-                except OSError as exc:
+                    # link() publishes a complete file, but unlinking its temporary
+                    # name changes ctime. Never cache that intermediate signature.
+                    if metadata.st_nlink > 1:
+                        raise OSError("owner metadata still has multiple links")
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    if attempt + 1 < OWNER_READ_ATTEMPTS:
+                        time.sleep(OWNER_READ_RETRY_DELAY_SECONDS)
+                        continue
                     self._owners[owner_path] = None
                     self._owner_errors[owner_path] = str(exc)
+                    break
+                if not isinstance(loaded, dict):
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = "owner metadata is not an object"
+                elif not stat.S_ISREG(metadata.st_mode):
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = "owner metadata is not a regular file"
                 else:
-                    if not stat.S_ISREG(metadata.st_mode):
-                        self._owners[owner_path] = None
-                        self._owner_errors[owner_path] = "owner metadata is not a regular file"
-                    else:
-                        self._owner_signatures[owner_path] = self._file_signature(metadata)
+                    self._owners[owner_path] = cast(dict[str, object], loaded)
+                    self._owner_errors[owner_path] = None
+                    self._owner_signatures[owner_path] = self._file_signature(metadata)
+                break
         return self._owners[owner_path]
 
     @staticmethod
@@ -780,6 +784,23 @@ class _GuardScan:
     def refresh_claim_paths(self) -> None:
         """Discard claim lookups made before entering the registration lock."""
         self._claim_paths.clear()
+        # A concurrent mkdir can precede publication by longer than the bounded
+        # read retry. Revalidate failed reads under the lock. Keep every valid
+        # signature so replacement or disappearance is still a hard conflict.
+        for file, error in list(self._owner_errors.items()):
+            if error is not None:
+                del self._owners[file]
+                del self._owner_errors[file]
+                self._done.pop(file.parent, None)
+                self._released.pop(file.parent, None)
+
+    def output_conflict(self, component: str, ancestors: tuple[str, ...]) -> Path | None:
+        for root in self.roots:
+            for key in (*ancestors, component):
+                claims = self.component_claim_paths(root / key)
+                if claims:
+                    return claims[0]
+        return None
 
     def owner_paths(self) -> tuple[list[Path], Path | None]:
         """List one canonical owner per task, failing closed on uncertain entries."""
@@ -866,6 +887,27 @@ def _rollback_empty_directories(paths: list[Path]) -> None:
         with contextlib.suppress(OSError):
             # Never remove contents added by another process or partial metadata.
             os.rmdir(path)
+
+
+def _write_owner_metadata(directory: Path, owner: dict[str, object]) -> None:
+    """Publish a complete owner record without exposing a partial JSON file."""
+    owner_path = directory / "owner.json"
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".owner.json-", suffix=".tmp", dir=directory
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as owner_file:
+            json.dump(owner, owner_file, ensure_ascii=False, sort_keys=True)
+            owner_file.write("\n")
+            owner_file.flush()
+            os.fsync(owner_file.fileno())
+        # A hard link publishes the finished inode atomically and fails if an
+        # unexpected owner.json already exists, preserving the old x-open rule.
+        os.link(temporary_path, owner_path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temporary_path.unlink()
 
 
 def _print_existing(path: Path) -> None:
@@ -2051,9 +2093,7 @@ def _create_claims(
     owner_json = json.loads(json.dumps(owner, ensure_ascii=False))
     for index, directory in enumerate(claim_locations):
         try:
-            with (directory / "owner.json").open("x", encoding="utf-8") as owner_file:
-                json.dump(owner_json, owner_file, ensure_ascii=False, sort_keys=True)
-                owner_file.write("\n")
+            _write_owner_metadata(directory, owner_json)
         except OSError as exc:
             _rollback_empty_directories(created[index:])
             print(f"ERROR=cannot write owner metadata in {directory}: {exc}", file=sys.stderr)
@@ -2774,6 +2814,7 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         print(f"AMENDED_PREVIOUS_DONE={previous_marker}")
     owner = _read_owner(path)
     output_root = _output_path_for_owner(owner, scratch_root) or path
+    _release_finished_task_clones(scratch_root, identifier)
     scan_warning: str | None = None
     try:
         large_files = _scan_large_files(
@@ -2835,6 +2876,50 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
     _print_free_space(free_bytes_at_finish, warn_low_space=scan_warning is None)
     _print_free_space_delta(_read_owner(path).get("free_bytes_at_start"), free_bytes_at_finish)
     return 0
+
+
+def _release_finished_task_clones(scratch_root: Path, identifier: str) -> None:
+    """Attempt release of only clone records owned by this completed task."""
+    candidates: list[tuple[Path, str]] = []
+    try:
+        for current, directories, files in os.walk(scratch_root, followlinks=False):
+            current_path = Path(current)
+            directories[:] = [
+                name for name in directories if not (current_path / name).is_symlink()
+            ]
+            for name in files:
+                if not name.endswith(".holder.json"):
+                    continue
+                sidecar = current_path / name
+                try:
+                    record: object = json.loads(sidecar.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError):
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and cast(dict[str, object], record).get("holder") == identifier
+                ):
+                    candidates.append((Path(str(sidecar)[: -len(".holder.json")]), identifier))
+    except OSError as exc:
+        print(f"CLONE_RELEASE_SCAN_FAILED={exc}")
+        return
+    print(f"OWNED_CLONES_PENDING={len(candidates)}")
+    for clone, holder in candidates:
+        command = (
+            f".venv/bin/python -B tools/msa_scratch_clone_guard.py release --clone "
+            f"{shlex.quote(str(clone))} --holder {shlex.quote(holder)}"
+        )
+        print(f"CLONE_RELEASE_COMMAND=cd -P {shlex.quote(str(REPOSITORY_ROOT))} && {command}")
+        try:
+            if __package__:
+                from . import msa_scratch_clone_guard
+            else:
+                import msa_scratch_clone_guard  # type: ignore[no-redef]
+            result = msa_scratch_clone_guard._release_cli(clone, holder, keep=False)  # pyright: ignore[reportPrivateUsage]
+            print(f"CLONE_RELEASE_RESULT={clone} exit={result}")
+        except Exception as exc:
+            detail = " ".join(str(exc).split()) or type(exc).__name__
+            print(f"CLONE_RELEASE_FAILED={clone}: {detail}")
 
 
 def _run_inner(args: _GuardArguments) -> int:
@@ -2963,15 +3048,12 @@ def _run_inner(args: _GuardArguments) -> int:
                     output_root_normalized,
                     output_root_ancestor_components,
                 ) = _output_root_identity(args.output_root, root.parent)
-                for guard_root in roots:
-                    for output_component in (
-                        *output_root_ancestor_components,
-                        output_root_component,
-                    ):
-                        claim_paths = scan.component_claim_paths(guard_root / output_component)
-                        if claim_paths:
-                            _print_duplicate(claim_paths[0])
-                            return 3
+                existing_output = scan.output_conflict(
+                    output_root_component, output_root_ancestor_components
+                )
+                if existing_output is not None:
+                    _print_duplicate(existing_output)
+                    return 3
                 (
                     validated_component,
                     validated_normalized,
@@ -3134,15 +3216,6 @@ def _run_inner(args: _GuardArguments) -> int:
                         return 3
 
         if output_root_component is not None:
-            for guard_root in roots:
-                for output_component in (
-                    *output_root_ancestor_components,
-                    output_root_component,
-                ):
-                    claim_paths = scan.component_claim_paths(guard_root / output_component)
-                    if claim_paths:
-                        _print_duplicate(claim_paths[0])
-                        return 3
             components.append(output_root_component)
 
         # A preview is never a reservation. Retain exclusive mkdir and rollback
@@ -3179,6 +3252,13 @@ def _run_inner(args: _GuardArguments) -> int:
                 key_descriptor = _registration_key_lock(root)
                 try:
                     fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+                    if output_root_component is not None:
+                        existing_output = _GuardScan(roots).output_conflict(
+                            output_root_component, output_root_ancestor_components
+                        )
+                        if existing_output is not None:
+                            _print_duplicate(existing_output)
+                            return 3
                     if args.pr is not None or branch_component is not None:
                         _, scan_error = scan.refresh_owner_paths()
                         if scan_error is not None:
@@ -3249,6 +3329,15 @@ def _run_inner(args: _GuardArguments) -> int:
         key_descriptor = _registration_key_lock(root)
         try:
             fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+            if output_root_component is not None:
+                # A competing writer may have finished since the initial scan.
+                # Check the actual output claim before consulting cached owners.
+                existing_output = _GuardScan(roots).output_conflict(
+                    output_root_component, output_root_ancestor_components
+                )
+                if existing_output is not None:
+                    _print_duplicate(existing_output)
+                    return 3
             if args.pr is not None or branch_component is not None:
                 _, scan_error = scan.refresh_owner_paths()
                 if scan_error is not None:

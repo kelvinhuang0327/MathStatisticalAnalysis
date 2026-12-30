@@ -226,7 +226,7 @@ def test_formal_sha256_is_computed_once_for_multiple_later_orphans(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     orphan, _kept, formal = formal_identical_orphan_setup(env)
-    second = env.backups / f"{orphan.stem}.{'c' * 32}.sqlite3"
+    second = env.backups / f"replay-backfill.sqlite3.20261229T112304Z.{'c' * 32}.sqlite3"
     second.write_bytes(orphan.read_bytes())
     real_hash = msa_backup_retention._sha256_file  # pyright: ignore[reportPrivateUsage]
     formal_hashes: list[Path] = []
@@ -261,13 +261,12 @@ def test_later_interrupted_backup_is_kept_when_any_safety_proof_fails(
         orphan.write_bytes(changed)
         expected = "候選 SHA-256 不等於正式庫 SHA-256"
     elif case == "changelog":
-        env.changelog.write_text(
-            json.dumps({"after_sha256": "0" * 64}) + "\n", encoding="utf-8"
-        )
+        with env.changelog.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"after_sha256": "0" * 64}) + "\n")
         expected = "不等於 MERGE_CHANGELOG 最後一筆"
     elif case == "retained":
         kept.unlink()
-        expected = "沒有仍存在且檔頭可讀"
+        expected = "沒有可比較的 changelog 保留備份"
     elif case == "wal":
         Path(f"{orphan}-wal").write_bytes(b"wal")
         expected = "旁檔 -wal"

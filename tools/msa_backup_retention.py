@@ -707,7 +707,13 @@ def _identical_formal_orphan_row(
 ) -> Row:
     """Apply the narrow interrupted-import exception to a recent unlisted backup."""
     def skip(reason: str) -> Row:
-        return _row(path, "SKIP", reason + "，不處理", runtime, info=info)
+        return _row(
+            path,
+            "SKIP",
+            "檔名時間不早於保留備份；" + reason + "，不處理",
+            runtime,
+            info=info,
+        )
 
     formal = runtime.root / "data" / "databases" / "replay-backfill.sqlite3"
     formal_info = _lstat(formal)

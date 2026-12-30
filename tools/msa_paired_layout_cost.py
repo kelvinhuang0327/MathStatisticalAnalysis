@@ -317,6 +317,9 @@ def _read_side(
     strategy_version: str,
     end_id: int,
 ) -> Side:
+    query_end_id = draw_upper_bound(LOTTERY, DrawReadMode.EXPERIMENT)
+    if query_end_id is None or query_end_id != end_id:
+        raise InputError("experiment cutoff changed before reading paired targets")
     rows = connection.execute(
         "SELECT c.cell_identity,c.target_draw_id,c.target_draw_date,c.execution_status,"
         "c.dataset_identity,c.execution_version,t.actual_main_numbers_json,"
@@ -325,12 +328,14 @@ def _read_side(
         "JOIN replay_backfill_run_cells rc ON rc.cell_identity=c.cell_identity "
         "LEFT JOIN replay_backfill_targets t ON t.run_id=rc.run_id "
         "AND t.target_draw_id=c.target_draw_id AND t.lottery_type=c.lottery_type "
+        "AND t.target_draw_id<>'' AND t.target_draw_id NOT GLOB '*[^0-9]*' "
+        "AND CAST(t.target_draw_id AS INTEGER)<=? "
         "WHERE rc.run_id=? AND c.lottery_type=? AND c.strategy_id=? "
         "AND c.strategy_version=? AND c.target_draw_id<>'' "
         "AND c.target_draw_id NOT GLOB '*[^0-9]*' "
         "AND CAST(c.target_draw_id AS INTEGER)<=? "
         "ORDER BY CAST(c.target_draw_id AS INTEGER)",
-        (run_id, LOTTERY, strategy_id, strategy_version, end_id),
+        (query_end_id, run_id, LOTTERY, strategy_id, strategy_version, query_end_id),
     ).fetchall()
     periods: dict[str, PairedPeriod] = {}
     seen_draw_ids: set[str] = set()

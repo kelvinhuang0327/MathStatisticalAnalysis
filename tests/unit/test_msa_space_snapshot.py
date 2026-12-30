@@ -115,6 +115,462 @@ def _snapshot(
     return snapshot
 
 
+def _scratch_attribution_snapshot(
+    captured_at: str,
+    *,
+    private_bytes: int | None,
+    logical_bytes: int | None,
+    children: list[dict[str, Any]],
+    available_bytes: int | None = 1000,
+    root_errors: int = 0,
+    extra_roots: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    root_path = "/tmp/scratch"
+    root_item = {
+        "path": root_path,
+        "kind": "directory",
+        "is_root": True,
+        "private_bytes": private_bytes,
+        "logical_bytes": logical_bytes,
+        "errors": root_errors,
+    }
+    return {
+        "schema_version": 2,
+        "captured_at": captured_at,
+        "data_volume_available_bytes": available_bytes,
+        "roots": [
+            {
+                "path": root_path,
+                "errors": root_errors,
+                "items": [root_item, *children],
+            },
+            *(extra_roots or []),
+        ],
+    }
+
+
+def _scratch_child(path: str, private_bytes: int | None, logical_bytes: int) -> dict[str, Any]:
+    return {
+        "path": path,
+        "kind": "directory",
+        "is_root": False,
+        "private_bytes": private_bytes,
+        "logical_bytes": logical_bytes,
+        "errors": 0,
+    }
+
+
+def _scratch_plan(*items: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "format_version": 2,
+        "status": "COMPLETE",
+        "observed_at": "2026-12-29T08:31:09+00:00",
+        "estimates_are_preview_only": True,
+        "items": list(items),
+    }
+
+
+def test_scratch_attribution_separates_private_logical_volume_and_merge_pending() -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=500,
+        logical_bytes=5000,
+        available_bytes=10_000,
+        children=[
+            _scratch_child(f"{root}/pending", 400, 4000),
+            _scratch_child(f"{root}/clone", 100, 1000),
+        ],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=650,
+        logical_bytes=6900,
+        available_bytes=9000,
+        children=[
+            _scratch_child(f"{root}/pending", 300, 4200),
+            _scratch_child(f"{root}/clone", 100, 2000),
+            _scratch_child(f"{root}/new-stage", 250, 700),
+        ],
+    )
+    plan = _scratch_plan(
+        {
+            "path": f"{root}/pending",
+            "category": "SCRATCH_REFERENCED",
+            "reason": "MERGE_PENDING retained",
+            "logical_bytes": 4000,
+        },
+        {
+            "path": f"{root}/clone",
+            "category": "SCRATCH_CLONE",
+            "reason": "clone source retained",
+            "logical_bytes": 1000,
+        },
+        {
+            "path": f"{root}/new-stage",
+            "category": "SCRATCH_ACTIVE",
+            "reason": "active work retained",
+            "logical_bytes": 700,
+        },
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(before, after, plan, root_path=root)
+
+    assert result["status"] == "COMPLETE"
+    assert result["root_private_delta_bytes"] == 150
+    assert result["root_logical_delta_bytes"] == 1900
+    assert result["available_space_delta_bytes"] == -1000
+    assert result["known_path_private_delta_bytes"] == result["root_private_delta_bytes"]
+    assert result["root_reconciliation_status"] == "PASS"
+    assert result["unclassified_private_delta_bytes"] == 0
+    assert result["duplicate_plan_rows"] == 0
+    reasons = {(row["category"], row["reason"]): row for row in result["reason_totals"]}
+    merge_pending = reasons[("SCRATCH_REFERENCED", "MERGE_PENDING retained")]
+    assert merge_pending["path_count"] == 1
+    assert merge_pending["private_delta_bytes"] == -100
+    assert reasons[("SCRATCH_CLONE", "clone source retained")]["private_delta_bytes"] == 0
+    assert reasons[("SCRATCH_ACTIVE", "active work retained")]["private_delta_bytes"] == 250
+    assert (
+        result["classified_private_delta_bytes"] + result["unclassified_private_delta_bytes"]
+        == result["known_path_private_delta_bytes"]
+    )
+    assert result["cleanup_permission"] is False
+
+
+def test_scratch_attribution_ignores_overlapping_parent_and_deduplicates_identical_paths() -> None:
+    root = "/tmp/scratch"
+    parent_root = {
+        "path": "/tmp",
+        "errors": 0,
+        "items": [
+            {
+                "path": "/tmp",
+                "kind": "directory",
+                "is_root": True,
+                "private_bytes": 999,
+                "logical_bytes": 999,
+                "errors": 0,
+            },
+            _scratch_child(root, 999, 999),
+        ],
+    }
+    child_before = _scratch_child(f"{root}/item", 100, 100)
+    child_after = _scratch_child(f"{root}/item", 150, 150)
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=100,
+        logical_bytes=100,
+        children=[child_before, dict(child_before)],
+        extra_roots=[parent_root],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=150,
+        logical_bytes=150,
+        children=[child_after],
+        extra_roots=[parent_root],
+    )
+    plan = _scratch_plan(
+        {
+            "path": f"{root}/item",
+            "category": "SCRATCH_ACTIVE",
+            "reason": "retained",
+            "logical_bytes": 150,
+        }
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(before, after, plan, root_path=root)
+
+    assert result["status"] == "COMPLETE"
+    assert result["comparable_path_count"] == 1
+    assert result["root_private_delta_bytes"] == 50
+    assert result["known_path_private_delta_bytes"] == 50
+
+
+def test_scratch_attribution_keeps_missing_private_bytes_unknown() -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=100,
+        logical_bytes=100,
+        children=[_scratch_child(f"{root}/item", 100, 100)],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=None,
+        logical_bytes=150,
+        root_errors=1,
+        children=[_scratch_child(f"{root}/item", None, 150)],
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(
+        before, after, _scratch_plan(), root_path=root
+    )
+
+    assert result["status"] == "UNKNOWN"
+    assert any("read errors" in error for error in result["errors"])
+    assert result.get("root_private_delta_bytes") is None
+
+
+def test_scratch_attribution_rejects_bad_time_or_schema_without_zero_filling() -> None:
+    root = "/tmp/scratch"
+    earlier = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=10,
+        logical_bytes=10,
+        children=[_scratch_child(f"{root}/item", 10, 10)],
+    )
+    later = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=20,
+        logical_bytes=20,
+        children=[_scratch_child(f"{root}/item", 20, 20)],
+    )
+    plan = _scratch_plan()
+
+    reversed_result = msa_space_snapshot.attribute_scratch_delta(
+        later, earlier, plan, root_path=root
+    )
+    incompatible = dict(later, schema_version=99)
+    schema_result = msa_space_snapshot.attribute_scratch_delta(
+        earlier, incompatible, plan, root_path=root
+    )
+
+    assert reversed_result["status"] == "UNKNOWN"
+    assert any("not later" in error for error in reversed_result["errors"])
+    assert schema_result["status"] == "UNKNOWN"
+    assert any("unsupported" in error for error in schema_result["errors"])
+
+
+def test_scratch_attribution_conflicting_plan_reasons_are_unknown() -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=10,
+        logical_bytes=10,
+        children=[_scratch_child(f"{root}/item", 10, 10)],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=30,
+        logical_bytes=30,
+        children=[_scratch_child(f"{root}/item", 30, 30)],
+    )
+    plan = _scratch_plan(
+        {"path": f"{root}/item", "category": "SCRATCH_ACTIVE", "reason": "active"},
+        {
+            "path": f"{root}/item",
+            "category": "SCRATCH_REFERENCED",
+            "reason": "referenced",
+        },
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(before, after, plan, root_path=root)
+
+    assert result["status"] == "PARTIAL"
+    assert result["root_reconciliation_status"] == "PASS"
+    assert result["unknown_reason_count"] == 1
+    assert result["unclassified_private_delta_bytes"] == 20
+    assert result["duplicate_plan_rows"] == 1
+    assert result["known_path_private_delta_bytes"] == (
+        result["classified_private_delta_bytes"] + result["unclassified_private_delta_bytes"]
+    )
+    assert (
+        sum(row["private_delta_bytes"] for row in result["reason_totals"])
+        == result["classified_private_delta_bytes"]
+    )
+
+
+def test_scratch_attribution_cli_reports_malformed_json_unknown(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snapshots = tmp_path / "snapshots.jsonl"
+    snapshots.write_text('{"schema_version":2\n', encoding="utf-8")
+    plan = tmp_path / "plan.json"
+    plan.write_text("{}", encoding="utf-8")
+
+    exit_code = msa_space_snapshot.main(
+        [
+            "scratch-attribution",
+            "--file",
+            str(snapshots),
+            "--plan",
+            str(plan),
+            "--before-at",
+            "2026-12-15T09:16:26+08:00",
+            "--after-at",
+            "2026-12-28T19:46:50+08:00",
+            "--root",
+            "/tmp/scratch",
+            "--json",
+        ]
+    )
+
+    assert exit_code == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "UNKNOWN"
+
+
+def test_scratch_attribution_without_plan_preserves_unknown_reason_and_private_delta() -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=100,
+        logical_bytes=100,
+        children=[_scratch_child(f"{root}/item", 100, 100)],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=150,
+        logical_bytes=150,
+        children=[_scratch_child(f"{root}/item", 150, 150)],
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(before, after, None, root_path=root)
+
+    assert result["status"] == "PARTIAL"
+    assert result["plan_provided"] is False
+    assert result["plan_status"] == "NOT_PROVIDED"
+    assert result["plan_is_preview_only"] is None
+    assert result["unknown_reason_count"] == 1
+    assert result["unclassified_private_delta_bytes"] == 50
+    assert result["cleanup_permission"] is False
+
+
+def test_scratch_attribution_top_n_is_stable_and_reports_omitted_delta() -> None:
+    result = {
+        "status": "PARTIAL",
+        "reason_totals": [
+            {
+                "category": "SCRATCH_ACTIVE",
+                "reason": "small",
+                "path_count": 1,
+                "private_delta_bytes": 5,
+            },
+            {
+                "category": "SCRATCH_REFERENCED",
+                "reason": "large shrink",
+                "path_count": 1,
+                "private_delta_bytes": -30,
+            },
+            {
+                "category": "SCRATCH_CLONE",
+                "reason": "medium growth",
+                "path_count": 1,
+                "private_delta_bytes": 20,
+            },
+        ],
+        "path_growth_totals": [
+            {"relative_path": "small", "change": "grown", "private_delta_bytes": 5},
+            {"relative_path": "large", "change": "added", "private_delta_bytes": 20},
+            {"relative_path": "medium", "change": "grown", "private_delta_bytes": 10},
+            {"relative_path": "shrink", "change": "shrunk", "private_delta_bytes": -100},
+        ],
+    }
+
+    limited = msa_space_snapshot.limit_scratch_attribution(result, 2)
+
+    assert [row["reason"] for row in limited["reason_totals"]] == [
+        "large shrink",
+        "medium growth",
+    ]
+    assert limited["reason_totals_total_count"] == 3
+    assert limited["reason_totals_displayed_count"] == 2
+    assert limited["reason_totals_omitted_count"] == 1
+    assert limited["reason_totals_omitted_private_delta_bytes"] == 5
+    growth_paths = [row["relative_path"] for row in limited["path_growth_top"]]
+    assert growth_paths == ["large", "medium"]
+    assert limited["path_growth_candidate_count"] == 3
+    assert limited["path_growth_total_private_delta_bytes"] == 35
+    assert limited["path_growth_omitted_count"] == 1
+    assert limited["path_growth_omitted_private_delta_bytes"] == 5
+
+
+def test_growth_top_n_keeps_positive_path_when_shrink_is_larger() -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=101,
+        logical_bytes=101,
+        children=[
+            _scratch_child(f"{root}/shrink", 100, 100),
+            _scratch_child(f"{root}/grow", 1, 1),
+        ],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=12,
+        logical_bytes=12,
+        children=[
+            _scratch_child(f"{root}/shrink", 1, 1),
+            _scratch_child(f"{root}/grow", 11, 11),
+        ],
+    )
+
+    result = msa_space_snapshot.attribute_scratch_delta(before, after, None, root_path=root)
+    limited = msa_space_snapshot.limit_scratch_attribution(result, 1)
+
+    assert result["root_private_delta_bytes"] == -89
+    assert result["path_change_counts"]["shrunk"] == 1
+    assert result["path_change_counts"]["grown"] == 1
+    assert [row["relative_path"] for row in limited["path_growth_top"]] == ["grow"]
+    assert limited["path_growth_top"][0]["private_delta_bytes"] == 10
+    assert limited["path_growth_total_private_delta_bytes"] == 10
+
+
+def test_scratch_attribution_cli_accepts_missing_plan_and_limits_json_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = "/tmp/scratch"
+    before = _scratch_attribution_snapshot(
+        "2026-12-15T09:16:26+08:00",
+        private_bytes=100,
+        logical_bytes=100,
+        children=[_scratch_child(f"{root}/item", 100, 100)],
+    )
+    after = _scratch_attribution_snapshot(
+        "2026-12-28T19:46:50+08:00",
+        private_bytes=150,
+        logical_bytes=150,
+        children=[_scratch_child(f"{root}/item", 150, 150)],
+    )
+    snapshots = tmp_path / "snapshots.jsonl"
+    snapshots.write_text(
+        "\n".join(json.dumps(record) for record in (before, after)) + "\n",
+        encoding="utf-8",
+    )
+
+    exit_code = msa_space_snapshot.main(
+        [
+            "scratch-attribution",
+            "--file",
+            str(snapshots),
+            "--before-at",
+            before["captured_at"],
+            "--after-at",
+            after["captured_at"],
+            "--root",
+            root,
+            "--limit",
+            "0",
+            "--json",
+        ]
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert exit_code == 2
+    assert output["status"] == "PARTIAL"
+    assert output["plan_status"] == "NOT_PROVIDED"
+    assert output["reason_totals"] == []
+    assert output["reason_totals_total_count"] == 0
+    assert output["reason_totals_omitted_count"] == 0
+    assert output["path_growth_top"] == []
+    assert output["path_growth_candidate_count"] == 1
+    assert output["path_growth_total_private_delta_bytes"] == 50
+    assert output["path_growth_omitted_count"] == 1
+    assert output["path_growth_omitted_private_delta_bytes"] == 50
+    assert output["unclassified_private_delta_bytes"] == 50
+
+
 def _reference_flatten_items(
     snapshot: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
@@ -1489,9 +1945,7 @@ def test_data_and_vm_roles_must_have_distinct_volume_identity() -> None:
     )
 
     assert parsed["status"] == "UNKNOWN"
-    assert any(
-        "distinct volumes" in error for error in cast(list[str], parsed["errors"])
-    )
+    assert any("distinct volumes" in error for error in cast(list[str], parsed["errors"]))
 
     def overlapping_snapshot(
         free_bytes: int, used_bytes: int, captured_at: str
@@ -1504,9 +1958,7 @@ def test_data_and_vm_roles_must_have_distinct_volume_identity() -> None:
             "container_free_bytes": free_bytes,
             "data_volume_device": "disk3s5",
             "data_volume_available_bytes": free_bytes,
-            "volumes": [
-                {"device": "disk3s5", "roles": ["Data", "VM"], "used_bytes": used_bytes}
-            ],
+            "volumes": [{"device": "disk3s5", "roles": ["Data", "VM"], "used_bytes": used_bytes}],
             "swap": {"total_bytes": 1024, "used_bytes": 512},
             "swap_vm_volume_included": True,
             "errors": [],

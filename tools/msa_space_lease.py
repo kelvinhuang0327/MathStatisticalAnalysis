@@ -6,6 +6,14 @@ newest reservations (then code order for equal timestamps) to yield until the
 remaining reservations fit. Floor, per-task overrun, and heavy-task limits
 remain hard stops for every task. A selected task is never stopped or
 released automatically; its owner must release its lease.
+
+Use the full task code registered with msa_start, and list every folder the task
+writes to with --path. Run ``check`` every 10 minutes during long steps. When
+``acquire`` exits 4, or ``check`` exits 5 because the machine is over capacity,
+stop writing new files and run ``wait``; close the task only after ``wait`` times
+out with exit 4. When ``check`` exits 5 because this task wrote more than it
+reserved, stop at once and ``release``. Space written only by a heavy job belongs
+in ``msa_heavy_submit.py submit --reserve-space-gib`` instead.
 """
 
 from __future__ import annotations

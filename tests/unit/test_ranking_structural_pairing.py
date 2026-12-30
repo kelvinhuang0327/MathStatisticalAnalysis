@@ -14,6 +14,7 @@ from lottolab.application.replay_official_ranking import (
     link_structural_variants,
 )
 from lottolab.domain.draws import LotteryType
+from lottolab.interfaces.api.replay_backfill import big_lotto_structural_layout_parents
 
 _LAYOUT = BigLottoHighPrizeTrendLayoutAdapter
 _PARENT = _LAYOUT.parent_adapter_type
@@ -59,6 +60,21 @@ def _row(*, layout: bool = False, **overrides: Any) -> JsonObject:
 def _assert_unlinked(*rows: JsonObject) -> None:
     for row in rows:
         assert all(row[key] is None for key in STRUCTURAL_PAIRING_FIELDS)
+
+
+def test_api_parent_map_uses_the_live_layout_binding() -> None:
+    parents = big_lotto_structural_layout_parents()
+    key = (
+        _LAYOUT.strategy_id,
+        _REGISTERED_LAYOUT_VERSION,
+        _LAYOUT.native_ticket_count,
+    )
+
+    assert parents[key] == (
+        _PARENT.strategy_id,
+        _REGISTERED_PARENT_VERSION,
+        _LAYOUT.native_ticket_count,
+    )
 
 
 def test_registered_pair_preserves_zero_rate_and_all_non_pairing_fields() -> None:

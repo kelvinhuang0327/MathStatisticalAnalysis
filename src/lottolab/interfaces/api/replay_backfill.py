@@ -19,6 +19,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import date
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
@@ -34,6 +35,7 @@ from lottolab.application.replay_main_three_reference import (
     main_three_reference,
 )
 from lottolab.application.replay_official_ranking import (
+    STRUCTURAL_SUFFIX,
     aggregate_ranking,
     ranking_eligibility_summary,
     ranking_exclusion_reason,
@@ -98,6 +100,36 @@ READ_ONLY_PREVIEW_DATABASE_ENV = "LOTTOLAB_REPLAY_BACKFILL_PREVIEW_DB"
 _READ_ONLY_PREVIEW_SUFFIXES = ("-wal", "-shm", "-journal")
 _official_ranking_cache: OfficialRankingResultCache | None = None
 _official_ranking_cache_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def big_lotto_structural_layout_parents() -> dict[
+    tuple[str, str, int], tuple[str, str, int]
+]:
+    """Resolve parents from the live Replay bindings at the API boundary."""
+    from lottolab.application.native_replay_inventory import native_strategy_inventory
+
+    bindings, accounts = native_strategy_inventory(
+        LotteryType.BIG_LOTTO, include_explicit_k5_research=True
+    )
+    parents: dict[tuple[str, str, int], tuple[str, str, int]] = {}
+    for binding in bindings:
+        strategy = binding.strategy
+        account = accounts.get(strategy.strategy_id, {})
+        parent_id = account.get("parent_strategy_id")
+        parent_version = account.get("parent_strategy_version")
+        if (
+            isinstance(parent_id, str)
+            and isinstance(parent_version, str)
+            and strategy.strategy_id.endswith(STRUCTURAL_SUFFIX)
+        ):
+            key = (
+                strategy.strategy_id,
+                strategy.strategy_version,
+                strategy.native_ticket_count,
+            )
+            parents[key] = (parent_id, parent_version, strategy.native_ticket_count)
+    return parents
 
 
 def read_only_preview_store_from_environment() -> SQLiteBackfillStore | None:
@@ -1301,6 +1333,11 @@ def create_replay_backfill_router(
         window: Literal["FULL", "RECENT_750", "RECENT_300", "RECENT_50"],
         include_excluded: bool,
     ) -> JsonObject:
+        structural_layout_parents = (
+            big_lotto_structural_layout_parents()
+            if lottery_type is LotteryType.BIG_LOTTO
+            else None
+        )
         names = {
             (item.strategy_id, item.strategy_version or ""): item.display_name
             for item in load_replay_strategy_inventory().items
@@ -1320,6 +1357,7 @@ def create_replay_backfill_router(
                 names,
                 run_diagnostics=run_diagnostics,
                 lineage_resolutions=lineage_resolutions,
+                structural_layout_parents=structural_layout_parents,
             )
         eligibility = ranking_eligibility_summary(all_items)
         source_registry = load_strategy_parameter_sources()

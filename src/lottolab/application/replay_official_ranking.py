@@ -17,7 +17,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache, lru_cache
@@ -60,6 +60,7 @@ from lottolab.research.b649_official_ranked_prize_exact import (
 )
 
 JsonObject = dict[str, Any]
+type _StrategyKey = tuple[str, str, int]  # strategy id, version, native ticket count
 _draws_lock = Lock()
 EXACT_EXPECTATION_CACHE_DB_ENV = "LOTTOLAB_EXACT_EXPECTATION_CACHE_DB"
 _exact_expectation_cache_lock = Lock()
@@ -1827,6 +1828,7 @@ def aggregate_ranking(
     lineage_resolutions: Iterable[Any] | None = None,
     parameter_sources: Any | None = None,
     parameter_sources_path: Path | None = None,
+    structural_layout_parents: Mapping[_StrategyKey, _StrategyKey] | None = None,
 ) -> list[JsonObject]:
     """Aggregate run partitions after applying explicit cohort execution lineage."""
     confirmed_future = _resolve_confirmed_future_keys(
@@ -1901,6 +1903,7 @@ def aggregate_ranking(
         lottery_type=lottery_type,
         window=window,
         draw_evidence_by_row=draw_evidence_by_row,
+        structural_layout_parents=structural_layout_parents,
     )
     return rows
 
@@ -1914,37 +1917,20 @@ STRUCTURAL_PAIRING_FIELDS = (
 )
 
 
-type _StrategyKey = tuple[str, str, int]  # strategy id, version, native ticket count
-
-
 @lru_cache(maxsize=3)
 def _layout_parents(lottery_type: str) -> dict[_StrategyKey, _StrategyKey]:
-    """Resolve layout wrappers through the same live bindings used by replay."""
+    """Resolve built-in layout parents for callers without an inventory map."""
     if lottery_type == "BIG_LOTTO":
-        from lottolab.application.native_replay_inventory import native_strategy_inventory
-        from lottolab.domain.draws import LotteryType
+        from lottolab.application.biglotto_layout_replay import LAYOUT_ADAPTER_TYPES
 
-        bindings, accounts = native_strategy_inventory(
-            LotteryType.BIG_LOTTO, include_explicit_k5_research=True
-        )
-        parents: dict[_StrategyKey, _StrategyKey] = {}
-        for binding in bindings:
-            strategy = binding.strategy
-            account = accounts.get(strategy.strategy_id, {})
-            parent_id = account.get("parent_strategy_id")
-            parent_version = account.get("parent_strategy_version")
-            if (
-                isinstance(parent_id, str)
-                and isinstance(parent_version, str)
-                and strategy.strategy_id.endswith(STRUCTURAL_SUFFIX)
-            ):
-                key = (
-                    strategy.strategy_id,
-                    strategy.strategy_version,
-                    strategy.native_ticket_count,
-                )
-                parents[key] = (parent_id, parent_version, strategy.native_ticket_count)
-        return parents
+        return {
+            (adapter.strategy_id, adapter.strategy_version, adapter.native_ticket_count): (
+                adapter.parent_strategy_id,
+                adapter.parent_adapter_type.strategy_version,
+                adapter.native_ticket_count,
+            )
+            for adapter in LAYOUT_ADAPTER_TYPES
+        }
     if lottery_type not in ("DAILY_539", "POWER_LOTTO"):
         return {}
     from lottolab.application.other_lottery_layout_replay import (
@@ -2025,6 +2011,7 @@ def link_structural_variants(
     lottery_type: str | None = None,
     window: str | None = None,
     draw_evidence_by_row: dict[int, str | None] | None = None,
+    structural_layout_parents: Mapping[_StrategyKey, _StrategyKey] | None = None,
 ) -> None:
     """Annotate only one-to-one comparisons within the same evaluated draw set.
 
@@ -2061,7 +2048,12 @@ def link_structural_variants(
             continue
         strategy = (name, row["strategy_version"], row["ticket_count"])
         if name.endswith(STRUCTURAL_SUFFIX):
-            parent = _layout_parents(game).get(strategy)
+            parents = (
+                structural_layout_parents
+                if game == "BIG_LOTTO" and structural_layout_parents is not None
+                else _layout_parents(game)
+            )
+            parent = parents.get(strategy)
             if parent is None:
                 continue
             group = variants

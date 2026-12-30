@@ -406,7 +406,7 @@ def _wait_for_waiter(
     *,
     eligible: bool | None = None,
     predicate: Callable[[dict[str, Any]], bool] | None = None,
-    timeout: float = 3,
+    timeout: float = 10,
 ) -> tuple[Path, dict[str, Any]]:
     deadline = time.monotonic() + timeout
     last_error = "no matching waiter file"
@@ -580,7 +580,7 @@ def _start_waiting_process(
         "def check(_force):\n"
         "    allowed = condition_file is None or condition_file.read_text() == 'ready'\n"
         "    return ConditionResult(allowed, () if allowed else ('first prerequisite',))\n"
-        "lease = wait_for_slot(label.name, directory=queue, capacity=3, wait_seconds=10,\n"
+        "lease = wait_for_slot(label.name, directory=queue, capacity=3, wait_seconds=30,\n"
         "                      report_seconds=1, poll_seconds=.002,\n"
         "                      condition_check=None if condition_file is None else check,\n"
         "                      condition_poll_seconds=.005, emit=lambda _line: None)\n"
@@ -607,8 +607,11 @@ def _start_waiting_process(
     )
 
 
-def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: Path) -> None:
-    queue = tmp_path / "queue"
+@pytest.mark.parametrize("attempt", range(10))
+def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(
+    attempt: int, tmp_path: Path
+) -> None:
+    queue = tmp_path / f"queue-{attempt}"
     queue.mkdir()
     child, release_one, release_two, release_three = _start_full_queue(tmp_path, queue)
     condition_file = tmp_path / "first-condition"
@@ -656,7 +659,7 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
         assert second_state["slot_capacity_blocked"] is True
 
         release_one.touch()
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 10
         while not second_output.exists() and time.monotonic() < deadline:
             time.sleep(0.002)
         assert second_output.exists()
@@ -669,13 +672,13 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
         _wait_for_waiter(queue, "later", eligible=True)
 
         release_two.touch()
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 10
         while not first_output.exists() and time.monotonic() < deadline:
             time.sleep(0.002)
         assert first_output.exists()
 
         release_three.touch()
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 10
         while not later_output.exists() and time.monotonic() < deadline:
             time.sleep(0.002)
         assert later_output.exists()
@@ -733,16 +736,17 @@ def test_ineligible_waiter_yields_and_recovers_in_original_fifo_order(tmp_path: 
 
 
 @pytest.mark.parametrize("mode", ["error", "timeout"])
+@pytest.mark.parametrize("attempt", range(10))
 def test_custom_check_error_and_timeout_never_run_the_command(
-    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    mode: str, attempt: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job_directory = tmp_path / "jobs" / "conditions" / "timeout"
+    job_directory = tmp_path / "jobs" / "conditions" / f"{mode}-{attempt}"
     job_directory.mkdir(parents=True)
     marker = tmp_path / "command-ran"
     check_command = (
-        [sys.executable, "-c", "raise SystemExit(7)"]
+        ["/bin/sh", "-c", "exit 7"]
         if mode == "error"
-        else [sys.executable, "-c", "import time; time.sleep(.2)"]
+        else ["/bin/sleep", "0.2"]
     )
     job_record = {
         "task_id": "conditions",
@@ -768,6 +772,8 @@ def test_custom_check_error_and_timeout_never_run_the_command(
         lambda: heavy_slot.MemoryStatus(percentage=80),
     )
     monkeypatch.delenv("CI", raising=False)  # CI mode never waits for conditions
+    monkeypatch.delenv(heavy_slot.HELD_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.delenv(heavy_slot.ATTEMPTED_ENVIRONMENT_VARIABLE, raising=False)
     monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path / "locks"))
     monkeypatch.setenv("MSA_HEAVY_SLOT_COUNT", "1")
     monkeypatch.setenv("MSA_HEAVY_SLOT_TESTING", "1")

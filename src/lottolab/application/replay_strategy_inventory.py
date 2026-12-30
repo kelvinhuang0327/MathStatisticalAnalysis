@@ -13060,6 +13060,8 @@ def _native_engine_evidence(
                 lottery_type is LotteryType.BIG_LOTTO
                 and strategy.strategy_id.startswith("research_")
                 and strategy.native_ticket_count == 5
+                and (lottery_type, strategy.strategy_id, strategy.strategy_version)
+                not in _DIRECT_CODE_BINDING_IDENTITIES
             )
             if (
                 key not in items

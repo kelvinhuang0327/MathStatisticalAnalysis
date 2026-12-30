@@ -751,6 +751,9 @@ class DeleteManager:
         ] | None = None
         self._batch_upstream_states_error: str | None = None
         self._batch_upstream_states_lock = threading.Lock()
+        self._batch_remote_commits: frozenset[str] | None = None
+        self._batch_remote_commits_error: str | None = None
+        self._batch_remote_commits_lock = threading.Lock()
         self._worktree_process_assessments: dict[
             Path, list[msa_update_main.ProcessAssessment]
         ] | None = None
@@ -881,6 +884,9 @@ class DeleteManager:
         with self._batch_upstream_states_lock:
             self._batch_upstream_states = None
             self._batch_upstream_states_error = None
+        with self._batch_remote_commits_lock:
+            self._batch_remote_commits = None
+            self._batch_remote_commits_error = None
         with self._batch_path_aliases_lock:
             self._batch_path_aliases.clear()
         self._batch_container_reference_roots = None
@@ -988,6 +994,27 @@ class DeleteManager:
                 states[branch_ref] = (ahead_count > 0, None)
             self._batch_upstream_states = states
             return states, None
+
+    def _batch_remote_commit_snapshot(self) -> tuple[frozenset[str] | None, str | None]:
+        with self._batch_remote_commits_lock:
+            if self._batch_remote_commits is not None or self._batch_remote_commits_error:
+                return self._batch_remote_commits, self._batch_remote_commits_error
+            result = self._run(
+                ["git", "-C", str(self.runtime.repo), "rev-list", "--remotes"],
+                cwd=self.runtime.repo,
+            )
+            if result.returncode != 0:
+                self._batch_remote_commits_error = _command_error(result)
+                return None, self._batch_remote_commits_error
+            commits = frozenset(line for line in result.stdout.splitlines() if line)
+            self._batch_remote_commits = commits
+            return commits, None
+
+    def _batch_remote_contains_head(self, head: str) -> tuple[bool, str | None]:
+        commits, error = self._batch_remote_commit_snapshot()
+        if error:
+            return True, error
+        return commits is None or head not in commits, None
 
     def _aliases_for_batch_path(self, path: Path) -> set[Path]:
         if not self._batch_cache_enabled:
@@ -2357,7 +2384,7 @@ class DeleteManager:
                 if line.startswith("!! ") and not _is_ignored_regenerable_cache_entry(line, path)
             )
             unpushed, push_error = self._has_unpushed_commits(
-                path, branch_ref=entry.get("branch")
+                path, branch_ref=entry.get("branch"), head=head
             )
             worktrees.append(
                 Worktree(
@@ -2373,7 +2400,7 @@ class DeleteManager:
         return worktrees
 
     def _has_unpushed_commits(
-        self, worktree: Path, *, branch_ref: str | None = None
+        self, worktree: Path, *, branch_ref: str | None = None, head: str | None = None
     ) -> tuple[bool, str | None]:
         if self._batch_cache_enabled:
             states, snapshot_error = self._batch_upstream_state_snapshot()
@@ -2383,8 +2410,11 @@ class DeleteManager:
                 tracked_state = states[branch_ref]
                 if tracked_state is not None:
                     return tracked_state
-                return self._remote_branch_contains_head(worktree)
+                if head is not None:
+                    return self._batch_remote_contains_head(head)
             if states is not None:
+                if head is not None:
+                    return self._batch_remote_contains_head(head)
                 return self._remote_branch_contains_head(worktree)
 
         upstream = self._run(

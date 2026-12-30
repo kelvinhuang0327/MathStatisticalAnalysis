@@ -1228,6 +1228,10 @@ def test_batch_upstream_snapshot_preserves_unpushed_detection(
     context = _context(tmp_path)
     clean = _new_pushed_worktree(context, tmp_path / "clean-upstream", "clean-upstream")
     ahead = _new_pushed_worktree(context, tmp_path / "ahead-upstream", "ahead-upstream")
+    pushed_without_upstream = _new_pushed_worktree(
+        context, tmp_path / "pushed-without-upstream", "pushed-without-upstream"
+    )
+    _git(pushed_without_upstream, "branch", "--unset-upstream")
     (ahead / "local-only.txt").write_text("local\n", encoding="utf-8")
     _git(ahead, "add", "local-only.txt")
     _git(ahead, "commit", "-m", "local ahead commit")
@@ -1249,20 +1253,54 @@ def test_batch_upstream_snapshot_preserves_unpushed_detection(
     monkeypatch.setattr(manager, "_run", record_command)
 
     assert manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
-        clean, branch_ref="refs/heads/clean-upstream"
+        clean, branch_ref="refs/heads/clean-upstream", head=_git(clean, "rev-parse", "HEAD")
     ) == (False, None)
     assert manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
-        ahead, branch_ref="refs/heads/ahead-upstream"
+        ahead, branch_ref="refs/heads/ahead-upstream", head=_git(ahead, "rev-parse", "HEAD")
     ) == (True, None)
     assert manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
-        untracked, branch_ref="refs/heads/no-upstream"
+        pushed_without_upstream,
+        branch_ref="refs/heads/pushed-without-upstream",
+        head=_git(pushed_without_upstream, "rev-parse", "HEAD"),
+    ) == (False, None)
+    assert manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
+        untracked, branch_ref="refs/heads/no-upstream", head=_git(untracked, "rev-parse", "HEAD")
     ) == (True, None)
 
     upstream_queries = [command for command in commands if "for-each-ref" in command]
     remote_contains_queries = [command for command in commands if "--contains" in command]
+    remote_reachable_queries = [
+        command for command in commands if "rev-list" in command and "--remotes" in command
+    ]
     assert len(upstream_queries) == 1
-    assert len(remote_contains_queries) == 1
-    assert not any("rev-list" in command or "rev-parse" in command for command in commands)
+    assert remote_contains_queries == []
+    assert len(remote_reachable_queries) == 1
+    assert not any("rev-parse" in command or "--count" in command for command in commands)
+
+
+def test_batch_remote_commit_snapshot_failure_blocks_unpushed_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    manager = context.manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    original_run = manager._run  # pyright: ignore[reportPrivateUsage]
+
+    def fail_remote_snapshot(
+        argv: list[str], *, cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        if "rev-list" in argv and "--remotes" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "remote snapshot failed")
+        return original_run(argv, cwd=cwd)
+
+    monkeypatch.setattr(manager, "_run", fail_remote_snapshot)
+    unpushed, error = manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
+        tmp_path / "no-upstream", branch_ref="refs/heads/no-upstream", head="a" * 40
+    )
+
+    assert unpushed
+    assert error is not None
+    assert "remote snapshot failed" in error
 
 
 def test_open_pr_branch_blocks_worktree_removal(tmp_path: Path) -> None:

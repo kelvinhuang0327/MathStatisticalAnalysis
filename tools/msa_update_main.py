@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -894,6 +895,43 @@ def _print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
         return
     msa_delete = _load_msa_delete_module()
     runtime = msa_delete.default_runtime()
+    command_runner = runtime.command_runner or msa_delete._default_command_runner
+    open_pr_query = [
+        "gh",
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--json",
+        "headRefName",
+        "--limit",
+        "1000",
+    ]
+    open_pr_result: subprocess.CompletedProcess[str] | None = None
+    open_pr_result_at = 0.0
+    open_pr_lock = threading.Lock()
+
+    def run_preview_command(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal open_pr_result, open_pr_result_at
+        if argv == open_pr_query:
+            with open_pr_lock:
+                result = open_pr_result
+                if (
+                    result is None
+                    or time.monotonic() - open_pr_result_at
+                    >= msa_delete.PROTECTION_SNAPSHOT_MAX_AGE_SECONDS
+                ):
+                    result = command_runner(argv, cwd=cwd, timeout=timeout)
+                    open_pr_result = result
+                    open_pr_result_at = time.monotonic()
+                return result
+        return command_runner(argv, cwd=cwd, timeout=timeout)
+
+    # This hint is advisory; its separate Owner command runs msa_delete again
+    # and performs fresh checks after confirmation.
+    runtime = replace(runtime, command_runner=run_preview_command)
     manager = msa_delete.DeleteManager(runtime, msa_delete._capture_execution_guard(runtime))
     manager._batch_cache_enabled = True
     manager._superseded_batch = list(candidates)

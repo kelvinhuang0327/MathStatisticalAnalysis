@@ -231,10 +231,13 @@ def treat_fixture_worktrees_as_idle(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def isolate_fixture_delete_runtime(
     monkeypatch: pytest.MonkeyPatch, primary: Path
-) -> None:
+) -> list[list[str]]:
+    external_commands: list[list[str]] = []
+
     def fixture_command_runner(
         argv: list[str], *, cwd: Path | None = None, timeout: int = 30
     ) -> subprocess.CompletedProcess[str]:
+        external_commands.append(list(argv))
         if argv[0] == "gh":
             return subprocess.CompletedProcess(argv, 0, "[]\n", "")
         if argv[0] == "crontab":
@@ -262,6 +265,7 @@ def isolate_fixture_delete_runtime(
         command_runner=fixture_command_runner,
     )
     monkeypatch.setattr(msa_delete, "default_runtime", lambda: runtime)
+    return external_commands
 
 
 def test_tools_only_update_prints_no_source_risk(
@@ -604,7 +608,7 @@ def test_reclaim_hint_filters_unsafe_worktrees_and_includes_mainline_ancestor(
 ) -> None:
     primary, seed = init_repo(tmp_path)
     clean_candidate = make_recent_merge(primary, seed, tmp_path)
-    isolate_fixture_delete_runtime(monkeypatch, primary)
+    external_commands = isolate_fixture_delete_runtime(monkeypatch, primary)
     treat_fixture_worktrees_as_idle(monkeypatch)
     merged_head = git("rev-parse", "HEAD", cwd=clean_candidate)
 
@@ -657,6 +661,9 @@ def test_reclaim_hint_filters_unsafe_worktrees_and_includes_mainline_ancestor(
     assert str(protected) not in listing.read_text(encoding="utf-8")
     assert str(unmerged) not in listing.read_text(encoding="utf-8")
     assert str(mainline_ancestor) in listing.read_text(encoding="utf-8")
+    assert external_commands.count(
+        ["gh", "pr", "list", "--state", "open", "--json", "headRefName", "--limit", "1000"]
+    ) == 1
 
 
 def test_reclaim_hint_errors_warn_without_changing_exit_code(

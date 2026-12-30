@@ -754,6 +754,10 @@ class DeleteManager:
         self._batch_remote_commits: frozenset[str] | None = None
         self._batch_remote_commits_error: str | None = None
         self._batch_remote_commits_lock = threading.Lock()
+        self._batch_worktree_alias_index: tuple[
+            dict[Path, tuple[int, ...]], dict[Path, tuple[int, ...]]
+        ] | None = None
+        self._batch_worktree_alias_index_lock = threading.Lock()
         self._worktree_process_assessments: dict[
             Path, list[msa_update_main.ProcessAssessment]
         ] | None = None
@@ -894,9 +898,11 @@ class DeleteManager:
         with self._batch_remote_commits_lock:
             self._batch_remote_commits = None
             self._batch_remote_commits_error = None
-        with self._batch_path_aliases_lock:
-            self._batch_path_aliases.clear()
-            self._batch_path_ancestors.clear()
+        with self._batch_worktree_alias_index_lock:
+            self._batch_worktree_alias_index = None
+            with self._batch_path_aliases_lock:
+                self._batch_path_aliases.clear()
+                self._batch_path_ancestors.clear()
         self._batch_container_reference_roots = None
         self._files_only_worktree_roots = None
         self._files_only_worktree_error = None
@@ -1061,6 +1067,38 @@ class DeleteManager:
         return left in self._ancestors_for_batch_path(
             right
         ) or right in self._ancestors_for_batch_path(left)
+
+    def _batch_worktree_overlap_indices(
+        self,
+        entries: list[dict[str, str]],
+        target_aliases: set[Path],
+    ) -> list[int]:
+        with self._batch_worktree_alias_index_lock:
+            index = self._batch_worktree_alias_index
+            if index is None:
+                exact_lists: dict[Path, list[int]] = {}
+                descendant_lists: dict[Path, list[int]] = {}
+                for entry_index, entry in enumerate(entries):
+                    raw_path = entry.get("worktree")
+                    if not raw_path:
+                        continue
+                    for alias in self._aliases_for_batch_path(Path(raw_path)):
+                        exact_lists.setdefault(alias, []).append(entry_index)
+                        for ancestor in self._ancestors_for_batch_path(alias):
+                            descendant_lists.setdefault(ancestor, []).append(entry_index)
+                index = (
+                    {path: tuple(indices) for path, indices in exact_lists.items()},
+                    {path: tuple(indices) for path, indices in descendant_lists.items()},
+                )
+                self._batch_worktree_alias_index = index
+
+            exact_index, descendant_index = index
+            matches: set[int] = set()
+            for alias in target_aliases:
+                matches.update(descendant_index.get(alias, ()))
+                for ancestor in self._ancestors_for_batch_path(alias):
+                    matches.update(exact_index.get(ancestor, ()))
+            return sorted(matches)
 
     def _same_path_for_batch(self, left: Path, right: Path) -> bool:
         if not self._batch_cache_enabled:
@@ -2352,8 +2390,13 @@ class DeleteManager:
             self.runtime.main_checkout or CANONICAL_REPO
         )
         entries = self._worktree_entries()
+        if self._batch_cache_enabled:
+            worktree_indices = self._batch_worktree_overlap_indices(entries, target_aliases)
+            candidate_entries = (entries[index] for index in worktree_indices)
+        else:
+            candidate_entries = iter(entries)
         worktrees: list[Worktree] = []
-        for entry in entries:
+        for entry in candidate_entries:
             raw_path = entry.get("worktree")
             head = entry.get("HEAD", "")
             if not raw_path:

@@ -3065,6 +3065,42 @@ def test_batch_path_aliases_reuse_only_within_one_snapshot(
     ]
 
 
+def test_batch_worktree_overlap_index_keeps_parent_child_and_alias_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    parent = tmp_path / "parent"
+    child = parent / "child"
+    sibling = tmp_path / "sibling"
+    linked_parent = tmp_path / "linked-parent"
+
+    def aliases(path: Path) -> set[Path]:
+        return {path, parent} if path == linked_parent else {path}
+
+    monkeypatch.setattr(msa_delete, "_path_aliases", aliases)
+    entries = [
+        {"worktree": str(parent)},
+        {"worktree": str(child)},
+        {"worktree": str(sibling)},
+    ]
+
+    nested_matches = manager._batch_worktree_overlap_indices(  # pyright: ignore[reportPrivateUsage]
+        entries,
+        manager._aliases_for_batch_path(child / "nested"),  # pyright: ignore[reportPrivateUsage]
+    )
+    alias_matches = manager._batch_worktree_overlap_indices(  # pyright: ignore[reportPrivateUsage]
+        entries,
+        manager._aliases_for_batch_path(linked_parent),  # pyright: ignore[reportPrivateUsage]
+    )
+
+    assert nested_matches == [0, 1]
+    assert alias_matches == [0, 1]
+
+    manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
+    assert manager._batch_worktree_alias_index is None  # pyright: ignore[reportPrivateUsage]
+
+
 def test_batch_path_alias_resolution_does_not_serialize_distinct_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

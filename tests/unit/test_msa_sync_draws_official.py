@@ -295,7 +295,7 @@ def testowner_sync_precheck_rejects_before_preview_or_write(
     assert reason is not None and message in reason
 
 
-def test_database_latest_period_uses_integer_order(tmp_path: Path) -> None:
+def test_database_latest_period_uses_integer_order_without_experiment_cap(tmp_path: Path) -> None:
     target = tmp_path / "lottolab.db"
     with sqlite3.connect(target) as connection:
         connection.execute(
@@ -307,6 +307,8 @@ def test_database_latest_period_uses_integer_order(tmp_path: Path) -> None:
              ("DAILY_539", "115000310", "2026-12-20")],
         )
 
+    selection_end = int(load_boundaries()["DAILY_539"]["selection_end"])
+    assert int("115000310") > selection_end
     assert sync.database_latest_by_game(target)["DAILY_539"] == ("115000310", "2026-12-20")
 
 

@@ -69,7 +69,7 @@ msa_start() (
    使用 `--take-over-lineage` 時，入庫前會自動拒絕會使目前有名次策略失去名次的接替；先移除這些策略再入庫。
    正式庫殘留的寫入租約用 `tools/msa_merge.py --clear-stale-lease` 處理（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`），不要手動刪租約檔。
    匯出 `MERGE_PENDING.json` 之後先跑 `tools/msa_stage_rank_preview.py`。
-   開獎同步用 `tools/msa_sync_draws.py --owner-sync`（預覽、分步確認）；`--status` 唯讀。
+   開獎資料寫進 `data/databases/lottolab.db` 只能用 `tools/msa_sync_draws.py`（預設只預覽；`--execute` 由 Owner 在終端機輸入 `y`）；把資料庫加入可寫登記用 `db-registry add-writable`（Owner 在終端機輸入 `y`）。
 2. **刪檔、移除 worktree**：用 `tools/msa_delete.py <絕對路徑或 launchd label>` 預設只預覽；加 `--execute` 後由 Owner 在終端機輸入 `y` 才執行。`docs/rules/disk_and_artifacts.md` 降為參考。
    - 已被接替的待合併暫存庫，先用 `tools/msa_stage_superseded.py <舊暫存庫> <接替檔> ...` 逐格核對；只有新版完整證明可供 `tools/msa_delete.py` 預覽。
    - 有未提交或未推送改動的 worktree，用 `tools/msa_worktree_salvage.py` 先保存再移除（預設預覽；`--execute` 由 Owner 在終端機輸入 `y`）。

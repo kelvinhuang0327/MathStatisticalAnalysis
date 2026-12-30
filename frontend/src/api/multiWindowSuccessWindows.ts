@@ -16,6 +16,10 @@ export type MultiWindowRequestErrorKind =
   | 'UNAVAILABLE'
   | 'MALFORMED_RESPONSE'
 
+export type MultiWindowSuccessWindowsRequestOptions = {
+  exact?: boolean
+}
+
 export class MultiWindowSuccessWindowsRequestError extends Error {
   readonly kind: MultiWindowRequestErrorKind
   readonly status: number
@@ -41,24 +45,28 @@ const T539_ENDPOINT = '/api/v1/t539-historical/runs'
 export function getP638MultiWindowSuccessWindows(
   runId: string,
   signal?: AbortSignal,
+  options: MultiWindowSuccessWindowsRequestOptions = {},
 ): Promise<P638MultiWindowSuccessWindowsResponse> {
   return requestMultiWindow<P638MultiWindowSuccessWindowsResponse>(
     `${P638_ENDPOINT}/${encodeURIComponent(runId)}/success-windows`,
     runId,
     'POWER_LOTTO',
     signal,
+    options.exact === true,
   )
 }
 
 export function getT539MultiWindowSuccessWindows(
   runId: string,
   signal?: AbortSignal,
+  options: MultiWindowSuccessWindowsRequestOptions = {},
 ): Promise<T539MultiWindowSuccessWindowsResponse> {
   return requestMultiWindow<T539MultiWindowSuccessWindowsResponse>(
     `${T539_ENDPOINT}/${encodeURIComponent(runId)}/success-windows`,
     runId,
     'DAILY_539',
     signal,
+    options.exact === true,
   )
 }
 
@@ -67,10 +75,12 @@ async function requestMultiWindow<T extends MultiWindowSuccessWindowsResponse>(
   runId: string,
   lotteryType: string,
   signal?: AbortSignal,
+  exact = false,
 ): Promise<T> {
+  const exactQuery = exact ? '?exact=true' : ''
   let response: Response
   try {
-    response = await fetch(endpoint, { method: 'GET', signal })
+    response = await fetch(`${endpoint}${exactQuery}`, { method: 'GET', signal })
   } catch (error: unknown) {
     if (isAbort(error)) throw error
     throw new MultiWindowSuccessWindowsRequestError(
@@ -81,8 +91,78 @@ async function requestMultiWindow<T extends MultiWindowSuccessWindowsResponse>(
 
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) throw requestError(response.status, payload)
-  if (!isMultiWindowResponse(payload, runId, lotteryType)) throw malformedResponse()
-  return payload as T
+  const restoredPayload = restoreCompactExactRationals(payload)
+  if (!isMultiWindowResponse(restoredPayload, runId, lotteryType)) throw malformedResponse()
+  return restoredPayload as T
+}
+
+function restoreCompactExactRationals(value: unknown): unknown {
+  if (!isRecord(value) || !Array.isArray(value.displayed_exact_rational_binary)) return value
+  if (!Array.isArray(value.rows)) throw malformedResponse()
+
+  const dictionary = value.displayed_exact_rational_binary
+  const usedReferences = new Set<number>()
+  const exactFields = [
+    ['observed_winning_target_rate', 'observed_winning_target_rate_exact_ref'],
+    ['observed_ticket_winning_rate', 'observed_ticket_winning_rate_exact_ref'],
+    ['null_single_ticket_probability', 'null_single_ticket_probability_exact_ref'],
+    ['null_portfolio_probability', 'null_portfolio_probability_exact_ref'],
+    ['by_adjusted_p_value', 'by_adjusted_p_value_exact_ref'],
+  ] as const
+  for (const rowValue of value.rows) {
+    if (!isRecord(rowValue)) throw malformedResponse()
+    for (const [fieldName, referenceName] of exactFields) {
+      const reference = rowValue[referenceName]
+      if (reference === null || reference === undefined) continue
+      if (typeof reference !== 'number' || !Number.isInteger(reference) || reference < 0) {
+        throw malformedResponse()
+      }
+      const exactPair: unknown = dictionary[reference]
+      if (
+        !Array.isArray(exactPair) ||
+        exactPair.length !== 2 ||
+        typeof exactPair[0] !== 'string' ||
+        typeof exactPair[1] !== 'string'
+      ) {
+        throw malformedResponse()
+      }
+      const rational = rowValue[fieldName]
+      if (
+        !isRecord(rational) ||
+        rational.numerator !== null ||
+        rational.denominator !== null
+      ) {
+        throw malformedResponse()
+      }
+      rowValue[fieldName] = {
+        ...rational,
+        numerator: decodeUnsignedInteger(exactPair[0]),
+        denominator: decodeUnsignedInteger(exactPair[1]),
+      }
+      usedReferences.add(reference)
+      delete rowValue[referenceName]
+    }
+  }
+  if (usedReferences.size !== dictionary.length) throw malformedResponse()
+  delete value.displayed_exact_rational_binary
+  return value
+}
+
+function decodeUnsignedInteger(value: string): string {
+  let binary: string
+  try {
+    binary = atob(value)
+  } catch {
+    throw malformedResponse()
+  }
+  if (!binary.length || (binary.length > 1 && binary.charCodeAt(0) === 0) || btoa(binary) !== value) {
+    throw malformedResponse()
+  }
+  let hex = ''
+  for (let index = 0; index < binary.length; index += 1) {
+    hex += binary.charCodeAt(index).toString(16).padStart(2, '0')
+  }
+  return BigInt(`0x${hex}`).toString(10)
 }
 
 function requestError(status: number, payload: unknown): MultiWindowSuccessWindowsRequestError {
@@ -238,12 +318,18 @@ function isStabilityDelta(value: unknown): boolean {
 function isExactRational(value: unknown): value is ExactRational {
   if (
     !isRecord(value) ||
+    typeof value.decimal_18 !== 'string' ||
+    !/^-?(?:0|[1-9][0-9]*)\.[0-9]{18}$/.test(value.decimal_18)
+  ) {
+    return false
+  }
+
+  if (value.numerator === null && value.denominator === null) return true
+  if (
     typeof value.numerator !== 'string' ||
     !/^-?(?:0|[1-9][0-9]*)$/.test(value.numerator) ||
     typeof value.denominator !== 'string' ||
-    !/^[1-9][0-9]*$/.test(value.denominator) ||
-    typeof value.decimal_18 !== 'string' ||
-    !/^-?(?:0|[1-9][0-9]*)\.[0-9]{18}$/.test(value.decimal_18)
+    !/^[1-9][0-9]*$/.test(value.denominator)
   ) {
     return false
   }
@@ -272,18 +358,33 @@ function renderExactDecimal18(numerator: bigint, denominator: bigint): string {
 
 function isProbabilityRational(value: unknown): value is ExactRational {
   if (!isExactRational(value)) return false
-  const numerator = BigInt(value.numerator)
-  return numerator >= 0n && numerator <= BigInt(value.denominator)
+  const numeratorText = value.numerator
+  const denominatorText = value.denominator
+  if (numeratorText === null || denominatorText === null) {
+    const decimal = Number(value.decimal_18)
+    return numeratorText === null && denominatorText === null && decimal >= 0 && decimal <= 1
+  }
+  const numerator = BigInt(numeratorText)
+  return numerator >= 0n && numerator <= BigInt(denominatorText)
 }
 
 function isNonNegativeRational(value: unknown): value is ExactRational {
-  return isExactRational(value) && BigInt(value.numerator) >= 0n
+  if (!isExactRational(value)) return false
+  return value.numerator === null
+    ? !value.decimal_18.startsWith('-')
+    : BigInt(value.numerator) >= 0n
 }
 
 function isRateDifference(value: unknown): value is ExactRational {
   if (!isExactRational(value)) return false
-  const numerator = BigInt(value.numerator)
-  const denominator = BigInt(value.denominator)
+  const numeratorText = value.numerator
+  const denominatorText = value.denominator
+  if (numeratorText === null || denominatorText === null) {
+    const decimal = Number(value.decimal_18)
+    return numeratorText === null && denominatorText === null && decimal >= -1 && decimal <= 1
+  }
+  const numerator = BigInt(numeratorText)
+  const denominator = BigInt(denominatorText)
   return numerator >= -denominator && numerator <= denominator
 }
 

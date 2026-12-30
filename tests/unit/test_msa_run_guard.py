@@ -17,6 +17,8 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
+from tools import msa_run_guard as run_guard_module
+from tools import msa_scratch_clone_guard
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "msa_run_guard.py"
@@ -1614,9 +1616,12 @@ def test_output_root_is_not_claimed_by_check_only(isolate_guard_root: Path, tmp_
     assert not output_root.exists()
 
 
+@pytest.mark.parametrize("iteration", range(200))
 def test_output_root_claim_has_atomic_concurrent_winner(
+    iteration: int,
     isolate_guard_root: Path, tmp_path: Path
 ) -> None:
+    del iteration
     output_root = tmp_path / "race-output"
     results = _run_guards_concurrently(
         (
@@ -1643,6 +1648,7 @@ def test_output_root_claim_has_atomic_concurrent_winner(
 
     assert sorted(result.returncode for result in results) == [0, 3]
     loser = next(result for result in results if result.returncode == 3)
+    assert "LIVE_KEY_CONFLICT=UNKNOWN" not in loser.stdout
     assert "output-root-" in loser.stdout
     assert (
         sum((isolate_guard_root / code / "owner.json").is_file() for code in ("race-a", "race-b"))
@@ -1657,6 +1663,84 @@ def test_output_root_claim_has_atomic_concurrent_winner(
         assert not (isolate_guard_root / "branch-codex__race-b").exists()
         assert not (isolate_guard_root / "goal-second-unrelated-target").exists()
     assert not output_root.exists()
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_guard_refresh_rechecks_an_incomplete_owner_under_lock(
+    isolate_guard_root: Path, published: bool
+) -> None:
+    directory = isolate_guard_root / "concurrent"
+    directory.mkdir(parents=True)
+    owner = directory / "owner.json"
+    owner.write_text('{"code":', encoding="utf-8")
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+    assert scan.owner_paths() == ([], owner)
+    if published:
+        owner.write_text('{"code":"concurrent"}', encoding="utf-8")
+        assert scan.refresh_owner_paths() == ([directory], None)
+    else:
+        assert scan.refresh_owner_paths() == ([], owner)
+        assert scan.owner_error(directory) is not None
+
+
+def test_guard_scan_waits_for_publication_before_caching_ctime(
+    isolate_guard_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = isolate_guard_root / "publishing"
+    directory.mkdir(parents=True)
+    temporary = directory / ".owner.json-test.tmp"
+    temporary.write_text('{"code":"publishing"}', encoding="utf-8")
+    (directory / "owner.json").hardlink_to(temporary)
+
+    def finish_publication(_seconds: float) -> None:
+        temporary.unlink()
+
+    monkeypatch.setattr(run_guard_module.time, "sleep", finish_publication)
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+    assert scan.owner_paths() == ([directory], None)
+    assert not temporary.exists()
+    assert scan.refresh_owner_paths() == ([directory], None)
+
+
+def test_guard_scan_retries_transient_incomplete_owner_json(
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner_dir = isolate_guard_root / "transient-owner"
+    owner_dir.mkdir(parents=True)
+    owner_path = owner_dir / "owner.json"
+    owner_path.write_text('{"code":', encoding="utf-8")
+    valid_owner = {"code": "transient-owner", "branch": "codex/transient-owner"}
+    original_read_text = Path.read_text
+    read_count = 0
+
+    def finish_owner_write(path: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal read_count
+        if path == owner_path:
+            read_count += 1
+            contents = original_read_text(path, *args, **kwargs)
+            if read_count == 1:
+                owner_path.write_text(json.dumps(valid_owner), encoding="utf-8")
+            return contents
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", finish_owner_write)
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+
+    assert scan._read_owner(owner_dir) == valid_owner  # pyright: ignore[reportPrivateUsage]
+    assert read_count == 2
+
+
+def test_guard_scan_keeps_rejecting_owner_json_that_stays_incomplete(
+    isolate_guard_root: Path,
+) -> None:
+    owner_dir = isolate_guard_root / "persistently-incomplete-owner"
+    owner_dir.mkdir(parents=True)
+    (owner_dir / "owner.json").write_text('{"code":', encoding="utf-8")
+    scan = run_guard_module._GuardScan([isolate_guard_root])  # pyright: ignore[reportPrivateUsage]
+
+    assert scan.owner(owner_dir) == {}
+    assert scan.owner_error(owner_dir) is not None
 
 
 @pytest.mark.parametrize(
@@ -2162,8 +2246,10 @@ def test_finish_without_next_step_records_null_and_warns_only_when_unfinished(
         assert "WARN=NEXT_STEP_MISSING" not in finished.stdout
     else:
         assert "WARN=NEXT_STEP_MISSING" in finished.stdout
-        assert "EXAMPLE=msa_start --finish" in finished.stdout
-        assert "--next '補上明確的下一步' --next-by agent" in finished.stdout
+        assert "ACTION=NEXT_STEP_MISSING: DONE 已寫入" in finished.stdout
+        assert "重跑 --finish 只會回傳 ALREADY_DONE" in finished.stdout
+        assert "請保留既有 DONE" in finished.stdout
+        assert "未來未完成結案請在首次 --finish 加上 --next 與 --next-by" in finished.stdout
 
 
 @pytest.mark.parametrize(
@@ -4115,3 +4201,71 @@ def test_deleted_file_idle_threshold_boundary(
     )
 
     assert (result is not None) is blocked
+
+
+def test_finish_clone_release_is_owner_scoped_and_failure_is_nonfatal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    own = scratch / "owned.sqlite3"
+    other = scratch / "other.sqlite3"
+    own_sidecar = Path(f"{own}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    other_sidecar = Path(f"{other}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    own_sidecar.write_text(json.dumps({"holder": "finished-task"}), encoding="utf-8")
+    other_sidecar.write_text(json.dumps({"holder": "another-task"}), encoding="utf-8")
+    attempted: list[tuple[Path, str]] = []
+
+    def failed(clone: Path, holder: str, *, keep: bool) -> int:
+        assert keep is False
+        attempted.append((clone, holder))
+        return 2
+
+    monkeypatch.setattr(msa_scratch_clone_guard, "_release_cli", failed)
+    run_guard_module._release_finished_task_clones(  # pyright: ignore[reportPrivateUsage]
+        scratch, "finished-task"
+    )
+    output = capsys.readouterr().out
+    assert attempted == [(own, "finished-task")]
+    assert "OWNED_CLONES_PENDING=1" in output
+    assert "CLONE_RELEASE_RESULT=" in output and "exit=2" in output
+
+
+def test_finish_releases_only_owned_clone_and_succeeds_when_release_fails(
+    tmp_path: Path,
+    isolate_guard_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = "finish-clone-release-e2e"
+    registered = _run_guard(code, "--goal", "synthetic finish clone release")
+    assert registered.returncode == 0
+
+    own_clone = tmp_path / "owned.sqlite3"
+    other_clone = tmp_path / "other.sqlite3"
+    own_sidecar = Path(f"{own_clone}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    other_sidecar = Path(f"{other_clone}{msa_scratch_clone_guard._HOLDER_SUFFIX}")  # pyright: ignore[reportPrivateUsage]
+    own_sidecar.write_text(json.dumps({"holder": code}), encoding="utf-8")
+    other_sidecar.write_text(json.dumps({"holder": "unrelated-task"}), encoding="utf-8")
+    attempted: list[tuple[Path, str]] = []
+
+    def failed(clone: Path, holder: str, *, keep: bool) -> int:
+        assert keep is False
+        attempted.append((clone, holder))
+        return 2
+
+    monkeypatch.setattr(msa_scratch_clone_guard, "_release_cli", failed)
+    monkeypatch.setattr(
+        sys, "argv", ["msa_start", "--finish", code, "--result", "951"]
+    )
+    with pytest.raises(SystemExit) as finished:
+        run_guard_module.main()
+    output = capsys.readouterr().out
+    assert finished.value.code == 0
+    assert attempted == [(own_clone, code)]
+    assert "FINISHED=" in output
+    assert "OWNED_CLONES_PENDING=1" in output
+    assert "CLONE_RELEASE_RESULT=" in output and "exit=2" in output
+    assert own_sidecar.exists() and other_sidecar.exists()

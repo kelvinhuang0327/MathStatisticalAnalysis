@@ -687,6 +687,10 @@ def _render_report(
         f"- 可刪項目 APFS 私有大小合計：{_format_bytes(estimated_private)}。"
         "這是逐檔私有大小總和，不保證等於刪除後 df 的差值。",
         "- 同組全刪才會釋出共用頁面；若同組有任何複本保留，整組不列入刪除清單。",
+        "- 本報告與 holders 清單不同：此工具保留近期改動資料夾、開放 PR，",
+        "  以及 48 小時內 next-round prompt 提及項目，並要求整個版本組全數可刪。",
+        "  holders 用 msa_duplicate_state 判斷任務、對話及背景工作是否結束。",
+        "  清單用途不同；交 Owner 前以 holders 依據及 msa_delete 預覽為準。",
         "- 本工具只讀 32-byte SQLite 檔頭，不以 sqlite3 連線；"
         "正式複本依檔名慣例識別，未知名稱一律保留。",
         "- lsof 每次掃描只列出本使用者的開檔，並以保持開啟的同 volume 哨兵檔驗證正向可見；"

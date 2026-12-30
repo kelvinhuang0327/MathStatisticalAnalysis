@@ -2797,3 +2797,29 @@ def test_holder_batch_requires_clear_low_level_and_sentinel_for_every_pair(
     assert sentinel == ([] if busy else paths)
     assert report["delete_list"] == ([] if busy else sorted(map(str, paths[:-2])))
     assert all(asset.exists() for asset in paths)
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected"),
+    [
+        ([{"source": "run_guard", "path": "owner.json"}], "ORPHAN"),
+        ([{"source": "pid", "pid": 10}, {"source": "run_guard"}], "ACTIVE"),
+        ([{"source": "space_lease", "holder": "task"}, {"source": "run_guard"}], "ACTIVE"),
+    ],
+)
+def test_finished_task_judgment_only_drops_run_guard_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: list[guard.LivenessEvidence],
+    expected: str,
+) -> None:
+    def finished(*_args: object, **_kwargs: object) -> tuple[bool, list[str], str | None]:
+        return True, ["msa_duplicate_state=MERGED"], None
+
+    monkeypatch.setattr(guard, "_finished_task_evidence", finished)
+    status, old_status, basis = guard._apply_finished_task_judgment(  # pyright: ignore[reportPrivateUsage]
+        "ACTIVE", evidence, "synthetic-task", tmp_path, _TEST_NOW
+    )
+    assert status == expected
+    assert old_status == "ACTIVE"
+    assert ("msa_duplicate_state=MERGED" in basis) is (expected == "ORPHAN")

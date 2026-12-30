@@ -29,6 +29,7 @@ _REGISTERED_LAYOUT_VERSION = _REGISTERED_LAYOUT_BINDING.strategy.strategy_versio
 _REGISTERED_PARENT_VERSION = cast(
     Any, _REGISTERED_LAYOUT_BINDING.implementation
 ).parent.strategy_version
+_LIVE_LAYOUT_PARENTS = big_lotto_structural_layout_parents()
 _IDS = ["110000001", "110000002"]
 _OTHER_IDS = ["110000003", "110000004"]
 
@@ -62,15 +63,24 @@ def _assert_unlinked(*rows: JsonObject) -> None:
         assert all(row[key] is None for key in STRUCTURAL_PAIRING_FIELDS)
 
 
+def _link(
+    rows: list[JsonObject], *, draw_evidence_by_row: dict[int, str | None] | None = None
+) -> None:
+    link_structural_variants(
+        rows,
+        draw_evidence_by_row=draw_evidence_by_row,
+        structural_layout_parents=_LIVE_LAYOUT_PARENTS,
+    )
+
+
 def test_api_parent_map_uses_the_live_layout_binding() -> None:
-    parents = big_lotto_structural_layout_parents()
     key = (
         _LAYOUT.strategy_id,
         _REGISTERED_LAYOUT_VERSION,
         _LAYOUT.native_ticket_count,
     )
 
-    assert parents[key] == (
+    assert _LIVE_LAYOUT_PARENTS[key] == (
         _PARENT.strategy_id,
         _REGISTERED_PARENT_VERSION,
         _LAYOUT.native_ticket_count,
@@ -82,7 +92,7 @@ def test_registered_pair_preserves_zero_rate_and_all_non_pairing_fields() -> Non
     child = _row(layout=True, target_ids=_IDS[::-1])
     rows = [child, parent]
     before = json.loads(json.dumps(rows))
-    link_structural_variants(rows)
+    _link(rows)
     assert child["structural_parent_id"] == _PARENT.strategy_id
     assert child["original_rate"] == 0.0
     assert child["original_evaluated"] == 2
@@ -102,7 +112,7 @@ def test_different_dataset_pairs_only_with_identical_draw_evidence() -> None:
         id(child): "verified-draws",
     }
 
-    link_structural_variants([parent, child], draw_evidence_by_row=evidence)
+    _link([parent, child], draw_evidence_by_row=evidence)
 
     assert child["structural_parent_id"] == _PARENT.strategy_id
     assert child["structural_comparison_note"] == "資料版本不同，開獎號碼已核對相同"  # noqa: RUF001
@@ -120,7 +130,7 @@ def test_different_dataset_without_matching_draw_evidence_does_not_pair(
     child = _row(layout=True, dataset_identity="source-b")
     draws: dict[int, str | None] = {id(parent): "verified-draws", id(child): evidence}
 
-    link_structural_variants([parent, child], draw_evidence_by_row=draws)
+    _link([parent, child], draw_evidence_by_row=draws)
 
     _assert_unlinked(parent, child)
 
@@ -130,7 +140,7 @@ def test_different_execution_versions_never_pair_even_with_matching_draws() -> N
     child = _row(layout=True, execution_version="other-engine")
     draws: dict[int, str | None] = {id(parent): "verified-draws", id(child): "verified-draws"}
 
-    link_structural_variants([parent, child], draw_evidence_by_row=draws)
+    _link([parent, child], draw_evidence_by_row=draws)
 
     _assert_unlinked(parent, child)
 
@@ -151,7 +161,7 @@ def test_structural_pairing_ignores_matching_leading_warmup_ids():
         not_eligible_count=0,
     )
 
-    link_structural_variants([parent, child])
+    _link([parent, child])
 
     assert child["structural_parent_id"] == _PARENT.strategy_id
     assert parent["structural_variant_id"] == _LAYOUT.strategy_id
@@ -173,7 +183,7 @@ def test_structural_pairing_rejects_rows_with_different_warmup_periods():
         not_eligible_count=0,
     )
 
-    link_structural_variants([parent, child])
+    _link([parent, child])
 
     _assert_unlinked(parent, child)
 
@@ -181,7 +191,7 @@ def test_structural_pairing_rejects_rows_with_different_warmup_periods():
 def test_disjoint_two_ticket_rows_do_not_hide_the_original() -> None:
     parent = _row(strategy_id="X", ticket_count=2)
     child = _row(layout=True, strategy_id="X_layout", ticket_count=2, target_ids=_OTHER_IDS)
-    link_structural_variants([parent, child])
+    _link([parent, child])
     _assert_unlinked(parent, child)
 
 
@@ -220,17 +230,17 @@ def test_disjoint_two_ticket_rows_do_not_hide_the_original() -> None:
 def test_incomparable_rows_never_pair(changes: JsonObject, change_layout: bool) -> None:
     rows = [_row(), _row(layout=True)]
     rows[int(change_layout)].update(changes)
-    link_structural_variants(rows)
+    _link(rows)
     _assert_unlinked(*rows)
 
 
 def test_same_incomplete_target_lists_and_unregistered_suffix_are_insufficient() -> None:
     for targets in ([], _IDS[:1], ["", "2"], ["1", "1"], None):
         rows = [_row(target_ids=targets), _row(layout=True, target_ids=targets)]
-        link_structural_variants(rows)
+        _link(rows)
         _assert_unlinked(*rows)
     rows = [_row(strategy_id="X"), _row(layout=True, strategy_id="X_layout")]
-    link_structural_variants(rows)
+    _link(rows)
     _assert_unlinked(*rows)
 
 
@@ -240,20 +250,20 @@ def test_only_exact_parent_is_hidden_and_stale_pairings_are_cleared() -> None:
     longer = _row(run_id="longer", target_ids=_IDS + _OTHER_IDS, evaluated=4, rate=0.25)
     wrong_version = _row(strategy_version="v9", rate=0.0, successes=0)
     rows = [longer, wrong_version, child, parent]
-    link_structural_variants(rows)
+    _link(rows)
     assert parent["structural_variant_id"] == _LAYOUT.strategy_id
     assert child["original_rate"] == 0.5
     _assert_unlinked(longer, wrong_version)
 
     parent["target_ids"] = _OTHER_IDS
-    link_structural_variants(rows)
+    _link(rows)
     _assert_unlinked(*rows)
 
 
 @pytest.mark.parametrize("duplicate_layout", [False, True])
 def test_equivalent_candidates_on_either_side_are_ambiguous(duplicate_layout: bool) -> None:
     rows = [_row(), _row(layout=True), _row(layout=duplicate_layout, run_id="other")]
-    link_structural_variants(rows)
+    _link(rows)
     _assert_unlinked(*rows)
 
 
@@ -279,11 +289,11 @@ def test_registered_version_suffix_is_specific_to_the_parent(
         rate=0.0,
         successes=0,
     )
-    link_structural_variants([parent, child])
+    _link([parent, child])
     assert child["structural_parent_id"] == strategy
     assert parent["structural_variant_id"] == child["strategy_id"]
     child["strategy_version"] = "v1"
-    link_structural_variants([parent, child])
+    _link([parent, child])
     _assert_unlinked(parent, child)
 
 
@@ -321,7 +331,14 @@ def test_aggregate_links_registered_rows_across_runs_only_for_identical_targets(
                     ],
                 }
             )
-    parent, child, other = aggregate_ranking("BIG_LOTTO", "FULL", targets, cells, {})
+    parent, child, other = aggregate_ranking(
+        "BIG_LOTTO",
+        "FULL",
+        targets,
+        cells,
+        {},
+        structural_layout_parents=_LIVE_LAYOUT_PARENTS,
+    )
     assert parent["structural_variant_id"] == _LAYOUT.strategy_id
     assert child["original_rate"] == 0.0
     assert child["original_evaluated"] == 2

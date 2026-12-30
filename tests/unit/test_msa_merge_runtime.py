@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import pty
+import select
 import shutil
 import signal
 import sqlite3
@@ -94,6 +96,7 @@ def test_confirmation_sends_reminder_until_input_then_stops(
 ) -> None:
     sent: list[str] = []
     prompts: list[str] = []
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", sent.append)
     status = msa_merge_runtime.MergeExecutionStatus(tmp_path / "latest.json", "stage.sqlite3")
     restore = status.activate()
@@ -126,6 +129,7 @@ def test_confirmation_sends_reminder_until_input_then_stops(
 def test_confirmation_keeps_the_existing_exact_y_rule(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str
 ) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
     monkeypatch.setattr(msa_merge_runtime, "send_macos_notification", _ignore_notification)
     monkeypatch.setattr("builtins.input", lambda _prompt="": answer)
     status = msa_merge_runtime.MergeExecutionStatus(tmp_path / f"{answer or 'enter'}.json", "x.db")
@@ -139,6 +143,82 @@ def test_confirmation_keeps_the_existing_exact_y_rule(
     assert response == answer
     assert status.confirmation_rejected
     assert json.loads(status.path.read_text())["stage"] == "等 y"
+
+
+_EARLY_INPUT_CHILD = """
+import os, sys
+from tools import msa_merge_runtime
+os.read(int(sys.argv[1]), 1)
+answer = msa_merge_runtime.confirm_owner_write("Continue? [y/N] ", notification_message="x")
+print(f"ANSWER={answer!r}", flush=True)
+"""
+
+
+def _read_terminal_until(master: int, marker: str, output: str = "") -> str:
+    deadline = time.monotonic() + 20
+    while marker not in output:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"missing {marker!r} in {output!r}"
+        if select.select([master], [], [], remaining)[0]:
+            output += os.read(master, 4096).decode("utf-8", errors="replace")
+    return output
+
+
+@pytest.mark.parametrize("early", ["y\n", "y\ny\n", "y"])
+@pytest.mark.parametrize("real", ["n", "y"])
+def test_confirmation_ignores_input_typed_before_the_prompt(early: str, real: str) -> None:
+    master, slave = pty.openpty()
+    ready, start = os.pipe()
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-c", _EARLY_INPUT_CHILD, str(ready)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        pass_fds=(ready,),
+    )
+    os.close(slave)
+    os.close(ready)
+    try:
+        # The terminal echoes the early keys before the child may show its prompt.
+        os.write(master, early.encode())
+        output = _read_terminal_until(master, early.replace("\n", "\r\n"))
+        os.write(start, b"1")
+        output = _read_terminal_until(master, "Continue? [y/N] ", output)
+        assert ("已忽略" in output) is early.endswith("\n")
+        assert not select.select([master], [], [], 0.3)[0]
+        assert process.poll() is None
+        os.write(master, f"{real}\n".encode())
+        output = _read_terminal_until(master, "ANSWER=", output)
+        output = _read_terminal_until(master, f"ANSWER={real!r}", output)
+        assert process.wait(timeout=20) == 0
+    finally:
+        os.close(start)
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        os.close(master)
+
+
+def test_confirmation_stops_when_early_input_cannot_be_cleared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(_descriptor: int, _queue: int) -> None:
+        raise msa_merge_runtime.termios.error("cannot flush")
+
+    def never(_prompt: str = "") -> str:
+        raise AssertionError("the prompt must not be shown")
+
+    master, slave = pty.openpty()
+    try:
+        with os.fdopen(slave, encoding="utf-8") as terminal:
+            monkeypatch.setattr("sys.stdin", terminal)
+            monkeypatch.setattr(msa_merge_runtime.termios, "tcflush", refuse)
+            monkeypatch.setattr("builtins.input", never)
+            with pytest.raises(msa_merge_runtime.termios.error):
+                msa_merge_runtime.confirm_owner_write("Continue? ", notification_message="x")
+    finally:
+        os.close(master)
 
 
 def test_notification_command_keeps_message_out_of_applescript() -> None:

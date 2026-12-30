@@ -22,6 +22,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from datetime import time as datetime_time
 from pathlib import Path
 from typing import Any, TextIO, cast
 from urllib.parse import quote, urlsplit
@@ -656,6 +657,7 @@ def apply_live_statuses(
             scratch_root=scratch_root,
             now=now,
             evidence=progress_evidence,
+            diagnostics=progress_diagnostics,
         )
     _apply_progress_pr_evidence(
         records,
@@ -1844,13 +1846,19 @@ def cleanup_refresh_due(cleanup: object, now: datetime) -> bool:
     if cleanup_obj is None:
         return True
     observed = _parse_time(cleanup_obj.get("observed_at"))
-    return observed is None or now.astimezone(UTC) - observed > FULL_SCAN_AGE
+    if observed is None:
+        return True
+    age = now.astimezone(UTC) - observed
+    return age < timedelta(0) or age > FULL_SCAN_AGE
 
 
 def cleanup_is_expired(cleanup: object, now: datetime) -> bool:
     cleanup_obj = _as_object(cleanup)
     observed = _parse_time(cleanup_obj.get("observed_at")) if cleanup_obj is not None else None
-    return observed is None or now.astimezone(UTC) - observed > STALE_SCAN_AGE
+    if observed is None:
+        return True
+    age = now.astimezone(UTC) - observed
+    return age < timedelta(0) or age > STALE_SCAN_AGE
 
 
 def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: bool) -> str:
@@ -1860,7 +1868,9 @@ def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: b
         freshness = "查不到（需要重新盤點）"
     else:
         age = now.astimezone(UTC) - observed
-        if age > STALE_SCAN_AGE:
+        if age < timedelta(0):
+            freshness = "時間無效（盤點時間在未來）"
+        elif age > STALE_SCAN_AGE:
             freshness = "過期（超過 36 小時）"
         elif age > FULL_SCAN_AGE:
             freshness = "待刷新（超過 20 小時）"
@@ -1870,6 +1880,32 @@ def cleanup_freshness_label(cleanup: object, now: datetime, *, refresh_failed: b
     if cleanup_obj is not None and cleanup_obj.get("status") == "PARTIAL":
         prefix += "盤點部分完成。"
     return f"{prefix}{freshness}"
+
+
+def next_scheduled_update(now: datetime) -> datetime | None:
+    """Return the next known ledger schedule time in Asia/Taipei."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        return None
+    local_now = now.astimezone(TAIPEI)
+    daily_hours = (2, 6, 18, 20, 22)
+    for day_offset in range(8):
+        day = local_now.date() + timedelta(days=day_offset)
+        daytime_hours = range(9, 18) if day.weekday() < 5 else (9, 11, 13, 15, 17)
+        for hour in sorted((*daily_hours, *daytime_hours)):
+            scheduled = datetime.combine(day, datetime_time(hour=hour), tzinfo=TAIPEI)
+            if scheduled > local_now:
+                return scheduled
+    return None
+
+
+def schedule_notice(now: datetime) -> str:
+    scheduled = next_scheduled_update(now)
+    if scheduled is None:
+        return "排程時間無法判定；請依最新排程確認更新狀態。"
+    return (
+        f"下次排程：{scheduled.strftime('%m-%d %H:%M')} 台北時間；"
+        "逾預定時間 1 小時仍未更新，請查排程。"
+    )
 
 
 def evaluate_space_alerts(
@@ -2353,7 +2389,7 @@ def render_page(
         (
             f"更新時間：{current_minute.strftime('%Y-%m-%d %H:%M %Z')}；"
             f"可用空間：{_human_bytes(free_bytes)}（5 分鐘內快照）；"
-            "超過 2 小時未更新請查排程。"
+            f"{schedule_notice(now)}"
         ),
         (
             f"資料來源：run-guard={'部分讀取' if scan_issues else '已讀'}（{task_count} 個代號）；"
@@ -2925,6 +2961,14 @@ def _bounded_rotated_sample(
     return [ordered[(offset + index * step) % len(ordered)] for index in range(limit)]
 
 
+def _interleave_priority_groups(groups: list[list[object]]) -> list[object]:
+    """Return one item from each nonempty priority group per round."""
+    result: list[object] = []
+    for index in range(max((len(group) for group in groups), default=0)):
+        result.extend(group[index] for group in groups if index < len(group))
+    return result
+
+
 def _linked_pr_numbers(
     tasks: list[JsonObject],
     *,
@@ -2957,11 +3001,11 @@ def _linked_pr_numbers(
                 number_int = cast(int, number)
                 member_priority = priority if member.get("code") == chain_code else priority + 1
                 priorities[number_int] = min(priorities.get(number_int, 99), member_priority)
-    ordered: list[int] = []
+    groups: list[list[object]] = []
     for priority in sorted(set(priorities.values())):
         group = [number for number, value in priorities.items() if value == priority]
-        ordered.extend(cast(list[int], _rotated(cast(list[object], group), now=effective_now)))
-    return ordered
+        groups.append(_rotated(cast(list[object], group), now=effective_now))
+    return cast(list[int], _interleave_priority_groups(groups))
 
 
 def _linked_progress_pr_numbers(
@@ -2970,6 +3014,7 @@ def _linked_progress_pr_numbers(
     scratch_root: Path,
     now: datetime | None = None,
     evidence: dict[str, int | None] | None = None,
+    diagnostics: list[JsonObject] | None = None,
 ) -> list[int]:
     effective_now = now or datetime.now(TAIPEI)
     candidates: list[tuple[int, bool, JsonObject]] = []
@@ -3022,6 +3067,23 @@ def _linked_progress_pr_numbers(
         now=effective_now,
     )
     prioritized = [*no_branch_sample, *branch_sample]
+    selected_codes = {
+        code for member in prioritized if isinstance((code := member.get("code")), str)
+    }
+    if diagnostics is not None:
+        for _priority, _has_branch, member in candidates:
+            code = member.get("code")
+            if isinstance(code, str) and code not in selected_codes:
+                diagnostics.append(
+                    {
+                        "code": code,
+                        "source": "progress.md",
+                        "selection_status": "UNSELECTED",
+                        "evidence_status": "NOT_READ",
+                        "association_status": "NOT_EVALUATED",
+                        "status": "UNSELECTED",
+                    }
+                )
     numbers: list[int] = []
     seen: set[int] = set()
     for member in prioritized:
@@ -3029,6 +3091,27 @@ def _linked_progress_pr_numbers(
         code = member.get("code")
         if evidence is not None and isinstance(code, str):
             evidence[code] = number if not unknown else None
+        if diagnostics is not None and isinstance(code, str):
+            if unknown:
+                evidence_status = "READ_UNCERTAIN"
+                status = "UNKNOWN"
+            elif number is None:
+                evidence_status = "NO_REFERENCE"
+                status = "NO_EVIDENCE"
+            else:
+                evidence_status = "UNIQUE_REFERENCE"
+                status = "AVAILABLE"
+            diagnostics.append(
+                {
+                    "code": code,
+                    "source": "progress.md",
+                    "selection_status": "SELECTED",
+                    "evidence_status": evidence_status,
+                    "association_status": "NOT_EVALUATED",
+                    "progress_pr": number,
+                    "status": status,
+                }
+            )
         if not unknown and number is not None and number not in seen:
             seen.add(number)
             numbers.append(number)
@@ -3044,6 +3127,11 @@ def _apply_progress_pr_evidence(
 ) -> None:
     current_prs = prs or []
     _by_number, by_branch = pr_lookup(current_prs)
+    diagnostic_by_code = {
+        cast(str, diagnostic["code"]): diagnostic
+        for diagnostic in diagnostics
+        if diagnostic.get("source") == "progress.md" and isinstance(diagnostic.get("code"), str)
+    }
     number_counts = Counter(
         cast(int, pr["number"]) for pr in current_prs if _valid_pr_number(pr.get("number"))
     )
@@ -3059,8 +3147,14 @@ def _apply_progress_pr_evidence(
         if not isinstance(code, str) or code not in evidence:
             continue
         progress_pr = evidence[code]
+        diagnostic = diagnostic_by_code.get(code)
         if progress_pr is None:
-            diagnostics.append({"code": code, "source": "progress.md", "status": "UNKNOWN"})
+            if diagnostic is None:
+                diagnostic = cast(JsonObject, {"code": code, "source": "progress.md"})
+                diagnostics.append(diagnostic)
+            if diagnostic.get("status") != "NO_EVIDENCE":
+                diagnostic["status"] = "UNKNOWN"
+            diagnostic["association_status"] = "UNKNOWN"
             continue
         direct_pr = chain.get("pr")
         branch = chain.get("branch")
@@ -3092,25 +3186,23 @@ def _apply_progress_pr_evidence(
             chain["branch"] = None
             chain["merged_pr_number"] = None
             chain["pr_link_ambiguous"] = True
-            diagnostics.append(
-                {
-                    "code": code,
-                    "source": "progress.md",
-                    "progress_pr": progress_pr,
-                    "status": "AMBIGUOUS",
-                }
-            )
+            if diagnostic is None:
+                diagnostic = cast(JsonObject, {"code": code, "source": "progress.md"})
+                diagnostics.append(diagnostic)
+            diagnostic["status"] = "AMBIGUOUS"
+            diagnostic["association_status"] = "CONFLICT"
+            diagnostic["progress_pr"] = progress_pr
             continue
         if not _valid_pr_number(direct_pr) and branch_pr is None:
             chain["pr"] = progress_pr
             chain["pr_link_source"] = "progress.md"
-        diagnostics.append(
-            {
-                "code": code,
-                "source": "progress.md",
-                "progress_pr": progress_pr,
-                "status": "AVAILABLE",
-            }
+        if diagnostic is None:
+            diagnostic = cast(JsonObject, {"code": code, "source": "progress.md"})
+            diagnostics.append(diagnostic)
+        diagnostic["progress_pr"] = progress_pr
+        diagnostic["status"] = "AVAILABLE"
+        diagnostic["association_status"] = (
+            "CONFIRMED" if number_counts[progress_pr] == 1 else "PR_NOT_IN_CURRENT_SNAPSHOT"
         )
 
 
@@ -3131,11 +3223,11 @@ def _linked_pr_branches(tasks: list[JsonObject], *, now: datetime | None = None)
             branch = owner.get("branch")
             if isinstance(branch, str) and branch:
                 priorities[branch] = min(priorities.get(branch, 99), priority)
-    ordered: list[str] = []
+    groups: list[list[object]] = []
     for priority in sorted(set(priorities.values())):
         group = [branch for branch, value in priorities.items() if value == priority]
-        ordered.extend(cast(list[str], _rotated(cast(list[object], group), now=effective_now)))
-    return ordered
+        groups.append(_rotated(cast(list[object], group), now=effective_now))
+    return cast(list[str], _interleave_priority_groups(groups))
 
 
 def update_page(
@@ -3186,11 +3278,19 @@ def update_page(
         previous = _load_state(state_stream)
         cleanup: object = previous.get("cleanup")
         refresh_failed = previous.get("refresh_failed") is True
+        cleanup_validation_now = effective_now
         if auto and cleanup_refresh_due(cleanup, effective_now) and cleanup_refresh is not None:
+            refresh_started = time.monotonic()
             try:
                 refreshed = cleanup_refresh(effective_now)
                 cleanup = refreshed
                 refresh_failed = False
+                refresh_elapsed = max(0.0, time.monotonic() - refresh_started)
+                cleanup_validation_now = (
+                    datetime.now(TAIPEI)
+                    if now is None
+                    else effective_now + timedelta(seconds=refresh_elapsed)
+                )
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
                 refresh_failed = True
 
@@ -3203,6 +3303,7 @@ def update_page(
         ) = scan_run_guard(scratch_root)
         pr_lookup_diagnostics: list[JsonObject] = []
         progress_evidence: dict[str, int | None] = {}
+        progress_diagnostics: list[JsonObject] = []
         if pr_fetcher is fetch_pull_requests:
             fresh_prs, _gh_error = fetch_pull_requests(
                 repo_root,
@@ -3214,6 +3315,7 @@ def update_page(
                     scratch_root=resolved_scratch,
                     now=effective_now,
                     evidence=progress_evidence,
+                    diagnostics=progress_diagnostics,
                 ),
                 linked_pr_branches=_linked_pr_branches(scanned, now=effective_now),
                 cached_prs=(
@@ -3248,7 +3350,6 @@ def update_page(
                 else _stamp(effective_now)
             )
             pr_stale = False
-        progress_diagnostics: list[JsonObject] = []
         boot_time = boot_time_reader()
         worktree_paths = scan_worktree_paths(repo_root)
         chains = apply_live_statuses(
@@ -3298,7 +3399,7 @@ def update_page(
             except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 preview_scan_failed = True
         items, plan_issue, list_statuses, omitted_items, main_lag = _load_plan_inventory(
-            cleanup, repo_root, scratch_root, effective_now
+            cleanup, repo_root, scratch_root, cleanup_validation_now
         )
         visible_cleanup = _visible_cleanup_summary(
             cleanup,

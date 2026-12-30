@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import multiprocessing as mp
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -33,6 +35,7 @@ def test_cache_rejects_old_and_changed_main(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(tool, "datetime", FixedDateTime)
     now = FixedDateTime(2026, 1, 1, tzinfo=UTC)
     snapshot: dict[str, Any] = {
+        "schema_version": tool.SCHEMA_VERSION,
         "created_at": now.isoformat(),
         "main_commit": "one",
         "fields": {"forward_forecast": {"value": "UNKNOWN"}},
@@ -46,6 +49,7 @@ def test_cache_rejects_old_and_changed_main(monkeypatch: pytest.MonkeyPatch) -> 
 def test_old_cache_without_forecast_source_is_invalidated() -> None:
     tool = load_tool()
     snapshot: dict[str, Any] = {
+        "schema_version": tool.SCHEMA_VERSION,
         "created_at": "2026-01-01T00:00:00+00:00",
         "main_commit": "one",
         "fields": {"claims": {"value": []}},
@@ -60,8 +64,159 @@ def test_corrupt_claims_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     root.mkdir()
     (root / "bad.json").write_text("{", encoding="utf-8")
     monkeypatch.setattr(tool, "SCRATCH", tmp_path)
-    with pytest.raises(json.JSONDecodeError):
+    with pytest.raises(tool.IncompleteSourceScan) as raised:
         tool.collect_claims()
+    assert raised.value.source == "claims"
+    assert raised.value.coverage["complete"] is False
+    assert raised.value.coverage["files_seen"] == 1
+
+
+def test_claim_scan_limit_reports_partial_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = load_tool()
+    root = tmp_path / "planner-claims"
+    root.mkdir()
+    for name in ("one.json", "two.json"):
+        (root / name).write_text('{"events": []}', encoding="utf-8")
+    monkeypatch.setattr(tool, "SCRATCH", tmp_path)
+    monkeypatch.setattr(tool, "CLAIM_MAX_FILES", 1)
+
+    with pytest.raises(tool.IncompleteSourceScan) as raised:
+        tool.collect_claims()
+
+    assert raised.value.source == "claims"
+    assert raised.value.coverage["complete"] is False
+    assert raised.value.coverage["files_seen"] == 2
+    assert raised.value.coverage["files_read"] == 0
+
+
+def test_task_scan_keeps_active_and_recent_done_skips_old_done_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = load_tool()
+    monkeypatch.setattr(tool, "SCRATCH", tmp_path)
+    monkeypatch.setattr(tool, "datetime", FixedDateTime)
+    now = FixedDateTime(2026, 1, 1, tzinfo=UTC)
+    root = tmp_path / "run-guard-20261228"
+    active = root / "active-task"
+    recent = root / "recent-task"
+    old = root / "old-task"
+    released = root / "released-task"
+    for directory in (active, recent, old, released):
+        directory.mkdir(parents=True)
+    active.joinpath("owner.json").write_text(
+        json.dumps({"code": "active-task", "created_at": now.isoformat()}),
+        encoding="utf-8",
+    )
+    recent.joinpath("DONE").write_text(
+        json.dumps({"code": "recent-task", "finished_at": now.isoformat()}),
+        encoding="utf-8",
+    )
+    old.joinpath("DONE").write_text(
+        json.dumps({"code": "old-task", "finished_at": (now - timedelta(hours=25)).isoformat()}),
+        encoding="utf-8",
+    )
+    old.joinpath("owner.json").write_text("not needed after old DONE", encoding="utf-8")
+    released.joinpath("RELEASED").touch()
+    released.joinpath("owner.json").write_text("not needed after RELEASED", encoding="utf-8")
+    cross_date_root = tmp_path / "run-guard-20261229"
+    cross_date_active = cross_date_root / "cross-date-active"
+    cross_date_active.mkdir(parents=True)
+    cross_date_active.joinpath("owner.json").write_text(
+        json.dumps({"code": "cross-date-active", "created_at": now.isoformat()}),
+        encoding="utf-8",
+    )
+
+    result = tool.collect_tasks()
+
+    assert [row["code"] for row in result["active"]] == [
+        "active-task",
+        "cross-date-active",
+    ]
+    assert [row["code"] for row in result["finished_24h"]] == ["recent-task"]
+
+
+def test_task_scan_limit_is_unknown_not_an_incomplete_empty_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = load_tool()
+    monkeypatch.setattr(tool, "SCRATCH", tmp_path)
+    monkeypatch.setattr(tool, "TASK_MAX_DIRECTORIES", 1)
+    monkeypatch.setattr(tool, "datetime", FixedDateTime)
+    now = FixedDateTime(2026, 1, 1, tzinfo=UTC)
+    root = tmp_path / "run-guard-20261228"
+    for name in ("one", "two"):
+        directory = root / name
+        directory.mkdir(parents=True)
+        directory.joinpath("owner.json").write_text(
+            json.dumps({"code": name, "created_at": now.isoformat()}),
+            encoding="utf-8",
+        )
+
+    with pytest.raises(tool.IncompleteSourceScan) as raised:
+        tool.collect_tasks()
+
+    assert raised.value.source == "tasks"
+    assert raised.value.coverage["complete"] is False
+    assert raised.value.coverage["directories_seen"] == 2
+
+
+def test_claims_load_from_standalone_snapshot_worker(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "tools" / "msa_planner_snapshot.py"
+    scratch = tmp_path / "scratch"
+    claims = scratch / "planner-claims"
+    claims.mkdir(parents=True)
+    (claims / "synthetic.json").write_text(
+        json.dumps(
+            {
+                "events": [
+                    {
+                        "action": "claim",
+                        "code": "synthetic-l4ps1",
+                        "claimant": "test",
+                        "goal": "standalone source import",
+                        "time": "2026-01-01T00:00:00+00:00",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    program = """
+import importlib.util
+import json
+import pathlib
+import sys
+from datetime import UTC, datetime
+class FixedDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        value = cls(2026, 1, 1, tzinfo=UTC)
+        return value.astimezone(tz) if tz is not None else value.replace(tzinfo=None)
+spec = importlib.util.spec_from_file_location('snapshot', sys.argv[1])
+assert spec is not None and spec.loader is not None
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+tool.SCRATCH = pathlib.Path(sys.argv[2])
+tool.datetime = FixedDateTime
+print(json.dumps(tool.collect_claims()))
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", program, str(script), str(scratch)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    assert len(result) == 1
+    assert result[0]["code"] == "synthetic-l4ps1"
+    assert result[0]["run_status"] == "not-registered"
 
 
 def test_source_failures_are_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,6 +242,34 @@ def test_source_failures_are_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "simulated timeout" in conn.payload["reason"]
 
 
+def test_incomplete_scan_worker_reports_partial_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
+    tool = load_tool()
+
+    class Connection:
+        payload: dict[str, Any]
+
+        def send(self, value: dict[str, Any]) -> None:
+            self.payload = value
+
+        def close(self) -> None:
+            pass
+
+    conn = Connection()
+
+    def incomplete() -> None:
+        raise tool.IncompleteSourceScan(
+            "tasks", "test budget", {"scope": "synthetic tasks", "directories_seen": 1}
+        )
+
+    monkeypatch.setitem(tool.SOURCES, "tasks", incomplete)
+    tool.worker("tasks", conn)
+
+    assert conn.payload["value"] == "UNKNOWN"
+    assert conn.payload["status"] == "PARTIAL"
+    assert conn.payload["coverage"]["complete"] is False
+    assert conn.payload["coverage"]["scope"] == "synthetic tasks"
+
+
 def test_concurrent_refresh_single_calculation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -100,7 +283,7 @@ def test_concurrent_refresh_single_calculation(
             f.write("one\n")
         time.sleep(1)
         return {
-            "schema_version": 3,
+            "schema_version": tool.SCHEMA_VERSION,
             "created_at": tool.stamp(),
             "main_commit": commit,
             "fields": {"forward_forecast": {"value": "UNKNOWN"}},
@@ -148,7 +331,7 @@ def test_stopped_calculator_releases_lock(tmp_path: Path, monkeypatch: pytest.Mo
             entered.set()
             time.sleep(20)
         return {
-            "schema_version": 3,
+            "schema_version": tool.SCHEMA_VERSION,
             "created_at": tool.stamp(),
             "main_commit": commit,
             "fields": {},
@@ -242,7 +425,7 @@ def _exercise_invalidation(tool: ModuleType, root: Path) -> None:
     def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
         generations.append(commit)
         return {
-            "schema_version": 3,
+            "schema_version": tool.SCHEMA_VERSION,
             "created_at": tool.stamp(),
             "main_commit": commit,
             "generation": len(generations),
@@ -424,11 +607,92 @@ def test_read_only_slot_records_and_paused_owner(
     assert tool.collect_slots()["active"] == []
 
 
+def test_bad_locked_slot_is_partial_and_never_reports_free_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    import os
+
+    tool = load_tool()
+    monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path))
+    monkeypatch.setenv("MSA_HEAVY_SLOT_COUNT", "2")
+    valid_slot = tmp_path / "slot-1.lock"
+    bad_slot = tmp_path / "slot-2.lock"
+    ctx = mp.get_context("fork")
+    entered, release = ctx.Event(), ctx.Event()
+
+    def hold() -> None:
+        with (
+            valid_slot.open("w+", encoding="utf-8") as valid_stream,
+            bad_slot.open("w+", encoding="utf-8") as bad_stream,
+        ):
+            fcntl.lockf(valid_stream, fcntl.LOCK_EX)
+            json.dump({"pid": os.getpid(), "label": "valid", "ticket": 1}, valid_stream)
+            valid_stream.flush()
+            fcntl.lockf(bad_stream, fcntl.LOCK_EX)
+            bad_stream.write("{")
+            bad_stream.flush()
+            entered.set()
+            release.wait(10)
+
+    child = ctx.Process(target=hold)
+    child.start()
+    try:
+        assert entered.wait(5)
+        result = tool.collect_slots()
+        assert result["status"] == "PARTIAL"
+        assert result["active"] == [
+            {"pid": child.pid, "label": "valid", "ticket": 1, "slot": 1, "lane": "general"}
+        ]
+        assert result["unknown_general_slots"] == [2]
+        assert result["free_general_slots"] is None
+        assert result["coverage"]["general_slots_checked"] == 2
+        assert result["coverage"]["complete"] is False
+        assert any(error["record"] == "slot-2.lock" for error in result["errors"])
+        fields: dict[str, Any] = {
+            "claims": {"value": []},
+            "space": {"value": {"available_bytes": 6 * 1024**3}},
+            "processes": {
+                "value": {
+                    "over_2_gib": [],
+                    "paused": [{"pid": 123, "ancestors": [999], "state": "T"}],
+                }
+            },
+            "heavy_slots": {"value": result},
+        }
+        rendered = tool.render({"fields": fields})
+        assert "未讀名額不視為空閒" in rendered
+        assert "名額關聯不完整" in rendered
+    finally:
+        release.set()
+        child.join(timeout=5)
+        if child.is_alive():
+            child.terminate()
+            child.join()
+
+
+def test_slot_capacity_limit_uses_unknown_range_without_expanding_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = load_tool()
+    monkeypatch.setenv("MSA_HEAVY_SLOT_DIR", str(tmp_path))
+    monkeypatch.setenv("MSA_HEAVY_SLOT_COUNT", "1000000000")
+
+    result = tool.collect_slots()
+
+    assert result["status"] == "PARTIAL"
+    assert result["unknown_general_ranges"] == [
+        {"first": tool.SLOT_MAX_CAPACITY + 1, "last": 1_000_000_000}
+    ]
+    assert result["free_general_slots"] is None
+    assert result["coverage"]["general_slots_checked"] == tool.SLOT_MAX_CAPACITY
+
+
 def test_old_snapshot_schema_is_not_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tool = load_tool()
     monkeypatch.setattr(tool, "CACHE", tmp_path)
     cache_file = tmp_path / "snapshot.json"
-    for old_version in (1, 2):
+    for old_version in (1, 2, 3):
         cache_file.write_text(json.dumps({"schema_version": old_version}), encoding="utf-8")
         assert tool.read_cache() is None
 
@@ -446,7 +710,7 @@ def test_real_ref_change_invalidates_cache(tmp_path: Path, monkeypatch: pytest.M
     def calculate(commit: str, budget: float = 30) -> dict[str, Any]:
         calls.append(commit)
         return {
-            "schema_version": 3,
+            "schema_version": tool.SCHEMA_VERSION,
             "created_at": tool.stamp(),
             "main_commit": commit,
             "fields": {"forward_forecast": {"value": "UNKNOWN"}},

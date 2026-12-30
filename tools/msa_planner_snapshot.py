@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +25,77 @@ SCRATCH = MAIN / ".task-data" / "_scratch"
 CACHE = SCRATCH / "planner-snapshot"
 PYTHON = MAIN / ".venv" / "bin" / "python"
 TIMEOUT = 30.0
+SCHEMA_VERSION = 4
+
+# These collectors must either finish their entire promised scope or identify
+# the snapshot as partial/unknown.  The limits keep a burst of stale metadata
+# from consuming the whole snapshot deadline; they never turn skipped inputs
+# into an empty or free result.
+CLAIM_SCAN_BUDGET_SECONDS = 20.0
+CLAIM_MAX_FILES = 20_000
+CLAIM_MAX_FILE_BYTES = 8 * 1024 * 1024
+CLAIM_MAX_TOTAL_BYTES = 128 * 1024 * 1024
+CLAIM_MAX_EVENTS = 250_000
+TASK_SCAN_BUDGET_SECONDS = 20.0
+TASK_MAX_ROOTS = 512
+TASK_MAX_DIRECTORIES = 50_000
+TASK_MAX_FILE_BYTES = 8 * 1024 * 1024
+TASK_MAX_TOTAL_BYTES = 256 * 1024 * 1024
+TASK_READ_WORKERS = 8
+TASK_READ_BATCH_SIZE = 64
+SLOT_MAX_CAPACITY = 128
+SLOT_MAX_WAITERS = 20_000
+
+
+class IncompleteSourceScan(RuntimeError):
+    """A bounded source scan stopped before its full coverage was established."""
+
+    def __init__(self, source: str, reason: str, coverage: dict[str, Any]) -> None:
+        self.source = source
+        self.coverage = {**coverage, "complete": False}
+        super().__init__(reason)
+
+
+def _load_bounded_object(
+    path: Path, *, source: str, max_bytes: int, coverage: dict[str, Any]
+) -> tuple[dict[str, Any], int]:
+    """Load one regular JSON object without following a symlink or reading unbounded bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise IncompleteSourceScan(
+            source, f"cannot open {path.name}: {type(exc).__name__}", coverage
+        ) from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise IncompleteSourceScan(source, f"{path.name} is not a regular file", coverage)
+        if metadata.st_size > max_bytes:
+            raise IncompleteSourceScan(
+                source,
+                f"{path.name} exceeds the per-file byte limit",
+                {**coverage, "file_bytes": metadata.st_size, "file_limit_bytes": max_bytes},
+            )
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise IncompleteSourceScan(
+                source,
+                f"{path.name} grew beyond the per-file byte limit while being read",
+                {**coverage, "file_limit_bytes": max_bytes},
+            )
+        try:
+            value: Any = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise IncompleteSourceScan(
+                source, f"{path.name} is not valid UTF-8 JSON: {type(exc).__name__}", coverage
+            ) from exc
+        if not isinstance(value, dict):
+            raise IncompleteSourceScan(source, f"{path.name} is not a JSON object", coverage)
+        return cast(dict[str, Any], value), len(raw)
+    finally:
+        os.close(descriptor)
 
 
 def stamp() -> str:
@@ -177,6 +251,17 @@ def load_object(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
+def load_worktree_tool(name: str) -> Any:
+    """Load a sibling tool from this snapshot worker's checkout."""
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"_msa_planner_snapshot_{name}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load planner snapshot dependency: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def parsed_time(value: Any) -> datetime:
     if not isinstance(value, str):
         raise ValueError("missing timestamp")
@@ -192,21 +277,133 @@ def collect_claims() -> list[dict[str, Any]]:
     root = SCRATCH / "planner-claims"
     if not root.is_dir():
         raise FileNotFoundError(root)
-    from tools import msa_topic_claim
+    msa_topic_claim = load_worktree_tool("msa_topic_claim")
 
-    for path in sorted(root.glob("*.json")):
-        record = load_object(path)
+    started = time.monotonic()
+    deadline = started + CLAIM_SCAN_BUDGET_SECONDS
+    coverage: dict[str, Any] = {
+        "scope": (
+            "all regular *.json records under planner-claims; claim events in the last 3 hours"
+        ),
+        "files_seen": 0,
+        "files_read": 0,
+        "events_seen": 0,
+        "recent_claims_checked": 0,
+        "bytes_read": 0,
+        "elapsed_seconds": 0.0,
+    }
+    paths: list[Path] = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if time.monotonic() >= deadline:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "claims", "planner-claims scan budget exceeded", coverage
+                    )
+                if not entry.name.endswith(".json"):
+                    continue
+                coverage["files_seen"] += 1
+                if coverage["files_seen"] > CLAIM_MAX_FILES:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "claims", "planner-claims file limit exceeded", coverage
+                    )
+                try:
+                    metadata = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "claims",
+                        f"cannot stat claim record {entry.name}: {type(exc).__name__}",
+                        coverage,
+                    ) from exc
+                if not stat.S_ISREG(metadata.st_mode):
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "claims", f"claim record {entry.name} is not a regular file", coverage
+                    )
+                if metadata.st_size > CLAIM_MAX_FILE_BYTES:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "claims",
+                        f"claim record {entry.name} exceeds the per-file byte limit",
+                        coverage,
+                    )
+                if coverage["bytes_read"] + metadata.st_size > CLAIM_MAX_TOTAL_BYTES:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "claims", "planner-claims total byte limit exceeded", coverage
+                    )
+                paths.append(Path(entry.path))
+    except OSError as exc:
+        coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        raise IncompleteSourceScan(
+            "claims", f"cannot enumerate planner-claims: {type(exc).__name__}", coverage
+        ) from exc
+
+    status_cache: dict[tuple[str, str, str | None], tuple[str, str | None, int | None]] = {}
+    for path in sorted(paths):
+        if time.monotonic() >= deadline:
+            coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            raise IncompleteSourceScan("claims", "planner-claims scan budget exceeded", coverage)
+        try:
+            record, size = _load_bounded_object(
+                path, source="claims", max_bytes=CLAIM_MAX_FILE_BYTES, coverage=coverage
+            )
+        except IncompleteSourceScan as exc:
+            coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            raise IncompleteSourceScan("claims", str(exc), coverage) from exc
+        coverage["files_read"] += 1
+        coverage["bytes_read"] += size
+        if coverage["bytes_read"] > CLAIM_MAX_TOTAL_BYTES:
+            coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            raise IncompleteSourceScan(
+                "claims", "planner-claims total byte limit exceeded", coverage
+            )
         events: Any = record.get("events")
         if not isinstance(events, list):
-            raise ValueError(f"{path}: invalid events")
+            coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            raise IncompleteSourceScan("claims", f"{path.name}: invalid events", coverage)
+        coverage["events_seen"] += len(cast(list[Any], events))
+        if coverage["events_seen"] > CLAIM_MAX_EVENTS:
+            coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            raise IncompleteSourceScan("claims", "planner-claims event limit exceeded", coverage)
         for event_value in cast(list[Any], events):
-            if not isinstance(event_value, dict):
-                raise ValueError(f"{path}: invalid event")
-            event = cast(dict[str, Any], event_value)
-            if event.get("action") == "claim" and parsed_time(event.get("time")) >= cutoff:
-                status, full_code, pr = msa_topic_claim.topic_run_status(
-                    SCRATCH, event, SCRATCH
+            if time.monotonic() >= deadline:
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan(
+                    "claims", "planner-claims scan budget exceeded", coverage
                 )
+            if not isinstance(event_value, dict):
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan("claims", f"{path.name}: invalid event", coverage)
+            event = cast(dict[str, Any], event_value)
+            if event.get("action") == "claim":
+                try:
+                    if parsed_time(event.get("time")) < cutoff:
+                        continue
+                except (TypeError, ValueError) as exc:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "claims", f"{path.name}: invalid claim timestamp", coverage
+                    ) from exc
+                code = str(event.get("code", ""))
+                goal = str(event.get("goal", ""))
+                draft_path = msa_topic_claim._draft_for(event, SCRATCH)
+                key = (code, goal, str(draft_path) if draft_path is not None else None)
+                if key not in status_cache:
+                    try:
+                        status_cache[key] = msa_topic_claim.topic_run_status(
+                            SCRATCH, event, SCRATCH
+                        )
+                    except Exception as exc:
+                        coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                        raise IncompleteSourceScan(
+                            "claims", f"cannot resolve claim status: {type(exc).__name__}", coverage
+                        ) from exc
+                status, full_code, pr = status_cache[key]
+                coverage["recent_claims_checked"] += 1
                 result.append(
                     {
                         **event,
@@ -215,6 +412,8 @@ def collect_claims() -> list[dict[str, Any]]:
                         "pr": pr,
                     }
                 )
+    coverage["complete"] = True
+    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
     return sorted(result, key=lambda row: str(row["time"]), reverse=True)
 
 
@@ -222,26 +421,195 @@ def collect_tasks() -> dict[str, Any]:
     active: list[dict[str, Any]] = []
     finished: list[dict[str, Any]] = []
     cutoff = datetime.now(UTC) - timedelta(hours=24)
-    roots = sorted(SCRATCH.glob("run-guard-*"))
+    started = time.monotonic()
+    deadline = started + TASK_SCAN_BUDGET_SECONDS
+    coverage: dict[str, Any] = {
+        "scope": ("all run-guard roots; active owners and DONE records from the last 24 hours"),
+        "roots_seen": 0,
+        "directories_seen": 0,
+        "owner_records_read": 0,
+        "done_records_read": 0,
+        "bytes_read": 0,
+        "elapsed_seconds": 0.0,
+    }
+    roots: list[Path] = []
+    pending_owners: list[tuple[Path, str, int]] = []
+
+    def flush_owners() -> None:
+        if not pending_owners:
+            return
+        batch = pending_owners.copy()
+        pending_owners.clear()
+
+        def read_owner(item: tuple[Path, str, int]) -> tuple[dict[str, Any], int]:
+            return _load_bounded_object(
+                item[0],
+                source="tasks",
+                max_bytes=TASK_MAX_FILE_BYTES,
+                coverage=coverage,
+            )
+
+        with ThreadPoolExecutor(max_workers=TASK_READ_WORKERS) as executor:
+            records = executor.map(read_owner, batch)
+            for (_, directory_name, _), (owner, size) in zip(batch, records, strict=True):
+                coverage["owner_records_read"] += 1
+                coverage["bytes_read"] += size
+                if coverage["bytes_read"] > TASK_MAX_TOTAL_BYTES:
+                    raise IncompleteSourceScan(
+                        "tasks", "run-guard total byte limit exceeded", coverage
+                    )
+                code = owner.get("code")
+                if isinstance(code, str) and directory_name == code:
+                    active.append(owner)
+
+    try:
+        with os.scandir(SCRATCH) as entries:
+            for entry in entries:
+                if not entry.name.startswith("run-guard-"):
+                    continue
+                coverage["roots_seen"] += 1
+                if coverage["roots_seen"] > TASK_MAX_ROOTS:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan("tasks", "run-guard root limit exceeded", coverage)
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        raise IncompleteSourceScan(
+                            "tasks", f"unsafe run-guard root {entry.name}", coverage
+                        )
+                except OSError as exc:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "tasks",
+                        f"cannot inspect run-guard root {entry.name}: {type(exc).__name__}",
+                        coverage,
+                    ) from exc
+                roots.append(Path(entry.path))
+    except OSError as exc:
+        coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        raise IncompleteSourceScan(
+            "tasks", f"cannot enumerate run-guard roots: {type(exc).__name__}", coverage
+        ) from exc
+    roots.sort()
     if not roots:
         raise FileNotFoundError("no run-guard directories")
     for root in roots:
-        for path in sorted(root.glob("*/owner.json")):
-            if path.parent.name.startswith(
-                ("goal-", "branch-", "pr-", "output-root-", "continued-")
-            ):
-                continue
-            owner = load_object(path)
-            code = owner.get("code")
-            if not isinstance(code, str) or path.parent.name != code:
-                continue
-            done = path.with_name("DONE")
-            if done.exists():
-                record = load_object(done)
+        if time.monotonic() >= deadline:
+            coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            raise IncompleteSourceScan("tasks", "run-guard scan budget exceeded", coverage)
+        directories: list[os.DirEntry[str]] = []
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if entry.name.startswith(
+                        ("goal-", "branch-", "pr-", "output-root-", "continued-")
+                    ):
+                        continue
+                    try:
+                        is_directory = entry.is_dir(follow_symlinks=False)
+                        if entry.is_symlink():
+                            raise IncompleteSourceScan(
+                                "tasks", f"unsafe task directory {entry.name}", coverage
+                            )
+                    except OSError as exc:
+                        coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                        raise IncompleteSourceScan(
+                            "tasks",
+                            f"cannot inspect task directory {entry.name}: {type(exc).__name__}",
+                            coverage,
+                        ) from exc
+                    if not is_directory:
+                        continue
+                    coverage["directories_seen"] += 1
+                    if coverage["directories_seen"] > TASK_MAX_DIRECTORIES:
+                        coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                        raise IncompleteSourceScan(
+                            "tasks", "run-guard task directory limit exceeded", coverage
+                        )
+                    directories.append(entry)
+        except OSError as exc:
+            coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+            raise IncompleteSourceScan(
+                "tasks", f"cannot enumerate {root.name}: {type(exc).__name__}", coverage
+            ) from exc
+        directories.sort(key=lambda entry: entry.name)
+        for entry in directories:
+            if time.monotonic() >= deadline:
+                flush_owners()
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan("tasks", "run-guard scan budget exceeded", coverage)
+            directory = Path(entry.path)
+            done_path = directory / "DONE"
+            try:
+                done_metadata = done_path.lstat()
+            except FileNotFoundError:
+                done_metadata = None
+            except OSError as exc:
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan(
+                    "tasks", f"cannot inspect DONE for {entry.name}: {type(exc).__name__}", coverage
+                ) from exc
+            if done_metadata is not None:
+                record, size = _load_bounded_object(
+                    done_path, source="tasks", max_bytes=TASK_MAX_FILE_BYTES, coverage=coverage
+                )
+                coverage["done_records_read"] += 1
+                coverage["bytes_read"] += size
+                if coverage["bytes_read"] > TASK_MAX_TOTAL_BYTES:
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "tasks", "run-guard total byte limit exceeded", coverage
+                    )
                 if parsed_time(record.get("finished_at")) >= cutoff:
                     finished.append(record)
-            elif not path.with_name("RELEASED").exists():
-                active.append(owner)
+                continue
+            released_path = directory / "RELEASED"
+            try:
+                released_metadata = released_path.lstat()
+            except FileNotFoundError:
+                released_metadata = None
+            except OSError as exc:
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan(
+                    "tasks",
+                    f"cannot inspect RELEASED for {entry.name}: {type(exc).__name__}",
+                    coverage,
+                ) from exc
+            if released_metadata is not None:
+                if stat.S_ISLNK(released_metadata.st_mode):
+                    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                    raise IncompleteSourceScan(
+                        "tasks", f"unsafe RELEASED marker in {entry.name}", coverage
+                    )
+                continue
+            owner_path = directory / "owner.json"
+            try:
+                owner_metadata = owner_path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan(
+                    "tasks",
+                    f"cannot inspect owner for {entry.name}: {type(exc).__name__}",
+                    coverage,
+                ) from exc
+            if not stat.S_ISREG(owner_metadata.st_mode):
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan(
+                    "tasks", f"unsafe owner record in {entry.name}", coverage
+                )
+            pending_bytes = sum(item[2] for item in pending_owners)
+            total_bytes = coverage["bytes_read"] + pending_bytes + owner_metadata.st_size
+            if total_bytes > TASK_MAX_TOTAL_BYTES:
+                flush_owners()
+                coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                raise IncompleteSourceScan("tasks", "run-guard total byte limit exceeded", coverage)
+            pending_owners.append((owner_path, directory.name, owner_metadata.st_size))
+            if len(pending_owners) >= TASK_READ_BATCH_SIZE:
+                flush_owners()
+        flush_owners()
+    coverage["complete"] = True
+    coverage["elapsed_seconds"] = round(time.monotonic() - started, 3)
     return {"active": active, "finished_24h": finished}
 
 
@@ -263,7 +631,7 @@ def lock_owner(descriptor: int) -> int | None:
 
 
 def read_locked_record(path: Path) -> dict[str, Any] | None:
-    descriptor = os.open(path, os.O_RDONLY)
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         owner = lock_owner(descriptor)
         if owner is None:
@@ -284,49 +652,180 @@ def read_locked_record(path: Path) -> dict[str, Any] | None:
 
 def collect_slots() -> dict[str, Any]:
     directory = Path(os.environ.get("MSA_HEAVY_SLOT_DIR", "/tmp/msa-heavy-slots-v1"))
-    if not directory.is_dir():
-        raise FileNotFoundError(directory)
+    try:
+        directory_metadata = directory.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(directory) from exc
+    if not stat.S_ISDIR(directory_metadata.st_mode):
+        raise NotADirectoryError(directory)
     capacity = 3
+    config_error: str | None = None
     if "MSA_HEAVY_SLOT_DIR" in os.environ:
         try:
             configured = int(os.environ.get("MSA_HEAVY_SLOT_COUNT", "3"))
             if configured > 0:
                 capacity = configured
+            else:
+                config_error = "MSA_HEAVY_SLOT_COUNT must be positive"
         except ValueError:
-            pass
+            config_error = "MSA_HEAVY_SLOT_COUNT is not an integer"
     active: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    unknown_general_slots: list[int] = []
+    unknown_general_ranges: list[dict[str, int]] = []
+    unknown_short_slots: list[int] = []
+    coverage: dict[str, Any] = {
+        "scope": "configured active slots and wait-*.lock records in one directory",
+        "general_slots_expected": capacity,
+        "general_slots_checked": 0,
+        "short_slots_expected": 1,
+        "short_slots_checked": 0,
+        "waiting_records_seen": 0,
+        "waiting_records_checked": 0,
+        "waiting_directory_complete": True,
+        "complete": True,
+    }
+    if config_error is not None:
+        errors.append({"kind": "configuration", "reason": config_error})
     # HSP provides a separate short lane in addition to general capacity.
-    for lane, count in (("general", capacity), ("short", 1)):
+    general_to_check = min(capacity, SLOT_MAX_CAPACITY)
+    if capacity > SLOT_MAX_CAPACITY:
+        unknown_general_ranges.append({"first": SLOT_MAX_CAPACITY + 1, "last": capacity})
+        errors.append(
+            {
+                "kind": "capacity_limit",
+                "lane": "general",
+                "first_unchecked_slot": SLOT_MAX_CAPACITY + 1,
+                "last_unchecked_slot": capacity,
+                "limit": SLOT_MAX_CAPACITY,
+            }
+        )
+    for lane, count in (("general", general_to_check), ("short", 1)):
         for number in range(1, count + 1):
             prefix = "short-slot" if lane == "short" else "slot"
             path = directory / f"{prefix}-{number}.lock"
             try:
                 record = read_locked_record(path)
             except FileNotFoundError:
+                if lane == "general":
+                    coverage["general_slots_checked"] += 1
+                else:
+                    coverage["short_slots_checked"] += 1
                 continue
+            except (OSError, ValueError, RuntimeError) as exc:
+                if lane == "general":
+                    unknown_general_slots.append(number)
+                    coverage["general_slots_checked"] += 1
+                else:
+                    unknown_short_slots.append(number)
+                    coverage["short_slots_checked"] += 1
+                errors.append(
+                    {
+                        "kind": "active_slot_read",
+                        "lane": lane,
+                        "slot": number,
+                        "record": path.name,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+            if lane == "general":
+                coverage["general_slots_checked"] += 1
+            else:
+                coverage["short_slots_checked"] += 1
             if record is not None:
                 active.append({**record, "slot": number, "lane": lane})
     waiting: list[dict[str, Any]] = []
-    for path in directory.glob("wait-*.lock"):
+    try:
+        with os.scandir(directory) as entries:
+            waiting_paths: list[Path] = []
+            for entry in entries:
+                if not entry.name.startswith("wait-") or not entry.name.endswith(".lock"):
+                    continue
+                coverage["waiting_records_seen"] += 1
+                if coverage["waiting_records_seen"] > SLOT_MAX_WAITERS:
+                    coverage["waiting_directory_complete"] = False
+                    errors.append(
+                        {
+                            "kind": "waiting_record_limit",
+                            "limit": SLOT_MAX_WAITERS,
+                            "records_seen_at_least": coverage["waiting_records_seen"],
+                        }
+                    )
+                    break
+                waiting_paths.append(Path(entry.path))
+    except OSError as exc:
+        coverage["waiting_directory_complete"] = False
+        errors.append({"kind": "waiting_directory_read", "reason": f"{type(exc).__name__}: {exc}"})
+        waiting_paths = []
+    for path in sorted(waiting_paths):
         try:
             record = read_locked_record(path)
         except FileNotFoundError:
             # A completed waiter can disappear after the directory scan.
+            coverage["waiting_records_checked"] += 1
             continue
+        except (OSError, ValueError, RuntimeError) as exc:
+            errors.append(
+                {
+                    "kind": "waiting_record_read",
+                    "record": path.name,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            coverage["waiting_records_checked"] += 1
+            continue
+        coverage["waiting_records_checked"] += 1
         if record is not None:
             ticket = record.get("ticket")
             if not isinstance(ticket, int) or isinstance(ticket, bool):
-                raise ValueError(f"{path}: invalid ticket")
+                errors.append(
+                    {
+                        "kind": "waiting_record_validation",
+                        "record": path.name,
+                        "reason": "invalid ticket",
+                    }
+                )
+                continue
             lane = record.get("lane")
             if lane is None and path.name.startswith("wait-short-"):
                 lane = "short"
             elif lane is None:
                 lane = "general"
             if lane not in ("general", "short"):
-                raise ValueError(f"{path}: invalid lane")
+                errors.append(
+                    {
+                        "kind": "waiting_record_validation",
+                        "record": path.name,
+                        "reason": "invalid lane",
+                    }
+                )
+                continue
             waiting.append({**record, "lane": lane})
     waiting.sort(key=lambda item: int(item["ticket"]))
-    return {"capacity": capacity, "short_capacity": 1, "active": active, "waiting": waiting}
+    coverage["complete"] = not errors
+    general_unknown = (
+        bool(unknown_general_slots or unknown_general_ranges) or config_error is not None
+    )
+    short_unknown = bool(unknown_short_slots)
+    return {
+        "status": "COMPLETE" if not errors else "PARTIAL",
+        "capacity": capacity,
+        "short_capacity": 1,
+        "active": active,
+        "waiting": waiting,
+        "unknown_general_slots": unknown_general_slots,
+        "unknown_general_ranges": unknown_general_ranges,
+        "unknown_short_slots": unknown_short_slots,
+        "free_general_slots": None
+        if general_unknown
+        else capacity - sum(row["lane"] == "general" for row in active),
+        "free_short_slots": None
+        if short_unknown
+        else 1 - sum(row["lane"] == "short" for row in active),
+        "errors": errors,
+        "coverage": coverage,
+    }
 
 
 def collect_forward_forecast() -> dict[str, Any]:
@@ -377,8 +876,21 @@ def worker(name: str, connection: Any, read_end: Any = None, parent_pid: int | N
     try:
         data = SOURCES[name]()
         payload = {"at": stamp(), "value": data}
+    except IncompleteSourceScan as exc:
+        payload = {
+            "at": stamp(),
+            "value": "UNKNOWN",
+            "status": "PARTIAL",
+            "coverage": exc.coverage,
+            "reason": str(exc),
+        }
     except Exception as exc:
-        payload = {"at": stamp(), "value": "UNKNOWN", "reason": f"{type(exc).__name__}: {exc}"}
+        payload = {
+            "at": stamp(),
+            "value": "UNKNOWN",
+            "status": "UNKNOWN",
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
     finally:
         signal.alarm(0)
     try:
@@ -396,7 +908,7 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
     context = mp.get_context("fork")
     jobs: dict[str, tuple[Any, Any]] = {}
     result: dict[str, Any] = {
-        "schema_version": 3,
+        "schema_version": SCHEMA_VERSION,
         "created_at": stamp(),
         "main_commit": commit,
         "fields": {},
@@ -420,6 +932,7 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
             result["fields"][name] = {
                 "at": stamp(),
                 "value": "UNKNOWN",
+                "status": "UNKNOWN",
                 "reason": f"source launch failed: {exc}",
             }
     pending = set(jobs)
@@ -433,6 +946,7 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
                     result["fields"][name] = {
                         "at": stamp(),
                         "value": "UNKNOWN",
+                        "status": "UNKNOWN",
                         "reason": "source exited without result",
                     }
                 pending.remove(name)
@@ -440,13 +954,23 @@ def compute(commit: str, budget: float = TIMEOUT) -> dict[str, Any]:
                 result["fields"][name] = {
                     "at": stamp(),
                     "value": "UNKNOWN",
+                    "status": "UNKNOWN",
                     "reason": f"source exited {proc.exitcode}",
                 }
                 pending.remove(name)
         if pending:
             time.sleep(0.02)
     for name in pending:
-        result["fields"][name] = {"at": stamp(), "value": "UNKNOWN", "reason": "source timed out"}
+        result["fields"][name] = {
+            "at": stamp(),
+            "value": "UNKNOWN",
+            "status": "UNKNOWN",
+            "reason": "source timed out",
+            "coverage": {
+                "complete": False,
+                "scope": "source did not return before the compute deadline",
+            },
+        }
     for proc, receive in jobs.values():
         # A worker may have sent its result but still be finishing its own cleanup.
         proc.join(timeout=0.1)
@@ -468,7 +992,12 @@ def valid(snapshot: Any, commit: str, max_age: float) -> bool:
         age = (datetime.now(UTC) - parsed_time(snapshot["created_at"])).total_seconds()
         fields = cast(dict[str, Any], snapshot["fields"])
         has_forecast_source = isinstance(fields.get("forward_forecast"), dict)
-        return snapshot["main_commit"] == commit and has_forecast_source and 0 <= age < max_age
+        return (
+            snapshot.get("schema_version") == SCHEMA_VERSION
+            and snapshot["main_commit"] == commit
+            and has_forecast_source
+            and 0 <= age < max_age
+        )
     except (KeyError, TypeError, ValueError):
         return False
 
@@ -476,7 +1005,7 @@ def valid(snapshot: Any, commit: str, max_age: float) -> bool:
 def read_cache() -> Any:
     try:
         value = load_object(CACHE / "snapshot.json")
-        return value if value.get("schema_version") == 3 else None
+        return value if value.get("schema_version") == SCHEMA_VERSION else None
     except (OSError, ValueError):
         return None
 
@@ -568,8 +1097,23 @@ def render(result: dict[str, Any]) -> str:
             lines.append(f"程序超過 2 GiB: {row}")
         slots = fields["heavy_slots"]["value"]
         if isinstance(slots, dict):
+            slot_data = cast(dict[str, Any], slots)
+            if slot_data.get("status") != "COMPLETE":
+                lines.append(
+                    "重工作槽位狀態不完整，未讀名額不視為空閒: "
+                    + json.dumps(
+                        {
+                            "unknown_general_slots": slot_data.get("unknown_general_slots", []),
+                            "unknown_general_ranges": slot_data.get("unknown_general_ranges", []),
+                            "unknown_short_slots": slot_data.get("unknown_short_slots", []),
+                            "errors": slot_data.get("errors", []),
+                            "coverage": slot_data.get("coverage", {}),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
             owners: set[int] = {
-                entry["pid"] for entry in cast(list[dict[str, Any]], slots["active"])
+                entry["pid"] for entry in cast(list[dict[str, Any]], slot_data["active"])
             }
             blocked = [
                 row
@@ -578,6 +1122,11 @@ def render(result: dict[str, Any]) -> str:
             ]
             if blocked:
                 lines.append("暫停程序占用名額: " + json.dumps(blocked, ensure_ascii=False))
+            elif slot_data.get("status") != "COMPLETE" and processes["paused"]:
+                lines.append(
+                    "暫停程序 (名額關聯不完整): "
+                    + json.dumps(processes["paused"], ensure_ascii=False)
+                )
         elif processes["paused"]:
             lines.append(
                 "暫停程序 (名額關聯未知): " + json.dumps(processes["paused"], ensure_ascii=False)

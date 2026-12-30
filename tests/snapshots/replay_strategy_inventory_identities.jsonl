@@ -1762,8 +1762,8 @@
 {"fingerprint":"db859d8ea0cd0ec9b0d105b132b4b58fe79659972a926dfe10654744c444df2b","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_exchange_k5_r3","strategy_version":"CWMC_POOL_V2+SINGLE_EXCHANGE_V1"}
 {"fingerprint":"7a34c4058026882f9c65f80f951350893d01931e1a0401c10dbd53572845ff97","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_k5_r2","strategy_version":"CWMC_POOL_V2"}
 {"fingerprint":"30859c46369bc1ef18825d64009e01f8401f56094efc275eae4fd310e27f7b5b","lottery_type":"BIG_LOTTO","strategy_id":"research_cwmc_weighted_pool15_k5_r2_layout","strategy_version":"CWMC_POOL_V2+layout_v1"}
-{"fingerprint":"b581fbd6e6d13e54a4ca311ad354affd7ad5b0765a5592c613f3c8ceec7d6c05","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_move10_swap360_751","strategy_version":"K5MOVE10_SWAP360_V1"}
-{"fingerprint":"7d6b3590517f46e61b1384723bb5881e90acb4f74f1e232f1dec4dd9a28cfc47","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_pair10_overlap19_switch_251","strategy_version":"K5PAIR10_OVERLAP19_PRIOR251_V1"}
+{"fingerprint":"71656f6bb5f3189032bc512b075c2a8f353a48924a64a38e28acd4ce44243e46","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_move10_swap360_751","strategy_version":"K5MOVE10_SWAP360_V1"}
+{"fingerprint":"267361b706bcc0c3cdc563cfa73d0db2513e07b83a97133b64c677a290ceaecd","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_pair10_overlap19_switch_251","strategy_version":"K5PAIR10_OVERLAP19_PRIOR251_V1"}
 {"fingerprint":"c343dd2e9b863ae11e0bb8ce3ea01af21bc0dfe64abf752ba7f6a431d75ff10c","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_switch_r9_orthogonal_quick_251","strategy_version":"K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1"}
 {"fingerprint":"619722ca63810f118ed7995904a747f9a2832f5a1c311d9a129a91418a40be58","lottery_type":"BIG_LOTTO","strategy_id":"research_k5_switch_r9_orthogonal_quick_251_layout","strategy_version":"K5_SWITCH_R9_251_PRIOR_OUTCOMES_V1+layout_v1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"tasklocal_evolution_h1_duplicate_completion_20261105","strategy_version":"h1-prefix-isolated-r1"}

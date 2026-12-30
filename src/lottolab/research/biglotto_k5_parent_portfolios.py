@@ -212,18 +212,15 @@ def combine_first_ten(weighted: tuple[int, ...], ranked: tuple[int, ...]) -> tup
 def tickets_from_components(
     first_ten: tuple[int, ...], supplemental_twenty: tuple[int, ...]
 ) -> Tickets:
-    if (
-        len(first_ten) != FIRST_POOL_COUNT
-        or len(set(first_ten)) != FIRST_POOL_COUNT
-        or any(type(number) is not int or not 1 <= number <= 49 for number in first_ten)
-        or len(supplemental_twenty) != 20
-        or len(set(supplemental_twenty)) != 20
-        or any(
-            type(number) is not int or not 1 <= number <= 49
-            for number in supplemental_twenty
-        )
-        or len(set((*first_ten, *supplemental_twenty))) != RANKED_NUMBER_COUNT
+    if len(first_ten) != FIRST_POOL_COUNT or len(set(first_ten)) != FIRST_POOL_COUNT or any(
+        type(number) is not int or not 1 <= number <= 49 for number in first_ten
     ):
+        raise ValueError("first ten must contain ten distinct valid numbers")
+    if len(supplemental_twenty) != 20 or len(set(supplemental_twenty)) != 20 or any(
+        type(number) is not int or not 1 <= number <= 49 for number in supplemental_twenty
+    ):
+        raise ValueError("supplemental pool must contain twenty distinct valid numbers")
+    if len(set((*first_ten, *supplemental_twenty))) != RANKED_NUMBER_COUNT:
         raise ValueError("expected disjoint ten-number and twenty-number pools")
     combined = (*first_ten, *supplemental_twenty)
     return tuple(

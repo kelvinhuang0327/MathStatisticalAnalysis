@@ -826,6 +826,9 @@ def test_install_lineage_schema_then_chain_mode_preview_succeeds(
         merge_module, "_registered_backfill_database", lambda: tmp_path / "formal.sqlite3"
     )
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(
+        merge_module.msa_merge_runtime, "_discard_input_typed_before_prompt", lambda: None
+    )
 
     def approve_input(_prompt: object = "") -> str:
         return "y"

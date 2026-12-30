@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import sqlite3
@@ -179,7 +181,7 @@ def test_corrupt_truncated_and_unwritable_cache_recompute(tmp_path: Path) -> Non
         return f"result-{calls}"
 
     assert _fetch(cache, key, compute) == "result-1"
-    result_path = tmp_path / "cache" / f"mwsw1-{key}.json"
+    result_path = tmp_path / "cache" / f"mwsw2-{key}.json"
     result_path.write_text("not-json", encoding="utf-8")
     assert _fetch(cache, key, compute) == "result-2"
 
@@ -202,14 +204,42 @@ def test_cache_evicts_oldest_entries_to_stay_under_byte_limit(tmp_path: Path) ->
     second_key = cache.key(database, "DAILY_539", "RUN_B", "115000102")
 
     assert _fetch(cache, first_key, lambda: "x" * 80) == "x" * 80
-    first_path = tmp_path / "cache" / f"mwsw1-{first_key}.json"
+    first_path = tmp_path / "cache" / f"mwsw2-{first_key}.json"
     os.utime(first_path, ns=(1, 1))
     assert _fetch(cache, second_key, lambda: "y" * 80) == "y" * 80
 
-    files = tuple((tmp_path / "cache").glob("mwsw1-*.json"))
+    files = tuple((tmp_path / "cache").glob("mwsw2-*.json"))
     assert sum(path.stat().st_size for path in files) <= 260
     assert not first_path.exists()
-    assert (tmp_path / "cache" / f"mwsw1-{second_key}.json").is_file()
+    assert (tmp_path / "cache" / f"mwsw2-{second_key}.json").is_file()
+
+
+def test_old_saved_result_format_is_not_reused(tmp_path: Path) -> None:
+    database = _database(tmp_path / "source.sqlite")
+    directory = tmp_path / "cache"
+    cache = _cache(directory)
+    key = cache.key(database, "DAILY_539", "RUN_A", "115000102")
+    old_payload = {"value": "old-format-result"}
+    canonical = json.dumps(old_payload, sort_keys=True, separators=(",", ":"))
+    old_envelope = {
+        "key": key,
+        "sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "payload": old_payload,
+    }
+    directory.mkdir()
+    old_path = directory / f"mwsw1-{key}.json"
+    old_path.write_text(json.dumps(old_envelope, separators=(",", ":")), encoding="utf-8")
+    calls = 0
+
+    def compute() -> str:
+        nonlocal calls
+        calls += 1
+        return "new-format-result"
+
+    assert _fetch(cache, key, compute) == "new-format-result"
+    assert calls == 1
+    assert old_path.is_file()
+    assert (directory / f"mwsw2-{key}.json").is_file()
 
 
 def test_single_flight_computes_one_result_for_concurrent_callers(tmp_path: Path) -> None:

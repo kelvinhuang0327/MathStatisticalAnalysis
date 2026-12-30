@@ -1105,6 +1105,26 @@ class DeleteManager:
             return _same_path(left, right)
         return bool(self._aliases_for_batch_path(left) & self._aliases_for_batch_path(right))
 
+    def _measure_reclaim_hint_size(
+        self, path: Path
+    ) -> tuple[int | None, int | None, str | None]:
+        if sys.platform != "darwin":
+            return _measure_size_and_file_count(path)
+        result = self._run(
+            ["du", "-A", "-k", "-s", str(path)],
+            cwd=path.parent,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return None, None, _command_error(result)
+        try:
+            blocks_kib = int(result.stdout.split(maxsplit=1)[0])
+        except (IndexError, ValueError):
+            return None, None, "du 回傳的 apparent-size 無法解析"
+        if blocks_kib < 0:
+            return None, None, "du 回傳負的 apparent-size"
+        return blocks_kib * 1024, None, None
+
     def _aliases_overlap(self, left: Path, right: Path) -> bool:
         left_aliases = self._aliases_for_batch_path(left)
         right_aliases = self._aliases_for_batch_path(right)
@@ -1603,7 +1623,13 @@ class DeleteManager:
         self._print_result(completed, output_stream)
         return self._record(completed, outcome, extra={"detail": detail})
 
-    def evaluate(self, target: str, *, files_only_preview: bool = False) -> Decision:
+    def evaluate(
+        self,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+        reclaim_hint: bool = False,
+    ) -> Decision:
         if (
             self._batch_cache_enabled
             and self._batch_protections is not None
@@ -1879,7 +1905,10 @@ class DeleteManager:
                 recent_reason = _recent_use_block(self, str(path))
                 if recent_reason:
                     return Decision(False, target, path, "none", size_bytes, recent_reason)
-            size_bytes, file_count, size_error = _measure_size_and_file_count(path)
+            if reclaim_hint:
+                size_bytes, file_count, size_error = self._measure_reclaim_hint_size(path)
+            else:
+                size_bytes, file_count, size_error = _measure_size_and_file_count(path)
             if size_error:
                 return Decision(
                     False,

@@ -3101,6 +3101,29 @@ def test_batch_worktree_overlap_index_keeps_parent_child_and_alias_matches(
     assert manager._batch_worktree_alias_index is None  # pyright: ignore[reportPrivateUsage]
 
 
+def test_reclaim_hint_size_uses_du_apparent_size_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    calls: list[tuple[list[str], Path | None, int | None]] = []
+
+    def run_command(
+        argv: list[str], *, cwd: Path | None = None, timeout: int | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, cwd, timeout))
+        return subprocess.CompletedProcess(argv, 0, "17\t/preview/worktree\n", "")
+
+    monkeypatch.setattr(msa_delete.sys, "platform", "darwin")
+    monkeypatch.setattr(manager, "command_runner", run_command)
+
+    result = manager._measure_reclaim_hint_size(  # pyright: ignore[reportPrivateUsage]
+        tmp_path / "worktree"
+    )
+
+    assert result == (17 * 1024, None, None)
+    assert calls == [(["du", "-A", "-k", "-s", str(tmp_path / "worktree")], tmp_path, 30)]
+
+
 def test_batch_path_alias_resolution_does_not_serialize_distinct_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

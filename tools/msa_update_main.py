@@ -965,7 +965,10 @@ def _print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
         else:
             idle.append(path)
     with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
-        decisions = list(executor.map(manager.evaluate, (str(path) for path in idle)))
+        def evaluate_reclaim_hint(path: Path) -> Any:
+            return manager.evaluate(str(path), reclaim_hint=True)
+
+        decisions = list(executor.map(evaluate_reclaim_hint, idle))
     decision_seconds = (
         time.monotonic() - preview_started - discovery_seconds - setup_seconds - recent_seconds
     )
@@ -1005,6 +1008,10 @@ def _print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
         file=stdout,
     )
     print(f"Blocked reasons: {blocked or 'none'}", file=stdout)
+    print(
+        "提示大小使用 apparent-size 估算 (含目錄項與區塊取整); Owner 確認後會重新完整量測。",
+        file=stdout,
+    )
     print(
         f"Preview timing: discovery={discovery_seconds:.2f}s setup={setup_seconds:.2f}s "
         f"recent={recent_seconds:.2f}s decisions={decision_seconds:.2f}s "

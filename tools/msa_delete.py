@@ -749,6 +749,8 @@ class DeleteManager:
             Path, list[msa_update_main.ProcessAssessment]
         ] | None = None
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
+        self._batch_path_aliases: dict[Path, set[Path]] = {}
+        self._batch_path_aliases_lock = threading.Lock()
         self._scan_timeout_override: int | None = None
         self.main_head_advanced = False
         self.main_head_execute: str | None = None
@@ -867,6 +869,8 @@ class DeleteManager:
         self._batch_worktree_list = None
         self._batch_worktree_entries = None
         self._batch_path_index = None
+        with self._batch_path_aliases_lock:
+            self._batch_path_aliases.clear()
         self._files_only_worktree_roots = None
         self._files_only_worktree_error = None
         self._files_only_scan_roots = None
@@ -922,6 +926,26 @@ class DeleteManager:
             self._batch_worktree_entries = entries
         return entries
 
+    def _aliases_for_batch_path(self, path: Path) -> set[Path]:
+        if not self._batch_cache_enabled:
+            return _path_aliases(path)
+        key = _lexical_absolute(path)
+        with self._batch_path_aliases_lock:
+            aliases = self._batch_path_aliases.get(key)
+            if aliases is None:
+                aliases = _path_aliases(path)
+                self._batch_path_aliases[key] = aliases
+            return aliases
+
+    def _aliases_overlap(self, left: Path, right: Path) -> bool:
+        left_aliases = self._aliases_for_batch_path(left)
+        right_aliases = self._aliases_for_batch_path(right)
+        return any(
+            _paths_overlap(left_alias, right_alias)
+            for left_alias in left_aliases
+            for right_alias in right_aliases
+        )
+
     def _protected_overlap(self, path: Path, snapshot: ProtectionSnapshot) -> ProtectedPath | None:
         if not self._batch_cache_enabled:
             return protected_overlap(path, snapshot)
@@ -929,7 +953,7 @@ class DeleteManager:
             descendants: dict[Path, int] = {}
             non_containers: dict[Path, int] = {}
             for index, protected in enumerate(snapshot.paths):
-                for alias in _path_aliases(protected.path):
+                for alias in self._aliases_for_batch_path(protected.path):
                     for parent in (alias, *alias.parents):
                         descendants.setdefault(parent, index)
                     if not protected.container:
@@ -937,7 +961,7 @@ class DeleteManager:
             self._batch_path_index = descendants, non_containers
         descendants, non_containers = self._batch_path_index
         first_match = len(snapshot.paths)
-        for alias in _path_aliases(path):
+        for alias in self._aliases_for_batch_path(path):
             descendant_match = descendants.get(alias)
             if descendant_match is not None and descendant_match < first_match:
                 first_match = descendant_match
@@ -1433,7 +1457,7 @@ class DeleteManager:
             return None
 
         size_bytes: int | None = None
-        target_aliases = _path_aliases(path)
+        target_aliases = self._aliases_for_batch_path(path)
         main_checkout = _resolved(self.runtime.main_checkout or CANONICAL_REPO)
         if _is_ancestor_or_same(path, main_checkout):
             return Decision(
@@ -1487,7 +1511,7 @@ class DeleteManager:
                 "無法完整檢查待合併暫存庫標記：" + merge_pending_error,
             )
 
-        trash_aliases = _path_aliases(self.runtime.trash)
+        trash_aliases = self._aliases_for_batch_path(self.runtime.trash)
         if any(
             _paths_overlap(candidate, protected)
             for candidate in target_aliases
@@ -1502,7 +1526,7 @@ class DeleteManager:
                 "目標是 Trash 或包含 Trash；拒絕移動 Trash 本身或其上層。",
             )
 
-        log_aliases = _path_aliases(self.runtime.log_root)
+        log_aliases = self._aliases_for_batch_path(self.runtime.log_root)
         if any(
             _paths_overlap(candidate, protected)
             for candidate in target_aliases
@@ -1670,7 +1694,7 @@ class DeleteManager:
             )
 
         for worktree in snapshot.worktrees:
-            if _paths_overlap(path, worktree.path) and (
+            if self._aliases_overlap(path, worktree.path) and (
                 worktree.dirty
                 or worktree.ignored_artifacts
                 or worktree.unpushed
@@ -1693,7 +1717,7 @@ class DeleteManager:
                     size_bytes,
                     f"目標與受保護 worktree 重疊：{worktree.path}（{'；'.join(reasons)}）。",
                 )
-            if _paths_overlap(path, worktree.path) and snapshot.gh_error:
+            if self._aliases_overlap(path, worktree.path) and snapshot.gh_error:
                 return Decision(
                     False,
                     target,
@@ -1702,7 +1726,9 @@ class DeleteManager:
                     size_bytes,
                     f"無法確認 worktree 是否有開啟中的 PR：{snapshot.gh_error}",
                 )
-            if _paths_overlap(path, worktree.path) and worktree.branch in snapshot.open_pr_branches:
+            if self._aliases_overlap(path, worktree.path) and (
+                worktree.branch in snapshot.open_pr_branches
+            ):
                 return Decision(
                     False,
                     target,
@@ -1800,7 +1826,9 @@ class DeleteManager:
 
     def _collect_shared_protections(self) -> ProtectionSnapshot:
         snapshot = ProtectionSnapshot()
-        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
+        main_checkout_aliases = self._aliases_for_batch_path(
+            self.runtime.main_checkout or CANONICAL_REPO
+        )
         try:
             for raw_line in self.runtime.protected_file.read_text(encoding="utf-8").splitlines():
                 value = raw_line.strip()
@@ -1965,7 +1993,9 @@ class DeleteManager:
 
         source_kind = "worktree" if ref is None else "origin"
         source_name = f"src/lottolab or tools ({ref or '目前工作樹'})"
-        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
+        main_checkout_aliases = self._aliases_for_batch_path(
+            self.runtime.main_checkout or CANONICAL_REPO
+        )
         main_checkout_alias_key = tuple(sorted(str(alias) for alias in main_checkout_aliases))
         home_key = str(self.runtime.home)
 
@@ -2142,8 +2172,10 @@ class DeleteManager:
         return paths
 
     def _worktree_states(self, target: Path) -> list[Worktree]:
-        target_aliases = _path_aliases(target)
-        main_checkout_aliases = _path_aliases(self.runtime.main_checkout or CANONICAL_REPO)
+        target_aliases = self._aliases_for_batch_path(target)
+        main_checkout_aliases = self._aliases_for_batch_path(
+            self.runtime.main_checkout or CANONICAL_REPO
+        )
         entries = self._worktree_entries()
         worktrees: list[Worktree] = []
         for entry in entries:
@@ -2152,7 +2184,7 @@ class DeleteManager:
             if not raw_path:
                 continue
             path = Path(raw_path)
-            worktree_aliases = _path_aliases(path)
+            worktree_aliases = self._aliases_for_batch_path(path)
             is_main_checkout = bool(worktree_aliases & main_checkout_aliases)
             target_is_inside_main_checkout = any(
                 _is_ancestor_or_same(checkout_alias, target_alias)

@@ -2909,6 +2909,42 @@ def test_batch_preview_reuses_one_process_inventory(
     assert calls == [(first, second)]
 
 
+def test_batch_path_aliases_reuse_only_within_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    target = tmp_path / "candidate-worktree"
+    calls: list[Path] = []
+
+    def path_aliases(path: Path) -> set[Path]:
+        calls.append(path)
+        return {path}
+
+    monkeypatch.setattr(msa_delete, "_path_aliases", path_aliases)
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+
+    first = manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
+    second = manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
+
+    assert first == second == {target}
+    assert calls == [target]
+    assert manager._aliases_overlap(  # pyright: ignore[reportPrivateUsage]
+        target, target / "nested"
+    )
+    assert not manager._aliases_overlap(  # pyright: ignore[reportPrivateUsage]
+        target, tmp_path / "sibling"
+    )
+
+    manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
+    manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
+    assert calls == [target, target]
+
+    manager._batch_cache_enabled = False  # pyright: ignore[reportPrivateUsage]
+    manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
+    manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
+    assert calls == [target, target, target, target]
+
+
 def test_batch_snapshot_expires_and_scan_error_blocks_every_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

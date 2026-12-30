@@ -10,8 +10,10 @@ import plistlib
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -2994,6 +2996,31 @@ def test_batch_path_aliases_reuse_only_within_one_snapshot(
         target,
         target,
     ]
+
+
+def test_batch_path_alias_resolution_does_not_serialize_distinct_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    first_path = tmp_path / "first-worktree"
+    second_path = tmp_path / "second-worktree"
+    both_resolving = threading.Barrier(2)
+
+    def path_aliases(path: Path) -> set[Path]:
+        both_resolving.wait(timeout=5)
+        return {path}
+
+    monkeypatch.setattr(msa_delete, "_path_aliases", path_aliases)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            manager._aliases_for_batch_path, first_path  # pyright: ignore[reportPrivateUsage]
+        )
+        second = executor.submit(
+            manager._aliases_for_batch_path, second_path  # pyright: ignore[reportPrivateUsage]
+        )
+        assert first.result(timeout=6) == {first_path}
+        assert second.result(timeout=6) == {second_path}
 
 
 def test_batch_container_reference_reuses_main_checkout_aliases(

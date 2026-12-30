@@ -995,10 +995,19 @@ class DeleteManager:
         key = _lexical_absolute(path)
         with self._batch_path_aliases_lock:
             aliases = self._batch_path_aliases.get(key)
-            if aliases is None:
-                aliases = _path_aliases(path)
-                self._batch_path_aliases[key] = aliases
+        if aliases is not None:
             return aliases
+
+        # Resolve different paths concurrently; keep the shared lock around
+        # mapping access only. Concurrent misses for one key may compute twice,
+        # but every caller uses the first cached batch snapshot.
+        resolved_aliases = _path_aliases(path)
+        with self._batch_path_aliases_lock:
+            aliases = self._batch_path_aliases.get(key)
+            if aliases is None:
+                aliases = resolved_aliases
+                self._batch_path_aliases[key] = aliases
+        return aliases
 
     def _aliases_overlap(self, left: Path, right: Path) -> bool:
         left_aliases = self._aliases_for_batch_path(left)

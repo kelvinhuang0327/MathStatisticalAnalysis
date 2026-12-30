@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TextIO
 
 import pytest
-from tools import msa_update_main
+from tools import msa_delete, msa_update_main
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_MAIN_SOURCE = ROOT / "tools" / "msa_update_main.py"
@@ -215,6 +215,18 @@ def make_recent_merge(primary: Path, seed: Path, tmp_path: Path) -> Path:
     worktree = tmp_path / "merged-worktree"
     git("worktree", "add", "--detach", str(worktree), topic_head, cwd=primary)
     return worktree
+
+
+def treat_fixture_worktrees_as_idle(monkeypatch: pytest.MonkeyPatch) -> None:
+    assess_recent_use = msa_delete.assess_recent_use
+    idle_clock_ns = time.time_ns() + 3 * 24 * 60 * 60 * 1_000_000_000
+
+    def assess_at_idle_time(
+        manager: msa_delete.DeleteManager, target: str
+    ) -> msa_delete.RecentUseAssessment:
+        return assess_recent_use(manager, target, now_ns=idle_clock_ns)
+
+    monkeypatch.setattr(msa_delete, "assess_recent_use", assess_at_idle_time)
 
 
 def test_tools_only_update_prints_no_source_risk(
@@ -523,10 +535,11 @@ def test_fetch_observes_all_updates_before_single_confirmation(
 
 
 def test_reclaim_hint_lists_clean_merged_worktree_and_prints_safe_owner_command(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     primary, seed = init_repo(tmp_path)
     candidate = make_recent_merge(primary, seed, tmp_path)
+    treat_fixture_worktrees_as_idle(monkeypatch)
     output = io.StringIO()
 
     result = run_update(primary, io.StringIO(), output, argv=("--reclaim-hint-only",))
@@ -551,10 +564,11 @@ def test_reclaim_hint_lists_clean_merged_worktree_and_prints_safe_owner_command(
 
 
 def test_reclaim_hint_filters_dirty_unmerged_zero_commit_locked_protected_and_primary(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     primary, seed = init_repo(tmp_path)
     clean_candidate = make_recent_merge(primary, seed, tmp_path)
+    treat_fixture_worktrees_as_idle(monkeypatch)
     merged_head = git("rev-parse", "HEAD", cwd=clean_candidate)
 
     dirty = tmp_path / "dirty-worktree"
@@ -668,6 +682,7 @@ def test_reclaim_hint_only_does_not_fast_forward_or_require_tty(
 ) -> None:
     primary, seed = init_repo(tmp_path)
     make_recent_merge(primary, seed, tmp_path)
+    treat_fixture_worktrees_as_idle(monkeypatch)
     head_before = git("rev-parse", "HEAD", cwd=primary)
 
     def fail_if_fast_forward_path_is_entered(*_args: object, **_kwargs: object) -> bool:
@@ -697,6 +712,22 @@ def test_zero_reclaim_candidates_print_one_line_without_creating_directory(
         "Reclaim hint: candidates=0; no clean merged worktrees are eligible."
     ]
     assert not (primary / ".task-data/_scratch/post-merge-reclaim").exists()
+
+
+def test_recent_merged_candidate_is_blocked_without_owner_command(
+    tmp_path: Path,
+) -> None:
+    primary, seed = init_repo(tmp_path)
+    make_recent_merge(primary, seed, tmp_path)
+    output = io.StringIO()
+
+    result = run_update(primary, io.StringIO(), output, argv=("--reclaim-hint-only",))
+
+    assert result == 0
+    assert "Reclaim hint: candidates=0" in output.getvalue()
+    assert "24 小時內使用" in output.getvalue()
+    assert "List:" not in output.getvalue()
+    assert "Owner command:" not in output.getvalue()
 
 
 def test_process_classifier_blocks_main_scripts_and_relative_paths(tmp_path: Path) -> None:

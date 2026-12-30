@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+import hashlib
+import json
+from collections.abc import Callable
+from pathlib import Path as FilePath
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Path, Query
 from fastapi.responses import JSONResponse
@@ -43,10 +47,19 @@ from lottolab.application.use_cases.query_t539_historical import (
     ListT539Runs,
     ListT539Strategies,
 )
+from lottolab.infrastructure.persistence.multiwindow_success_windows_result_cache import (
+    MultiWindowSuccessWindowsResultCache,
+    multiwindow_success_windows_program_digest,
+)
 from lottolab.interfaces.api.draw_data import ApiErrorResponse, ApiValidationErrorResponse
 from lottolab.interfaces.api.strategy_catalog import API_PREFIX
 
 _FROZEN_RESPONSE = ConfigDict(frozen=True)
+_PROJECT_ROOT = FilePath(__file__).resolve().parents[4]
+_T539_RESULT_CACHE = MultiWindowSuccessWindowsResultCache(
+    _PROJECT_ROOT / ".task-data" / "_scratch" / "t539-historical-results-cache",
+    program_digest=lambda: _t539_program_digest(_PROJECT_ROOT),
+)
 T539Status = Literal[
     "SUCCESS",
     "FAILED",
@@ -508,6 +521,9 @@ class T539CoverageLedgerResponse(BaseModel):
 
 def create_t539_historical_router(
     repository_factory: T539HistoricalQueryRepositoryFactory | None,
+    *,
+    result_cache: MultiWindowSuccessWindowsResultCache | None = None,
+    cache_enabled: bool = True,
 ) -> APIRouter:
     router = APIRouter(prefix=f"{API_PREFIX}/t539-historical", tags=["t539-historical"])
     list_runs = ListT539Runs(repository_factory) if repository_factory is not None else None
@@ -536,12 +552,24 @@ def create_t539_historical_router(
     def list_t539_runs(limit: Limit = 50, offset: Offset = 0) -> T539RunPageResponse | JSONResponse:
         if list_runs is None:
             return _not_configured()
+        runs_query = list_runs
         try:
-            return T539RunPageResponse.from_page(list_runs.execute(limit=limit, offset=offset))
+            value = _cached_t539_response(
+                repository_factory,
+                result_cache or _T539_RESULT_CACHE,
+                enabled=cache_enabled,
+                endpoint="runs",
+                request_identity={"limit": limit, "offset": offset},
+                response_model=T539RunPageResponse,
+                compute=lambda: T539RunPageResponse.from_page(
+                    runs_query.execute(limit=limit, offset=offset)
+                ),
+            )
         except T539HistoricalResultsUnavailableError:
             return _unavailable()
         except T539HistoricalQueryError:
             return _invalid()
+        return _unavailable() if value is None else value
 
     @router.get(
         "/runs/{run_id}/strategies",
@@ -558,8 +586,24 @@ def create_t539_historical_router(
     ) -> T539StrategyPageResponse | JSONResponse:
         if list_strategies is None:
             return _not_configured()
+        strategies_query = list_strategies
         try:
-            page = list_strategies.execute(run_id, limit=limit, offset=offset)
+            page = _cached_t539_response(
+                repository_factory,
+                result_cache or _T539_RESULT_CACHE,
+                enabled=cache_enabled,
+                endpoint="strategies",
+                request_identity={"run_id": run_id, "limit": limit, "offset": offset},
+                response_model=T539StrategyPageResponse,
+                compute=lambda: (
+                    None
+                    if (
+                        value := strategies_query.execute(run_id, limit=limit, offset=offset)
+                    )
+                    is None
+                    else T539StrategyPageResponse.from_page(value)
+                ),
+            )
         except T539HistoricalResultsUnavailableError:
             return _unavailable()
         except T539HistoricalQueryError:
@@ -567,7 +611,7 @@ def create_t539_historical_router(
         return (
             _not_found("T539_RUN_NOT_FOUND")
             if page is None
-            else T539StrategyPageResponse.from_page(page)
+            else page
         )
 
     @router.get(
@@ -735,8 +779,24 @@ def create_t539_historical_router(
     ) -> T539MetricsResponse | JSONResponse:
         if get_metrics is None:
             return _not_configured()
+        metrics_query = get_metrics
         try:
-            value = get_metrics.execute(run_id, strategy_id=strategy_id)
+            value = _cached_t539_response(
+                repository_factory,
+                result_cache or _T539_RESULT_CACHE,
+                enabled=cache_enabled,
+                endpoint="metrics",
+                request_identity={"run_id": run_id, "strategy_id": strategy_id},
+                response_model=T539MetricsResponse,
+                compute=lambda: (
+                    None
+                    if (
+                        metrics := metrics_query.execute(run_id, strategy_id=strategy_id)
+                    )
+                    is None
+                    else T539MetricsResponse.from_metrics(metrics)
+                ),
+            )
         except T539HistoricalResultsUnavailableError:
             return _unavailable()
         except T539HistoricalQueryError:
@@ -744,7 +804,7 @@ def create_t539_historical_router(
         return (
             _not_found("T539_RUN_NOT_FOUND")
             if value is None
-            else T539MetricsResponse.from_metrics(value)
+            else value
         )
 
     @router.get(
@@ -760,8 +820,21 @@ def create_t539_historical_router(
     def list_t539_rankings(run_id: RunId) -> T539RankingPageResponse | JSONResponse:
         if list_rankings is None:
             return _not_configured()
+        rankings_query = list_rankings
         try:
-            page = list_rankings.execute(run_id)
+            page = _cached_t539_response(
+                repository_factory,
+                result_cache or _T539_RESULT_CACHE,
+                enabled=cache_enabled,
+                endpoint="rankings",
+                request_identity={"run_id": run_id},
+                response_model=T539RankingPageResponse,
+                compute=lambda: (
+                    None
+                    if (value := rankings_query.execute(run_id)) is None
+                    else T539RankingPageResponse.from_page(value)
+                ),
+            )
         except T539HistoricalResultsUnavailableError:
             return _unavailable()
         except T539HistoricalQueryError:
@@ -769,7 +842,7 @@ def create_t539_historical_router(
         return (
             _not_found("T539_RUN_NOT_FOUND")
             if page is None
-            else T539RankingPageResponse.from_page(page)
+            else page
         )
 
     @router.get(
@@ -798,6 +871,73 @@ def create_t539_historical_router(
         )
 
     return router
+
+
+def _cached_t539_response[ResponseModel: BaseModel](
+    repository_factory: T539HistoricalQueryRepositoryFactory | None,
+    result_cache: MultiWindowSuccessWindowsResultCache,
+    *,
+    enabled: bool,
+    endpoint: str,
+    request_identity: dict[str, object],
+    response_model: type[ResponseModel],
+    compute: Callable[[], ResponseModel | None],
+) -> ResponseModel | None:
+    if not enabled or repository_factory is None:
+        return compute()
+
+    try:
+        repository = repository_factory()
+        database = getattr(repository, "database", None)
+        selection_end = getattr(repository, "selection_end_draw_id", None)
+        if not isinstance(database, FilePath) or not isinstance(selection_end, str):
+            return compute()
+        identity = json.loads(json.dumps(request_identity))
+        canonical_identity = json.dumps(
+            identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        cache_run_id = f"{endpoint}:{canonical_identity}"
+        key = result_cache.key(database, "DAILY_539", cache_run_id, selection_end)
+    except (OSError, TypeError, ValueError, T539HistoricalResultsUnavailableError):
+        return compute()
+
+    def key_is_current() -> bool:
+        try:
+            current_repository = repository_factory()
+            current_database = getattr(current_repository, "database", None)
+            current_end = getattr(current_repository, "selection_end_draw_id", None)
+            return (
+                isinstance(current_database, FilePath)
+                and current_database.resolve(strict=True) == database.resolve(strict=True)
+                and isinstance(current_end, str)
+                and current_end == selection_end
+                and result_cache.key(current_database, "DAILY_539", cache_run_id, current_end)
+                == key
+            )
+        except (OSError, TypeError, ValueError, T539HistoricalResultsUnavailableError):
+            return False
+
+    try:
+        return result_cache.get_or_compute(
+            key,
+            compute=compute,
+            encode=lambda value: (
+                cast(dict[str, object], value.model_dump(mode="json"))
+                if value is not None
+                else None
+            ),
+            decode=response_model.model_validate,
+            key_is_current=key_is_current,
+        )
+    except (OSError, TypeError, ValueError, RuntimeError):
+        return compute()
+
+
+def _t539_program_digest(project_root: FilePath) -> str:
+    hasher = hashlib.sha256()
+    hasher.update(multiwindow_success_windows_program_digest(project_root).encode("ascii"))
+    hasher.update((project_root / "src/lottolab/interfaces/api/t539_historical.py").read_bytes())
+    return hasher.hexdigest()
 
 
 def _not_configured() -> JSONResponse:

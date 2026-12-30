@@ -373,6 +373,8 @@
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__optimize_moderate_selection__7e2c3a0ab92f","strategy_version":"legacy-source-49a25effa62f-7e2c3a0ab92f"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__optimized_ensemble__e05e0fde22d7","strategy_version":"legacy-source-49a25effa62f-e05e0fde22d7"}
 {"fingerprint":"27ddacd77df36f3874317af33e3f93ea71056b152f54357380f635cbb2e656b2","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__optimized_ensemble__e05e0fde22d7","strategy_version":"v0.1"}
+{"fingerprint":"cc505390b0361df04d9eee0023f2c16e30d5af781b0ec389281af864a135112b","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__optimized_ensemble__e05e0fde22d7__source_parity_v1","strategy_version":"v1.0+source_parity_v1"}
+{"fingerprint":"74b4168b9891d2f8aad56f640abd4330b875bd3668b30e0de5b6c533d33b0c74","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__optimized_ensemble__e05e0fde22d7__source_parity_v1_layout","strategy_version":"v1.0+source_parity_v1+layout_v1"}
 {"fingerprint":"a925ca96b07a2e52f9ff88f7ddd2b502047093d16414e5e3da2719ab01eca301","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__optimized_ensemble__e05e0fde22d7_layout","strategy_version":"v0.1+layout_v1"}
 {"fingerprint":null,"lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__optimized_predictor__ea587dc9d257","strategy_version":"legacy-source-49a25effa62f-ea587dc9d257"}
 {"fingerprint":"f25f632512fab4b6b84b81debe2bd2f0a4dac7cc72d36822c422d4314e8d2eb9","lottery_type":"BIG_LOTTO","strategy_id":"legacy_biglotto__orthogonal_2bet_optimizer__aa51b0e5e4a4","strategy_version":"v0.1"}
@@ -1874,6 +1876,8 @@
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_moderate_rank_1bet","strategy_version":"v0.1-t539-batch15"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_must_hit_top6_1bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_mwsc_3bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
+{"fingerprint":"0e8f29be0ace60b9241fd1037d6b1139c423f988a921b7f30dca6b9903910501","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_mwsc_3bet__source_parity_v1","strategy_version":"v1.0+source_parity_v1"}
+{"fingerprint":"720184817f86aff2d599222ca63e9a4e66eeb9e0a2498bda2c73532a2f67e498","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_mwsc_3bet__source_parity_v1_layout","strategy_version":"v1.0+source_parity_v1+layout_v1"}
 {"fingerprint":"b04f99f193ee1d2f5cc1163bd46e91399a5888f5edd4755ea3561ed9040f7821","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_mwsc_3bet_layout","strategy_version":"v0.1-t539-cross-lottery-r2+layout_v1"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_optimized_ensemble_1bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
 {"fingerprint":"None","lottery_type":"DAILY_539","strategy_id":"t539_biglotto_p0_echo_2bet","strategy_version":"v0.1-t539-cross-lottery-r2"}
@@ -1932,6 +1936,8 @@
 {"fingerprint":"fd5b29bc7fd3f3fba68ca10991504a2a2d3c4a48c5426ac96fac32f1b4d804c9","lottery_type":"POWER_LOTTO","strategy_id":"fourier_rhythm_3bet__source_fft_v1_layout","strategy_version":"v1-p638-source-fft+layout_v1"}
 {"fingerprint":"2ba05b3310096dc2b8097d0b109c9a2ff896677a24110952b0ccc7efd55c2e8e","lottery_type":"POWER_LOTTO","strategy_id":"fourier_rhythm_3bet_layout","strategy_version":"v0.1-p638-wave1+layout_v1"}
 {"fingerprint":"17b63c0d26403286dbd5e2c0d976ddf6f8c34fb0f63891cb923023fa0f5fe491","lottery_type":"POWER_LOTTO","strategy_id":"lag_reversion_2bet","strategy_version":"v0.1-p638-wave2"}
+{"fingerprint":"4246cba37f3107a82d9a7c1762863ba309e887eb39e6315df68f24801d2da573","lottery_type":"POWER_LOTTO","strategy_id":"lag_reversion_2bet__source_parity_v1","strategy_version":"v1-p638-spr4-source-parity"}
+{"fingerprint":"34c0d25b542c2affda39d200e98e8e1f71711adbd7043a0ea650042c472a4d8b","lottery_type":"POWER_LOTTO","strategy_id":"lag_reversion_2bet__source_parity_v1_layout","strategy_version":"v1-p638-spr4-source-parity+layout_v1"}
 {"fingerprint":"5018eb15a55363b54fa6510875b332cb2b6d89dae55226ecccadb1a71f13d9a9","lottery_type":"POWER_LOTTO","strategy_id":"lag_reversion_2bet_layout","strategy_version":"v0.1-p638-wave2+layout_v1"}
 {"fingerprint":"72ea0ef3ffb2e7209ad52421d71ab0ad45464c84d8c2fc8b88d9853559645c99","lottery_type":"POWER_LOTTO","strategy_id":"midfreq_fourier_2bet","strategy_version":"v0.1-p638-wave1"}
 {"fingerprint":"1ee279701152de3635d56e57e3c8d3a4d07fb3ce2c37470d0867657a8d2b0af4","lottery_type":"POWER_LOTTO","strategy_id":"midfreq_fourier_2bet__source_fft_v1","strategy_version":"v1-p638-source-fft"}
@@ -1942,6 +1948,8 @@
 {"fingerprint":"018f84c584f77943c079b4ec2e63e296852534fd75ac0322dec28d50fc57c504","lottery_type":"POWER_LOTTO","strategy_id":"midfreq_fourier_mk_3bet__source_fft_v1_layout","strategy_version":"v1-p638-source-fft+layout_v1"}
 {"fingerprint":"167e77b2cf756a892ce2335d8cbeff12a4c168a5929b8fe19438201189d914c9","lottery_type":"POWER_LOTTO","strategy_id":"midfreq_fourier_mk_3bet_layout","strategy_version":"v0.1-p638-wave1+layout_v1"}
 {"fingerprint":"6a5b8ed18dba38c197b004e7b366ad6a0958b6d5701d5d6b8c2a9df0747f9d55","lottery_type":"POWER_LOTTO","strategy_id":"power_apriori_2bet","strategy_version":"v0.1-p638-wave2"}
+{"fingerprint":"6db4ee94c779a7e07738c3788a811c1ca77c65ab4b4036f28ad4194ccf4ebec7","lottery_type":"POWER_LOTTO","strategy_id":"power_apriori_2bet__source_parity_v1","strategy_version":"v1-p638-spr4-source-parity"}
+{"fingerprint":"a303b7e355b37d03c91f08cf1c4af61193a67e21f40344a103def7aa9227c0b1","lottery_type":"POWER_LOTTO","strategy_id":"power_apriori_2bet__source_parity_v1_layout","strategy_version":"v1-p638-spr4-source-parity+layout_v1"}
 {"fingerprint":"3a4fae15ffe8729459acd8df929ede98c2f04f046b3b51b8ae24441a1bd4a16f","lottery_type":"POWER_LOTTO","strategy_id":"power_apriori_2bet_layout","strategy_version":"v0.1-p638-wave2+layout_v1"}
 {"fingerprint":"b9041c19ad4d7d37f09294fc60917898d69f41aa924ae93444722102247c64cf","lottery_type":"POWER_LOTTO","strategy_id":"power_apriori_ext_4bet","strategy_version":"v0.2-p638-wave2"}
 {"fingerprint":"199b201715fca75baa936e9203711f4f547cb7799ccbe6c48879a0918b4ff762","lottery_type":"POWER_LOTTO","strategy_id":"power_apriori_ext_4bet__warmup_successor_v1","strategy_version":"v1.0"}
@@ -2008,6 +2016,8 @@
 {"fingerprint":"4296b81ce0b894aa88ecde4820ef652dd310f961314c1d6c1a5d14e0064bfd27","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_moderate_rank_1bet","strategy_version":"v0.1-p638-wave6"}
 {"fingerprint":"31aa3d9ad94bbc9c41490de41adc20eb7eaaccbc6f38cd3f7bf384f18baf6a74","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_must_hit_top6_1bet","strategy_version":"v0.1-p638-wave3"}
 {"fingerprint":"7ef0233821d6ae1f5ddd2a4f7d372954f41d27317e707abe2684f6d418fb1c62","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet","strategy_version":"v0.1-p638-wave5"}
+{"fingerprint":"f114cbbe647d8c195ee0bffc484fd3a54e8bbe3aba5193793a2eeed100860478","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet__source_parity_v1","strategy_version":"v1-p638-spr4-source-parity"}
+{"fingerprint":"1033fc86ca4f1cf76a1effce67688a66195145a862cd827da6f3bac14daf6cff","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet__source_parity_v1_layout","strategy_version":"v1-p638-spr4-source-parity+layout_v1"}
 {"fingerprint":"9dbd6af37ce21392b826dcb5f593367c2b43265a067635a3eb0eb8f7c618d6ca","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_mwsc_3bet_layout","strategy_version":"v0.1-p638-wave5+layout_v1"}
 {"fingerprint":"b37c739651b7910d4761f0aa5bb619deef18386848a2d85dbca4da0c2787d6e2","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_optimized_ensemble_1bet","strategy_version":"v0.1-p638-wave4"}
 {"fingerprint":"0e96eceb1f0963ab0bc91afc40d87d1253429643b5218ad796e1404618282700","lottery_type":"POWER_LOTTO","strategy_id":"power_biglotto_p0_echo_2bet","strategy_version":"v0.1-p638-wave3"}
@@ -2066,13 +2076,21 @@
 {"fingerprint":"0e466e8fef6fd33528284c9a3b8f18fc258d3326c9db30e65fc0ade526ca6e2c","lottery_type":"POWER_LOTTO","strategy_id":"power_fourier_gap_rebound_2bet","strategy_version":"v0.1-p638-wave2"}
 {"fingerprint":"c8c98ab301c60708552c4354364d3f78d0b82bdad351b0650305250324e591f8","lottery_type":"POWER_LOTTO","strategy_id":"power_fourier_gap_rebound_2bet_layout","strategy_version":"v0.1-p638-wave2+layout_v1"}
 {"fingerprint":"b79ddb5c815df476c5665527f014aca516db04dee510c13f98e414fc3b5c64b0","lottery_type":"POWER_LOTTO","strategy_id":"power_fourier_rhythm_2bet","strategy_version":"v0.1-p638-all10"}
+{"fingerprint":"36f76274bcdad1997550c7318fae7c225dc77b2dd609dd921569dde7dbbd74b3","lottery_type":"POWER_LOTTO","strategy_id":"power_fourier_rhythm_2bet__source_parity_v1","strategy_version":"v1-p638-spr4-source-parity"}
+{"fingerprint":"5c92ec1d9a8b6a93adf9440117207e0934c90080115da784cd5e135dad79495d","lottery_type":"POWER_LOTTO","strategy_id":"power_fourier_rhythm_2bet__source_parity_v1_layout","strategy_version":"v1-p638-spr4-source-parity+layout_v1"}
 {"fingerprint":"4524b315efe8fff2240f024bccbb4db5b56b3d2233bd76d868fc01a0f038675e","lottery_type":"POWER_LOTTO","strategy_id":"power_fourier_rhythm_2bet_layout","strategy_version":"v0.1-p638-all10+layout_v1"}
 {"fingerprint":null,"lottery_type":"POWER_LOTTO","strategy_id":"power_graph_synergy_seed42_2bet","strategy_version":"v0.1-seed42"}
 {"fingerprint":"212749f83ae2329b5f60681235ed1a5431ecbc82206daba904b351a2f7d8a58c","lottery_type":"POWER_LOTTO","strategy_id":"power_lead_lag_2bet","strategy_version":"v0.1-p638-wave2"}
+{"fingerprint":"f94098ad36643e00acdf5e11d30f114d5fa25af0d39994afaee7e0d80bbed810","lottery_type":"POWER_LOTTO","strategy_id":"power_lead_lag_2bet__source_parity_v1","strategy_version":"v1-p638-spr4-source-parity"}
+{"fingerprint":"15651e749a3c4a2b30192d741397968acb38488c6dfb85c791568f1d369375f0","lottery_type":"POWER_LOTTO","strategy_id":"power_lead_lag_2bet__source_parity_v1_layout","strategy_version":"v1-p638-spr4-source-parity+layout_v1"}
 {"fingerprint":"c7c4fa0d4561287a89baa450f23e17bbe03fb5a428f2d899f58304608943ec14","lottery_type":"POWER_LOTTO","strategy_id":"power_lead_lag_2bet_layout","strategy_version":"v0.1-p638-wave2+layout_v1"}
 {"fingerprint":"00aaf74e1b2b75d9e170e06c3b285e8576ed129ab6bbe4c1fcc531007fa91fca","lottery_type":"POWER_LOTTO","strategy_id":"power_momentum_2bet","strategy_version":"v0.1-p638-wave2"}
+{"fingerprint":"e9df1957e4fa6584cec1d6def8b800ce59170b326dc3e637984cad390d4c699d","lottery_type":"POWER_LOTTO","strategy_id":"power_momentum_2bet__source_parity_v1","strategy_version":"v1-p638-spr4-source-parity"}
+{"fingerprint":"f0b546924e48949840171bc0205d0de537b0097d5935a764b11e3d24c25c458f","lottery_type":"POWER_LOTTO","strategy_id":"power_momentum_2bet__source_parity_v1_layout","strategy_version":"v1-p638-spr4-source-parity+layout_v1"}
 {"fingerprint":"110ff9dc3d0107e270a03f7daf6ce25867105b3e707a263df7826a81844e35f1","lottery_type":"POWER_LOTTO","strategy_id":"power_momentum_2bet_layout","strategy_version":"v0.1-p638-wave2+layout_v1"}
 {"fingerprint":"b705f84446901a174673112467e45833530cd678ea7f1cf5d42c543dc534e972","lottery_type":"POWER_LOTTO","strategy_id":"power_orthogonal_5bet","strategy_version":"v0.1-p638-all10"}
+{"fingerprint":"9159a0a9f9a67a97480125dddc48905e8cfd394cc4e203921f824cca673de361","lottery_type":"POWER_LOTTO","strategy_id":"power_orthogonal_5bet__source_parity_v1","strategy_version":"v1-p638-spr4-source-parity"}
+{"fingerprint":"329a1970ddde573df61415e2462933b9d19f67a0ede5bfc178798f8c0c47e0b5","lottery_type":"POWER_LOTTO","strategy_id":"power_orthogonal_5bet__source_parity_v1_layout","strategy_version":"v1-p638-spr4-source-parity+layout_v1"}
 {"fingerprint":"dfd255b682e4a67dc41299e4657cf3ddbb3f0174913901675ae6a7e090f0c6cf","lottery_type":"POWER_LOTTO","strategy_id":"power_orthogonal_5bet_layout","strategy_version":"v0.1-p638-all10+layout_v1"}
 {"fingerprint":"5fcd48f5f283197ea63124981f6ac7cff6715b1777b3f477642b864e38b71d28","lottery_type":"POWER_LOTTO","strategy_id":"power_precision_3bet","strategy_version":"v0.1-p638-wave1"}
 {"fingerprint":"ca16369b8e2cb47b5b3a9d89489efec74d394a19161e058479fe0be84c627e21","lottery_type":"POWER_LOTTO","strategy_id":"power_precision_3bet__source_fft_v1","strategy_version":"v1-p638-source-fft"}

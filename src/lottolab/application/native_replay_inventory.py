@@ -80,6 +80,7 @@ from lottolab.application.selection_ledger_replay import (
     ledger_specs,
     selection_ledger_bindings,
 )
+from lottolab.application.spr4_power_layout import spr4_power_binding, spr4_power_layout_spec
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.t539_source_parity_registration import (
     t539_source_parity_bindings,
@@ -125,6 +126,7 @@ from lottolab.strategies.adapters.biglotto_quickml_corrected_successor_v2 import
 from lottolab.strategies.adapters.biglotto_wave12 import _quick_ml_hybrid
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_spr4_source_parity import SPR4_SOURCE_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
@@ -313,6 +315,21 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["spr3_source_parity"] = (
     "src/lottolab/strategies/adapters/base.py",
     *_LAYOUT_SOURCES,
 )
+_NATIVE_FINGERPRINT_ALGORITHM_SOURCES["spr4_source_parity"] = (
+    "src/lottolab/application/strategy_descriptors/spr4_source_parity.py",
+    "src/lottolab/strategies/adapters/biglotto_spr4_source_parity.py",
+    "src/lottolab/strategies/adapters/daily539_spr4_source_parity.py",
+    "src/lottolab/strategies/adapters/cross_lottery_spr4_mwsc.py",
+    "src/lottolab/strategies/adapters/powerlotto_biglotto_core.py",
+    "src/lottolab/strategies/adapters/powerlotto_wave1.py",
+    "src/lottolab/strategies/adapters/biglotto_wave3.py",
+    "src/lottolab/strategies/adapters/biglotto_wave4.py",
+    "src/lottolab/strategies/adapters/base.py",
+    "src/lottolab/application/spr4_preserve_numbers_layout.py",
+    "src/lottolab/application/t539_structural_variants.py",
+    "src/lottolab/application/t539_best_layout.py",
+    "src/lottolab/application/other_lottery_layout_search.py",
+)
 
 
 # These aliases preserve fingerprints already stored in replay cells.  A key is
@@ -444,6 +461,7 @@ def _native_implementation_fingerprint(
         "k5_switch_r9",
         "fixed_reference",
         "spr3_source_parity",
+        "spr4_source_parity",
     ],
 ) -> tuple[str, dict[str, str], dict[str, str]]:
     """Fingerprint one exact adapter against its native Replay contracts."""
@@ -749,6 +767,13 @@ def native_strategy_inventory(
             if layout_id in bindings:
                 raise ValueError(f"duplicate native POWER_LOTTO strategy id: {layout_id}")
             bindings[layout_id] = binding
+        for spec in SPR4_SOURCE_STRATEGIES:
+            for candidate in (spec, spr4_power_layout_spec(spec)):
+                binding = spr4_power_binding(candidate)
+                strategy_id = binding.strategy.strategy_id
+                if strategy_id in bindings:
+                    raise ValueError(f"duplicate native POWER_LOTTO strategy id: {strategy_id}")
+                bindings[strategy_id] = binding
         for spec in GSV2_POWER_STRATEGIES:
             binding = binding_from_p638_spec(power_layout_spec(spec))
             layout_id = binding.strategy.strategy_id

@@ -2198,7 +2198,8 @@
       "lottery_type": "BIG_LOTTO",
       "reason": "PSR1 確認原始新到舊且限 200 期呼叫順序與移植版不同，100/100 期不同。",
       "strategy_id": "legacy_biglotto__optimized_ensemble__e05e0fde22d7",
-      "strategy_version": "v0.1"
+      "strategy_version": "v0.1",
+      "repaired_strategy_id": "legacy_biglotto__optimized_ensemble__e05e0fde22d7__source_parity_v1"
     },
     {
       "compared_periods": 100,
@@ -5225,13 +5226,13 @@
       "strategy_version": "v0.1-t539-cross-lottery-r2"
     },
     {
-      "compared_periods": 50,
+      "compared_periods": 100,
       "conclusion": "DIFFERENT",
-      "different_periods": 40,
-      "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/daily_539/t539_biglotto_mwsc_3bet.json",
+      "different_periods": 3,
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/daily539_mwsc_real_selector_100/t539_biglotto_mwsc_3bet.json",
       "lottery_type": "DAILY_539",
-      "reason": "與原始程式逐期票面不同",
-      "repaired_strategy_id": null,
+      "reason": "以真實殺號器和目標彩種規則重查，3/100 期不同；原始 Markov 依期號字串判斷視窗順序。",
+      "repaired_strategy_id": "t539_biglotto_mwsc_3bet__source_parity_v1",
       "strategy_id": "t539_biglotto_mwsc_3bet",
       "strategy_version": "v0.1-t539-cross-lottery-r2"
     },
@@ -5687,7 +5688,7 @@
       "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/power_lotto/lag_reversion_2bet.json",
       "lottery_type": "POWER_LOTTO",
       "reason": "與原始程式逐期票面不同（第一區差異 11/50 期；原始程式無第二區，僅比對第一區）",
-      "repaired_strategy_id": null,
+      "repaired_strategy_id": "lag_reversion_2bet__source_parity_v1",
       "strategy_id": "lag_reversion_2bet",
       "strategy_version": "v0.1-p638-wave2"
     },
@@ -5756,7 +5757,7 @@
       "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/power_lotto/power_apriori_2bet.json",
       "lottery_type": "POWER_LOTTO",
       "reason": "與原始程式逐期票面不同（第一區差異 9/50 期；原始程式無第二區，僅比對第一區）",
-      "repaired_strategy_id": null,
+      "repaired_strategy_id": "power_apriori_2bet__source_parity_v1",
       "strategy_id": "power_apriori_2bet",
       "strategy_version": "v0.1-p638-wave2"
     },
@@ -6304,13 +6305,13 @@
       "strategy_version": "v0.1-p638-wave3"
     },
     {
-      "compared_periods": 50,
+      "compared_periods": 100,
       "conclusion": "DIFFERENT",
-      "different_periods": 41,
-      "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/power_lotto/power_biglotto_mwsc_3bet.json",
+      "different_periods": 5,
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/powerlotto_mwsc_real_selector_100/power_biglotto_mwsc_3bet.json",
       "lottery_type": "POWER_LOTTO",
-      "reason": "與原始程式逐期票面不同（第一區差異 41/50 期；原始程式無第二區，僅比對第一區）",
-      "repaired_strategy_id": null,
+      "reason": "以真實殺號器和目標彩種規則重查，第一區 5/100 期不同；原始 Markov 依期號字串判斷視窗順序。",
+      "repaired_strategy_id": "power_biglotto_mwsc_3bet__source_parity_v1",
       "strategy_id": "power_biglotto_mwsc_3bet",
       "strategy_version": "v0.1-p638-wave5"
     },
@@ -6790,7 +6791,7 @@
       "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/power_lotto/power_fourier_rhythm_2bet.json",
       "lottery_type": "POWER_LOTTO",
       "reason": "與原始程式逐期票面不同（第一區差異 8/50 期；原始程式無第二區，僅比對第一區）",
-      "repaired_strategy_id": null,
+      "repaired_strategy_id": "power_fourier_rhythm_2bet__source_parity_v1",
       "strategy_id": "power_fourier_rhythm_2bet",
       "strategy_version": "v0.1-p638-all10"
     },
@@ -6813,7 +6814,7 @@
       "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/power_lotto/power_lead_lag_2bet.json",
       "lottery_type": "POWER_LOTTO",
       "reason": "與原始程式逐期票面不同（第一區差異 23/50 期；原始程式無第二區，僅比對第一區）",
-      "repaired_strategy_id": null,
+      "repaired_strategy_id": "power_lead_lag_2bet__source_parity_v1",
       "strategy_id": "power_lead_lag_2bet",
       "strategy_version": "v0.1-p638-wave2"
     },
@@ -6836,7 +6837,7 @@
       "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/power_lotto/power_momentum_2bet.json",
       "lottery_type": "POWER_LOTTO",
       "reason": "與原始程式逐期票面不同（第一區差異 50/50 期；原始程式無第二區，僅比對第一區）",
-      "repaired_strategy_id": null,
+      "repaired_strategy_id": "power_momentum_2bet__source_parity_v1",
       "strategy_id": "power_momentum_2bet",
       "strategy_version": "v0.1-p638-wave2"
     },
@@ -6859,7 +6860,7 @@
       "evidence_path": ".task-data/_scratch/spr2-t539-power-source-parity-complete-c2-20261229/evidence/power_lotto/power_orthogonal_5bet.json",
       "lottery_type": "POWER_LOTTO",
       "reason": "與原始程式逐期票面不同（第一區差異 1/50 期；原始程式無第二區，僅比對第一區）",
-      "repaired_strategy_id": null,
+      "repaired_strategy_id": "power_orthogonal_5bet__source_parity_v1",
       "strategy_id": "power_orthogonal_5bet",
       "strategy_version": "v0.1-p638-all10"
     },
@@ -7005,6 +7006,195 @@
       "different_periods": 0,
       "reason": "SPR3 修正版與原始程式在 100 期均勻抽樣比對全部相同（0 不同）。",
       "evidence_path": ".task-data/_scratch/spr3-biglotto-port-errors-corrected-20261229/k1_results.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_momentum_2bet__source_parity_v1",
+      "strategy_version": "v1-p638-spr4-source-parity",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。 原始程式無第二區，第二區沿用 P638 共用預測。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/power_momentum_2bet.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_momentum_2bet__source_parity_v1_layout",
+      "strategy_version": "v1-p638-spr4-source-parity+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/power_momentum_2bet.json",
+      "inherited_from_strategy_id": "power_momentum_2bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_mwsc_3bet__source_parity_v1",
+      "strategy_version": "v1-p638-spr4-source-parity",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。 原始程式無第二區，第二區沿用 P638 共用預測。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_mwsc/power_biglotto_mwsc_3bet.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_biglotto_mwsc_3bet__source_parity_v1_layout",
+      "strategy_version": "v1-p638-spr4-source-parity+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_mwsc/power_biglotto_mwsc_3bet.json",
+      "inherited_from_strategy_id": "power_biglotto_mwsc_3bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_lead_lag_2bet__source_parity_v1",
+      "strategy_version": "v1-p638-spr4-source-parity",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。 原始程式無第二區，第二區沿用 P638 共用預測。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/power_lead_lag_2bet.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_lead_lag_2bet__source_parity_v1_layout",
+      "strategy_version": "v1-p638-spr4-source-parity+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/power_lead_lag_2bet.json",
+      "inherited_from_strategy_id": "power_lead_lag_2bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "lag_reversion_2bet__source_parity_v1",
+      "strategy_version": "v1-p638-spr4-source-parity",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。 原始程式無第二區，第二區沿用 P638 共用預測。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/lag_reversion_2bet.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "lag_reversion_2bet__source_parity_v1_layout",
+      "strategy_version": "v1-p638-spr4-source-parity+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/lag_reversion_2bet.json",
+      "inherited_from_strategy_id": "lag_reversion_2bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_apriori_2bet__source_parity_v1",
+      "strategy_version": "v1-p638-spr4-source-parity",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。 原始程式無第二區，第二區沿用 P638 共用預測。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/power_apriori_2bet.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_apriori_2bet__source_parity_v1_layout",
+      "strategy_version": "v1-p638-spr4-source-parity+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_ranks/power_apriori_2bet.json",
+      "inherited_from_strategy_id": "power_apriori_2bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_fourier_rhythm_2bet__source_parity_v1",
+      "strategy_version": "v1-p638-spr4-source-parity",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。 原始程式無第二區，第二區沿用 P638 共用預測。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_fourier/power_fourier_rhythm_2bet.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_fourier_rhythm_2bet__source_parity_v1_layout",
+      "strategy_version": "v1-p638-spr4-source-parity+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_fourier/power_fourier_rhythm_2bet.json",
+      "inherited_from_strategy_id": "power_fourier_rhythm_2bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_orthogonal_5bet__source_parity_v1",
+      "strategy_version": "v1-p638-spr4-source-parity",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。 原始程式無第二區，第二區沿用 P638 共用預測。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_orthogonal/power_orthogonal_5bet.json"
+    },
+    {
+      "lottery_type": "POWER_LOTTO",
+      "strategy_id": "power_orthogonal_5bet__source_parity_v1_layout",
+      "strategy_version": "v1-p638-spr4-source-parity+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_power_orthogonal/power_orthogonal_5bet.json",
+      "inherited_from_strategy_id": "power_orthogonal_5bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "DAILY_539",
+      "strategy_id": "t539_biglotto_mwsc_3bet__source_parity_v1",
+      "strategy_version": "v1.0+source_parity_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_daily_mwsc_r3/t539_biglotto_mwsc_3bet.json"
+    },
+    {
+      "lottery_type": "DAILY_539",
+      "strategy_id": "t539_biglotto_mwsc_3bet__source_parity_v1_layout",
+      "strategy_version": "v1.0+source_parity_v1+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_daily_mwsc_r3/t539_biglotto_mwsc_3bet.json",
+      "inherited_from_strategy_id": "t539_biglotto_mwsc_3bet__source_parity_v1"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__optimized_ensemble__e05e0fde22d7__source_parity_v1",
+      "strategy_version": "v1.0+source_parity_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/final-k2-biglotto.json"
+    },
+    {
+      "lottery_type": "BIG_LOTTO",
+      "strategy_id": "legacy_biglotto__optimized_ensemble__e05e0fde22d7__source_parity_v1_layout",
+      "strategy_version": "v1.0+source_parity_v1+layout_v1",
+      "conclusion": "SAME",
+      "compared_periods": 100,
+      "different_periods": 0,
+      "reason": "系統自動登記的單注排法版繼承修正母策略的來源對票結論。",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/final-k2-biglotto.json",
+      "inherited_from_strategy_id": "legacy_biglotto__optimized_ensemble__e05e0fde22d7__source_parity_v1"
     }
   ],
   "schema_version": 1

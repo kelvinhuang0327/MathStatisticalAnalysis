@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Safely HFS-compress idle SQLite stage files without changing their bytes."""
+"""Safely HFS-compress idle SQLite stage files without changing their bytes.
+
+Opening a compressed file for writing makes the system restore it to full size.
+The open-file check sees only the current user's processes; root's read-only backup
+and indexing processes do not block it, and read-only handles keep the old inode.
+"""
 
 from __future__ import annotations
 
@@ -1137,7 +1142,8 @@ def main(
     private_size: Callable[[Path], int] = private_size_for_path,
 ) -> int:
     parser = argparse.ArgumentParser(
-        description="預覽或安全地對閒置 SQLite 暫存庫啟用 APFS/HFS 透明壓縮"
+        description="預覽或安全地對閒置 SQLite 暫存庫啟用 APFS/HFS 透明壓縮",
+        epilog=__doc__,
     )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--from-list", type=Path, help="文字檔,每行一個絕對資料庫路徑")

@@ -481,5 +481,7 @@ def test_long_window_p_values_can_be_served() -> None:
     view = ExactRationalView.from_value(ExactRational(1, denominator))
 
     assert view.numerator == "1"
-    assert len(view.denominator) > 4300
-    assert view.denominator.endswith(str(denominator % 10**9).zfill(9))
+    denominator_text = view.denominator
+    assert denominator_text is not None
+    assert len(denominator_text) > 4300
+    assert denominator_text.endswith(str(denominator % 10**9).zfill(9))

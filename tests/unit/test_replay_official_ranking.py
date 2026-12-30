@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 import tracemalloc
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import date, timedelta
 from fractions import Fraction
@@ -82,6 +82,148 @@ def test_exact_probability_and_replacement():
         iid_period_probability("DAILY_539", 0)
     with pytest.raises(ValueError):
         iid_period_probability("DAILY_539", True)
+
+
+def test_ticket_evidence_digest_interning_reuses_values_and_caps_entries():
+    cache: dict[bytes, bytes] = {}
+    intern_name = "_intern_ticket_evidence_digest"
+    max_entries_name = "_MAX_INTERNED_TICKET_EVIDENCE_DIGESTS"
+    intern = cast(
+        Callable[[bytes, dict[bytes, bytes]], bytes],
+        getattr(ranking, intern_name),
+    )
+    max_entries = cast(int, getattr(ranking, max_entries_name))
+    first = hashlib.sha256(b"first-ticket-evidence").digest()
+    first_interned = intern(first, cache)
+    repeated = bytes(bytearray(first))
+    repeated_interned = intern(repeated, cache)
+    assert repeated_interned == first
+    assert repeated_interned is first_interned
+
+    for value in range(max_entries):
+        digest = hashlib.sha256(f"unique-{value}".encode("ascii")).digest()
+        assert intern(digest, cache) == digest
+    assert len(cache) == max_entries
+
+    overflow = bytes(bytearray(hashlib.sha256(b"overflow").digest()))
+    before = len(cache)
+    assert intern(overflow, cache) == overflow
+    assert len(cache) == before
+
+
+def test_strategy_representatives_compare_compact_outcomes_without_expansion():
+    rows: list[JsonObject] = [
+        {
+            "rank": 1,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "larger",
+            "dataset_identity": "d1",
+        },
+        {
+            "rank": 2,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "smaller",
+            "dataset_identity": "d2",
+        },
+        {
+            "rank": 3,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "conflict",
+            "dataset_identity": "d3",
+        },
+    ]
+    compact: dict[int, tuple[tuple[str, ...], bytes]] = {
+        id(rows[0]): (("01", "02"), bytes((0, 1))),
+        id(rows[1]): (("01",), bytes((0,))),
+        id(rows[2]): (("02", "03"), bytes((0, 1))),
+    }
+    ranking.annotate_strategy_representatives(rows, compact)
+    assert rows[0]["run_outcome_conflict"] is True
+    assert rows[1]["run_outcome_conflict"] is False
+    assert rows[1]["represented_by_run_id"] is None
+    assert rows[2]["run_outcome_conflict"] is True
+
+
+def test_strategy_representatives_keep_legacy_mapping_evidence():
+    rows: list[JsonObject] = [
+        {
+            "rank": 1,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "larger",
+            "dataset_identity": "d1",
+        },
+        {
+            "rank": 2,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "smaller",
+            "dataset_identity": "d2",
+        },
+        {
+            "rank": 3,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "conflict",
+            "dataset_identity": "d3",
+        },
+    ]
+    evidence = {
+        id(rows[0]): {"01": False, "02": True},
+        id(rows[1]): {"01": False},
+        id(rows[2]): {"02": False, "03": True},
+    }
+    ranking.annotate_strategy_representatives(rows, evidence)
+    assert rows[0]["run_outcome_conflict"] is True
+    assert rows[1]["run_outcome_conflict"] is False
+    assert rows[1]["represented_by_run_id"] is None
+    assert rows[2]["run_outcome_conflict"] is True
+
+
+def test_compact_outcome_draw_ids_must_be_sorted():
+    rows: list[JsonObject] = [
+        {
+            "rank": 1,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "unsorted",
+            "dataset_identity": "d1",
+        },
+        {
+            "rank": 2,
+            "strategy_id": "s",
+            "strategy_version": "v1",
+            "execution_version": "e1",
+            "ticket_count": 2,
+            "run_id": "other",
+            "dataset_identity": "d2",
+        },
+    ]
+    with pytest.raises(ValueError, match="must be sorted"):
+        ranking.annotate_strategy_representatives(
+            rows,
+            {
+                id(rows[0]): (("02", "01"), bytes((1, 0))),
+                id(rows[1]): {"01": False},
+            },
+        )
 
 
 def test_window_summary_preserves_incomplete_counts_and_suppresses_partial_rates():

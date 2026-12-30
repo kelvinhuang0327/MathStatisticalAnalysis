@@ -17,7 +17,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cache, lru_cache
@@ -639,7 +639,7 @@ def ranking_target_sort_key(draw_date: str, draw_id: str) -> tuple[str, int, int
     return (draw_date, 1, 0, draw_id)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RankingPeriod:
     """One target within an already isolated strategy and ticket-count cohort."""
 
@@ -651,6 +651,21 @@ class RankingPeriod:
     status_reason: str | None = None
     exact_expectation: Fraction | None = None
     ticket_evidence_digest: bytes | None = field(default=None, repr=False, compare=False)
+
+
+_MAX_INTERNED_TICKET_EVIDENCE_DIGESTS = 4096
+
+
+def _intern_ticket_evidence_digest(
+    digest: bytes, cache: dict[bytes, bytes]
+) -> bytes:
+    """Reuse repeated evidence digests while bounding retained cache entries."""
+    cached = cache.get(digest)
+    if cached is not None:
+        return cached
+    if len(cache) < _MAX_INTERNED_TICKET_EVIDENCE_DIGESTS:
+        cache[digest] = digest
+    return digest
 
 
 def _leading_warmup_period_ids(periods: Iterable[RankingPeriod]) -> set[str]:
@@ -811,7 +826,7 @@ def _aggregate_ranking_materialized(
     names: dict[tuple[str, str], str],
     run_diagnostics: list[JsonObject] | None = None,
     draw_evidence_by_row: dict[int, str | None] | None = None,
-    outcomes_by_row: dict[int, dict[str, bool]] | None = None,
+    outcomes_by_row: dict[int, tuple[tuple[str, ...], bytes]] | None = None,
     *,
     confirmed_future: frozenset[tuple[str, str, str]] | None = None,
 ) -> list[JsonObject]:
@@ -839,6 +854,7 @@ def _aggregate_ranking_materialized(
     qualification_status: dict[tuple[Any, ...], set[str]] = {}
     qualification_required: set[tuple[Any, ...]] = set()
     conflicting_draws: set[tuple[str, str]] = set()
+    ticket_evidence_digest_cache: dict[bytes, bytes] = {}
     selected_target_ids = {issue for by_id in target_by_run.values() for issue in by_id}
     for cell in cells:
         if cell.get("run_diagnostic") == "INVALID_MANIFEST_NO_STRATEGY_IDENTITY":
@@ -1096,7 +1112,10 @@ def _aggregate_ranking_materialized(
                     for _, main, special in saved_tickets
                 )
             )
-            ticket_evidence_digest = hashlib.sha256(repr(canonical).encode("ascii")).digest()
+            ticket_evidence_digest = _intern_ticket_evidence_digest(
+                hashlib.sha256(repr(canonical).encode("ascii")).digest(),
+                ticket_evidence_digest_cache,
+            )
         if draw_id in group:
             conflicting_draws.add((run, draw_id))
             group[draw_id] = RankingPeriod(
@@ -1311,9 +1330,17 @@ def _aggregate_ranking_materialized(
                 draw_id in periods and type(periods[draw_id].success) is bool
                 for draw_id in evaluated_ids
             ):
-                outcomes_by_row[id(rows[-1])] = {
-                    draw_id: cast(bool, periods[draw_id].success) for draw_id in evaluated_ids
-                }
+                ordered_outcomes = sorted(
+                    (
+                        draw_id,
+                        cast(bool, periods[draw_id].success),
+                    )
+                    for draw_id in evaluated_ids
+                )
+                outcomes_by_row[id(rows[-1])] = (
+                    tuple(draw_id for draw_id, _ in ordered_outcomes),
+                    bytes(outcome for _, outcome in ordered_outcomes),
+                )
             ordered_evaluated_ids = sorted(evaluated_ids)
             if ordered_evaluated_ids and all(
                 draw_id in periods and periods[draw_id].ticket_evidence_digest is not None
@@ -1619,14 +1646,16 @@ def annotate_comparison_groups(
 
 
 def annotate_strategy_representatives(
-    rows: list[JsonObject], outcomes_by_row: dict[int, dict[str, bool]]
+    rows: list[JsonObject],
+    outcomes_by_row: Mapping[int, tuple[tuple[str, ...], bytes] | dict[str, bool]],
 ) -> None:
     """Mark contained runs only when every overlapping outcome agrees."""
     groups: dict[tuple[Any, ...], list[JsonObject]] = {}
     for row in rows:
         row["represented_by_run_id"] = None
         row["run_outcome_conflict"] = False
-        if row.get("rank") is None or not outcomes_by_row.get(id(row)):
+        evidence = outcomes_by_row.get(id(row))
+        if row.get("rank") is None or evidence is None or _outcome_count(evidence) == 0:
             continue
         key = tuple(
             row.get(field)
@@ -1634,17 +1663,17 @@ def annotate_strategy_representatives(
         )
         groups.setdefault(key, []).append(row)
     for group in groups.values():
+        if len(group) < 2:
+            continue
         for index, row in enumerate(group):
-            left = outcomes_by_row[id(row)]
             for other in group[index + 1 :]:
-                right = outcomes_by_row[id(other)]
-                if any(left[draw] != right[draw] for draw in left.keys() & right.keys()):
+                if _outcomes_conflict(outcomes_by_row[id(row)], outcomes_by_row[id(other)]):
                     row["run_outcome_conflict"] = True
                     other["run_outcome_conflict"] = True
         ordered = sorted(
             group,
             key=lambda row: (
-                -len(outcomes_by_row[id(row)]),
+                -_outcome_count(outcomes_by_row[id(row)]),
                 str(row.get("run_id", "")),
                 str(row.get("dataset_identity", "")),
             ),
@@ -1653,12 +1682,13 @@ def annotate_strategy_representatives(
         for row in ordered:
             if row["run_outcome_conflict"]:
                 continue
-            draws = outcomes_by_row[id(row)].keys()
             representative = next(
                 (
                     candidate
                     for candidate in representatives
-                    if draws <= outcomes_by_row[id(candidate)].keys()
+                    if _outcome_draws_subset(
+                        outcomes_by_row[id(row)], outcomes_by_row[id(candidate)]
+                    )
                 ),
                 None,
             )
@@ -1666,6 +1696,72 @@ def annotate_strategy_representatives(
                 representatives.append(row)
             else:
                 row["represented_by_run_id"] = representative["run_id"]
+
+
+def _outcome_count(evidence: tuple[tuple[str, ...], bytes] | Mapping[str, bool]) -> int:
+    if isinstance(evidence, Mapping):
+        return len(evidence)
+    draw_ids, outcome_bits = evidence
+    if len(draw_ids) != len(outcome_bits):
+        raise ValueError("outcome draw ids and bits must have equal lengths")
+    return len(draw_ids)
+
+
+def _outcome_items(
+    evidence: tuple[tuple[str, ...], bytes] | Mapping[str, bool],
+) -> Iterable[tuple[str, bool]]:
+    if isinstance(evidence, Mapping):
+        yield from sorted(evidence.items())
+        return
+    draw_ids, outcome_bits = evidence
+    if len(draw_ids) != len(outcome_bits):
+        raise ValueError("outcome draw ids and bits must have equal lengths")
+    if tuple(sorted(draw_ids)) != draw_ids:
+        raise ValueError("compact outcome draw ids must be sorted")
+    yield from (
+        (draw_id, bool(outcome))
+        for draw_id, outcome in zip(draw_ids, outcome_bits, strict=True)
+    )
+
+
+def _outcomes_conflict(
+    left: tuple[tuple[str, ...], bytes] | Mapping[str, bool],
+    right: tuple[tuple[str, ...], bytes] | Mapping[str, bool],
+) -> bool:
+    left_items = iter(_outcome_items(left))
+    right_items = iter(_outcome_items(right))
+    left_item = next(left_items, None)
+    right_item = next(right_items, None)
+    while left_item is not None and right_item is not None:
+        if left_item[0] == right_item[0]:
+            if bool(left_item[1]) != bool(right_item[1]):
+                return True
+            left_item = next(left_items, None)
+            right_item = next(right_items, None)
+        elif left_item[0] < right_item[0]:
+            left_item = next(left_items, None)
+        else:
+            right_item = next(right_items, None)
+    return False
+
+
+def _outcome_draws_subset(
+    subset: tuple[tuple[str, ...], bytes] | Mapping[str, bool],
+    superset: tuple[tuple[str, ...], bytes] | Mapping[str, bool],
+) -> bool:
+    small_items = iter(_outcome_items(subset))
+    large_items = iter(_outcome_items(superset))
+    small = next(small_items, None)
+    large = next(large_items, None)
+    while small is not None and large is not None:
+        if small[0] == large[0]:
+            small = next(small_items, None)
+            large = next(large_items, None)
+        elif small[0] < large[0]:
+            return False
+        else:
+            large = next(large_items, None)
+    return small is None
 
 
 RELIABILITY_FIELDS = (
@@ -1879,7 +1975,7 @@ def aggregate_ranking(
         target_groups.setdefault(target["run_id"], []).append(target)
     rows: list[JsonObject] = []
     draw_evidence_by_row: dict[int, str | None] = {}
-    outcomes_by_row: dict[int, dict[str, bool]] = {}
+    outcomes_by_row: dict[int, tuple[tuple[str, ...], bytes]] = {}
     completed: set[str] = set()
     aggregation_cells = cells if lineage_resolutions is None else lineage_filtered_cells()
     for run_id, group in groupby(aggregation_cells, key=lambda cell: cell["run_id"]):

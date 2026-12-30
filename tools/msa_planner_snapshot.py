@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.util
 import json
 import os
 import signal
@@ -177,6 +178,17 @@ def load_object(path: Path) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
+def load_worktree_tool(name: str) -> Any:
+    """Load a sibling tool from this snapshot worker's checkout."""
+    path = Path(__file__).resolve().with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(f"_msa_planner_snapshot_{name}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load planner snapshot dependency: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def parsed_time(value: Any) -> datetime:
     if not isinstance(value, str):
         raise ValueError("missing timestamp")
@@ -192,6 +204,8 @@ def collect_claims() -> list[dict[str, Any]]:
     root = SCRATCH / "planner-claims"
     if not root.is_dir():
         raise FileNotFoundError(root)
+    msa_topic_claim = load_worktree_tool("msa_topic_claim")
+
     for path in sorted(root.glob("*.json")):
         record = load_object(path)
         events: Any = record.get("events")
@@ -202,7 +216,15 @@ def collect_claims() -> list[dict[str, Any]]:
                 raise ValueError(f"{path}: invalid event")
             event = cast(dict[str, Any], event_value)
             if event.get("action") == "claim" and parsed_time(event.get("time")) >= cutoff:
-                result.append(event)
+                status, full_code, pr = msa_topic_claim.topic_run_status(SCRATCH, event, SCRATCH)
+                result.append(
+                    {
+                        **event,
+                        "run_status": status,
+                        "execution_code": full_code,
+                        "pr": pr,
+                    }
+                )
     return sorted(result, key=lambda row: str(row["time"]), reverse=True)
 
 

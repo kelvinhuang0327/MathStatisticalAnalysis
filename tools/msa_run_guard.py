@@ -35,6 +35,7 @@ CODEX_TAIL_STEPS = tuple(mib * 1024 * 1024 for mib in (1, 2, 4, 8))
 RESUME_TRIGGERS = frozenset(("resume_interrupted_task", "app_update_resume"))
 RESUME_GRACE_MINUTES = 30
 RESUME_BLOCKED_EXIT = 4
+IMPORT_WAIT_LIMIT = timedelta(hours=6)
 OWNER_STOP_PATTERN = re.compile(
     r"(?<!沒有)(?<!沒)(?<!未)(?:owner|擁有者|使用者)(?:明確)?"
     r"(?:要求|指示|下令|叫)(?:我|本任務|本對話)?(?:先)?(?:停止|停下|中止|暫停|停)"
@@ -63,6 +64,8 @@ TERMINAL_STATUSES = frozenset((*FINISH_OUTCOMES, "ABORTED"))
 TERMINAL_RECORD_NAMES = ("verification.json", "result.json")
 ATTEMPT_DETAIL_MAX_CHARS = 300
 GIB_BYTES = 1024**3
+OWNER_READ_ATTEMPTS = 5
+OWNER_READ_RETRY_DELAY_SECONDS = 0.01
 LARGE_FILE_BYTES = 100 * 1024**2
 LARGE_FILE_SCAN_TIMEOUT_SECONDS = 10.0
 LARGE_FILE_SCAN_MAX_ITEMS = 50_000
@@ -475,6 +478,11 @@ def _output_root_claim(value: str, scratch_root: Path) -> tuple[str, str, tuple[
 
 def _conversation_id() -> str | None:
     """Return one supported conversation identifier, without persisting other environment."""
+    antigravity_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get(
+        "GEMINI_SESSION_ID"
+    )
+    if antigravity_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", antigravity_id):
+        return f"antigravity:{antigravity_id}"
     codex_id = os.environ.get("CODEX_THREAD_ID")
     if codex_id:
         return f"codex:{codex_id}"
@@ -670,30 +678,32 @@ class _GuardScan:
     def _read_owner(self, path: Path) -> dict[str, object] | None:
         owner_path = path / "owner.json"
         if owner_path not in self._owners:
-            try:
-                loaded: object = json.loads(owner_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._owners[owner_path] = None
-                self._owner_errors[owner_path] = str(exc)
-            else:
-                if isinstance(loaded, dict):
-                    self._owners[owner_path] = cast(dict[str, object], loaded)
-                    self._owner_errors[owner_path] = None
-                else:
-                    self._owners[owner_path] = None
-                    self._owner_errors[owner_path] = "owner metadata is not an object"
-            if self._owner_errors[owner_path] is None:
+            for attempt in range(OWNER_READ_ATTEMPTS):
                 try:
+                    loaded: object = json.loads(owner_path.read_text(encoding="utf-8"))
                     metadata = owner_path.stat(follow_symlinks=False)
-                except OSError as exc:
+                    # link() publishes a complete file, but unlinking its temporary
+                    # name changes ctime. Never cache that intermediate signature.
+                    if metadata.st_nlink > 1:
+                        raise OSError("owner metadata still has multiple links")
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    if attempt + 1 < OWNER_READ_ATTEMPTS:
+                        time.sleep(OWNER_READ_RETRY_DELAY_SECONDS)
+                        continue
                     self._owners[owner_path] = None
                     self._owner_errors[owner_path] = str(exc)
+                    break
+                if not isinstance(loaded, dict):
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = "owner metadata is not an object"
+                elif not stat.S_ISREG(metadata.st_mode):
+                    self._owners[owner_path] = None
+                    self._owner_errors[owner_path] = "owner metadata is not a regular file"
                 else:
-                    if not stat.S_ISREG(metadata.st_mode):
-                        self._owners[owner_path] = None
-                        self._owner_errors[owner_path] = "owner metadata is not a regular file"
-                    else:
-                        self._owner_signatures[owner_path] = self._file_signature(metadata)
+                    self._owners[owner_path] = cast(dict[str, object], loaded)
+                    self._owner_errors[owner_path] = None
+                    self._owner_signatures[owner_path] = self._file_signature(metadata)
+                break
         return self._owners[owner_path]
 
     @staticmethod
@@ -774,6 +784,23 @@ class _GuardScan:
     def refresh_claim_paths(self) -> None:
         """Discard claim lookups made before entering the registration lock."""
         self._claim_paths.clear()
+        # A concurrent mkdir can precede publication by longer than the bounded
+        # read retry. Revalidate failed reads under the lock. Keep every valid
+        # signature so replacement or disappearance is still a hard conflict.
+        for file, error in list(self._owner_errors.items()):
+            if error is not None:
+                del self._owners[file]
+                del self._owner_errors[file]
+                self._done.pop(file.parent, None)
+                self._released.pop(file.parent, None)
+
+    def output_conflict(self, component: str, ancestors: tuple[str, ...]) -> Path | None:
+        for root in self.roots:
+            for key in (*ancestors, component):
+                claims = self.component_claim_paths(root / key)
+                if claims:
+                    return claims[0]
+        return None
 
     def owner_paths(self) -> tuple[list[Path], Path | None]:
         """List one canonical owner per task, failing closed on uncertain entries."""
@@ -860,6 +887,27 @@ def _rollback_empty_directories(paths: list[Path]) -> None:
         with contextlib.suppress(OSError):
             # Never remove contents added by another process or partial metadata.
             os.rmdir(path)
+
+
+def _write_owner_metadata(directory: Path, owner: dict[str, object]) -> None:
+    """Publish a complete owner record without exposing a partial JSON file."""
+    owner_path = directory / "owner.json"
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".owner.json-", suffix=".tmp", dir=directory
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as owner_file:
+            json.dump(owner, owner_file, ensure_ascii=False, sort_keys=True)
+            owner_file.write("\n")
+            owner_file.flush()
+            os.fsync(owner_file.fileno())
+        # A hard link publishes the finished inode atomically and fails if an
+        # unexpected owner.json already exists, preserving the old x-open rule.
+        os.link(temporary_path, owner_path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temporary_path.unlink()
 
 
 def _print_existing(path: Path) -> None:
@@ -2045,9 +2093,7 @@ def _create_claims(
     owner_json = json.loads(json.dumps(owner, ensure_ascii=False))
     for index, directory in enumerate(claim_locations):
         try:
-            with (directory / "owner.json").open("x", encoding="utf-8") as owner_file:
-                json.dump(owner_json, owner_file, ensure_ascii=False, sort_keys=True)
-                owner_file.write("\n")
+            _write_owner_metadata(directory, owner_json)
         except OSError as exc:
             _rollback_empty_directories(created[index:])
             print(f"ERROR=cannot write owner metadata in {directory}: {exc}", file=sys.stderr)
@@ -2488,6 +2534,82 @@ def _finish(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
             fcntl.flock(owner_file.fileno(), fcntl.LOCK_UN)
 
 
+def _waiting_for_import(reason: str, next_step: str) -> bool:
+    """Match a blocked next action that depends on an import completing."""
+    text = f"{reason} {next_step}".casefold()
+    import_terms = ("匯入", "import", "merge queue", "msa_import_queue", "ehl2")
+    wait_terms = (
+        "等", "等待", "匯入完成", "匯入結束", "匯入中斷", "匯入恢復",
+        "匯入後才能", "匯入完成後", "等正式庫", "正式庫匯入", "wait for import",
+        "waiting for import", "after import", "import completes", "import finishes",
+        "持續持有 writer lock", "程序結束後", "仍在執行", "still running",
+        "interrupted", "unresolved", "ehl2", "y/n", "source process",
+        "程序結束", "程序仍",
+    )
+    return any(term in text for term in import_terms) and any(term in text for term in wait_terms)
+
+
+def _owner_import_exception(reason: str, next_step: str) -> bool:
+    text = f"{reason} {next_step}".casefold()
+    rule_conflict = any(term in text for term in ("規則衝突", "ready 狀態"))
+    failure_choice = any(term in text for term in ("匯入失敗", "import failed", "import failure"))
+    owner_choice = any(term in text for term in ("owner", "擁有者")) and any(
+        term in text for term in ("選擇", "決定", "choose", "decide")
+    )
+    return rule_conflict or (failure_choice and owner_choice)
+
+
+def _formal_read_state() -> tuple[str, str]:
+    tool = REPOSITORY_ROOT / "tools" / "msa_formal_read_state.py"
+    if not tool.is_file():
+        return "UNKNOWN", (
+            "WARN=msa_formal_read_state.py is unavailable; cannot classify import state."
+        )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", str(tool)],
+            cwd=REPOSITORY_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "UNKNOWN", f"WARN=formal read state check failed: {exc}"
+    output = (result.stdout + result.stderr).strip()
+    match = re.search(r"(?m)^STATE=(READ_FORMAL|USE_BACKUP|WAIT|UNKNOWN)$", output)
+    if match is None:
+        return "UNKNOWN", f"WARN=formal read state returned an invalid response: {output[:1200]}"
+    return match.group(1), output
+
+
+def _import_wait_started(path: Path, now: datetime, reason: str) -> datetime:
+    """Persist the first observed blocked import wait for the six-hour escape hatch."""
+    marker = path / ".waiting-on-import.json"
+    try:
+        payload: object = json.loads(marker.read_text(encoding="utf-8"))
+        reason_hash = hashlib.sha256(reason.encode("utf-8")).hexdigest()
+        if (
+            isinstance(payload, dict)
+            and cast(dict[str, object], payload).get("reason_sha256") == reason_hash
+            and isinstance(cast(dict[str, object], payload).get("started_at"), str)
+        ):
+            started = datetime.fromisoformat(
+                cast(str, cast(dict[str, object], payload)["started_at"])
+            )
+            if started.tzinfo is not None and started <= now:
+                return started
+    except (OSError, UnicodeError, ValueError):
+        pass
+    with contextlib.suppress(OSError):
+        reason_hash = hashlib.sha256(reason.encode("utf-8")).hexdigest()
+        marker.write_text(
+            json.dumps({"started_at": now.isoformat(), "reason_sha256": reason_hash}) + "\n",
+            encoding="utf-8",
+        )
+    return now
+
+
 def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> int:
     finish_code = args.finish
     if finish_code is None or args.result is None:
@@ -2594,6 +2716,39 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
 
     outcome = args.outcome or "COMPLETED"
     next_by = args.next_by or "agent"
+    waiting_import = outcome in {"PARTIAL", "BLOCKED"} and _waiting_for_import(
+        args.reason or "", args.next or ""
+    )
+    owner_import_exception = _owner_import_exception(args.reason or "", args.next or "")
+    waiting_import = waiting_import and not owner_import_exception
+    explicit_owner_stop = OWNER_STOP_PATTERN.search(re.sub(r"\s+", "", args.reason or ""))
+    if waiting_import and not explicit_owner_stop:
+        state, detail = _formal_read_state()
+        if state in {"READ_FORMAL", "USE_BACKUP"}:
+            print(f"INCOMPLETE_FINISH_BLOCKED=import is not blocking read-only work ({state})")
+            print(detail)
+            print(
+                "NEXT=現在可接續讀取正式庫或使用已核對的匯入前備份，完成可獨立步驟後再結案。"  # noqa: RUF001
+            )
+            print(f"ERROR_CODE={RESUME_BLOCKED_EXIT}")
+            return RESUME_BLOCKED_EXIT
+        if state in {"WAIT", "UNKNOWN"}:
+            first_wait = _import_wait_started(path, now, f"{args.reason or ''}\n{args.next or ''}")
+            elapsed = now - first_wait
+            if elapsed < IMPORT_WAIT_LIMIT:
+                print(f"INCOMPLETE_FINISH_BLOCKED=import state {state}; do independent work first")
+                print(f"IMPORT_WAIT_MINUTES={elapsed.total_seconds() / 60:.2f}")
+                print(detail)
+                print(
+                    "NEXT=先處理不依賴正式庫的工作，待匯入狀態釐清或完成後續接。"  # noqa: RUF001
+                )
+                print(f"ERROR_CODE={RESUME_BLOCKED_EXIT}")
+                return RESUME_BLOCKED_EXIT
+            print("WARN=IMPORT_WAIT_LIMIT_REACHED; incomplete finish allowed after six hours.")
+        else:
+            print(f"WARN=FORMAL_READ_STATE_{state}; incomplete finish allowed.")
+    elif owner_import_exception:
+        print("WARN=OWNER_IMPORT_EXCEPTION; import wait guard bypassed.")
     resume_warning: str | None = None
     if outcome != "COMPLETED" and registered_conversation is not None:
         if registered_conversation.startswith("codex:"):
@@ -2632,6 +2787,8 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         "free_bytes_at_finish": free_bytes_at_finish,
         "large_files": [],
     }
+    if waiting_import:
+        record["waiting_on"] = "import"
     if inferred_done_before_finish:
         record["pr_merged_before_finish"] = True
     if review_paths:
@@ -2657,6 +2814,7 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
         print(f"AMENDED_PREVIOUS_DONE={previous_marker}")
     owner = _read_owner(path)
     output_root = _output_path_for_owner(owner, scratch_root) or path
+    _release_finished_task_clones(scratch_root, identifier)
     scan_warning: str | None = None
     try:
         large_files = _scan_large_files(
@@ -2718,6 +2876,50 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
     _print_free_space(free_bytes_at_finish, warn_low_space=scan_warning is None)
     _print_free_space_delta(_read_owner(path).get("free_bytes_at_start"), free_bytes_at_finish)
     return 0
+
+
+def _release_finished_task_clones(scratch_root: Path, identifier: str) -> None:
+    """Attempt release of only clone records owned by this completed task."""
+    candidates: list[tuple[Path, str]] = []
+    try:
+        for current, directories, files in os.walk(scratch_root, followlinks=False):
+            current_path = Path(current)
+            directories[:] = [
+                name for name in directories if not (current_path / name).is_symlink()
+            ]
+            for name in files:
+                if not name.endswith(".holder.json"):
+                    continue
+                sidecar = current_path / name
+                try:
+                    record: object = json.loads(sidecar.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError):
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and cast(dict[str, object], record).get("holder") == identifier
+                ):
+                    candidates.append((Path(str(sidecar)[: -len(".holder.json")]), identifier))
+    except OSError as exc:
+        print(f"CLONE_RELEASE_SCAN_FAILED={exc}")
+        return
+    print(f"OWNED_CLONES_PENDING={len(candidates)}")
+    for clone, holder in candidates:
+        command = (
+            f".venv/bin/python -B tools/msa_scratch_clone_guard.py release --clone "
+            f"{shlex.quote(str(clone))} --holder {shlex.quote(holder)}"
+        )
+        print(f"CLONE_RELEASE_COMMAND=cd -P {shlex.quote(str(REPOSITORY_ROOT))} && {command}")
+        try:
+            if __package__:
+                from . import msa_scratch_clone_guard
+            else:
+                import msa_scratch_clone_guard  # type: ignore[no-redef]
+            result = msa_scratch_clone_guard._release_cli(clone, holder, keep=False)  # pyright: ignore[reportPrivateUsage]
+            print(f"CLONE_RELEASE_RESULT={clone} exit={result}")
+        except Exception as exc:
+            detail = " ".join(str(exc).split()) or type(exc).__name__
+            print(f"CLONE_RELEASE_FAILED={clone}: {detail}")
 
 
 def _run_inner(args: _GuardArguments) -> int:
@@ -2846,15 +3048,12 @@ def _run_inner(args: _GuardArguments) -> int:
                     output_root_normalized,
                     output_root_ancestor_components,
                 ) = _output_root_identity(args.output_root, root.parent)
-                for guard_root in roots:
-                    for output_component in (
-                        *output_root_ancestor_components,
-                        output_root_component,
-                    ):
-                        claim_paths = scan.component_claim_paths(guard_root / output_component)
-                        if claim_paths:
-                            _print_duplicate(claim_paths[0])
-                            return 3
+                existing_output = scan.output_conflict(
+                    output_root_component, output_root_ancestor_components
+                )
+                if existing_output is not None:
+                    _print_duplicate(existing_output)
+                    return 3
                 (
                     validated_component,
                     validated_normalized,
@@ -3017,15 +3216,6 @@ def _run_inner(args: _GuardArguments) -> int:
                         return 3
 
         if output_root_component is not None:
-            for guard_root in roots:
-                for output_component in (
-                    *output_root_ancestor_components,
-                    output_root_component,
-                ):
-                    claim_paths = scan.component_claim_paths(guard_root / output_component)
-                    if claim_paths:
-                        _print_duplicate(claim_paths[0])
-                        return 3
             components.append(output_root_component)
 
         # A preview is never a reservation. Retain exclusive mkdir and rollback
@@ -3062,6 +3252,13 @@ def _run_inner(args: _GuardArguments) -> int:
                 key_descriptor = _registration_key_lock(root)
                 try:
                     fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+                    if output_root_component is not None:
+                        existing_output = _GuardScan(roots).output_conflict(
+                            output_root_component, output_root_ancestor_components
+                        )
+                        if existing_output is not None:
+                            _print_duplicate(existing_output)
+                            return 3
                     if args.pr is not None or branch_component is not None:
                         _, scan_error = scan.refresh_owner_paths()
                         if scan_error is not None:
@@ -3132,6 +3329,15 @@ def _run_inner(args: _GuardArguments) -> int:
         key_descriptor = _registration_key_lock(root)
         try:
             fcntl.flock(key_descriptor, fcntl.LOCK_EX)
+            if output_root_component is not None:
+                # A competing writer may have finished since the initial scan.
+                # Check the actual output claim before consulting cached owners.
+                existing_output = _GuardScan(roots).output_conflict(
+                    output_root_component, output_root_ancestor_components
+                )
+                if existing_output is not None:
+                    _print_duplicate(existing_output)
+                    return 3
             if args.pr is not None or branch_component is not None:
                 _, scan_error = scan.refresh_owner_paths()
                 if scan_error is not None:

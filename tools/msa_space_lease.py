@@ -65,6 +65,7 @@ GIB = 1024**3
 HEAVY_MIN_GIB = 3.0
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 _MAX_LEASE_BYTES = sys.maxsize
+_IMPORT_LEASE_CODE = re.compile(r"msa-(?:merge-import|import-queue)-\d+")
 IDLE_TIMEOUT_MINUTES = 30
 MAX_HEAVY_LEASES = 2
 WAIT_POLL_SECONDS = 30
@@ -280,9 +281,14 @@ def _validated_path(value: str) -> Path:
     return resolved
 
 
+def validate_lease_path(value: str) -> str:
+    """Validate and resolve a tracked path for space leases."""
+    return str(_validated_path(value))
+
+
 def _path_argument(value: str) -> str:
     try:
-        return str(_validated_path(value))
+        return validate_lease_path(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -324,9 +330,27 @@ def _allocated_bytes(paths: list[str]) -> _AllocationSize:
     return _AllocationSize(allocated_bytes, fallback_files)
 
 
+def _held_by_running_import(lease: Lease) -> bool:
+    """Whether another live process is importing into the files of this lease.
+
+    Reading the APFS private size of a large clone delays every write to that file.
+    One check of the 22 GB import preview held back a formal import for minutes.
+    """
+    pid = lease["pid"]
+    return (
+        pid is not None
+        and pid != os.getpid()
+        and _IMPORT_LEASE_CODE.fullmatch(lease["code"]) is not None
+        and _audit_pid(pid) != "PID_GONE"
+    )
+
+
 def _lease_usage(lease: Lease) -> tuple[int, int]:
     paths = lease.get("paths")
     if paths is None:
+        return 0, 0
+    if _held_by_running_import(lease):
+        # Counting nothing as used keeps the whole reservation, which never frees extra space.
         return 0, 0
     measured = _allocated_bytes(paths)
     fallback_files = getattr(measured, "fallback_files", 0)
@@ -386,6 +410,8 @@ def _lease_usage_suffix(
     paths = lease.get("paths", [])
     if not paths:
         return ""
+    if _held_by_running_import(lease):
+        return " used_bytes=UNMEASURED used_gib=UNMEASURED measurement=匯入進行中"
     if usage_by_lease is None:
         used_bytes, fallback_files = _lease_usage(lease)
     else:
@@ -565,7 +591,7 @@ def _audit_record(
                 missing_paths.append(str(path))
             else:
                 existing_paths.append(str(path))
-        if paths:
+        if paths and not _held_by_running_import(lease):
             measured = _allocated_bytes(paths)
             private_bytes = int(measured)
             fallback_files = getattr(measured, "fallback_files", 0)
@@ -1750,6 +1776,124 @@ def _release(root: Path, args: argparse.Namespace) -> int:
         else:
             print(f"RELEASED {args.code}")
     return 0
+
+
+def can_acquire_lease(
+    root: Path,
+    *,
+    code: str,
+    need_gib: float,
+    paths: Sequence[str] = (),
+    max_heavy: int = MAX_HEAVY_LEASES,
+) -> tuple[bool, str]:
+    """Check whether a space lease can be acquired right now without creating one."""
+    validated_paths = [validate_lease_path(path) for path in paths]
+    while True:
+        snapshot = _lease_snapshot(root)
+        if snapshot is None:
+            continue
+        leases, signature = snapshot
+        if any(lease["code"] == code for lease in leases):
+            if not _lease_roster_matches(root, signature):
+                continue
+            return False, "DUPLICATE"
+        if _find_apfs_clone_paths(validated_paths):
+            if not _lease_roster_matches(root, signature):
+                continue
+            return False, "APFS_CLONE_IN_PATH"
+        now = _now_taipei()
+        wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
+        guard_snapshot = _guard_snapshot(now)
+        states = _lease_states(leases, now, root, wake_time, guard_snapshot)
+        active = [lease for lease, state in states if state.counted]
+        usage_by_lease = _lease_usage_snapshot(states)
+        decision = _reservation_decision(
+            active,
+            _read_available_bytes(),
+            need_gib,
+            max_heavy,
+            usage_by_lease,
+        )
+        if not _lease_roster_matches(root, signature):
+            continue
+        return decision.allowed, decision.reason
+
+
+def acquire_lease(
+    root: Path,
+    *,
+    code: str,
+    need_gib: float,
+    paths: Sequence[str] = (),
+    pid: int | None = None,
+    max_heavy: int = MAX_HEAVY_LEASES,
+    hours: float = 12.0,
+) -> tuple[bool, str]:
+    """Atomically acquire a space lease, measuring existing leases outside the lock."""
+    validated_paths = list(dict.fromkeys(validate_lease_path(path) for path in paths))
+    while True:
+        observed = _locked_lease_snapshot(root)
+        if observed is None:
+            continue
+        leases, signature = observed
+        if any(lease["code"] == code for lease in leases):
+            if not _lease_roster_matches(root, signature):
+                continue
+            return False, "DUPLICATE"
+        if _find_apfs_clone_paths(validated_paths):
+            if not _lease_roster_matches(root, signature):
+                continue
+            return False, "APFS_CLONE_IN_PATH"
+        now = _now_taipei()
+        wake_time = msa_run_guard._recent_wake_time(now)  # pyright: ignore[reportPrivateUsage]
+        guard_snapshot = _guard_snapshot(now)
+        states = _lease_states(leases, now, root, wake_time, guard_snapshot)
+        usage_by_lease = _lease_usage_snapshot(states)
+        active = [lease for lease, state in states if state.counted]
+        decision = _reservation_decision(
+            active,
+            _read_available_bytes(),
+            need_gib,
+            max_heavy,
+            usage_by_lease,
+        )
+        with _locked(root):
+            if _lease_roster_signature(root) != signature:
+                continue
+            if not decision.allowed:
+                return False, decision.reason
+            lease: Lease = {
+                "code": code,
+                "need_gib": need_gib,
+                "pid": pid,
+                "created_at": now.isoformat(),
+                "expires_at": (now + dt.timedelta(hours=hours)).isoformat(),
+            }
+            if validated_paths:
+                lease["paths"] = validated_paths
+            try:
+                fd = os.open(
+                    root / f"{code}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+            except FileExistsError:
+                return False, "DUPLICATE"
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(lease, output, ensure_ascii=False)
+                output.write("\n")
+            return True, "ACQUIRED"
+
+
+def release_lease(root: Path, *, code: str) -> bool:
+    """Release a space lease if present, without creating missing lease roots."""
+    if not root.exists():
+        return False
+    with _locked(root):
+        target = root / f"{code}.json"
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            return False
+        return True
 
 
 def _parser() -> argparse.ArgumentParser:

@@ -30,6 +30,7 @@ from contextlib import (
     closing,
     contextmanager,
     nullcontext,
+    redirect_stderr,
     suppress,
 )
 from dataclasses import replace as dataclass_replace
@@ -45,6 +46,8 @@ if __package__:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.msa_main_freshness import check_main_freshness, check_official_tool_version
+
+from tools import msa_merge_runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -86,6 +89,7 @@ from lottolab.infrastructure.persistence.replay_stage_manifest import (
 from lottolab.interfaces.api.replay_backfill import create_replay_backfill_router
 from lottolab.interfaces.cli.heavy_slot_dispatch import (
     maybe_exec_under_slot,
+    require_space_before_queue,
 )
 from lottolab.interfaces.cli.power_status import owner_confirmation_power_reminder
 from lottolab.interfaces.cli.replay_backfill import (
@@ -176,17 +180,22 @@ if __package__:
     )
     from .msa_merge_safety import (
         BackupArtifact,
+        FileIdentity,
         IntegrityEvidence,
+        WholeDbReadTracker,
         _clonefile,
         _exchange_files,
+        _integrity_evidence_digest,
         _rename_exclusive,
         clone_space_requirement,
         create_backup,
+        file_identity,
         full_copy_space_requirement,
         promote_preview_with_backup,
         restore_backup,
         sync_directory,
         verify_database_integrity,
+        verify_file_unchanged,
     )
     from .msa_merge_space import (
         SpaceEstimate,
@@ -211,17 +220,22 @@ else:
     )
     from tools.msa_merge_safety import (
         BackupArtifact,
+        FileIdentity,
         IntegrityEvidence,
+        WholeDbReadTracker,
         _clonefile,
         _exchange_files,
+        _integrity_evidence_digest,
         _rename_exclusive,
         clone_space_requirement,
         create_backup,
+        file_identity,
         full_copy_space_requirement,
         promote_preview_with_backup,
         restore_backup,
         sync_directory,
         verify_database_integrity,
+        verify_file_unchanged,
     )
     from tools.msa_merge_space import (
         SpaceEstimate,
@@ -233,6 +247,13 @@ else:
         lease_root,
         require_space,
     )
+
+
+def _accepts_read_tracker(function: Callable[..., Any]) -> bool:
+    """True for the real helpers; test doubles with the old signature keep old behaviour."""
+    import inspect
+
+    return "tracker" in inspect.signature(function).parameters
 
 
 def _sha256(path: Path) -> str:
@@ -354,6 +375,83 @@ def _interrupt_to_exception() -> Generator[None]:
             signal.signal(signum, handler)
 
 
+class PendingBatchIntegrityCheckError(ValueError):
+    """The target database has writes waiting for a batch-level full integrity check."""
+
+
+def _batch_integrity_marker(target: Path) -> Path:
+    directory = target.parent
+    if target.parent.name == "databases" and target.parent.parent.name == "data":
+        root = canonical_project_root()
+        if target.parent == root / "data" / "databases":
+            directory = root / ".task-data" / "_scratch" / "msa-merge-batch-integrity"
+    return directory / f".{target.name}.pending-batch-check.json"
+
+
+def _batch_check_recovery_command(target: Path, clone_target: Path | None = None) -> str:
+    root = canonical_project_root()
+    effective_clone = clone_target
+    if effective_clone is None:
+        try:
+            if target != _registered_backfill_database():
+                effective_clone = target
+        except Exception:
+            effective_clone = target
+    command = [
+        str(root / ".venv/bin/python"),
+        "-B",
+        "tools/msa_import_queue.py",
+        "complete-batch-check",
+    ]
+    if effective_clone is not None:
+        command.extend(["--clone-target", str(effective_clone)])
+    return f"cd {shlex.quote(str(root))} && {shlex.join(command)}"
+
+
+def _check_batch_integrity_pending(
+    target: Path, *, allowed_batch_run_id: str | None = None
+) -> None:
+    batch_marker = _batch_integrity_marker(target)
+    if not os.path.lexists(batch_marker):
+        return
+    command = _batch_check_recovery_command(target)
+    if batch_marker.is_symlink() or not batch_marker.is_file():
+        raise PendingBatchIntegrityCheckError(
+            f"目標資料庫處於待整批檢查狀態（標記檔異常：{batch_marker}）；"  # noqa: RUF001
+            f"拒絕所有新匯入。唯一補檢查指令：{command}"  # noqa: RUF001
+        )
+    write_state = "標記未提供有效 written_items"
+    try:
+        raw: object = json.loads(batch_marker.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("marker is not a JSON object")
+        data = cast(dict[str, object], raw)
+        run_id = data.get("run_id")
+        marker_target = data.get("target")
+        status = data.get("status")
+        written_items = data.get("written_items")
+        if isinstance(written_items, list):
+            write_state = "已有寫入" if written_items else "零寫入 (待 run 核對 SHA-256)"
+        if (
+            allowed_batch_run_id is not None
+            and status == "PENDING_BATCH_CHECK"
+            and isinstance(run_id, str)
+            and run_id == allowed_batch_run_id
+            and isinstance(marker_target, str)
+            and marker_target == str(target)
+        ):
+            return
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise PendingBatchIntegrityCheckError(
+            f"目標資料庫處於待整批檢查狀態（標記檔無法解析：{exc}）；"  # noqa: RUF001
+            f"拒絕所有新匯入。唯一補檢查指令：{command}"  # noqa: RUF001
+        ) from exc
+    raise PendingBatchIntegrityCheckError(
+        f"目標資料庫處於待整批檢查狀態（{write_state}；標記：{batch_marker}）；"  # noqa: RUF001
+        f"拒絕所有新匯入。唯一補檢查指令：{command}"  # noqa: RUF001
+    )
+
+
 def _promotion_recovery_marker(target: Path) -> Path:
     directory = target.parent
     if target.parent.name == "databases" and target.parent.parent.name == "data":
@@ -363,7 +461,13 @@ def _promotion_recovery_marker(target: Path) -> Path:
     return directory / f".{target.name}.promote-recovery.json"
 
 
-def _check_recovery_needed(target: Path, lease: Path | None = None) -> None:
+def _check_recovery_needed(
+    target: Path,
+    lease: Path | None = None,
+    *,
+    allowed_batch_run_id: str | None = None,
+) -> None:
+    _check_batch_integrity_pending(target, allowed_batch_run_id=allowed_batch_run_id)
     marker = _promotion_recovery_marker(target)
     if marker.exists() or marker.is_symlink():
         raise ValueError("preview promotion recovery marker exists; run --recover-check")
@@ -1057,6 +1161,7 @@ def _run_source_preflight(
     accept_activated_holds: bool = False,
     take_over_lineage: bool = False,
 ) -> int:
+    _check_batch_integrity_pending(_registered_backfill_database())
     return run_source_preflight(
         source,
         _source_preflight_hooks(
@@ -1158,12 +1263,42 @@ def _repair_estimate(source: Path, target: Path, counts: Counter[str]) -> SpaceE
     )
 
 
+def _source_preflight_required_bytes(source: Path, clone_target: Path | None) -> int:
+    """Compute the read-only space threshold before a merge check joins the slot queue."""
+    root = canonical_project_root()
+    target = (
+        _registered_backfill_database()
+        if clone_target is None
+        else _validated_clone_target(clone_target, root)
+    )
+    resolved_source = _resolve_stage_source(source)
+    if resolved_source == target:
+        raise ValueError("stage and target must differ")
+    if _is_repair_delta_source(resolved_source):
+        manifest, _delta_hash, _manifest_hash, counts = _repair_delta_info(
+            resolved_source,
+            target=target,
+        )
+        if _sha256(target) != manifest["target_sha256"]:
+            raise ValueError("target changed after repair preflight")
+        estimate = _repair_estimate(resolved_source, target, counts)
+    else:
+        stage_size = resolved_source.stat().st_size
+        estimate = estimate_stage(
+            resolved_source,
+            target,
+            floor_bytes=clone_space_requirement(stage_size),
+        )
+    return estimate.required_bytes
+
+
 def _repair_preflight(source: Path) -> int:
     root = canonical_project_root()
     registry = verify_registry(root)
     if registry.status != "OK":
         raise ValueError(f"registry verification is {registry.status}")
     target = _registered_backfill_database()
+    _check_batch_integrity_pending(target)
     require_project_database_write_ready(target)
     manifest, delta_hash, manifest_hash, counts = _repair_delta_info(source, target=target)
     target_hash = _sha256(target)
@@ -1199,6 +1334,7 @@ def _merge_repair_delta(source: Path) -> int:
     if registry.status != "OK":
         raise ValueError(f"registry verification is {registry.status}")
     target = _registered_backfill_database()
+    _check_batch_integrity_pending(target)
     require_project_database_write_ready(target)
     source = _resolve_stage_source(source)
     manifest, stage_hash, manifest_hash, counts = _repair_delta_info(source, target=target)
@@ -1348,7 +1484,19 @@ def _backup(
     preserve_failed: bool = False,
     require_clone: bool = False,
     integrity_evidence: IntegrityEvidence | None = None,
+    expected_target_sha256: str | None = None,
+    expected_target_identity: FileIdentity | None = None,
+    writer_lock_held: bool = False,
+    tracker: WholeDbReadTracker | None = None,
 ) -> BackupArtifact:
+    extra_kwargs: dict[str, Any] = {}
+    if _accepts_read_tracker(create_backup):
+        extra_kwargs = {
+            "expected_target_sha256": expected_target_sha256,
+            "expected_target_identity": expected_target_identity,
+            "writer_lock_held": writer_lock_held,
+            "tracker": tracker,
+        }
     if require_clone:
         if preserve_failed:
             return create_backup(
@@ -1358,6 +1506,7 @@ def _backup(
                 preserve_failed=True,
                 require_clone=True,
                 integrity_evidence=integrity_evidence,
+                **extra_kwargs,
             )
         return create_backup(
             target,
@@ -1365,6 +1514,7 @@ def _backup(
             workload_bytes=workload_bytes,
             require_clone=True,
             integrity_evidence=integrity_evidence,
+            **extra_kwargs,
         )
     if preserve_failed:
         return create_backup(
@@ -1373,9 +1523,14 @@ def _backup(
             workload_bytes=workload_bytes,
             preserve_failed=True,
             integrity_evidence=integrity_evidence,
+            **extra_kwargs,
         )
     return create_backup(
-        target, backup, workload_bytes=workload_bytes, integrity_evidence=integrity_evidence
+        target,
+        backup,
+        workload_bytes=workload_bytes,
+        integrity_evidence=integrity_evidence,
+        **extra_kwargs,
     )
 
 
@@ -1384,6 +1539,75 @@ class _ImportTargetSnapshot(NamedTuple):
     sha256: str
     rows: dict[str, int]
     integrity: IntegrityEvidence
+    file_identity: FileIdentity | None = None
+
+
+def _default_changelog_path(target: Path, *, clone_target: Path | None = None) -> Path:
+    if clone_target is not None:
+        return target.parent / "clone-merge-changelog.jsonl"
+    try:
+        if target == _registered_backfill_database():
+            return canonical_project_root() / "data" / "databases" / "MERGE_CHANGELOG.jsonl"
+    except Exception:
+        pass
+    return target.parent / "clone-merge-changelog.jsonl"
+
+
+def _changelog_integrity_evidence(
+    target: Path, target_sha256: str, changelog_path: Path | None
+) -> IntegrityEvidence | None:
+    """Reuse prior integrity_check only when the last changelog entry is a matching import."""
+    if changelog_path is None or changelog_path.is_symlink() or not changelog_path.is_file():
+        return None
+    try:
+        lines = [
+            line
+            for line in changelog_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if not lines:
+            return None
+        parsed: object = json.loads(lines[-1])
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    record = cast(dict[str, object], parsed)
+    if record.get("target") != str(target):
+        return None
+    after_sha256 = record.get("after_sha256")
+    if (
+        not isinstance(after_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", after_sha256) is None
+        or after_sha256 != target_sha256
+    ):
+        return None
+    operation = record.get("operation")
+    if operation not in {
+        "merge_and_activate_single_version_cohorts",
+        "import_queue_batch_integrity_check",
+    }:
+        return None
+    explicit_check = record.get("integrity_check", "ok")
+    if explicit_check not in ("ok", True):
+        return None
+    if operation == "merge_and_activate_single_version_cohorts":
+        # Legacy records omit integrity_check, but this operation writes its
+        # record only after _verify_target_integrity succeeds.
+        stage_sha256 = record.get("stage_sha256")
+        if (
+            not isinstance(stage_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", stage_sha256) is None
+        ):
+            return None
+    elif explicit_check != "ok":
+        return None
+    return IntegrityEvidence(
+        database_sha256=target_sha256,
+        check="integrity_check",
+        result="ok",
+        evidence_sha256=_integrity_evidence_digest(target_sha256, "integrity_check", "ok"),
+    )
 
 
 def _announce_pre_confirmation_check() -> None:
@@ -1396,12 +1620,55 @@ def _announce_pre_confirmation_check() -> None:
 
 
 def _prepare_import_target(
-    target: Path, *, check_foreign_keys: bool = False
+    target: Path,
+    *,
+    check_foreign_keys: bool = False,
+    changelog_path: Path | None = None,
+    writer_lock_held: bool = False,
+    tracker: WholeDbReadTracker | None = None,
+    allow_changelog_reuse: bool = True,
 ) -> _ImportTargetSnapshot:
     """Run stable integrity and foreign-key checks before the owner confirms a write."""
     if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("target has SQLite sidecars; refusing a hash-bound integrity snapshot")
-    integrity = verify_database_integrity(target)
+    before_identity = file_identity(target)
+    target_sha256 = _sha256(target)
+    if tracker is not None:
+        tracker.record_read("pre_confirmation", "prepare_target_initial", "sha256", "initial_hash")
+    after_identity = file_identity(target)
+    if before_identity != after_identity:
+        raise ValueError("target changed while preparing the import snapshot")
+    resolved_changelog = (
+        changelog_path
+        if changelog_path is not None
+        else _default_changelog_path(target)
+    )
+    cached_integrity = (
+        _changelog_integrity_evidence(target, target_sha256, resolved_changelog)
+        if allow_changelog_reuse
+        else None
+    )
+    if cached_integrity is not None:
+        integrity = cached_integrity
+        if tracker is not None:
+            tracker.record_skipped(
+                "pre_confirmation",
+                "prepare_target_quick_check",
+                "quick_check",
+                "changelog_after_sha256+integrity_check",
+            )
+    elif _accepts_read_tracker(verify_database_integrity):
+        integrity = verify_database_integrity(
+            target,
+            writer_lock_held=writer_lock_held,
+            known_sha256=target_sha256,
+            known_identity=after_identity,
+            tracker=tracker,
+            phase="pre_confirmation",
+            hash_file=_sha256,
+        )
+    else:
+        integrity = verify_database_integrity(target)
     with closing(_readonly(target)) as connection:
         connection.execute("BEGIN")
         if (
@@ -1410,9 +1677,20 @@ def _prepare_import_target(
         ):
             raise ValueError("target has foreign-key violations before confirmation")
         rows = {table: _table_count(connection, table) for table in _MERGE_TABLES}
-    if _sha256(target) != integrity.database_sha256:
+    if not verify_file_unchanged(
+        target,
+        expected_sha256=integrity.database_sha256,
+        expected_identity=after_identity,
+        writer_lock_held=writer_lock_held,
+        phase="pre_confirmation",
+        step="prepare_target_after_counts",
+        tracker=tracker,
+        hash_file=_sha256,
+    ):
         raise ValueError("target changed while preparing the import snapshot")
-    return _ImportTargetSnapshot(integrity.database_sha256, rows, integrity)
+    return _ImportTargetSnapshot(integrity.database_sha256, rows, integrity, after_identity)
+
+
 
 
 def _import_stage_from_snapshot(
@@ -1497,6 +1775,102 @@ def _import_stage_from_snapshot(
 
 def _restore(backup: Path, target: Path, original_hash: str) -> None:
     restore_backup(backup, target, original_hash)
+
+
+def _verify_inserted_rows_foreign_keys(source: Path, target: Path) -> None:
+    """Verify foreign-key integrity only for rows present in ``source``."""
+    def _quote(identifier: str) -> str:
+        return '"' + identifier.replace('"', '""') + '"'
+
+    with closing(_readonly(target)) as connection:
+        connection.execute("ATTACH DATABASE ? AS stage", (source.as_uri() + "?mode=ro",))
+        try:
+            for table in _MERGE_TABLES:
+                fk_rows = connection.execute(
+                    f"PRAGMA main.foreign_key_list({_quote(table)})"
+                ).fetchall()
+                if not fk_rows:
+                    continue
+                grouped: dict[int, tuple[str, list[tuple[int, str, str | None]]]] = {}
+                for row in fk_rows:
+                    fk_id = int(row[0])
+                    seq = int(row[1])
+                    parent = str(row[2])
+                    from_col = str(row[3])
+                    to_col = str(row[4]) if row[4] is not None else None
+                    entry = grouped.setdefault(fk_id, (parent, []))
+                    entry[1].append((seq, from_col, to_col))
+                stage_pk_rows = sorted(
+                    (
+                        (int(row[5]), str(row[1]))
+                        for row in connection.execute(
+                            f"PRAGMA stage.table_info({_quote(table)})"
+                        ).fetchall()
+                        if int(row[5]) > 0
+                    ),
+                    key=lambda item: item[0],
+                )
+                pk_columns = [name for _, name in stage_pk_rows]
+                for parent, cols in grouped.values():
+                    cols.sort(key=lambda item: item[0])
+                    parent_pk_cols = [
+                        str(row[1])
+                        for row in sorted(
+                            (
+                                r
+                                for r in connection.execute(
+                                    f"PRAGMA main.table_info({_quote(parent)})"
+                                ).fetchall()
+                                if int(r[5]) > 0
+                            ),
+                            key=lambda item: int(item[5]),
+                        )
+                    ]
+                    pairs: list[tuple[str, str]] = []
+                    for seq, from_col, to_col in cols:
+                        resolved_to = (
+                            to_col if to_col is not None else parent_pk_cols[seq]
+                        )
+                        pairs.append((from_col, resolved_to))
+                    not_null = " AND ".join(
+                        f"s.{_quote(fc)} IS NOT NULL" for fc, _ in pairs
+                    )
+                    parent_match = " AND ".join(
+                        f"p.{_quote(tc)} = s.{_quote(fc)}" for fc, tc in pairs
+                    )
+                    stage_violation = connection.execute(
+                        f"SELECT 1 FROM stage.{_quote(table)} s "
+                        f"WHERE ({not_null}) AND NOT EXISTS ("
+                        f"SELECT 1 FROM main.{_quote(parent)} p WHERE {parent_match}"
+                        ") LIMIT 1"
+                    ).fetchone()
+                    if stage_violation is not None:
+                        raise ValueError(
+                            f"inserted rows in {table} have foreign-key violations"
+                        )
+                    if pk_columns:
+                        pk_match = " AND ".join(
+                            f"m.{_quote(col)} = s.{_quote(col)}" for col in pk_columns
+                        )
+                        m_not_null = " AND ".join(
+                            f"m.{_quote(fc)} IS NOT NULL" for fc, _ in pairs
+                        )
+                        m_parent_match = " AND ".join(
+                            f"p.{_quote(tc)} = m.{_quote(fc)}" for fc, tc in pairs
+                        )
+                        main_violation = connection.execute(
+                            f"SELECT 1 FROM stage.{_quote(table)} s "
+                            f"JOIN main.{_quote(table)} m ON {pk_match} "
+                            f"WHERE ({m_not_null}) AND NOT EXISTS ("
+                            f"SELECT 1 FROM main.{_quote(parent)} p WHERE {m_parent_match}"
+                            ") LIMIT 1"
+                        ).fetchone()
+                        if main_violation is not None:
+                            raise ValueError(
+                                f"inserted rows in {table} have foreign-key violations"
+                            )
+        finally:
+            connection.execute("DETACH DATABASE stage")
 
 
 def _verify_target_integrity(target: Path) -> None:
@@ -4197,9 +4571,31 @@ def _merge_and_activate_single_version_cohorts(
     confirmation: Callable[[dict[str, Any]], bool] | None = None,
     allow_source_mismatch: tuple[str, ...] = (),
     backup_path: Path | None = None,
+    defer_full_integrity_check: bool = False,
+    defer_source_cleanup: bool = False,
+    batch_run_id: str | None = None,
+    batch_record_observer: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Lease ordinary writes before preflight; preserve preview promotion semantics."""
-    batch_mode = preview_observer is not None or confirmation is not None or backup_path is not None
+    batch_mode = (
+        preview_observer is not None
+        or confirmation is not None
+        or backup_path is not None
+        or defer_full_integrity_check
+        or defer_source_cleanup
+        or batch_run_id is not None
+    )
+    if (defer_full_integrity_check or defer_source_cleanup) and (
+        not execute
+        or confirmation is None
+        or backup_path is None
+        or promote_preview
+        or not batch_run_id
+    ):
+        raise ValueError(
+            "deferred batch integrity check requires execute=True, confirmation, "
+            "backup_path, batch_run_id, and non-promote_preview mode"
+        )
     if promote_preview and batch_mode:
         raise ValueError("preview promotion does not support the import queue")
     if not execute or promote_preview:
@@ -4216,6 +4612,10 @@ def _merge_and_activate_single_version_cohorts(
                 backup_path=backup_path,
                 promote_preview=promote_preview,
                 cleanup=cleanup,
+                defer_full_integrity_check=defer_full_integrity_check,
+                defer_source_cleanup=defer_source_cleanup,
+                batch_run_id=batch_run_id,
+                batch_record_observer=batch_record_observer,
             )
 
     root = canonical_project_root()
@@ -4263,6 +4663,10 @@ def _merge_and_activate_single_version_cohorts(
             space_code=space_code,
             backup_path=approved_backup,
             preview_path=preview,
+            defer_full_integrity_check=defer_full_integrity_check,
+            defer_source_cleanup=defer_source_cleanup,
+            batch_run_id=batch_run_id,
+            batch_record_observer=batch_record_observer,
         )
 
 
@@ -4281,6 +4685,10 @@ def _merge_and_activate_single_version_cohorts_impl(
     preview_path: Path | None = None,
     promote_preview: bool = False,
     cleanup: ExitStack | None = None,
+    defer_full_integrity_check: bool = False,
+    defer_source_cleanup: bool = False,
+    batch_run_id: str | None = None,
+    batch_record_observer: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Merge one stage and activate its eligible single-version cohorts atomically."""
     root = canonical_project_root()
@@ -4306,7 +4714,7 @@ def _merge_and_activate_single_version_cohorts_impl(
     )
     lease = recovery_directory / f"{target.name}.lease.json"
     if execute:
-        _check_recovery_needed(target, lease)
+        _check_recovery_needed(target, lease, allowed_batch_run_id=batch_run_id)
 
     source = _resolve_stage_source(source_arg)
     if source == target:
@@ -4344,11 +4752,25 @@ def _merge_and_activate_single_version_cohorts_impl(
         else target.parent / "lineage-evidence"
     )
     stage_run_ids = set(cast(list[str], manifest["run_ids"]))
+    read_tracker = WholeDbReadTracker() if execute and not promote_preview else None
+    changelog_path = _default_changelog_path(target, clone_target=clone_target)
     if execute:
         _announce_pre_confirmation_check()
-    prepared_target_snapshot = (
-        _prepare_import_target(target, check_foreign_keys=promote_preview) if execute else None
-    )
+    if not execute:
+        prepared_target_snapshot = None
+    elif _accepts_read_tracker(_prepare_import_target):
+        prepared_target_snapshot = _prepare_import_target(
+            target,
+            check_foreign_keys=promote_preview,
+            changelog_path=None if promote_preview else changelog_path,
+            writer_lock_held=bool(not promote_preview and import_lock is not None),
+            tracker=read_tracker,
+            allow_changelog_reuse=not promote_preview,
+        )
+    else:
+        prepared_target_snapshot = _prepare_import_target(
+            target, check_foreign_keys=promote_preview
+        )
     if prepared_target_snapshot is None:
         with closing(_readonly(target)) as connection:
             connection.execute("BEGIN")
@@ -4442,7 +4864,20 @@ def _merge_and_activate_single_version_cohorts_impl(
     )
     if execute and (
         prepared_target_snapshot is None
-        or _sha256(target) != prepared_target_snapshot.sha256
+        or (
+            _sha256(target) != prepared_target_snapshot.sha256
+            if promote_preview
+            else not verify_file_unchanged(
+                target,
+                expected_sha256=prepared_target_snapshot.sha256,
+                expected_identity=prepared_target_snapshot.file_identity,
+                writer_lock_held=import_lock is not None,
+                phase="pre_confirmation",
+                step="pre_confirmation_after_space_wait",
+                tracker=read_tracker,
+                hash_file=_sha256,
+            )
+        )
         or source_database_hash(source) != stage_hash
         or _sha256(manifest_path) != manifest_hash
     ):
@@ -4516,7 +4951,7 @@ def _merge_and_activate_single_version_cohorts_impl(
         # _lease above has just created this task's lease. Its exclusive
         # creation already rejected a pre-existing lease; passing it here
         # would reject our own lease before any import work can begin.
-        _check_recovery_needed(target)
+        _check_recovery_needed(target, allowed_batch_run_id=batch_run_id)
         if promote_preview:
             assert cleanup is not None
             if any(Path(f"{target}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal")):
@@ -4720,7 +5155,16 @@ def _merge_and_activate_single_version_cohorts_impl(
             or locked_pending != predicted_pending
         ):
             raise ValueError("import or activation plan changed after confirmation")
-        if prepared_target_snapshot is None or _sha256(target) != prepared_target_snapshot.sha256:
+        if prepared_target_snapshot is None or not verify_file_unchanged(
+            target,
+            expected_sha256=prepared_target_snapshot.sha256,
+            expected_identity=prepared_target_snapshot.file_identity,
+            writer_lock_held=import_lock is not None,
+            phase="post_confirmation",
+            step="post_confirmation_after_locked_preview",
+            tracker=read_tracker,
+            hash_file=_sha256,
+        ):
             raise ValueError("target changed after confirmation")
         _require_import_space(
             estimate,
@@ -4733,14 +5177,28 @@ def _merge_and_activate_single_version_cohorts_impl(
             wait_if_insufficient=False,
         )
 
-        backup_artifact = _backup(
-            target,
-            backup,
-            workload_bytes=source.stat().st_size,
-            preserve_failed=clone_target is not None,
-            require_clone=True,
-            integrity_evidence=prepared_target_snapshot.integrity,
-        )
+        if _accepts_read_tracker(_backup):
+            backup_artifact = _backup(
+                target,
+                backup,
+                workload_bytes=source.stat().st_size,
+                preserve_failed=clone_target is not None,
+                require_clone=True,
+                integrity_evidence=prepared_target_snapshot.integrity,
+                expected_target_sha256=prepared_target_snapshot.sha256,
+                expected_target_identity=prepared_target_snapshot.file_identity,
+                writer_lock_held=import_lock is not None,
+                tracker=read_tracker,
+            )
+        else:
+            backup_artifact = _backup(
+                target,
+                backup,
+                workload_bytes=source.stat().st_size,
+                preserve_failed=clone_target is not None,
+                require_clone=True,
+                integrity_evidence=prepared_target_snapshot.integrity,
+            )
         original_hash = backup_artifact.original_sha256
         if original_hash != prepared_target_snapshot.sha256:
             raise ValueError("backup does not match the approved target snapshot")
@@ -4795,13 +5253,30 @@ def _merge_and_activate_single_version_cohorts_impl(
                 clone_target is not None,
                 allow_identical_overlap,
             )
-            _verify_target_integrity(target)
+            if defer_full_integrity_check:
+                _verify_inserted_rows_foreign_keys(source, target)
+            else:
+                _verify_target_integrity(target)
+                if read_tracker is not None:
+                    read_tracker.record_read(
+                        "post_confirmation",
+                        "post_write_integrity",
+                        "integrity_check",
+                        "full_integrity_check",
+                    )
             if (
                 source_database_hash(source) != stage_hash
                 or _sha256(manifest_path) != manifest_hash
             ):
                 raise ValueError("stage or manifest changed before changelog")
             after_hash = _sha256(target)
+            if read_tracker is not None:
+                read_tracker.record_read(
+                    "post_confirmation",
+                    "post_write_after_hash",
+                    "sha256",
+                    "changelog_after_sha256",
+                )
             record: dict[str, Any] = {
                 "time_utc": datetime.now(UTC).isoformat(),
                 "task_id": manifest["task_id"],
@@ -4829,6 +5304,11 @@ def _merge_and_activate_single_version_cohorts_impl(
                 "source_parity_skipped": source_parity_guard.skipped_keys,
                 "source_parity_allowed": source_parity_guard.allowed_keys,
             }
+            if defer_full_integrity_check:
+                record["integrity_check"] = "deferred"
+                record["foreign_key_check"] = "inserted_rows_only"
+                record["batch_integrity_check"] = "pending"
+                record["batch_run_id"] = batch_run_id
             if activated_holds:
                 record["accepted_activated_holds"] = ["|".join(hold) for hold in activated_holds]
             log_path = (
@@ -4837,6 +5317,30 @@ def _merge_and_activate_single_version_cohorts_impl(
                 else target.parent / "clone-merge-changelog.jsonl"
             )
             _append_log(log_path, record)
+            if batch_record_observer is not None:
+                created_evidence = [
+                    {
+                        "path": str(candidate.source_path),
+                        "sha256": hashlib.sha256(candidate.manifest_bytes).hexdigest(),
+                    }
+                    for candidate in predicted_plan.candidates
+                    if candidate.source_path not in preexisting_evidence
+                ]
+                batch_record_observer(
+                    {
+                        "task_id": str(manifest["task_id"]),
+                        "before_sha256": original_hash,
+                        "after_sha256": after_hash,
+                        "backup": str(backup),
+                        "source": str(source),
+                        "manifest": str(manifest_path),
+                        "stage_sha256": stage_hash,
+                        "manifest_sha256": manifest_hash,
+                        "created_evidence_files": created_evidence,
+                        "evidence_directory": str(evidence_directory),
+                        "evidence_directory_existed": evidence_directory_existed,
+                    }
+                )
         except BaseException:
             _restore(backup, target, original_hash)
             for candidate in predicted_plan.candidates:
@@ -4854,7 +5358,7 @@ def _merge_and_activate_single_version_cohorts_impl(
                     evidence_directory.rmdir()
             raise
 
-    if clone_target is None:
+    if clone_target is None and not defer_source_cleanup:
         source.unlink()
         manifest_path.unlink()
     print(
@@ -4865,6 +5369,8 @@ def _merge_and_activate_single_version_cohorts_impl(
         f"backup: {backup} ({backup_artifact.kind})"
     )
     print(completion_note(estimate, backup))
+    if read_tracker is not None:
+        print(read_tracker.format_summary())
     _post_merge_reclaim_hint(root)
     return 0
 
@@ -5026,6 +5532,8 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         )
     args = parser.parse_args(argv)
     if args.status:
+        from tools import msa_import_queue
+
         print(
             format_merge_status(
                 canonical_project_root()
@@ -5035,6 +5543,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                 / "latest.json"
             )
         )
+        print(msa_import_queue.format_queue_status())
         return 0
     named_selection_mode = args.activate_single_version_cohorts or (
         args.chain_multi_version_cohorts and args.terminal_evidence_only
@@ -5120,10 +5629,21 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
     if args.check and args.execute:
         parser.error("--check and --execute cannot be combined")
     if argv is None and args.check:
-        queued = maybe_exec_under_slot(
-            "msa-merge-check",
-            [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
-        )
+        required_gib = 3.0
+        if args.source is not None and args.source.expanduser().resolve(strict=False).is_file():
+            try:
+                required_gib = _source_preflight_required_bytes(
+                    args.source,
+                    args.clone_target,
+                ) / 1024**3
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                print(f"msa_merge: insufficient or unknown preflight space: {exc}", file=sys.stderr)
+                return 1
+        with require_space_before_queue(required_gib, failure_code=1):
+            queued = maybe_exec_under_slot(
+                "msa-merge-check",
+                [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+            )
         if queued is not None:
             return queued
     if args.clean_stale_previews:
@@ -5353,7 +5873,17 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         required_space = clone_space_requirement(stage_size)
         estimate = estimate_stage(source, target, floor_bytes=required_space)
         space_root = lease_root(root)
-        target_snapshot = _prepare_import_target(target)
+        plain_read_tracker = WholeDbReadTracker()
+        plain_changelog_path = _default_changelog_path(target, clone_target=args.clone_target)
+        if _accepts_read_tracker(_prepare_import_target):
+            target_snapshot = _prepare_import_target(
+                target,
+                changelog_path=plain_changelog_path,
+                writer_lock_held=True,
+                tracker=plain_read_tracker,
+            )
+        else:
+            target_snapshot = _prepare_import_target(target)
         takeover: TakeoverBatchPlan | None = None
         if args.take_over_lineage:
             # Validate before reserving space. The source and target hashes are
@@ -5375,7 +5905,16 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
         with import_space_lease(
             estimate, space_root, paths=lease_paths, wait_on_capacity=True
         ) as space_code:
-            if _sha256(target) != target_snapshot.sha256:
+            if not verify_file_unchanged(
+                target,
+                expected_sha256=target_snapshot.sha256,
+                expected_identity=target_snapshot.file_identity,
+                writer_lock_held=True,
+                phase="pre_confirmation",
+                step="pre_confirmation_after_space_lease",
+                tracker=plain_read_tracker,
+                hash_file=_sha256,
+            ):
                 raise ValueError("target changed after integrity check; repeat the merge preview")
             if (
                 source_database_hash(source) != stage_hash
@@ -5453,7 +5992,16 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
             if (
                 source_database_hash(source) != stage_hash
                 or _sha256(manifest_path) != manifest_hash
-                or _sha256(target) != target_snapshot.sha256
+                or not verify_file_unchanged(
+                    target,
+                    expected_sha256=target_snapshot.sha256,
+                    expected_identity=target_snapshot.file_identity,
+                    writer_lock_held=True,
+                    phase="pre_confirmation",
+                    step="pre_confirmation_after_space_wait",
+                    tracker=plain_read_tracker,
+                    hash_file=_sha256,
+                )
             ):
                 raise ValueError("target, stage or manifest changed while waiting for space")
             if confirm_owner_write(
@@ -5527,18 +6075,40 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                     wait_if_insufficient=False,
                 )
                 if (
-                    _sha256(target) != target_snapshot.sha256
+                    not verify_file_unchanged(
+                        target,
+                        expected_sha256=target_snapshot.sha256,
+                        expected_identity=target_snapshot.file_identity,
+                        writer_lock_held=True,
+                        phase="post_confirmation",
+                        step="post_confirmation_after_writer_lock",
+                        tracker=plain_read_tracker,
+                        hash_file=_sha256,
+                    )
                     or source_database_hash(source) != stage_hash
                     or _sha256(manifest_path) != manifest_hash
                 ):
                     raise ValueError("target, stage or manifest changed while waiting for space")
-                backup_artifact = _backup(
-                    target,
-                    backup,
-                    workload_bytes=source.stat().st_size,
-                    preserve_failed=args.clone_target is not None,
-                    integrity_evidence=target_snapshot.integrity,
-                )
+                if _accepts_read_tracker(_backup):
+                    backup_artifact = _backup(
+                        target,
+                        backup,
+                        workload_bytes=source.stat().st_size,
+                        preserve_failed=args.clone_target is not None,
+                        integrity_evidence=target_snapshot.integrity,
+                        expected_target_sha256=target_snapshot.sha256,
+                        expected_target_identity=target_snapshot.file_identity,
+                        writer_lock_held=True,
+                        tracker=plain_read_tracker,
+                    )
+                else:
+                    backup_artifact = _backup(
+                        target,
+                        backup,
+                        workload_bytes=source.stat().st_size,
+                        preserve_failed=args.clone_target is not None,
+                        integrity_evidence=target_snapshot.integrity,
+                    )
                 original_hash = backup_artifact.original_sha256
                 if original_hash != target_snapshot.sha256:
                     raise ValueError(
@@ -5594,12 +6164,19 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                         or _sha256(manifest_path) != manifest_hash
                     ):
                         raise ValueError("stage or manifest changed before cleanup")
+                    plain_after_hash = _sha256(target)
+                    plain_read_tracker.record_read(
+                        "post_confirmation",
+                        "post_write_after_hash",
+                        "sha256",
+                        "changelog_after_sha256",
+                    )
                     record = {
                         "time_utc": datetime.now(UTC).isoformat(),
                         "task_id": manifest["task_id"],
                         "target": str(target),
                         "before_sha256": original_hash,
-                        "after_sha256": _sha256(target),
+                        "after_sha256": plain_after_hash,
                         "backup": str(backup),
                         "backup_kind": backup_artifact.kind,
                         "stage": str(source),
@@ -5660,6 +6237,7 @@ def _main_impl(argv: list[str] | None = None, *, warn_stale_previews: bool = Fal
                         f"{len(takeover.runs)} run{'s' if len(takeover.runs) != 1 else ''}"
                     )
             print(completion_note(estimate, backup))
+            print(plain_read_tracker.format_summary())
             _post_merge_reclaim_hint(root)
             return 0
     except Exception as exc:
@@ -5724,6 +6302,18 @@ def _execution_result_message(status: MergeExecutionStatus, result: int) -> str:
     return f"{counts}; {reason}"
 
 
+def _execution_source_path(arguments: list[str], source_filename: str) -> str:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", type=Path)
+    try:
+        source = parser.parse_known_args(arguments)[0].source
+    except (SystemExit, AttributeError):
+        source = None
+    if source is not None:
+        return str(source.resolve())
+    return str(canonical_project_root() / source_filename)
+
+
 def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) -> int:
     arguments = list(sys.argv[1:]) if argv is None else argv
     eligible, source_filename = _owner_execution_request(arguments)
@@ -5737,25 +6327,71 @@ def main(argv: list[str] | None = None, *, warn_stale_previews: bool = False) ->
         / "msa_merge_status"
         / "latest.json"
     )
-    execution = MergeExecutionStatus(status_path, source_filename)
+    execution = MergeExecutionStatus(
+        status_path, source_filename, _execution_source_path(arguments, source_filename)
+    )
+    try:
+        execution_guard = writer_lock(status_path)
+    except RuntimeError as exc:
+        try:
+            execution.finish(1, str(exc))
+        except Exception as record_error:
+            print(
+                f"msa_merge: could not record execution result: {record_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 1
     execution.safe_update("預覽中")
     try:
         prevent_idle_sleep(execution.pid)
     except Exception as exc:
         print(f"msa_merge: could not start caffeinate: {exc}", file=sys.stderr, flush=True)
     restore_status = execution.activate()
+    recorder = msa_merge_runtime.StderrRecorder(sys.stderr)
     try:
+        with redirect_stderr(recorder):
+            try:
+                result = _main_impl(argv, warn_stale_previews=warn_stale_previews)
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    code = 130
+                elif isinstance(exc, SystemExit):
+                    code = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)
+                else:
+                    code = 1
+                reason = (
+                    "使用者以 Ctrl-C 中斷" if isinstance(exc, KeyboardInterrupt)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                try:
+                    execution.finish(code, reason or recorder.text)
+                except Exception as record_error:
+                    if not execution.status_write_failed:
+                        print(
+                            f"msa_merge: could not record execution result: {record_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                send_macos_notification(_execution_result_message(execution, code))
+                raise
+        failure_text = recorder.text
+        if result != 0 and not failure_text and execution.confirmation_rejected:
+            failure_text = "Owner 未輸入小寫 y"
         try:
-            result = _main_impl(argv, warn_stale_previews=warn_stale_previews)
-        except BaseException:
-            execution.safe_update("失敗")
-            send_macos_notification(_execution_result_message(execution, 1))
-            raise
-        execution.safe_update("完成" if result == 0 else "失敗")
+            execution.finish(result, failure_text)
+        except Exception as record_error:
+            if not execution.status_write_failed:
+                print(
+                    f"msa_merge: could not record execution result: {record_error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         send_macos_notification(_execution_result_message(execution, result))
         return result
     finally:
         restore_status()
+        execution_guard.close()
 
 
 _LEGACY_RECLAIM_NOTICE = "舊的寫入前備份可用 tools/msa_backup_retention.py 預覽（只留最新 1 份）"  # noqa: RUF001

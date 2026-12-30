@@ -673,13 +673,56 @@ def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
     )
 
 
-def build_plan(runtime: Runtime, keep: int) -> Plan:
+def _pending_batch_protected_backups(runtime: Runtime) -> frozenset[Path]:
+    """Protect the pre-batch backup while any pending-batch-check marker exists."""
+    protected: set[Path] = set()
+    candidates: list[Path] = [
+        runtime.root
+        / ".task-data"
+        / "_scratch"
+        / "msa-merge-batch-integrity"
+        / ".replay-backfill.sqlite3.pending-batch-check.json",
+        runtime.backups_dir / ".replay-backfill.sqlite3.pending-batch-check.json",
+    ]
+    if runtime.backups_override is not None and runtime.backups_dir.is_dir():
+        try:
+            for entry in sorted(runtime.backups_dir.glob(".*.pending-batch-check.json")):
+                if entry not in candidates:
+                    candidates.append(entry)
+        except OSError:
+            pass
+    for marker in candidates:
+        if not os.path.lexists(marker):
+            continue
+        if marker.is_symlink() or not marker.is_file():
+            raise RetentionError(f"待整批檢查標記檔異常，拒絕刪除備份：{marker}")
+        try:
+            parsed: object = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RetentionError(f"待整批檢查標記檔無法解析，拒絕刪除備份：{marker}") from exc
+        if not isinstance(parsed, dict):
+            raise RetentionError(f"待整批檢查標記檔格式錯誤，拒絕刪除備份：{marker}")
+        record = cast(dict[str, object], parsed)
+        backup_raw = record.get("batch_backup_path")
+        if not isinstance(backup_raw, str) or not backup_raw:
+            raise RetentionError(f"待整批檢查標記檔缺少整批前備份路徑：{marker}")
+        protected.add(Path(backup_raw))
+    return frozenset(protected)
+
+
+def build_plan(
+    runtime: Runtime,
+    keep: int,
+    *,
+    protect_paths: frozenset[Path] = frozenset(),
+) -> Plan:
     """Classify every file in the backups folder; nothing is changed."""
     if keep < 1:
         raise RetentionError("--keep 必須是 1 以上；這個工具不會把備份全部刪光。")
     backups_dir = runtime.backups_dir
     if backups_dir.is_symlink() or not backups_dir.is_dir():
         raise RetentionError(f"備份資料夾不存在或是符號連結：{backups_dir}")
+    effective_protect = protect_paths or _pending_batch_protected_backups(runtime)
     entries, changelog_rows = _read_changelog(runtime.changelog_path)
 
     rows: list[Row] = []
@@ -699,6 +742,9 @@ def build_plan(runtime: Runtime, keep: int) -> Plan:
         if rank <= keep:
             action: Action = "KEEP"
             reason = f"保留：changelog 時間排序第 {rank} 新（只留最新 {keep} 份）"
+        elif row.path in effective_protect:
+            action = "KEEP"
+            reason = "保留：整批檢查通過前保留之整批前備份"
         else:
             action = "DELETE"
             reason = f"可刪：changelog 時間排序第 {rank} 新，比保留的最新 {keep} 份舊"
@@ -1216,11 +1262,12 @@ def _execute(
     output: TextIO,
     *,
     approval: Callable[[Plan], bool] | None = None,
+    protect_paths: frozenset[Path] = frozenset(),
 ) -> int:
     if approval is None and not _is_interactive(input_stream):
         output.write("--execute 拒絕：stdin 不是互動終端，無法確認。\n")
         return 1
-    plan = build_plan(runtime, keep)
+    plan = build_plan(runtime, keep, protect_paths=protect_paths)
     print_plan(plan, output)
     if approval is not None and not approval(plan):
         output.write("佇列核准的備份清單已改變；沒有刪除任何檔案。\n")
@@ -1252,7 +1299,7 @@ def _execute(
         output.write("重新 freshness 檢查未通過；沒有刪除任何檔案。\n")
         _log_result(runtime, "FRESHNESS_FAILED", plan, "no file deleted")
         return freshness_status
-    current = build_plan(runtime, keep)
+    current = build_plan(runtime, keep, protect_paths=protect_paths)
     if current.signature() != plan.signature():
         output.write(
             "候選清單與預覽不同（備份或 changelog 有變動）；整批取消，沒有刪除任何檔案。\n"
@@ -1342,6 +1389,7 @@ def main(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
     approval: Callable[[Plan], bool] | None = None,
+    protect_paths: frozenset[Path] = frozenset(),
 ) -> int:
     action_args = list(sys.argv[1:] if argv is None else argv)
     output = stdout or sys.stdout
@@ -1382,8 +1430,9 @@ def main(
                 input_stream,
                 output,
                 approval=approval,
+                protect_paths=protect_paths,
             )
-        plan = build_plan(active, parsed.keep)
+        plan = build_plan(active, parsed.keep, protect_paths=protect_paths)
     except (RetentionError, OSError, ValueError) as exc:
         errors = sys.stderr if parsed.json else output
         errors.write(f"{TOOL_NAME}: {exc}\n")
@@ -1402,9 +1451,16 @@ def execute_approved_cleanup(
     *,
     runtime: Runtime | None = None,
     stdout: TextIO | None = None,
+    protect_paths: frozenset[Path] = frozenset(),
 ) -> int:
     """Execute the official retention workflow after a caller's bound approval."""
-    return main(["--execute"], runtime=runtime, stdout=stdout, approval=approval)
+    return main(
+        ["--execute"],
+        runtime=runtime,
+        stdout=stdout,
+        approval=approval,
+        protect_paths=protect_paths,
+    )
 
 
 if __name__ == "__main__":

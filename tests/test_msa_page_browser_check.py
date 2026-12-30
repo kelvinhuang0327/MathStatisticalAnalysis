@@ -1,5 +1,6 @@
 import importlib.util
 import re
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -13,6 +14,21 @@ assert subject_spec is not None and subject_spec.loader is not None
 subject = importlib.util.module_from_spec(subject_spec)
 sys.modules[subject_spec.name] = subject
 subject_spec.loader.exec_module(subject)
+
+
+class _PageResultLike(Protocol):
+    max_period: int | None
+    max_period_element: str | None
+    note: str
+
+
+class _OwnedProcessLike(Protocol):
+    def poll(self) -> int | None: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+    def wait(self, timeout: float | None = None) -> int: ...
+
+
 app_routes = cast(Callable[[Path], tuple[str, ...]], subject.__dict__["app_routes"])
 classify_page = cast(Callable[..., tuple[str, str]], subject.__dict__["classify_page"])
 cutoff_for_route = cast(Callable[[str], int], subject.__dict__["_cutoff"])
@@ -44,6 +60,27 @@ ordered_routes = cast(
 official_local_start_environment = cast(
     Callable[[Path, dict[str, str] | None], dict[str, str]],
     subject.__dict__.get("official_local_start_environment"),
+)
+result_for_route = cast(
+    Callable[..., _PageResultLike], subject.__dict__["_result_for_route"]
+)
+write_outputs = cast(Callable[[Path, tuple[object, ...]], None], subject.__dict__["_write_outputs"])
+redacted_screenshot_html = cast(Callable[[int], str], subject.__dict__["_redacted_screenshot_html"])
+page_load_is_busy = cast(
+    Callable[[int], bool], subject.__dict__["_page_load_is_busy"]
+)
+requires_visible_rows = cast(
+    Callable[[str], bool], subject.__dict__["_requires_visible_rows"]
+)
+snapshot_has_content = cast(
+    Callable[[object], bool], subject.__dict__["_snapshot_has_content"]
+)
+page_row_selector = cast(Callable[[], str], subject.__dict__["_page_row_selector"])
+should_redact_screenshot = cast(
+    Callable[[str, object, bool], bool], subject.__dict__["_should_redact_screenshot"]
+)
+stop_chrome_process = cast(
+    Callable[[_OwnedProcessLike], None], subject.__dict__["_stop_chrome_process"]
 )
 
 
@@ -123,6 +160,22 @@ def test_classify_page_requires_visible_data_rows() -> None:
 
     assert result == "打不開"
     assert "真實資料列" in reason
+
+
+def test_forward_results_missing_snapshot_prompts_user_for_update_button() -> None:
+    result, reason = classify_page(
+        rows=0,
+        source_not_configured=False,
+        alert_visible=True,
+        console_error=None,
+        request_error=("/api/forward-results/latest", 404),
+        timed_out=False,
+        pending_request=None,
+        user_action_reason="尚無已完成前瞻結果；頁面提供更新指令按鈕",  # noqa: RUF001
+    )
+
+    assert result == "需要使用者按鈕"
+    assert "更新指令按鈕" in reason
 
 
 def test_classify_page_reports_expected_empty_routes_without_calling_them_broken() -> None:
@@ -223,6 +276,121 @@ def test_extract_periods_uses_only_visibly_labelled_period_values() -> None:
         "T539_EXTEND_115000296_c159da43 id 895052122"
     ) == (114000065, 115000011, 115000102)
     assert extract_periods("T539_EXTEND_115000296_c159da43 id 895052122") == ()
+
+
+def test_page_output_redacts_period_and_content_after_the_cutoff(tmp_path: Path) -> None:
+    snapshot = subject.PageSnapshot(
+        data_rows=1,
+        source_not_configured=False,
+        alert_visible=False,
+        loading_visible=False,
+        max_period=115000012,
+        max_period_element="td.period",
+        cutoff_notice_visible=False,
+    )
+    result = result_for_route(
+        "b649-current-forecast",
+        page_state_type(route="b649-current-forecast"),
+        snapshot,
+        False,
+        None,
+        0.25,
+        str(tmp_path / "page.png"),
+    )
+
+    assert result.max_period is None
+    assert result.max_period_element is None
+    assert "115000012" not in result.note
+    write_outputs(tmp_path, (result,))
+    output = (tmp_path / "pages.csv").read_text(encoding="utf-8-sig")
+    assert "115000012" not in output
+    assert "期號與內容已遮蔽" in output
+
+
+def test_redacted_screenshot_summary_contains_no_post_cutoff_period() -> None:
+    markup = redacted_screenshot_html(4)
+
+    assert "4 筆資料列" in markup
+    assert "期號、開獎號碼與命中資料已遮蔽" in markup
+    assert "115000012" not in markup
+
+
+def test_page_wait_ignores_pending_non_api_requests() -> None:
+    assert page_load_is_busy(0) is False
+    assert page_load_is_busy(1) is True
+
+
+def test_prediction_pages_wait_for_visible_rows_after_api_completion() -> None:
+    assert requires_visible_rows("b649-current-forecast") is True
+    assert requires_visible_rows("strategy-forecast-research") is True
+    assert requires_visible_rows("data-operations") is False
+
+
+def test_page_wait_does_not_accept_the_blank_document_before_spa_render() -> None:
+    blank = subject.PageSnapshot(0, False, False, True, None, None, False)
+    rendered = subject.PageSnapshot(
+        0, False, False, False, None, None, False, debug_body_text_length=12
+    )
+
+    assert snapshot_has_content(blank) is False
+    assert snapshot_has_content(rendered) is True
+
+
+def test_snapshot_row_selector_covers_tables_and_forecast_tickets() -> None:
+    selector = page_row_selector()
+
+    assert "table tr" in selector
+    assert ".b649-current-forecast__ticket" in selector
+    assert ".data-row" in selector
+
+
+def test_saved_screenshots_are_redacted_when_period_detection_is_incomplete() -> None:
+    snapshot = subject.PageSnapshot(
+        data_rows=0,
+        source_not_configured=False,
+        alert_visible=False,
+        loading_visible=True,
+        max_period=None,
+        max_period_element=None,
+        cutoff_notice_visible=False,
+    )
+
+    assert should_redact_screenshot("b649-current-forecast", snapshot, True) is True
+    assert should_redact_screenshot("data-operations", snapshot, False) is True
+
+
+def test_chrome_cleanup_kills_only_its_child_after_terminate_timeout() -> None:
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.events: list[str] = []
+            self.waits = 0
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.events.append("terminate")
+
+        def kill(self) -> None:
+            self.events.append("kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits += 1
+            if self.waits == 1:
+                raise subprocess.TimeoutExpired(
+                    "owned-chrome", timeout if timeout is not None else 0.0
+                )
+            self.returncode = -9
+            self.events.append("reaped")
+            return self.returncode
+
+    process = FakeProcess()
+
+    stop_chrome_process(process)
+
+    assert process.events == ["terminate", "kill", "reaped"]
+    assert process.waits == 2
 
 
 def test_official_local_start_uses_default_b649_scheduler_health_path(tmp_path: Path) -> None:

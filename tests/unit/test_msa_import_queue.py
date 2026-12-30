@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.terminal_answers import type_answer_when_prompted
 from tests.unit.test_msa_merge_atomic_activate import _seed_target_run, _stage, _world
 from tools import (
     msa_backup_retention,
@@ -267,7 +268,7 @@ def test_three_imports_match_single_imports(
     target.write_bytes(initial)
     for source in sources:
         master, slave = pty.openpty()
-        os.write(master, b"y\n")
+        type_answer_when_prompted(monkeypatch, master, b"y\n")
         try:
             with os.fdopen(slave, "r", encoding="utf-8") as terminal:
                 monkeypatch.setattr("sys.stdin", terminal)
@@ -414,6 +415,189 @@ def test_queue_lock_conflict_has_its_own_status_and_does_not_overwrite_history(
     assert queue._status_snapshot()["latest_result"] == previous
     assert queue._state_path().read_bytes() == old_bytes
     assert _hash(target) == before
+
+
+def test_startup_lock_admits_one_of_five_callers_for_twenty_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for round_number in range(20):
+        state_path = tmp_path / f"queue-{round_number}" / "latest.json"
+        monkeypatch.setattr(queue, "_state_path", lambda state_path=state_path: state_path)
+        barrier = threading.Barrier(5)
+        results: list[tuple[int | None, dict[str, Any] | None]] = []
+        result_lock = threading.Lock()
+
+        def contender(
+            barrier: threading.Barrier = barrier,
+            results: list[tuple[int | None, dict[str, Any] | None]] = results,
+            result_lock: threading.Lock = result_lock,
+        ) -> None:
+            barrier.wait()
+            result = queue._acquire_queue_lock()
+            with result_lock:
+                results.append(result)
+
+        threads = [threading.Thread(target=contender) for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=3)
+        assert all(not thread.is_alive() for thread in threads)
+        winners = [fd for fd, _ in results if fd is not None]
+        assert len(winners) == 1
+        assert sum(fd is None for fd, _ in results) == 4
+        queue._release_queue_lock(winners[0])
+
+
+def test_startup_lock_conflict_reports_lock_holder_pid_and_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    held_fd, conflict = queue._acquire_queue_lock([Path("first.sqlite3")])
+    assert held_fd is not None and conflict is None
+    try:
+        rejected_fd, conflict = queue._acquire_queue_lock([Path("second.sqlite3")])
+        assert rejected_fd is None and conflict is not None
+        queue._print_lock_conflict(conflict, [Path("second.sqlite3")])
+        output = capsys.readouterr().err
+        assert f"PID {os.getpid()} started {queue._process_start_token(os.getpid())}" in output
+        assert "different batch" in output
+        assert "original window" in output
+    finally:
+        queue._release_queue_lock(held_fd)
+
+
+def test_early_batch_estimate_covers_exact_per_item_estimates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, sources, items = _prepare(tmp_path, monkeypatch)
+    early = queue._early_batch_estimate(sources, target)
+    assert early.required_bytes >= sum(item.estimate.required_bytes for item in items)
+
+
+def test_run_refuses_tight_space_before_full_target_integrity_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target, sources, _items = _prepare(tmp_path, monkeypatch)
+    called: list[str] = []
+
+    class EmptyDisk:
+        total = 100
+        used = 100
+        free = 0
+
+    def empty_disk(_path: str | os.PathLike[str]) -> EmptyDisk:
+        return EmptyDisk()
+
+    def fail_full_check(_target: Path) -> None:
+        called.append("full check")
+
+    monkeypatch.setattr(queue.shutil, "disk_usage", empty_disk)
+    monkeypatch.setattr(msa_space_lease, "_read_available_bytes", lambda: 0)
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(
+        merge, "_prepare_import_target", fail_full_check
+    )
+    arguments = ["run", "--clone-target", str(target)]
+    for source in sources:
+        arguments.extend(("--source", str(source)))
+
+    assert queue.main(arguments) == 1
+    assert called == []
+    capsys.readouterr()
+    latest = queue._read_run_states()[0]
+    assert latest["phase"] == "PREFLIGHT_FAILED"
+    assert latest["reason"] == "insufficient space before full database check"
+
+
+def test_run_holds_space_lease_during_full_preflight_and_releases_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, sources, _items = _prepare(tmp_path, monkeypatch)
+    observed: list[bool] = []
+
+    def inspect_preflight(
+        _sources: list[Path],
+        _target: Path,
+        *,
+        clone_target: Path | None,
+        space_lease: queue._QueueSpaceLease | None,
+    ) -> tuple[list[queue.Item], list[str]]:
+        del clone_target
+        observed.append(space_lease is not None and space_lease.held)
+        return [], ["stop after proving lease is held"]
+
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+    monkeypatch.setattr(queue, "_plan", inspect_preflight)
+    arguments = ["run", "--clone-target", str(target)]
+    for source in sources:
+        arguments.extend(("--source", str(source)))
+
+    assert queue.main(arguments) == 1
+    assert observed == [True]
+    lease_root = merge_space.lease_root(merge.canonical_project_root())
+    assert all(
+        lease["code"] != f"msa-import-queue-{os.getpid()}"
+        for lease in msa_space_lease._read_preview_snapshot(lease_root)
+    )
+
+
+def test_stop_refuses_running_phase_without_changing_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    run_id = "a" * 32
+    state = {
+        "run_id": run_id,
+        "phase": "RUNNING",
+        "pid": os.getpid(),
+        "pid_start": queue._process_start_token(os.getpid()),
+    }
+    queue._write_run_state(state)
+    before = queue._run_state_path(run_id).read_bytes()
+
+    assert queue._stop_run(run_id) == 1
+    assert "started writing" in capsys.readouterr().err
+    assert queue._run_state_path(run_id).read_bytes() == before
+
+
+@pytest.mark.parametrize("phase", ["PREFLIGHT", "WAITING_OWNER", "WAITING_SPACE"])
+def test_stop_requests_interrupt_and_waits_for_cleanup(
+    phase: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    monkeypatch.setattr(queue, "_visible_terminal", lambda: True)
+
+    def approve_stop(_prompt: str, *, notification_message: str) -> str:
+        del notification_message
+        return "y"
+
+    monkeypatch.setattr(queue, "confirm_owner_write", approve_stop)
+    run_id = "b" * 32
+    queue._write_run_state(
+        {
+            "run_id": run_id,
+            "phase": phase,
+            "pid": os.getpid(),
+            "pid_start": queue._process_start_token(os.getpid()),
+        }
+    )
+    signals: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        signals.append((pid, sig))
+        if sig == queue.signal.SIGINT:
+            state = queue._load_run_state(run_id)
+            state["phase"] = "INTERRUPTED"
+            queue._write_run_state(state)
+
+    monkeypatch.setattr(queue.os, "kill", fake_kill)
+
+    assert queue._stop_run(run_id) == 0
+    assert signals[-1] == (os.getpid(), queue.signal.SIGINT)
 
 
 @pytest.mark.parametrize("piped", [False, True])
@@ -716,8 +900,74 @@ def test_status_lists_overlapping_preflight_runs_without_replacing_last_result(
     assert {run["run_id"] for run in snapshot["active_runs"]} == {
         first["run_id"], second["run_id"]
     }
+    assert snapshot["fields_scope"] == "current_run"
+    assert snapshot["pid"] == snapshot["current_run"]["pid"]
+    assert snapshot["items"] == snapshot["current_run"]["items"]
     assert snapshot["latest_result"] == previous
     assert state_path.read_bytes() == old_bytes
+
+
+def test_format_status_labels_previous_result_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    previous = {
+        "items": [{"source": "previous.sqlite3", "state": "完成"}],
+        "reason": "old failure",
+        "pid": 111,
+    }
+    queue._write_state(previous)
+    current = queue._new_run_state([tmp_path / "current.sqlite3"])
+    current.update(
+        phase="RUNNING",
+        items=[{"source": "current.sqlite3", "state": "進行中"}],
+        current_item=1,
+    )
+    queue._write_run_state(current)
+
+    snapshot = queue._status_snapshot()
+    rendered = queue.format_queue_status(snapshot)
+    assert snapshot["items"] == current["items"]
+    assert snapshot["reason"] is None
+    assert snapshot["pid"] == current["pid"]
+    assert snapshot["fields_scope"] == "current_run"
+    assert "執行中" in rendered and str(current["pid"]) in rendered
+    assert "上次佇列結果" in rendered and "old failure" in rendered
+
+
+def test_repeated_launch_does_not_replace_pending_batch_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, _ = _world(tmp_path, monkeypatch)
+    state_path = tmp_path / "queue" / "latest.json"
+    monkeypatch.setattr(queue, "_state_path", lambda: state_path)
+    active = queue._new_run_state([tmp_path / "already-written.sqlite3"])
+    active.update(
+        phase="RUNNING",
+        items=[{"source": "already-written.sqlite3", "state": "待整批檢查"}],
+    )
+    queue._write_run_state(active)
+    queue._write_state(active)
+    saved_latest = state_path.read_bytes()
+    saved_active = queue._run_state_path(active["run_id"]).read_bytes()
+    marker: dict[str, Any] = {
+        "run_id": active["run_id"],
+        "target": str(target),
+        "batch_before_sha256": "0" * 64,
+        "batch_backup_path": str(tmp_path / "batch-backup.sqlite3"),
+        "status": "PENDING_BATCH_CHECK", "written_items": [],
+    }
+    queue._write_batch_marker(target, marker)
+
+    duplicate = queue._new_run_state(
+        [tmp_path / "duplicate-a.sqlite3", tmp_path / "duplicate-b.sqlite3"]
+    )
+    with pytest.raises(ValueError, match="待整批檢查"):
+        queue._run([], target, target, run_state=duplicate)
+
+    assert queue._run_state_path(active["run_id"]).read_bytes() == saved_active
+    assert state_path.read_bytes() == saved_latest
 
 
 def test_status_marks_reused_pid_as_unknown_not_active(

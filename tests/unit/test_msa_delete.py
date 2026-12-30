@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -2534,6 +2534,31 @@ def test_recent_use_assessment_covers_each_signal(tmp_path: Path, signal: str) -
         "conversation": "(d)",
     }[signal]
     assert expected_signal in assessment.reason
+
+
+def test_recent_use_scan_stops_after_first_recent_worktree_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    worktree = tmp_path / "recent-file-worktree"
+    worktree.mkdir()
+    recent_file = worktree / "recent-file.txt"
+    recent_file.write_text("recent\n", encoding="utf-8")
+    now_ns = time.time_ns() + 2 * 24 * 60 * 60 * 1_000_000_000
+
+    def one_recent_file_then_fail(
+        root: str | os.PathLike[str], onerror: Callable[[OSError], None] | None = None
+    ) -> Generator[tuple[str, list[str], list[str]]]:
+        assert Path(root) == worktree
+        yield str(worktree), [], [recent_file.name]
+        raise AssertionError("recent-use scan continued past a sufficient block")
+
+    monkeypatch.setattr(msa_delete.os, "walk", one_recent_file_then_fail)
+    assessment = msa_delete.assess_recent_use(context.manager(), str(worktree), now_ns=now_ns)
+
+    assert assessment.recent
+    assert "(c)" in assessment.reason
+    assert assessment.error is None
 
 
 def test_recent_conversation_content_path_does_not_mark_target_recent(

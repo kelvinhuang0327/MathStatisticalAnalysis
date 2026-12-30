@@ -3941,6 +3941,10 @@ def assess_recent_use(
                 if stat.S_ISREG(info.st_mode) and info.st_mtime_ns >= cutoff_ns:
                     recent_file = file_path
                     break
+        if recent_file is not None:
+            # A recent file already blocks removal; scanning the remaining tree
+            # cannot change the safe decision and may traverse a large worktree.
+            break
 
     for git_root in git_roots:
         gitdir_result = manager.run_command(

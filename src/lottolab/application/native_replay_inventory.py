@@ -326,6 +326,7 @@ _NATIVE_FINGERPRINT_ALGORITHM_SOURCES["spr4_source_parity"] = (
     "src/lottolab/strategies/adapters/biglotto_wave4.py",
     "src/lottolab/strategies/adapters/base.py",
     "src/lottolab/application/spr4_preserve_numbers_layout.py",
+    "src/lottolab/strategies/adapters/spr4_preserve_numbers_layout.py",
     "src/lottolab/application/t539_structural_variants.py",
     "src/lottolab/application/t539_best_layout.py",
     "src/lottolab/application/other_lottery_layout_search.py",

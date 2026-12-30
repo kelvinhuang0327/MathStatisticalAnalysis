@@ -7162,7 +7162,7 @@
       "compared_periods": 100,
       "different_periods": 0,
       "reason": "修正版與原始程式均勻抽樣 100 期第一區相同；來源比較環境 NumPy 2.5.2，原始依賴為 1.26.2，跨版本浮點限制另見驗收。",
-      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_daily_mwsc_r3/t539_biglotto_mwsc_3bet.json"
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_daily_mwsc_r4/t539_biglotto_mwsc_3bet.json"
     },
     {
       "lottery_type": "DAILY_539",
@@ -7172,7 +7172,7 @@
       "compared_periods": 100,
       "different_periods": 0,
       "reason": "排法版繼承修正母策略的來源對票結論；票面經結構排法重組。",
-      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_daily_mwsc_r3/t539_biglotto_mwsc_3bet.json",
+      "evidence_path": ".task-data/_scratch/spr4-remaining-port-differences-c2-20261229/evidence/final_k2_daily_mwsc_r4/t539_biglotto_mwsc_3bet.json",
       "inherited_from_strategy_id": "t539_biglotto_mwsc_3bet__source_parity_v1"
     },
     {

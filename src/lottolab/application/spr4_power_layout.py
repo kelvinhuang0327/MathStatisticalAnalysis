@@ -19,6 +19,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 _SOURCES = (
     "src/lottolab/application/spr4_power_layout.py",
     "src/lottolab/application/spr4_preserve_numbers_layout.py",
+    "src/lottolab/strategies/adapters/spr4_preserve_numbers_layout.py",
     "src/lottolab/application/historical_replay_adapters.py",
     "src/lottolab/strategies/adapters/powerlotto_spr4_source_parity.py",
     "src/lottolab/strategies/adapters/powerlotto_spr4_orthogonal.py",

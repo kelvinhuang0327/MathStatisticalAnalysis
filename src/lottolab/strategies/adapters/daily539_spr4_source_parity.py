@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import cast
 
-from lottolab.application.spr4_preserve_numbers_layout import preserve_source_numbers
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters.base import CausalDrawRow, PortfolioBetAdapter
 from lottolab.strategies.adapters.cross_lottery_spr4_mwsc import source_mwsc_3bet
@@ -13,6 +12,7 @@ from lottolab.strategies.adapters.powerlotto_biglotto_core import (
     use_first_zone_game,
 )
 from lottolab.strategies.adapters.powerlotto_wave1 import P638HistoryRow
+from lottolab.strategies.adapters.spr4_preserve_numbers_layout import preserve_source_numbers
 
 
 class Daily539MwscSourceParityAdapter(PortfolioBetAdapter):

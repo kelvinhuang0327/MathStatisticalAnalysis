@@ -2934,15 +2934,23 @@ def test_batch_path_aliases_reuse_only_within_one_snapshot(
     assert not manager._aliases_overlap(  # pyright: ignore[reportPrivateUsage]
         target, tmp_path / "sibling"
     )
+    assert calls == [target, target / "nested", tmp_path / "sibling"]
 
     manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
     manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
-    assert calls == [target, target]
+    assert calls == [target, target / "nested", tmp_path / "sibling", target]
 
     manager._batch_cache_enabled = False  # pyright: ignore[reportPrivateUsage]
     manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
     manager._aliases_for_batch_path(target)  # pyright: ignore[reportPrivateUsage]
-    assert calls == [target, target, target, target]
+    assert calls == [
+        target,
+        target / "nested",
+        tmp_path / "sibling",
+        target,
+        target,
+        target,
+    ]
 
 
 def test_batch_snapshot_expires_and_scan_error_blocks_every_target(

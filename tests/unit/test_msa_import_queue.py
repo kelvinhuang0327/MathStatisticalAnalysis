@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.support.terminal_answers import type_answer_when_prompted
 from tests.unit.test_msa_merge_atomic_activate import _seed_target_run, _stage, _world
 from tools import (
     msa_backup_retention,
@@ -267,7 +268,7 @@ def test_three_imports_match_single_imports(
     target.write_bytes(initial)
     for source in sources:
         master, slave = pty.openpty()
-        os.write(master, b"y\n")
+        type_answer_when_prompted(monkeypatch, master, b"y\n")
         try:
             with os.fdopen(slave, "r", encoding="utf-8") as terminal:
                 monkeypatch.setattr("sys.stdin", terminal)

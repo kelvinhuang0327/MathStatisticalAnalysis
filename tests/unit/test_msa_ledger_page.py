@@ -1730,6 +1730,7 @@ def test_selected_progress_branch_conflict_stays_unknown() -> None:
         fallback_ambiguous=task.get("pr_link_ambiguous") is True,
     )
     assert diagnostics[0]["status"] == "AMBIGUOUS"
+    assert diagnostics[0]["association_status"] == "CONFLICT"
     assert linked is None
     assert ambiguous and has_link
 
@@ -2043,6 +2044,80 @@ def test_bounded_progress_rotation_covers_old_candidates_across_slots() -> None:
     assert len(sampled_codes) == 250
 
 
+def test_progress_rotation_reaches_an_unselected_old_reference_within_its_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = tmp_path / ".task-data" / "_scratch"
+    scratch.mkdir(parents=True)
+    codes = [*(f"A{number:03d}" for number in range(101)), "CLR2"]
+    records: list[ledger.JsonObject] = []
+    for code in codes:
+        directory = scratch / code
+        directory.mkdir(parents=True)
+        records.append({"code": code, "task_path": str(directory), "owner": {}})
+    clr2_directory = scratch / "CLR2"
+    (clr2_directory / "progress.md").write_text(
+        "PR #983 is the exact existing release evidence.\n", encoding="utf-8"
+    )
+
+    start = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    initial_offset = next(
+        offset
+        for offset in range(len(codes))
+        if "CLR2"
+        not in {
+            cast(str, row["code"])
+            for row in ledger._bounded_rotated_sample(  # pyright: ignore[reportPrivateUsage]
+                [{"code": code} for code in sorted(codes)],
+                limit=80,
+                now=start + timedelta(hours=offset),
+            )
+        }
+    )
+    original_reader = ledger._progress_pr_reference  # pyright: ignore[reportPrivateUsage]
+    read_counts: list[int] = []
+
+    def count_read(task: ledger.JsonObject, *, scratch_root: Path) -> tuple[int | None, bool]:
+        read_counts.append(1)
+        return original_reader(task, scratch_root=scratch_root)
+
+    monkeypatch.setattr(ledger, "_progress_pr_reference", count_read)
+    initial_now = start + timedelta(hours=initial_offset)
+    first_evidence: dict[str, int | None] = {}
+    first_diagnostics: list[ledger.JsonObject] = []
+    ledger._linked_progress_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+        records,
+        scratch_root=scratch,
+        now=initial_now,
+        evidence=first_evidence,
+        diagnostics=first_diagnostics,
+    )
+    first_row = next(row for row in first_diagnostics if row.get("code") == "CLR2")
+    assert first_row["status"] == "UNSELECTED"
+    assert len(read_counts) <= ledger.MAX_PROGRESS_PR_REFERENCE_READS
+
+    found = False
+    for slot in range(1, len(codes) + 1):
+        evidence: dict[str, int | None] = {}
+        diagnostics: list[ledger.JsonObject] = []
+        numbers = ledger._linked_progress_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+            records,
+            scratch_root=scratch,
+            now=initial_now + timedelta(hours=slot),
+            evidence=evidence,
+            diagnostics=diagnostics,
+        )
+        assert len(evidence) <= ledger.MAX_PROGRESS_PR_REFERENCE_READS
+        if evidence.get("CLR2") == 983:
+            assert 983 in numbers
+            clr2 = next(row for row in diagnostics if row.get("code") == "CLR2")
+            assert clr2["selection_status"] == "SELECTED"
+            assert clr2["evidence_status"] == "UNIQUE_REFERENCE"
+            found = True
+            break
+    assert found
+
+
 @pytest.mark.parametrize(
     ("change", "expected_issue"),
     [
@@ -2132,6 +2207,279 @@ def test_detail_budget_reserves_slots_for_progress_and_branch_sources(
     assert diagnostics[0]["branch_candidates"] == 1
 
 
+def test_priority_groups_interleave_into_the_fixed_direct_detail_budget() -> None:
+    records: list[ledger.JsonObject] = []
+    for number in range(60):
+        records.append(
+            {
+                "code": f"blocked-{number:02d}",
+                "status": "BLOCKED",
+                "next_step": "wait for CI",
+                "pr": number + 1,
+            }
+        )
+        records.append(
+            {"code": f"completed-{number:02d}", "status": "COMPLETED", "pr": 1001 + number}
+        )
+
+    selected_by_priority: dict[int, set[int]] = {0: set(), 3: set()}
+    start = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    for slot in range(60):
+        ordered = ledger._linked_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+            records,
+            scratch_root=Path("/unused"),
+            now=start + timedelta(hours=slot),
+        )
+        selected = ordered[: ledger.MAX_DIRECT_PR_DETAIL_READS]
+        assert len(selected) == ledger.MAX_DIRECT_PR_DETAIL_READS
+        assert any(number < 1000 for number in selected)
+        assert any(number > 1000 for number in selected)
+        selected_by_priority[0].update(number for number in selected if number < 1000)
+        selected_by_priority[3].update(number for number in selected if number > 1000)
+
+    assert selected_by_priority[0] == set(range(1, 61))
+    assert selected_by_priority[3] == set(range(1001, 1061))
+
+
+def test_low_priority_replacement_is_detailed_within_bounded_pr_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks: list[ledger.JsonObject] = [
+        {
+            "code": f"blocked-{number:02d}",
+            "status": "BLOCKED",
+            "next_step": "wait for CI",
+            "pr": number,
+        }
+        for number in range(1, 61)
+    ]
+    tasks.append({"code": "LDX2", "status": "COMPLETED", "pr": 1047})
+    numbers = ledger._linked_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+        tasks, scratch_root=tmp_path, now=datetime(2026, 12, 27, 12, tzinfo=UTC)
+    )
+    pr_numbers = [*numbers, 1053]
+    summaries = [
+        {
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://github.com/example/repo/pull/{number}",
+            "state": "MERGED" if number == 1053 else "CLOSED",
+            "headRefOid": f"head-{number}",
+            "headRefName": f"branch-{number}",
+            "updatedAt": "2026-12-27T11:00:00Z",
+        }
+        for number in sorted(set(pr_numbers))
+    ]
+    views: list[int] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["gh", "pr", "list"]:
+            payload: object = summaries if command[4] == "all" else []
+        elif command[:3] == ["gh", "pr", "view"]:
+            number = int(command[3])
+            views.append(number)
+            summary = next(pr for pr in summaries if pr["number"] == number)
+            body = (
+                "Superseded by #1053"
+                if number == 1047
+                else "Supersedes #1047"
+                if number == 1053
+                else ""
+            )
+            payload = {
+                **summary,
+                "body": body,
+                "statusCheckRollup": [],
+            }
+        else:
+            raise AssertionError(f"unexpected command: {command}")
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+    diagnostics: list[ledger.JsonObject] = []
+    prs, error = ledger.fetch_pull_requests(
+        tmp_path,
+        linked_pr_numbers=numbers,
+        now=datetime(2026, 12, 27, 12, tzinfo=UTC),
+        diagnostics=diagnostics,
+    )
+
+    assert error is None and prs is not None
+    assert 1047 in views and 1053 in views
+    assert len(views) <= ledger.MAX_LINKED_PR_DETAIL_READS
+    assert diagnostics[0]["direct_selected"] == ledger.MAX_DIRECT_PR_DETAIL_READS
+    row = ledger.build_digest(
+        [
+            {
+                "code": "LDX2",
+                "status": "BLOCKED",
+                "next_step": "await original acceptance",
+                "pr": 1047,
+            }
+        ],
+        prs,
+        [],
+        now=datetime(2026, 12, 27, 12, tzinfo=UTC),
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert row["original_pr"] == 1047
+    assert row["effective_pr"] == 1053
+    assert row["replacement_status"] == "VERIFIED"
+    assert row["task_status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize(
+    ("old_body", "successor_body", "extra_body", "direct_numbers"),
+    [
+        ("Superseded by #1053", "", "", [1047]),
+        ("Superseded by #1053", "Supersedes #1047; Superseded by #1047", "", [1047]),
+        ("Superseded by other/repo#1053", "Supersedes #1047", "", [1047]),
+        (
+            "Superseded by #1053; Superseded by #1054",
+            "Supersedes #1047",
+            "Supersedes #1047",
+            [1047],
+        ),
+        ("Superseded by #1053", "Supersedes #1047", "Supersedes #1047", [1047, 1054]),
+    ],
+)
+def test_page_details_keep_unverified_replacement_links_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old_body: str,
+    successor_body: str,
+    extra_body: str,
+    direct_numbers: list[int],
+) -> None:
+    summaries = [
+        {
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://github.com/example/repo/pull/{number}",
+            "state": "CLOSED" if number != 1053 else "MERGED",
+            "headRefOid": f"head-{number}",
+        }
+        for number in (1047, 1053, 1054)
+    ]
+    bodies = {1047: old_body, 1053: successor_body, 1054: extra_body}
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["gh", "pr", "list"]:
+            payload: object = summaries if command[4] == "all" else []
+        elif command[:3] == ["gh", "pr", "view"]:
+            number = int(command[3])
+            summary = next(pr for pr in summaries if pr["number"] == number)
+            payload = {
+                **summary,
+                "body": bodies[number],
+                "statusCheckRollup": [],
+            }
+        else:
+            raise AssertionError(f"unexpected command: {command}")
+        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(ledger.subprocess, "run", fake_run)
+    prs, error = ledger.fetch_pull_requests(tmp_path, linked_pr_numbers=direct_numbers)
+    assert error is None and prs is not None
+    row = ledger.build_digest(
+        [{"code": "LDX2", "status": "BLOCKED", "pr": 1047}],
+        prs,
+        [],
+        now=datetime(2026, 12, 27, 12, tzinfo=UTC),
+        previous={},
+        pr_stale=False,
+    )["tasks"][0]
+    assert row["replacement_status"] == "UNKNOWN"
+    assert row["effective_pr"] == 1047
+
+
+def test_progress_diagnostics_distinguish_unselected_missing_conflicting_and_confirmed(
+    tmp_path: Path,
+) -> None:
+    scratch = tmp_path / ".task-data" / "_scratch"
+    scratch.mkdir(parents=True)
+    start = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    tasks: list[ledger.JsonObject] = []
+    directories: dict[str, Path] = {}
+    for number in range(102):
+        code = f"candidate-{number:03d}"
+        directory = scratch / code
+        directory.mkdir()
+        directories[code] = directory
+        tasks.append({"code": code, "task_path": str(directory), "owner": {}})
+    selected = ledger._bounded_rotated_sample(  # pyright: ignore[reportPrivateUsage]
+        [{"code": str(task["code"])} for task in sorted(tasks, key=lambda row: str(row["code"]))],
+        limit=80,
+        now=start,
+    )
+    selected_codes = {str(row["code"]) for row in selected}
+    confirmed_code = min(selected_codes)
+    empty_code = max(selected_codes)
+    unselected_code = min(set(directories).difference(selected_codes))
+    (directories[confirmed_code] / "progress.md").write_text("PR #983\n", encoding="utf-8")
+    (directories[empty_code] / "progress.md").write_text("No PR reference yet.\n", encoding="utf-8")
+    (directories[unselected_code] / "progress.md").write_text(
+        "PR #777 is present but must not be read yet.\n", encoding="utf-8"
+    )
+
+    conflict_directory = scratch / "branch-conflict"
+    conflict_directory.mkdir()
+    (conflict_directory / "progress.md").write_text("PR #201\n", encoding="utf-8")
+    conflict_task: ledger.JsonObject = {
+        "code": "branch-conflict",
+        "task_path": str(conflict_directory),
+        "owner": {"branch": "feature/current"},
+    }
+    tasks.append(conflict_task)
+
+    evidence: dict[str, int | None] = {}
+    diagnostics: list[ledger.JsonObject] = []
+    numbers = ledger._linked_progress_pr_numbers(  # pyright: ignore[reportPrivateUsage]
+        tasks,
+        scratch_root=scratch,
+        now=start,
+        evidence=evidence,
+        diagnostics=diagnostics,
+    )
+    assert len(evidence) <= ledger.MAX_PROGRESS_PR_REFERENCE_READS
+    assert 777 not in numbers
+    assert 983 in numbers and 201 in numbers
+    chains: list[ledger.JsonObject] = [
+        {
+            "code": str(task["code"]),
+            "pr": None,
+            "branch": "feature/current" if task is conflict_task else None,
+            "merged_pr_number": None,
+        }
+        for task in tasks
+        if isinstance(task.get("code"), str) and task["code"] in evidence
+    ]
+    prs: list[ledger.JsonObject] = [
+        {"number": 983, "url": "https://github.com/example/repo/pull/983", "state": "MERGED"},
+        {
+            "number": 200,
+            "url": "https://github.com/example/repo/pull/200",
+            "state": "OPEN",
+            "headRefName": "feature/current",
+        },
+        {"number": 201, "url": "https://github.com/example/repo/pull/201", "state": "OPEN"},
+    ]
+    ledger._apply_progress_pr_evidence(  # pyright: ignore[reportPrivateUsage]
+        chains, evidence, prs, diagnostics=diagnostics
+    )
+    indexed = {str(row["code"]): row for row in diagnostics}
+    assert indexed[unselected_code]["status"] == "UNSELECTED"
+    assert indexed[unselected_code]["selection_status"] == "UNSELECTED"
+    assert indexed[empty_code]["status"] == "NO_EVIDENCE"
+    assert indexed[empty_code]["association_status"] == "UNKNOWN"
+    assert indexed["branch-conflict"]["status"] == "AMBIGUOUS"
+    assert indexed["branch-conflict"]["association_status"] == "CONFLICT"
+    assert indexed[confirmed_code]["status"] == "AVAILABLE"
+    assert indexed[confirmed_code]["association_status"] == "CONFIRMED"
+    assert next(row for row in chains if row["code"] == confirmed_code)["pr"] == 983
+
+
 def test_cleanup_age_uses_twenty_and_thirty_six_hour_boundaries() -> None:
     now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
 
@@ -2143,6 +2491,9 @@ def test_cleanup_age_uses_twenty_and_thirty_six_hour_boundaries() -> None:
     )
     cleanup = {"observed_at": (now - timedelta(hours=37)).isoformat()}
     assert ledger.cleanup_is_expired(cleanup, now)
+    future = {"observed_at": (now + timedelta(seconds=1)).isoformat()}
+    assert ledger.cleanup_refresh_due(future, now)
+    assert ledger.cleanup_is_expired(future, now)
 
 
 def test_cleanup_freshness_label_distinguishes_refresh_and_expiry_boundaries() -> None:
@@ -2164,6 +2515,24 @@ def test_cleanup_freshness_label_distinguishes_refresh_and_expiry_boundaries() -
     assert "最近刷新失敗" in label
     assert "盤點部分完成" in label
     assert "待刷新" in label
+    assert "時間無效" in ledger.cleanup_freshness_label(observed(-1), now, refresh_failed=False)
+
+
+def test_next_scheduled_update_uses_weekday_weekend_and_cross_midnight_cadence() -> None:
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 28, 8, 30, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 28, 9, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 26, 10, 0, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 26, 11, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 26, 17, 30, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 26, 18, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(
+        datetime(2026, 12, 27, 23, 0, tzinfo=ledger.TAIPEI)
+    ) == datetime(2026, 12, 28, 2, 0, tzinfo=ledger.TAIPEI)
+    assert ledger.next_scheduled_update(datetime(2026, 12, 28, 8, 30)) is None
+    assert "無法判定" in ledger.schedule_notice(datetime(2026, 12, 28, 8, 30))
 
 
 def test_space_alerts_latch_once_and_clear_at_twelve_gib() -> None:
@@ -2464,6 +2833,66 @@ def test_auto_refreshes_cleanup_after_twenty_hours_and_then_reuses_snapshot(
     assert calls == [now]
     run(now + timedelta(minutes=1))
     assert calls == [now]
+
+
+def test_auto_refresh_validates_using_elapsed_refresh_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scratch = tmp_path / "_scratch"
+    scratch.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ledger_dir = scratch / "ledger"
+    ledger_dir.mkdir()
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    old_cleanup: ledger.JsonObject = {
+        "observed_at": (now - timedelta(hours=21)).isoformat(),
+        "groups": {},
+    }
+    (ledger_dir / "state.json").write_text(json.dumps({"cleanup": old_cleanup}), encoding="utf-8")
+    observed_validation_times: list[datetime] = []
+    monotonic_ticks = iter((100.0, 200.0, 205.0, 210.0))
+
+    class FakeTime:
+        @staticmethod
+        def monotonic() -> float:
+            return next(monotonic_ticks)
+
+    monkeypatch.setattr(ledger, "time", FakeTime)
+
+    def capture_inventory(
+        _cleanup: object, _repo: Path, _scratch: Path, validation_now: datetime
+    ) -> tuple[
+        list[ledger.JsonObject], str, dict[str, ledger.JsonObject], dict[str, int], int | None
+    ]:
+        observed_validation_times.append(validation_now)
+        statuses: dict[str, ledger.JsonObject] = {
+            name: {"status": "disabled", "reason": "synthetic"} for name in ledger.LIST_CATEGORIES
+        }
+        return [], "", statuses, {}, None
+
+    monkeypatch.setattr(ledger, "_load_plan_inventory", capture_inventory)
+
+    def refresh(at: datetime) -> dict[str, object]:
+        return {
+            "observed_at": (at + timedelta(seconds=4)).isoformat(),
+            "plan_path": str(tmp_path / "plan"),
+            "groups": {},
+        }
+
+    ledger.update_page(
+        repo_root=repo,
+        scratch_root=scratch,
+        ledger_dir=ledger_dir,
+        now=now,
+        pr_fetcher=lambda _repo: ([], None),
+        free_bytes_reader=lambda _path: 20 * ledger.GIB,
+        cleanup_refresh=refresh,
+        auto=True,
+        boot_time_reader=lambda: now - timedelta(minutes=10),
+    )
+
+    assert observed_validation_times == [now + timedelta(seconds=5)]
 
 
 def test_failed_cleanup_refresh_hides_previously_valid_cleanable_preview(

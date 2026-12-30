@@ -599,7 +599,7 @@ def test_reclaim_hint_lists_clean_merged_worktree_and_prints_safe_owner_command(
     assert "y 要在同一分頁輸入" in listing_lines[-1]
 
 
-def test_reclaim_hint_filters_dirty_unmerged_zero_commit_locked_protected_and_primary(
+def test_reclaim_hint_filters_unsafe_worktrees_and_includes_mainline_ancestor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     primary, seed = init_repo(tmp_path)
@@ -639,8 +639,8 @@ def test_reclaim_hint_filters_dirty_unmerged_zero_commit_locked_protected_and_pr
     )
 
     first_parent = git("rev-parse", "refs/remotes/origin/main^1", cwd=primary)
-    zero_commit = tmp_path / "zero-commit-worktree"
-    git("worktree", "add", "--detach", str(zero_commit), first_parent, cwd=primary)
+    mainline_ancestor = tmp_path / "mainline-ancestor-worktree"
+    git("worktree", "add", "--detach", str(mainline_ancestor), first_parent, cwd=primary)
 
     output = io.StringIO()
     result = run_update(primary, io.StringIO(), output, argv=("--reclaim-hint-only",))
@@ -648,13 +648,15 @@ def test_reclaim_hint_filters_dirty_unmerged_zero_commit_locked_protected_and_pr
     assert result == 0
     list_line = next(line for line in output.getvalue().splitlines() if line.startswith("List: "))
     listing = Path(list_line.removeprefix("List: "))
-    assert listing.read_text(encoding="utf-8").splitlines() == [str(clean_candidate)]
+    assert listing.read_text(encoding="utf-8").splitlines() == sorted(
+        [str(clean_candidate), str(mainline_ancestor)]
+    )
     assert str(primary) not in listing.read_text(encoding="utf-8")
     assert str(dirty) not in listing.read_text(encoding="utf-8")
     assert str(locked) not in listing.read_text(encoding="utf-8")
     assert str(protected) not in listing.read_text(encoding="utf-8")
     assert str(unmerged) not in listing.read_text(encoding="utf-8")
-    assert str(zero_commit) not in listing.read_text(encoding="utf-8")
+    assert str(mainline_ancestor) in listing.read_text(encoding="utf-8")
 
 
 def test_reclaim_hint_errors_warn_without_changing_exit_code(

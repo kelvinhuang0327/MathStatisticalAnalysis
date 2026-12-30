@@ -219,7 +219,7 @@ def make_recent_merge(primary: Path, seed: Path, tmp_path: Path) -> Path:
 
 def treat_fixture_worktrees_as_idle(monkeypatch: pytest.MonkeyPatch) -> None:
     assess_recent_use = msa_delete.assess_recent_use
-    idle_clock_ns = time.time_ns() + 3 * 24 * 60 * 60 * 1_000_000_000
+    idle_clock_ns = 4_000_000_000_000_000_000
 
     def assess_at_idle_time(
         manager: msa_delete.DeleteManager, target: str
@@ -227,6 +227,20 @@ def treat_fixture_worktrees_as_idle(monkeypatch: pytest.MonkeyPatch) -> None:
         return assess_recent_use(manager, target, now_ns=idle_clock_ns)
 
     monkeypatch.setattr(msa_delete, "assess_recent_use", assess_at_idle_time)
+
+
+def isolate_fixture_delete_runtime(
+    monkeypatch: pytest.MonkeyPatch, primary: Path
+) -> None:
+    runtime = msa_delete.Runtime(
+        repo=primary,
+        protected_file=primary / "tools" / "protected_paths.txt",
+        home=primary.parent / "home",
+        trash=primary.parent / "Trash",
+        log_root=primary.parent / "msa-delete-log",
+        main_checkout=primary,
+    )
+    monkeypatch.setattr(msa_delete, "default_runtime", lambda: runtime)
 
 
 def test_tools_only_update_prints_no_source_risk(
@@ -539,6 +553,7 @@ def test_reclaim_hint_lists_clean_merged_worktree_and_prints_safe_owner_command(
 ) -> None:
     primary, seed = init_repo(tmp_path)
     candidate = make_recent_merge(primary, seed, tmp_path)
+    isolate_fixture_delete_runtime(monkeypatch, primary)
     treat_fixture_worktrees_as_idle(monkeypatch)
     output = io.StringIO()
 
@@ -568,6 +583,7 @@ def test_reclaim_hint_filters_dirty_unmerged_zero_commit_locked_protected_and_pr
 ) -> None:
     primary, seed = init_repo(tmp_path)
     clean_candidate = make_recent_merge(primary, seed, tmp_path)
+    isolate_fixture_delete_runtime(monkeypatch, primary)
     treat_fixture_worktrees_as_idle(monkeypatch)
     merged_head = git("rev-parse", "HEAD", cwd=clean_candidate)
 
@@ -682,6 +698,7 @@ def test_reclaim_hint_only_does_not_fast_forward_or_require_tty(
 ) -> None:
     primary, seed = init_repo(tmp_path)
     make_recent_merge(primary, seed, tmp_path)
+    isolate_fixture_delete_runtime(monkeypatch, primary)
     treat_fixture_worktrees_as_idle(monkeypatch)
     head_before = git("rev-parse", "HEAD", cwd=primary)
 

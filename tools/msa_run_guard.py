@@ -2855,9 +2855,9 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
     missing_next_step = outcome != "COMPLETED" and args.next is None
     if missing_next_step:
         print(
-            "EXAMPLE=msa_start --finish "
-            f"{shlex.quote(identifier)} --result {shlex.quote(result)} "
-            f"--outcome {outcome} --next '補上明確的下一步' --next-by agent"
+            "ACTION=NEXT_STEP_MISSING: DONE 已寫入; 重跑 --finish 只會回傳 "
+            "ALREADY_DONE, 不能補改此紀錄; 請保留既有 DONE 並由原 Planner/Owner "
+            "安排明確的後續任務。未來未完成結案請在首次 --finish 加上 --next 與 --next-by。"
         )
     if scan_warning is not None:
         warnings = [scan_warning]

@@ -745,6 +745,12 @@ class DeleteManager:
         self._batch_snapshot_at = 0.0
         self._batch_worktree_list: subprocess.CompletedProcess[str] | None = None
         self._batch_worktree_entries: list[dict[str, str]] | None = None
+        # Preview-only branch state snapshot; execute checks each worktree fresh.
+        self._batch_upstream_states: dict[
+            str, tuple[bool, str | None] | None
+        ] | None = None
+        self._batch_upstream_states_error: str | None = None
+        self._batch_upstream_states_lock = threading.Lock()
         self._worktree_process_assessments: dict[
             Path, list[msa_update_main.ProcessAssessment]
         ] | None = None
@@ -754,8 +760,8 @@ class DeleteManager:
         self._scan_timeout_override: int | None = None
         self.main_head_advanced = False
         self.main_head_execute: str | None = None
-        # Cache only successful pure path-text parses. All source reads and
-        # time-sensitive checks still run for every target and execution recheck.
+        # Cache only successful pure path-text parses here; target source reads
+        # remain fresh and every destructive execution rechecks current state.
         self._path_parse_cache: OrderedDict[tuple[str, bytes, str], tuple[Path, ...]] = (
             OrderedDict()
         )
@@ -869,6 +875,9 @@ class DeleteManager:
         self._batch_worktree_list = None
         self._batch_worktree_entries = None
         self._batch_path_index = None
+        with self._batch_upstream_states_lock:
+            self._batch_upstream_states = None
+            self._batch_upstream_states_error = None
         with self._batch_path_aliases_lock:
             self._batch_path_aliases.clear()
         self._files_only_worktree_roots = None
@@ -925,6 +934,56 @@ class DeleteManager:
         if self._batch_cache_enabled:
             self._batch_worktree_entries = entries
         return entries
+
+    def _batch_upstream_state_snapshot(
+        self,
+    ) -> tuple[dict[str, tuple[bool, str | None] | None] | None, str | None]:
+        with self._batch_upstream_states_lock:
+            if self._batch_upstream_states is not None or self._batch_upstream_states_error:
+                return self._batch_upstream_states, self._batch_upstream_states_error
+            result = self._run(
+                [
+                    "git",
+                    "-C",
+                    str(self.runtime.repo),
+                    "for-each-ref",
+                    "--format=%(refname)%09%(upstream:short)%09%(upstream:track)",
+                    "refs/heads",
+                ],
+                cwd=self.runtime.repo,
+            )
+            if result.returncode != 0:
+                self._batch_upstream_states_error = _command_error(result)
+                return None, self._batch_upstream_states_error
+
+            states: dict[str, tuple[bool, str | None] | None] = {}
+            for line_number, line in enumerate(result.stdout.splitlines(), start=1):
+                branch_ref, separator, remainder = line.partition("\t")
+                upstream, track_separator, track = remainder.partition("\t")
+                if not separator or not track_separator or not branch_ref:
+                    self._batch_upstream_states_error = (
+                        f"無法解析 for-each-ref 第 {line_number} 行"
+                    )
+                    return None, self._batch_upstream_states_error
+                if not upstream:
+                    states[branch_ref] = None
+                    continue
+                if "[gone]" in track:
+                    states[branch_ref] = (True, "upstream 分支已不存在")
+                    continue
+                ahead_count = 0
+                ahead_marker = "ahead "
+                if ahead_marker in track:
+                    raw_count = track.split(ahead_marker, 1)[1].split("]", 1)[0]
+                    raw_count = raw_count.split(",", 1)[0].strip()
+                    try:
+                        ahead_count = int(raw_count)
+                    except ValueError:
+                        states[branch_ref] = (True, "無法解析 upstream ahead commit 數量")
+                        continue
+                states[branch_ref] = (ahead_count > 0, None)
+            self._batch_upstream_states = states
+            return states, None
 
     def _aliases_for_batch_path(self, path: Path) -> set[Path]:
         if not self._batch_cache_enabled:
@@ -2243,7 +2302,9 @@ class DeleteManager:
                 for line in status_lines
                 if line.startswith("!! ") and not _is_ignored_regenerable_cache_entry(line, path)
             )
-            unpushed, push_error = self._has_unpushed_commits(path)
+            unpushed, push_error = self._has_unpushed_commits(
+                path, branch_ref=entry.get("branch")
+            )
             worktrees.append(
                 Worktree(
                     path=path,
@@ -2257,7 +2318,21 @@ class DeleteManager:
             )
         return worktrees
 
-    def _has_unpushed_commits(self, worktree: Path) -> tuple[bool, str | None]:
+    def _has_unpushed_commits(
+        self, worktree: Path, *, branch_ref: str | None = None
+    ) -> tuple[bool, str | None]:
+        if self._batch_cache_enabled:
+            states, snapshot_error = self._batch_upstream_state_snapshot()
+            if snapshot_error:
+                return True, snapshot_error
+            if states is not None and branch_ref is not None and branch_ref in states:
+                tracked_state = states[branch_ref]
+                if tracked_state is not None:
+                    return tracked_state
+                return self._remote_branch_contains_head(worktree)
+            if states is not None:
+                return self._remote_branch_contains_head(worktree)
+
         upstream = self._run(
             [
                 "git",
@@ -2289,6 +2364,9 @@ class DeleteManager:
             except ValueError:
                 return True, "無法解析 upstream ahead commit 數量"
 
+        return self._remote_branch_contains_head(worktree)
+
+    def _remote_branch_contains_head(self, worktree: Path) -> tuple[bool, str | None]:
         remote_branches = self._run(
             ["git", "-C", str(worktree), "branch", "--remotes", "--contains", "HEAD"],
             cwd=worktree,

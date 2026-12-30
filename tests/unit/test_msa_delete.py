@@ -1220,6 +1220,49 @@ def test_unpushed_commit_worktree_is_blocked(tmp_path: Path) -> None:
     assert "未推送 commit" in decision.reason
 
 
+def test_batch_upstream_snapshot_preserves_unpushed_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    clean = _new_pushed_worktree(context, tmp_path / "clean-upstream", "clean-upstream")
+    ahead = _new_pushed_worktree(context, tmp_path / "ahead-upstream", "ahead-upstream")
+    (ahead / "local-only.txt").write_text("local\n", encoding="utf-8")
+    _git(ahead, "add", "local-only.txt")
+    _git(ahead, "commit", "-m", "local ahead commit")
+    untracked = tmp_path / "no-upstream"
+    _git(context.repo, "worktree", "add", "-b", "no-upstream", str(untracked), "main")
+    (untracked / "local-only.txt").write_text("local\n", encoding="utf-8")
+    _git(untracked, "add", "local-only.txt")
+    _git(untracked, "commit", "-m", "local untracked commit")
+
+    manager = context.manager()
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+    commands: list[tuple[str, ...]] = []
+    original_run = manager._run  # pyright: ignore[reportPrivateUsage]
+
+    def record_command(argv: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+        commands.append(tuple(argv))
+        return original_run(argv, cwd=cwd)
+
+    monkeypatch.setattr(manager, "_run", record_command)
+
+    assert manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
+        clean, branch_ref="refs/heads/clean-upstream"
+    ) == (False, None)
+    assert manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
+        ahead, branch_ref="refs/heads/ahead-upstream"
+    ) == (True, None)
+    assert manager._has_unpushed_commits(  # pyright: ignore[reportPrivateUsage]
+        untracked, branch_ref="refs/heads/no-upstream"
+    ) == (True, None)
+
+    upstream_queries = [command for command in commands if "for-each-ref" in command]
+    remote_contains_queries = [command for command in commands if "--contains" in command]
+    assert len(upstream_queries) == 1
+    assert len(remote_contains_queries) == 1
+    assert not any("rev-list" in command or "rev-parse" in command for command in commands)
+
+
 def test_open_pr_branch_blocks_worktree_removal(tmp_path: Path) -> None:
     context = _context(tmp_path)
     worktree = _new_pushed_worktree(context, context.repo.parent / "pr-worktree", "open-pr-branch")

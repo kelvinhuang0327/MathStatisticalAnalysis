@@ -24,6 +24,7 @@ from typing import Any, TextIO, cast
 DEFAULT_CONFIRMATION_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REMOVE_LIMIT = 25
 REMOVE_SCAN_WORKERS = 64
+REMOVE_RECENT_USE_WORKERS = 8
 
 
 def send_macos_notification(message: str) -> None:
@@ -953,7 +954,9 @@ def _print_reclaim_hint(main_checkout: Path, stdout: TextIO) -> None:
     def assess(path: Path) -> Any:
         return msa_delete.assess_recent_use(manager, str(path))
 
-    with ThreadPoolExecutor(max_workers=REMOVE_SCAN_WORKERS) as executor:
+    with ThreadPoolExecutor(
+        max_workers=max(1, min(REMOVE_RECENT_USE_WORKERS, len(recent_candidates)))
+    ) as executor:
         assessments = list(executor.map(assess, recent_candidates))
     recent_seconds = time.monotonic() - preview_started - discovery_seconds - setup_seconds
     idle: list[Path] = []

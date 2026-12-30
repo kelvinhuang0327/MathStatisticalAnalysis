@@ -41,6 +41,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -4088,6 +4089,24 @@ def _write_batch_summary(
     return allowed, blocked
 
 
+def _batch_recent_use_assessments(
+    manager: DeleteManager,
+    targets: list[str],
+    *,
+    now_ns: int,
+) -> list[RecentUseAssessment]:
+    if len(targets) < 2:
+        return [assess_recent_use(manager, target, now_ns=now_ns) for target in targets]
+
+    def assess(target: str) -> RecentUseAssessment:
+        return assess_recent_use(manager, target, now_ns=now_ns)
+
+    with ThreadPoolExecutor(
+        max_workers=min(8, len(targets)), thread_name_prefix="msa-delete-recent-use"
+    ) as executor:
+        return list(executor.map(assess, targets))
+
+
 def _write_confirmation_summary(
     targets: list[str],
     decisions: list[Decision],
@@ -4440,10 +4459,13 @@ def _run_batch(
         manager._worktree_entries()  # pyright: ignore[reportPrivateUsage]
         manager.prepare_recent_conversation_paths(targets)
         recency_observed_ns = time.time_ns()
-        for target in targets:
+        assessments = _batch_recent_use_assessments(
+            manager, targets, now_ns=recency_observed_ns
+        )
+        for target, assessment in zip(targets, assessments, strict=True):
             manager.cache_recent_use_assessment(
                 target,
-                assess_recent_use(manager, target, now_ns=recency_observed_ns),
+                assessment,
             )
     decisions: list[Decision] = []
     preview_error: str | None = None

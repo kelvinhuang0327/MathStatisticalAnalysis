@@ -2087,6 +2087,36 @@ def test_batch_preview_reports_allowed_and_blocked_targets(tmp_path: Path) -> No
     ]
 
 
+def test_batch_recent_use_assessments_are_bounded_and_keep_target_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    targets = [str(tmp_path / f"target-{index}") for index in range(12)]
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+
+    def fake_assess(
+        _manager: msa_delete.DeleteManager, target: str, *, now_ns: int | None = None
+    ) -> msa_delete.RecentUseAssessment:
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return msa_delete.RecentUseAssessment(applicable=True, signals=(target,))
+
+    monkeypatch.setattr(msa_delete, "assess_recent_use", fake_assess)
+    results = msa_delete._batch_recent_use_assessments(  # pyright: ignore[reportPrivateUsage]
+        context.manager(), targets, now_ns=1
+    )
+
+    assert [result.signals[0] for result in results] == targets
+    assert 1 < peak_active <= 8
+
+
 def test_execute_lock_blocks_preview_and_releases_for_next_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

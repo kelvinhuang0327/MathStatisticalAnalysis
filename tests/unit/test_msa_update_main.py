@@ -232,6 +232,26 @@ def treat_fixture_worktrees_as_idle(monkeypatch: pytest.MonkeyPatch) -> None:
 def isolate_fixture_delete_runtime(
     monkeypatch: pytest.MonkeyPatch, primary: Path
 ) -> None:
+    def fixture_command_runner(
+        argv: list[str], *, cwd: Path | None = None, timeout: int = 30
+    ) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "gh":
+            return subprocess.CompletedProcess(argv, 0, "[]\n", "")
+        if argv[0] == "crontab":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if Path(argv[0]).name == "lsof":
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+
     runtime = msa_delete.Runtime(
         repo=primary,
         protected_file=primary / "tools" / "protected_paths.txt",
@@ -239,6 +259,7 @@ def isolate_fixture_delete_runtime(
         trash=primary.parent / "Trash",
         log_root=primary.parent / "msa-delete-log",
         main_checkout=primary,
+        command_runner=fixture_command_runner,
     )
     monkeypatch.setattr(msa_delete, "default_runtime", lambda: runtime)
 

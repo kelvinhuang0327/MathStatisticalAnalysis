@@ -13079,6 +13079,8 @@ def _native_engine_evidence(
                 )
                 if is_native_k5_research:
                     item = items[key]
+                    if item.lifecycle_status is ReplayLifecycleStatus.CODE_ONLY:
+                        item.lifecycle_status = ReplayLifecycleStatus.UNREGISTERED_IDENTIFIED
                     item.replay_data_status = ReplayDataStatus.RECONSTRUCTABLE
                     item.reconstruction_reason = (
                         "The exact native K5 Backfill binding rebuilds a five-ticket portfolio "

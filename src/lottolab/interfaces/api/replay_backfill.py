@@ -241,7 +241,7 @@ class OfficialRankingRow(BaseModel):
     structural_comparison_note: str | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="Draw evidence note: matched.",
+        description="Evidence note when a structural comparison uses different dataset identities.",
     )
 
     predictive_gain_ci_low: float | None = Field(

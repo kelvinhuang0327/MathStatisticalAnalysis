@@ -759,6 +759,7 @@ class DeleteManager:
         ] | None = None
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
         self._batch_path_aliases: dict[Path, set[Path]] = {}
+        self._batch_path_ancestors: dict[Path, frozenset[Path]] = {}
         self._batch_path_aliases_lock = threading.Lock()
         self._batch_container_reference_roots: tuple[
             tuple[Path, ...], set[Path], set[Path]
@@ -889,6 +890,7 @@ class DeleteManager:
             self._batch_remote_commits_error = None
         with self._batch_path_aliases_lock:
             self._batch_path_aliases.clear()
+            self._batch_path_ancestors.clear()
         self._batch_container_reference_roots = None
         self._files_only_worktree_roots = None
         self._files_only_worktree_error = None
@@ -1036,11 +1038,34 @@ class DeleteManager:
                 self._batch_path_aliases[key] = aliases
         return aliases
 
+    def _ancestors_for_batch_path(self, path: Path) -> frozenset[Path]:
+        if not self._batch_cache_enabled:
+            return frozenset((path, *path.parents))
+        with self._batch_path_aliases_lock:
+            ancestors = self._batch_path_ancestors.get(path)
+        if ancestors is not None:
+            return ancestors
+        computed = frozenset((path, *path.parents))
+        with self._batch_path_aliases_lock:
+            return self._batch_path_ancestors.setdefault(path, computed)
+
+    def _paths_overlap_for_batch(self, left: Path, right: Path) -> bool:
+        if not self._batch_cache_enabled:
+            return _paths_overlap(left, right)
+        return left in self._ancestors_for_batch_path(
+            right
+        ) or right in self._ancestors_for_batch_path(left)
+
+    def _same_path_for_batch(self, left: Path, right: Path) -> bool:
+        if not self._batch_cache_enabled:
+            return _same_path(left, right)
+        return bool(self._aliases_for_batch_path(left) & self._aliases_for_batch_path(right))
+
     def _aliases_overlap(self, left: Path, right: Path) -> bool:
         left_aliases = self._aliases_for_batch_path(left)
         right_aliases = self._aliases_for_batch_path(right)
         return any(
-            _paths_overlap(left_alias, right_alias)
+            self._paths_overlap_for_batch(left_alias, right_alias)
             for left_alias in left_aliases
             for right_alias in right_aliases
         )
@@ -1721,7 +1746,11 @@ class DeleteManager:
                 return Decision(False, target, path, "none", None, worktree_reason)
 
         matching_worktree = next(
-            (worktree for worktree in snapshot.worktrees if _same_path(path, worktree.path)),
+            (
+                worktree
+                for worktree in snapshot.worktrees
+                if self._same_path_for_batch(path, worktree.path)
+            ),
             None,
         )
         if matching_worktree:
@@ -2334,7 +2363,7 @@ class DeleteManager:
             if is_main_checkout and target_is_inside_main_checkout:
                 continue
             if not any(
-                _paths_overlap(target_alias, worktree_alias)
+                self._paths_overlap_for_batch(target_alias, worktree_alias)
                 for target_alias in target_aliases
                 for worktree_alias in worktree_aliases
             ):

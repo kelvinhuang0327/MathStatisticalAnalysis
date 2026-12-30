@@ -3017,6 +3017,12 @@ def test_batch_path_aliases_reuse_only_within_one_snapshot(
     assert not manager._aliases_overlap(  # pyright: ignore[reportPrivateUsage]
         target, tmp_path / "sibling"
     )
+    assert manager._same_path_for_batch(  # pyright: ignore[reportPrivateUsage]
+        target, target
+    )
+    assert not manager._same_path_for_batch(  # pyright: ignore[reportPrivateUsage]
+        target, target / "nested"
+    )
     assert calls == [target, target / "nested", tmp_path / "sibling"]
 
     manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]

@@ -762,27 +762,26 @@ def test_k4_single_file_merge_unchanged(
 ) -> None:
     target, sources, _ = _prepare(tmp_path, monkeypatch)
     counts = _trace_pragmas(monkeypatch)
-    with _tty_stdin(monkeypatch):
-        master, slave = pty.openpty()
-        type_answer_when_prompted(monkeypatch, master, b"y\n")
-        try:
-            with os.fdopen(slave, "r", encoding="utf-8") as terminal:
-                monkeypatch.setattr("sys.stdin", terminal)
-                assert (
-                    merge.main(
-                        [
-                            "--source",
-                            str(sources[0]),
-                            "--clone-target",
-                            str(target),
-                            "--and-activate-single-version-cohorts",
-                            "--execute",
-                        ]
-                    )
-                    == 0
+    master, slave = pty.openpty()
+    type_answer_when_prompted(monkeypatch, master, b"y\n")
+    try:
+        with os.fdopen(slave, "r", encoding="utf-8") as terminal:
+            monkeypatch.setattr("sys.stdin", terminal)
+            assert (
+                merge.main(
+                    [
+                        "--source",
+                        str(sources[0]),
+                        "--clone-target",
+                        str(target),
+                        "--and-activate-single-version-cohorts",
+                        "--execute",
+                    ]
                 )
-        finally:
-            os.close(master)
+                == 0
+            )
+    finally:
+        os.close(master)
     assert counts["integrity_check"] == 1
     assert counts["foreign_key_check"] == 1
     entries = _changelog_lines(target)

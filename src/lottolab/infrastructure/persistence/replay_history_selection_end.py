@@ -10,12 +10,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
+import lottolab.infrastructure.persistence.replay_backfill_store as replay_backfill_store
 from lottolab.application.holdout.promotion import DrawReadMode, selection_upper_bound
 from lottolab.domain.historical_replay import (
     SourceHistoryProvenanceStatus,
     parse_source_history_provenance_status,
 )
-from lottolab.infrastructure.persistence import replay_backfill_store
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     JsonObject,
     SQLiteBackfillStore,

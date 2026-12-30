@@ -6,6 +6,7 @@ import random
 from collections.abc import Callable
 from datetime import date, timedelta
 
+import pytest
 from pytest import MonkeyPatch
 
 from lottolab.application.native_replay_inventory import native_strategy_inventory
@@ -13,7 +14,7 @@ from lottolab.application.replay_strategy_inventory import load_replay_strategy_
 from lottolab.application.spr4_power_layout import spr4_power_layout_spec
 from lottolab.domain.draws import LotteryType
 from lottolab.strategies.adapters import powerlotto_biglotto_core as core
-from lottolab.strategies.adapters.base import CausalDrawRow
+from lottolab.strategies.adapters.base import CausalDrawRow, InsufficientHistory
 from lottolab.strategies.adapters.cross_lottery_spr4_mwsc import source_markov_ticket
 from lottolab.strategies.adapters.daily539_spr4_source_parity import (
     Daily539MwscSourceParityAdapter,
@@ -94,6 +95,8 @@ def test_layouts_keep_exact_parent_numbers_and_power_second_zone() -> None:
         n for ticket in daily_parent for n in ticket
     }
     assert len(daily_layout) == len(daily_parent)
-    assert Daily539MwscSourceParityAdapter.min_history == 1
-    early = Daily539MwscSourceParityAdapter().get_bets(daily_rows[:1], LotteryType.DAILY_539)
+    assert Daily539MwscSourceParityAdapter.min_history == 10
+    with pytest.raises(InsufficientHistory, match="needs 10 draws"):
+        Daily539MwscSourceParityAdapter().get_bets(daily_rows[:9], LotteryType.DAILY_539)
+    early = Daily539MwscSourceParityAdapter().get_bets(daily_rows[:10], LotteryType.DAILY_539)
     assert len(early) == 3

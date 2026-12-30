@@ -22,7 +22,9 @@ class Daily539MwscSourceParityAdapter(PortfolioBetAdapter):
     strategy_name = "今彩539 MWSC 3注（來源對齊修正版）"  # noqa: RUF001
     strategy_version = "v1.0+source_parity_v1"
     native_ticket_count = 3
-    min_history = 1
+    # The donor's shortest window is ten draws. With shorter histories it can
+    # return incomplete tickets, which cannot be evaluated as 5/39 bets.
+    min_history = 10
     supported_lottery_types = (LotteryType.DAILY_539,)
 
     def _predict_all(

@@ -2996,6 +2996,41 @@ def test_batch_path_aliases_reuse_only_within_one_snapshot(
     ]
 
 
+def test_batch_container_reference_reuses_main_checkout_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _context(tmp_path).manager()
+    main_checkout = tmp_path / "primary"
+    main_aliases = {main_checkout}
+    external_root = tmp_path / ".worktrees" / "primary"
+    scratch_root = main_checkout / ".task-data" / "_scratch"
+    calls: list[Path] = []
+
+    def path_aliases(path: Path) -> set[Path]:
+        calls.append(path)
+        return {path}
+
+    monkeypatch.setattr(msa_delete, "_path_aliases", path_aliases)
+    manager._batch_cache_enabled = True  # pyright: ignore[reportPrivateUsage]
+
+    assert manager._is_container_reference_for_batch(  # pyright: ignore[reportPrivateUsage]
+        scratch_root, main_aliases
+    )
+    assert manager._is_container_reference_for_batch(  # pyright: ignore[reportPrivateUsage]
+        scratch_root, main_aliases
+    )
+    assert manager._is_container_reference_for_batch(  # pyright: ignore[reportPrivateUsage]
+        external_root, main_aliases
+    )
+    assert not manager._is_container_reference_for_batch(  # pyright: ignore[reportPrivateUsage]
+        scratch_root / "task", main_aliases
+    )
+    assert manager._is_container_reference_for_batch(  # pyright: ignore[reportPrivateUsage]
+        tmp_path / ".task-data", main_aliases
+    )
+    assert calls == [external_root, scratch_root, scratch_root / "task"]
+
+
 def test_batch_snapshot_expires_and_scan_error_blocks_every_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

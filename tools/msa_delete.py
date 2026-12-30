@@ -757,6 +757,9 @@ class DeleteManager:
         self._batch_path_index: tuple[dict[Path, int], dict[Path, int]] | None = None
         self._batch_path_aliases: dict[Path, set[Path]] = {}
         self._batch_path_aliases_lock = threading.Lock()
+        self._batch_container_reference_roots: tuple[
+            tuple[Path, ...], set[Path], set[Path]
+        ] | None = None
         self._scan_timeout_override: int | None = None
         self.main_head_advanced = False
         self.main_head_execute: str | None = None
@@ -880,6 +883,7 @@ class DeleteManager:
             self._batch_upstream_states_error = None
         with self._batch_path_aliases_lock:
             self._batch_path_aliases.clear()
+        self._batch_container_reference_roots = None
         self._files_only_worktree_roots = None
         self._files_only_worktree_error = None
         self._files_only_scan_roots = None
@@ -1003,6 +1007,43 @@ class DeleteManager:
             _paths_overlap(left_alias, right_alias)
             for left_alias in left_aliases
             for right_alias in right_aliases
+        )
+
+    def _is_container_reference_for_batch(
+        self, path: Path, main_checkout_aliases: set[Path]
+    ) -> bool:
+        if not self._batch_cache_enabled:
+            return _is_container_reference(path, main_checkout_aliases)
+        if path.name in {".task-data", ".worktrees"}:
+            return True
+
+        main_alias_key = tuple(sorted(main_checkout_aliases, key=str))
+        cached_roots = self._batch_container_reference_roots
+        if cached_roots is None or cached_roots[0] != main_alias_key:
+            external_worktree_aliases: set[Path] = set()
+            scratch_root_aliases: set[Path] = set()
+            for checkout_alias in main_alias_key:
+                external_worktree_aliases.update(
+                    self._aliases_for_batch_path(
+                        checkout_alias.parent / ".worktrees" / checkout_alias.name
+                    )
+                )
+                scratch_root_aliases.update(
+                    self._aliases_for_batch_path(checkout_alias / ".task-data" / "_scratch")
+                )
+            cached_roots = (main_alias_key, external_worktree_aliases, scratch_root_aliases)
+            self._batch_container_reference_roots = cached_roots
+
+        path_aliases = self._aliases_for_batch_path(path)
+        _, external_worktree_aliases, scratch_root_aliases = cached_roots
+        if path_aliases & external_worktree_aliases:
+            return True
+        if path_aliases & scratch_root_aliases:
+            return True
+        return any(
+            _is_ancestor_or_same(path_alias, checkout_alias)
+            for path_alias in path_aliases
+            for checkout_alias in main_alias_key
         )
 
     def _protected_overlap(self, path: Path, snapshot: ProtectionSnapshot) -> ProtectedPath | None:
@@ -1899,7 +1940,9 @@ class DeleteManager:
                         ProtectedPath(
                             path,
                             "tools/protected_paths.txt",
-                            container=_is_container_reference(path, main_checkout_aliases),
+                            container=self._is_container_reference_for_batch(
+                                path, main_checkout_aliases
+                            ),
                         )
                     )
                 elif _LABEL_RE.fullmatch(value):
@@ -2014,7 +2057,7 @@ class DeleteManager:
                 ProtectedPath(
                     path,
                     f"database source-to-target map {map_path}",
-                    container=_is_container_reference(path, main_checkout_aliases),
+                    container=self._is_container_reference_for_batch(path, main_checkout_aliases),
                 )
             )
 
@@ -2107,7 +2150,9 @@ class DeleteManager:
             pieces = output_line.split(":", 2)
             content = pieces[2] if len(pieces) == 3 else output_line
             for value in _paths_in_text(content, self.runtime.home):
-                is_container = _is_container_reference(value, main_checkout_aliases)
+                is_container = self._is_container_reference_for_batch(
+                    value, main_checkout_aliases
+                )
                 paths.append(ProtectedPath(value, source_name, container=is_container))
 
         if commit_id is not None and self._product_reference_cache_enabled:

@@ -657,6 +657,7 @@ def apply_live_statuses(
             scratch_root=scratch_root,
             now=now,
             evidence=progress_evidence,
+            diagnostics=progress_diagnostics,
         )
     _apply_progress_pr_evidence(
         records,
@@ -2960,6 +2961,14 @@ def _bounded_rotated_sample(
     return [ordered[(offset + index * step) % len(ordered)] for index in range(limit)]
 
 
+def _interleave_priority_groups(groups: list[list[object]]) -> list[object]:
+    """Return one item from each nonempty priority group per round."""
+    result: list[object] = []
+    for index in range(max((len(group) for group in groups), default=0)):
+        result.extend(group[index] for group in groups if index < len(group))
+    return result
+
+
 def _linked_pr_numbers(
     tasks: list[JsonObject],
     *,
@@ -2992,11 +3001,11 @@ def _linked_pr_numbers(
                 number_int = cast(int, number)
                 member_priority = priority if member.get("code") == chain_code else priority + 1
                 priorities[number_int] = min(priorities.get(number_int, 99), member_priority)
-    ordered: list[int] = []
+    groups: list[list[object]] = []
     for priority in sorted(set(priorities.values())):
         group = [number for number, value in priorities.items() if value == priority]
-        ordered.extend(cast(list[int], _rotated(cast(list[object], group), now=effective_now)))
-    return ordered
+        groups.append(_rotated(cast(list[object], group), now=effective_now))
+    return cast(list[int], _interleave_priority_groups(groups))
 
 
 def _linked_progress_pr_numbers(
@@ -3005,6 +3014,7 @@ def _linked_progress_pr_numbers(
     scratch_root: Path,
     now: datetime | None = None,
     evidence: dict[str, int | None] | None = None,
+    diagnostics: list[JsonObject] | None = None,
 ) -> list[int]:
     effective_now = now or datetime.now(TAIPEI)
     candidates: list[tuple[int, bool, JsonObject]] = []
@@ -3057,6 +3067,23 @@ def _linked_progress_pr_numbers(
         now=effective_now,
     )
     prioritized = [*no_branch_sample, *branch_sample]
+    selected_codes = {
+        code for member in prioritized if isinstance((code := member.get("code")), str)
+    }
+    if diagnostics is not None:
+        for _priority, _has_branch, member in candidates:
+            code = member.get("code")
+            if isinstance(code, str) and code not in selected_codes:
+                diagnostics.append(
+                    {
+                        "code": code,
+                        "source": "progress.md",
+                        "selection_status": "UNSELECTED",
+                        "evidence_status": "NOT_READ",
+                        "association_status": "NOT_EVALUATED",
+                        "status": "UNSELECTED",
+                    }
+                )
     numbers: list[int] = []
     seen: set[int] = set()
     for member in prioritized:
@@ -3064,6 +3091,27 @@ def _linked_progress_pr_numbers(
         code = member.get("code")
         if evidence is not None and isinstance(code, str):
             evidence[code] = number if not unknown else None
+        if diagnostics is not None and isinstance(code, str):
+            if unknown:
+                evidence_status = "READ_UNCERTAIN"
+                status = "UNKNOWN"
+            elif number is None:
+                evidence_status = "NO_REFERENCE"
+                status = "NO_EVIDENCE"
+            else:
+                evidence_status = "UNIQUE_REFERENCE"
+                status = "AVAILABLE"
+            diagnostics.append(
+                {
+                    "code": code,
+                    "source": "progress.md",
+                    "selection_status": "SELECTED",
+                    "evidence_status": evidence_status,
+                    "association_status": "NOT_EVALUATED",
+                    "progress_pr": number,
+                    "status": status,
+                }
+            )
         if not unknown and number is not None and number not in seen:
             seen.add(number)
             numbers.append(number)
@@ -3079,6 +3127,11 @@ def _apply_progress_pr_evidence(
 ) -> None:
     current_prs = prs or []
     _by_number, by_branch = pr_lookup(current_prs)
+    diagnostic_by_code = {
+        cast(str, diagnostic["code"]): diagnostic
+        for diagnostic in diagnostics
+        if diagnostic.get("source") == "progress.md" and isinstance(diagnostic.get("code"), str)
+    }
     number_counts = Counter(
         cast(int, pr["number"]) for pr in current_prs if _valid_pr_number(pr.get("number"))
     )
@@ -3094,8 +3147,14 @@ def _apply_progress_pr_evidence(
         if not isinstance(code, str) or code not in evidence:
             continue
         progress_pr = evidence[code]
+        diagnostic = diagnostic_by_code.get(code)
         if progress_pr is None:
-            diagnostics.append({"code": code, "source": "progress.md", "status": "UNKNOWN"})
+            if diagnostic is None:
+                diagnostic = cast(JsonObject, {"code": code, "source": "progress.md"})
+                diagnostics.append(diagnostic)
+            if diagnostic.get("status") != "NO_EVIDENCE":
+                diagnostic["status"] = "UNKNOWN"
+            diagnostic["association_status"] = "UNKNOWN"
             continue
         direct_pr = chain.get("pr")
         branch = chain.get("branch")
@@ -3127,25 +3186,23 @@ def _apply_progress_pr_evidence(
             chain["branch"] = None
             chain["merged_pr_number"] = None
             chain["pr_link_ambiguous"] = True
-            diagnostics.append(
-                {
-                    "code": code,
-                    "source": "progress.md",
-                    "progress_pr": progress_pr,
-                    "status": "AMBIGUOUS",
-                }
-            )
+            if diagnostic is None:
+                diagnostic = cast(JsonObject, {"code": code, "source": "progress.md"})
+                diagnostics.append(diagnostic)
+            diagnostic["status"] = "AMBIGUOUS"
+            diagnostic["association_status"] = "CONFLICT"
+            diagnostic["progress_pr"] = progress_pr
             continue
         if not _valid_pr_number(direct_pr) and branch_pr is None:
             chain["pr"] = progress_pr
             chain["pr_link_source"] = "progress.md"
-        diagnostics.append(
-            {
-                "code": code,
-                "source": "progress.md",
-                "progress_pr": progress_pr,
-                "status": "AVAILABLE",
-            }
+        if diagnostic is None:
+            diagnostic = cast(JsonObject, {"code": code, "source": "progress.md"})
+            diagnostics.append(diagnostic)
+        diagnostic["progress_pr"] = progress_pr
+        diagnostic["status"] = "AVAILABLE"
+        diagnostic["association_status"] = (
+            "CONFIRMED" if number_counts[progress_pr] == 1 else "PR_NOT_IN_CURRENT_SNAPSHOT"
         )
 
 
@@ -3166,11 +3223,11 @@ def _linked_pr_branches(tasks: list[JsonObject], *, now: datetime | None = None)
             branch = owner.get("branch")
             if isinstance(branch, str) and branch:
                 priorities[branch] = min(priorities.get(branch, 99), priority)
-    ordered: list[str] = []
+    groups: list[list[object]] = []
     for priority in sorted(set(priorities.values())):
         group = [branch for branch, value in priorities.items() if value == priority]
-        ordered.extend(cast(list[str], _rotated(cast(list[object], group), now=effective_now)))
-    return ordered
+        groups.append(_rotated(cast(list[object], group), now=effective_now))
+    return cast(list[str], _interleave_priority_groups(groups))
 
 
 def update_page(
@@ -3246,6 +3303,7 @@ def update_page(
         ) = scan_run_guard(scratch_root)
         pr_lookup_diagnostics: list[JsonObject] = []
         progress_evidence: dict[str, int | None] = {}
+        progress_diagnostics: list[JsonObject] = []
         if pr_fetcher is fetch_pull_requests:
             fresh_prs, _gh_error = fetch_pull_requests(
                 repo_root,
@@ -3257,6 +3315,7 @@ def update_page(
                     scratch_root=resolved_scratch,
                     now=effective_now,
                     evidence=progress_evidence,
+                    diagnostics=progress_diagnostics,
                 ),
                 linked_pr_branches=_linked_pr_branches(scanned, now=effective_now),
                 cached_prs=(
@@ -3291,7 +3350,6 @@ def update_page(
                 else _stamp(effective_now)
             )
             pr_stale = False
-        progress_diagnostics: list[JsonObject] = []
         boot_time = boot_time_reader()
         worktree_paths = scan_worktree_paths(repo_root)
         chains = apply_live_statuses(

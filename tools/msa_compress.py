@@ -31,6 +31,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from contextlib import suppress
 from typing import BinaryIO, TextIO
@@ -42,7 +43,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools import msa_delete  # noqa: E402
 
 
-MINIMUM_SIZE_BYTES = 10 * 1024 * 1024
+MINIMUM_SIZE_BYTES = 1024 * 1024
 ALLOWED_EXTENSIONS = frozenset({".json", ".jsonl", ".csv", ".log", ".txt"})
 BLOCKED_FILENAMES = frozenset({"MERGE_PENDING.json", "packet.md", "result.json", "final_reply.md"})
 PACKET_SECTION_RE = re.compile(r"(?ms)^## 2\. Fixed source manifest\s*\n(.*?)(?=^## 3\.)")
@@ -137,6 +138,8 @@ def read_packet(path: Path) -> list[InputPath]:
 
 
 def _load_protection_snapshot() -> ProtectionSnapshot:
+    # Symlinks may have moved since the last snapshot, so resolve protections again.
+    _protection_index.cache_clear()
     manager = msa_delete.DeleteManager(msa_delete.default_runtime())
     result = manager.run_command(
         ["git", "-C", str(msa_delete.CANONICAL_REPO), "worktree", "list", "--porcelain"],
@@ -180,25 +183,45 @@ def _is_within_any(path: Path, roots: tuple[Path, ...]) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _ProtectionIndex:
+    """Lowest protection position per path, so a lookup does not rescan every protection."""
+
+    overlapping: dict[Path, int]
+    containing: dict[Path, int]
+
+
+@lru_cache(maxsize=1)
+def _protection_index(
+    protected_paths: tuple[msa_delete.ProtectedPath, ...],
+) -> _ProtectionIndex:
+    overlapping: dict[Path, int] = {}
+    containing: dict[Path, int] = {}
+    for position, protected in enumerate(protected_paths):
+        for alias in _path_aliases(protected.path):
+            if not protected.container:
+                overlapping.setdefault(alias, position)
+            for ancestor in (alias, *alias.parents):
+                containing.setdefault(ancestor, position)
+    return _ProtectionIndex(overlapping, containing)
+
+
 def _overlaps_protection(
     path: Path, protected_paths: tuple[msa_delete.ProtectedPath, ...]
 ) -> msa_delete.ProtectedPath | None:
-    aliases = _path_aliases(path)
-    for protected in protected_paths:
-        protected_aliases = _path_aliases(protected.path)
-        if protected.container:
-            overlaps = any(
-                _within(item, candidate) for candidate in aliases for item in protected_aliases
-            )
-        else:
-            overlaps = any(
-                msa_delete._paths_overlap(candidate, item)  # pyright: ignore[reportPrivateUsage]
-                for candidate in aliases
-                for item in protected_aliases
-            )
-        if overlaps:
-            return protected
-    return None
+    """Return the first protection at, above or below ``path``.
+
+    A container protection covers only itself and its ancestors, not its contents.
+    """
+    index = _protection_index(protected_paths)
+    positions: list[int] = []
+    for alias in _path_aliases(path):
+        if alias in index.containing:
+            positions.append(index.containing[alias])
+        positions.extend(
+            index.overlapping[item] for item in (alias, *alias.parents) if item in index.overlapping
+        )
+    return protected_paths[min(positions)] if positions else None
 
 
 def _configured_trash_root() -> Path:

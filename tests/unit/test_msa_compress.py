@@ -4,6 +4,7 @@ import errno
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -683,3 +684,56 @@ def test_success_creates_verified_gzip_and_moves_original_to_trash(
     assert record["gz_sha256"] == hashlib.sha256(gzip_path.read_bytes()).hexdigest()
     assert record["result"] == "SUCCEEDED"
     assert int.from_bytes(gzip_path.read_bytes()[4:8], byteorder="little") == 0
+
+
+def _reference_overlap(
+    path: Path, protected_paths: tuple[msa_delete.ProtectedPath, ...]
+) -> msa_delete.ProtectedPath | None:
+    aliases = msa_compress._path_aliases(path)  # pyright: ignore[reportPrivateUsage]
+    for protected in protected_paths:
+        for item in msa_compress._path_aliases(protected.path):  # pyright: ignore[reportPrivateUsage]
+            for candidate in aliases:
+                above = candidate == item or candidate in item.parents
+                below = item in candidate.parents
+                if above or (below and not protected.container):
+                    return protected
+    return None
+
+
+def test_protection_lookup_matches_pairwise_comparison(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    (real / "child").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    names = ["real", "real/child", "real/child/a.json", "link/child", "box", "box/in", "box2"]
+    protected = tuple(
+        msa_delete.ProtectedPath(tmp_path / name, f"{name}-{container}", container=container)
+        for name in names
+        for container in (False, True)
+    )
+    candidates = [tmp_path, *(tmp_path / name for name in names)]
+    candidates += [tmp_path / "link/child/a.json", tmp_path / "box/in/deep.json"]
+    candidates += [tmp_path / "other.json", tmp_path / "box3/x.json"]
+    for size in (1, 2, 3):
+        for chosen in itertools.combinations(protected, size):
+            msa_compress._protection_index.cache_clear()  # pyright: ignore[reportPrivateUsage]
+            for candidate in candidates:
+                found = msa_compress._overlaps_protection(  # pyright: ignore[reportPrivateUsage]
+                    candidate, chosen
+                )
+                assert found == _reference_overlap(candidate, chosen)
+
+
+@pytest.mark.parametrize(
+    ("size_bytes", "eligible"), [(1024 * 1024 - 1, False), (1024 * 1024, True)]
+)
+def test_minimum_size_is_one_mebibyte(isolated_cli: Path, size_bytes: int, eligible: bool) -> None:
+    source = isolated_cli / "small.json"
+    with source.open("wb") as handle:
+        handle.truncate(size_bytes)
+
+    candidate = msa_compress.classify_path(
+        msa_compress.InputPath(source, ""), msa_compress.ProtectionSnapshot((), ())
+    )
+
+    assert candidate.eligible is eligible
+    assert candidate.reason_code == (None if eligible else "BELOW_MINIMUM_SIZE")

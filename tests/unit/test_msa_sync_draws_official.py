@@ -11,6 +11,7 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from typing import Any, cast
 from urllib.error import URLError
 
 import pytest
@@ -28,6 +29,7 @@ from lottolab.application.holdout.promotion import (
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.infrastructure.official_draw_sync import OfficialDraw
+from lottolab.infrastructure.persistence import database_registry as registry
 from lottolab.infrastructure.persistence.draw_schema import LocalDataPaths, initialize_schema
 from lottolab.infrastructure.persistence.repositories import (
     SQLiteDrawDataRepository,
@@ -110,6 +112,375 @@ def _ssl_verification_error(verify_message: str) -> ssl.SSLCertVerificationError
     error = ssl.SSLCertVerificationError(1, "CERTIFICATE_VERIFY_FAILED")
     error.verify_message = verify_message
     return error
+
+
+def _owner_sync_project(tmp_path: Path) -> tuple[Path, Path]:
+    project = tmp_path / "project"
+    database_directory = project / "data" / "databases"
+    database_directory.mkdir(parents=True, mode=0o700)
+    database_directory.chmod(0o700)
+    target = database_directory / "lottolab.db"
+    with sqlite3.connect(target) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT)"
+        )
+    (database_directory / "database-locations.json").write_text(
+        '{"writable_databases": []}\n', encoding="utf-8"
+    )
+    return project, target
+
+
+def _owner_sync_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    write_result: int = 0,
+    add_result: int = 0,
+    remove_result: int = 0,
+    interrupt_sync: bool = False,
+) -> list[str]:
+    events: list[str] = []
+
+    def snapshot(_root: Path) -> dict[str, Any]:
+        return {"active_runs": [], "uncertain_runs": [], "batch_recovery": None}
+
+    def plan(*_args: object, **_kwargs: object) -> tuple[dict[tuple[str, str], Draw], str]:
+        return {("BIG_LOTTO", "115000118"): Draw("2026-12-29", (1, 2, 3, 4, 5, 6), (7,))}, "a" * 64
+
+    def latest(*_args: object) -> dict[str, tuple[str, str]]:
+        return {
+            "BIG_LOTTO": ("115000117", "2026-12-26"),
+            "DAILY_539": ("115000313", "2026-12-29"),
+            "POWER_LOTTO": ("115000104", "2026-12-26"),
+        }
+
+    def report(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr(sync, "import_queue_status", snapshot)
+    monkeypatch.setattr(sync, "_official_sync_plan", plan)
+    monkeypatch.setattr(sync, "_report_official_sync", report)
+    monkeypatch.setattr(sync, "database_latest_by_game", latest)
+
+    def run(command: list[str], *, cwd: Path, check: bool) -> subprocess.CompletedProcess[str]:
+        assert cwd.is_dir()
+        assert check is False
+        if "add-writable" in command:
+            events.append("open")
+            if add_result == 0:
+                document = json.loads((cwd / "data/databases/database-locations.json").read_text())
+                document["writable_databases"] = ["lottolab.db"]
+                (cwd / "data/databases/database-locations.json").write_text(json.dumps(document))
+            return subprocess.CompletedProcess(command, add_result)
+        if "remove-writable" in command:
+            events.append("close")
+            if remove_result == 0:
+                document = json.loads((cwd / "data/databases/database-locations.json").read_text())
+                document["writable_databases"] = []
+                (cwd / "data/databases/database-locations.json").write_text(json.dumps(document))
+            return subprocess.CompletedProcess(command, remove_result)
+        raise AssertionError(f"unexpected subprocess command: {command}")
+
+    def execute(*_args: object, **_kwargs: object) -> tuple[int, Path | None]:
+        events.append("sync")
+        if interrupt_sync:
+            raise KeyboardInterrupt
+        if write_result > 0:
+            raise RuntimeError("simulated sync failure")
+        if write_result < 0:
+            return 0, None
+        return 1, Path("backup.sqlite3")
+
+    monkeypatch.setattr(sync.subprocess, "run", run)
+    monkeypatch.setattr(sync, "execute_sync", execute)
+    return events
+
+
+@pytest.mark.parametrize(
+    (
+        "add_result",
+        "write_result",
+        "interrupt_sync",
+        "remove_result",
+        "expected_events",
+        "expected_exit",
+        "writable",
+    ),
+    [
+        (0, 0, False, 0, ["open", "sync", "close"], 0, False),
+        (1, 0, False, 0, ["open"], 1, False),
+        (0, 7, False, 0, ["open", "sync", "close"], 1, False),
+        (0, 0, True, 0, ["open", "sync", "close"], 130, False),
+        (0, 0, False, 1, ["open", "sync", "close"], 1, True),
+        (0, -1, False, 0, ["open", "sync", "close"], 1, False),
+    ],
+)
+def test_owner_sync_always_attempts_close_after_permission_opens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    add_result: int,
+    write_result: int,
+    interrupt_sync: bool,
+    remove_result: int,
+    expected_events: list[str],
+    expected_exit: int,
+    writable: bool,
+) -> None:
+    project, target = _owner_sync_project(tmp_path)
+    events = _owner_sync_mocks(
+        monkeypatch,
+        add_result=add_result,
+        write_result=write_result,
+        interrupt_sync=interrupt_sync,
+        remove_result=remove_result,
+    )
+
+    result = sync.owner_sync(project, target)
+
+    registry = json.loads((target.parent / "database-locations.json").read_text())
+    assert events == expected_events
+    assert ("lottolab.db" in registry["writable_databases"]) is writable
+    assert result == expected_exit
+    if remove_result:
+        assert "db-registry remove-writable lottolab.db" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("queue", "writable", "message"),
+    [
+        (
+            {"active_runs": [{"pid": 8}], "uncertain_runs": [], "batch_recovery": None},
+            False,
+            "匯入正在執行",
+        ),
+        (
+            {
+                "active_runs": [],
+                "uncertain_runs": [],
+                "batch_recovery": {"blocks_import": True, "marker": "MERGE_PENDING.json"},
+            },
+            False,
+            "待整批檢查",
+        ),
+        ({"active_runs": [], "uncertain_runs": [], "batch_recovery": None}, True, "原本已開啟"),
+    ],
+)
+def testowner_sync_precheck_rejects_before_preview_or_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    queue: dict[str, object],
+    writable: bool,
+    message: str,
+) -> None:
+    project, target = _owner_sync_project(tmp_path)
+    if writable:
+        (target.parent / "database-locations.json").write_text(
+            '{"writable_databases": ["lottolab.db"]}\n', encoding="utf-8"
+        )
+    def snapshot(_root: Path) -> dict[str, Any]:
+        return cast(dict[str, Any], queue)
+
+    def fail_plan(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("preview started")
+
+    monkeypatch.setattr(sync, "import_queue_status", snapshot)
+    monkeypatch.setattr(
+        sync,
+        "_official_sync_plan",
+        fail_plan,
+    )
+
+    reason = sync.owner_sync_precheck(project, target)
+
+    assert reason is not None and message in reason
+
+
+def test_database_latest_period_uses_integer_order_without_experiment_cap(tmp_path: Path) -> None:
+    target = tmp_path / "lottolab.db"
+    with sqlite3.connect(target) as connection:
+        connection.execute(
+            "CREATE TABLE draws (lottery_type TEXT, draw_number TEXT, draw_date TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO draws VALUES (?, ?, ?)",
+            [("DAILY_539", "99000261", "2010-01-01"),
+             ("DAILY_539", "115000310", "2026-12-20")],
+        )
+
+    selection_end = int(load_boundaries()["DAILY_539"]["selection_end"])
+    assert int("115000310") > selection_end
+    assert sync.database_latest_by_game(target)["DAILY_539"] == ("115000310", "2026-12-20")
+
+
+def test_owner_sync_with_no_new_draws_does_not_change_registry_or_changelog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project, target = _owner_sync_project(tmp_path)
+    registry = target.parent / "database-locations.json"
+    changelog = target.parent / "REGISTRY_CHANGELOG.jsonl"
+    before_registry = registry.read_bytes()
+    before_changelog = changelog.read_bytes() if changelog.exists() else None
+    def snapshot(_root: Path) -> dict[str, Any]:
+        return {"active_runs": [], "uncertain_runs": [], "batch_recovery": None}
+
+    def latest(*_args: object) -> dict[str, tuple[str, str]]:
+        return {}
+
+    def plan(*_args: object, **_kwargs: object) -> tuple[dict[tuple[str, str], Draw], str]:
+        return {}, "b" * 64
+
+    def report(*_args: object) -> None:
+        return None
+
+    def fail_run(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("permission command ran")
+
+    monkeypatch.setattr(sync, "import_queue_status", snapshot)
+    monkeypatch.setattr(sync, "database_latest_by_game", latest)
+    monkeypatch.setattr(
+        sync,
+        "_official_sync_plan",
+        plan,
+    )
+    monkeypatch.setattr(sync, "_report_official_sync", report)
+    monkeypatch.setattr(
+        sync.subprocess,
+        "run",
+        fail_run,
+    )
+
+    result = sync.owner_sync(project, target)
+
+    assert result == 0
+    assert registry.read_bytes() == before_registry
+    assert (changelog.read_bytes() if changelog.exists() else None) == before_changelog
+    assert "沒有新開獎" in capsys.readouterr().out
+
+
+def test_owner_sync_records_open_and_close_and_appends_only_preview_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    database_directory = project / "data" / "databases"
+    database_directory.mkdir(parents=True, mode=0o700)
+    database_directory.chmod(0o700)
+    target = _target(database_directory)
+    registry_path = database_directory / "database-locations.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "read_databases": {"LOTTOLAB_TEST_DB": "lottolab.db"},
+                "writable_databases": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    registry_hash = hashlib.sha256(registry_path.read_bytes()).hexdigest()
+    changelog = database_directory / "REGISTRY_CHANGELOG.jsonl"
+    changelog.write_text(
+        json.dumps(
+            {
+                "time_utc": "2026-12-29T00:00:00Z",
+                "task_id": "initial",
+                "file": "database-locations.json",
+                "operation": "backfill",
+                "before_sha256": "0" * 64,
+                "after_sha256": registry_hash,
+                "authorization_path": "/tmp/initial",
+                "tool": None,
+                "status": "RECORDED",
+                "evidence": [],
+                "note": "initial test registry",
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    source = {("DAILY_539", "115000301"): Draw("2026-12-09", (1, 2, 3, 4, 5), ())}
+    def snapshot(_root: Path) -> dict[str, Any]:
+        return {"active_runs": [], "uncertain_runs": [], "batch_recovery": None}
+
+    def plan(*_args: object, **_kwargs: object) -> tuple[dict[tuple[str, str], Draw], str]:
+        return source, "c" * 64
+
+    def report(*_args: object) -> None:
+        return None
+
+    monkeypatch.setattr(sync, "import_queue_status", snapshot)
+    monkeypatch.setattr(sync, "_official_sync_plan", plan)
+    monkeypatch.setattr(sync, "_report_official_sync", report)
+    def approve_prompt(_prompt: str) -> str:
+        return "y"
+
+    def no_tool_info(_root: Path) -> None:
+        return None
+
+    monkeypatch.setattr(registry, "_stdin_is_interactive", cast(Any, lambda: True))
+    monkeypatch.setattr(registry, "_read_terminal_confirmation", approve_prompt)
+    monkeypatch.setattr(registry, "_tool_info", no_tool_info)
+    monkeypatch.setattr(sync, "confirm_interactively", approve_prompt)
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as connection:
+        raw_before = connection.execute(
+            "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
+            "FROM draws"
+        ).fetchall()
+    before_rows = {
+        (str(row[0]), str(row[1])): tuple(str(value) for value in row[2:])
+        for row in raw_before
+    }
+    calls: list[str] = []
+    real_subprocess_run = subprocess.run
+    real_execute_sync = sync.execute_sync
+
+    def execute_sync(*args: object, **kwargs: object) -> tuple[int, Path | None]:
+        calls.append("sync")
+        return cast(Any, real_execute_sync)(*args, **kwargs)
+
+    def run(
+        command: list[str], *, cwd: Path, check: bool, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        if kwargs:
+            return cast(Any, real_subprocess_run)(
+                command, cwd=cwd, check=check, **kwargs
+            )
+        assert check is False
+        if "add-writable" in command:
+            calls.append("open")
+            registry.add_writable(cwd, "lottolab.db", task_id="draw-sync-test", repository_root=cwd)
+            return subprocess.CompletedProcess(command, 0)
+        if "remove-writable" in command:
+            calls.append("close")
+            registry.remove_writable(
+                cwd, "lottolab.db", task_id="draw-sync-test", repository_root=cwd
+            )
+            return subprocess.CompletedProcess(command, 0)
+        raise AssertionError(f"unexpected subprocess command: {command}")
+
+    monkeypatch.setattr(sync.subprocess, "run", run)
+    monkeypatch.setattr(sync, "execute_sync", execute_sync)
+
+    assert sync.owner_sync(project, target) == 0
+    assert calls == ["open", "sync", "close"]
+    assert registry.verify_registry(project).status == "OK"
+    log_rows = [json.loads(line) for line in changelog.read_text(encoding="utf-8").splitlines()]
+    assert [row["operation"] for row in log_rows[-2:]] == ["add", "remove"]
+    after_document = json.loads(registry_path.read_text(encoding="utf-8"))
+    assert after_document["writable_databases"] == []
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as connection:
+        raw_after = connection.execute(
+            "SELECT lottery_type,draw_number,draw_date,main_numbers_json,special_numbers_json "
+            "FROM draws"
+        ).fetchall()
+    rows_after = {
+        (str(row[0]), str(row[1])): tuple(str(value) for value in row[2:])
+        for row in raw_after
+    }
+    assert len(rows_after) - len(before_rows) == len(source)
+    assert all(rows_after[key] == value for key, value in before_rows.items())
+    assert ("DAILY_539", "115000301") in rows_after
 
 
 def _fake_page_urlopen(*_args: object, **_kwargs: object) -> io.BytesIO:

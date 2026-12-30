@@ -30,6 +30,35 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+SUBMIT_HELP = """\
+Queue one command as a launchd job. It keeps running when the app is force quit.
+
+environment:
+  only PATH, PYTHONPATH and variables named with --env are passed on.
+
+after a reboot (restored by the next submit, status or wait):
+  never started            queued again under the same name, in submit order
+  started, --resumable     restored through its resume path
+  started, not resumable   stays "disappeared" and is never rerun automatically
+
+conditions (--require-*):
+  unmet conditions refuse the submit unless --wait-for-conditions keeps the ticket.
+  --require-check: exit 1 means not yet; exit 78 means it can never hold, so the
+  queue ends the job at once.
+
+space (--reserve-space-gib, --reserve-space-path):
+  reserved only when the job really starts, so queued jobs hold no space. If the
+  reservation fails, the job steps aside and keeps its place. It is released when
+  the job ends, fails, is stopped, disappears, or the machine reboots.
+
+when the machine is busy:
+  on battery below 40% new heavy work waits for power. Below 20% available memory
+  only one job is admitted, and only when no other heavy job runs; below 10% none
+  is. Running jobs are not stopped. Waiting over 2 hours for memory exits 75 unless
+  the wait is unlimited.
+  Never pause a job with kill -STOP: it keeps its memory and its slot.
+"""
+
 TOOL = Path(__file__).resolve()
 ROOT = TOOL.parents[1]
 SLOT_TOOL = ROOT / "tools" / "msa_heavy_slot.py"
@@ -1008,7 +1037,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-root", type=Path, help=argparse.SUPPRESS)
     actions = parser.add_subparsers(dest="action", required=True)
     for action in ("submit", "status", "wait", "logs", "stop"):
-        item = actions.add_parser(action)
+        item = actions.add_parser(
+            action,
+            description=SUBMIT_HELP if action == "submit" else None,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
         item.add_argument("--task-id", required=True)
         item.add_argument("--name", required=True)
         if action == "submit":

@@ -104,10 +104,36 @@ function mapErrorState(error: unknown): State {
   return 'unavailable'
 }
 
-function formatExact(value: { decimal_18: string; numerator: string; denominator: string } | null): string {
-  return value === null
-    ? 'Unavailable (null)'
-    : `${value.decimal_18} (${value.numerator}/${value.denominator})`
+function formatExact(
+  value: { decimal_18: string; numerator: string | null; denominator: string | null } | null,
+): string {
+  if (value === null) return 'Unavailable (null)'
+  if (value.numerator === null || value.denominator === null) return value.decimal_18
+  return `${value.decimal_18} (${value.numerator}/${value.denominator})`
+}
+
+function pValueMagnitude(
+  value: { decimal_18: string; numerator: string | null; denominator: string | null } | null,
+): string | undefined {
+  if (
+    value === null ||
+    value.numerator === null ||
+    value.denominator === null ||
+    value.numerator === '0' ||
+    !/^0\.0+$/.test(value.decimal_18)
+  ) {
+    return undefined
+  }
+  const numerator = value.numerator.replace(/^-/, '')
+  const denominator = value.denominator
+  const numeratorLeading = numerator.slice(0, 15)
+  const denominatorLeading = denominator.slice(0, 15)
+  const numeratorScale = numeratorLeading.length - 1
+  const denominatorScale = denominatorLeading.length - 1
+  const leadingRatio = Number(numeratorLeading) / 10 ** numeratorScale /
+    (Number(denominatorLeading) / 10 ** denominatorScale)
+  const exponent = numerator.length - denominator.length - (leadingRatio < 1 ? 1 : 0)
+  return `Approximate order of magnitude: 10^${exponent}`
 }
 
 function formatCount(value: number): string {
@@ -294,7 +320,9 @@ onBeforeUnmount(() => {
                 <span>Single ticket: {{ formatExact(row.null_single_ticket_probability) }}</span>
                 <small>Portfolio: {{ formatExact(row.null_portfolio_probability) }}</small>
               </td>
-              <td>{{ formatExact(row.by_adjusted_p_value) }}</td>
+              <td :title="pValueMagnitude(row.by_adjusted_p_value)">
+                {{ formatExact(row.by_adjusted_p_value) }}
+              </td>
               <td>{{ row.evidence_status }}</td>
             </tr>
           </tbody>

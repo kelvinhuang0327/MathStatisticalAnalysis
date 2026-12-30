@@ -622,6 +622,16 @@ class SQLiteT539HistoricalQueryRepository:
         self._database = database
         self._selection_ends_path = selection_ends_path
 
+    @property
+    def database(self) -> Path:
+        """The read-only source database path used to validate response cache entries."""
+        return self._database
+
+    @property
+    def selection_end_draw_id(self) -> str:
+        """The current fixed selection boundary used by this historical reader."""
+        return str(self._selection_end())
+
     def _selection_end(self) -> int:
         try:
             return read_selection_end("DAILY_539", self._selection_ends_path)

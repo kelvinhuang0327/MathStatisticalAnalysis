@@ -5,7 +5,7 @@ import type { LotteryType, RankingWindow } from '../../api/rankingPreview'
 type Exclusion = Record<string, unknown> & {
   strategy_id: string; strategy_version: string; execution_version: string
   dataset_identity: string; run_id: string; scope_status: string
-  ticket_count: number | null; ranking_exclusion_reason: string
+  ticket_count: number | null; ranking_exclusion_reason: string; target_ids: string[]
 }
 type Snapshot = { lottery: LotteryType; window: RankingWindow; rows: Exclusion[]; capturedAt: string }
 
@@ -35,6 +35,8 @@ function checkedRows(payload: unknown, selectedLottery: LotteryType, selectedWin
     if (!fields.every((key) => typeof item[key] === 'string' && (item[key] as string).trim()) ||
         !scopes.has(item.scope_status as string) || !reasons.has(item.ranking_exclusion_reason as string) ||
         !(item.ticket_count === null || (typeof item.ticket_count === 'number' && Number.isSafeInteger(item.ticket_count) && item.ticket_count > 0)) ||
+        !Array.isArray(item.target_ids) || !item.target_ids.every((value) => typeof value === 'string' && /^[0-9]{9}$/.test(value) && value !== '000000000') ||
+        new Set(item.target_ids).size !== item.target_ids.length ||
         (item.lottery_type !== undefined && item.lottery_type !== selectedLottery) ||
         (item.evaluation_window !== undefined && item.evaluation_window !== selectedWindow) ||
         (item.exclusion_reason !== undefined && item.exclusion_reason !== item.ranking_exclusion_reason)) {

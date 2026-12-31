@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
+from lottolab.application.holdout.promotion import selection_upper_bound
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
 
 FIELDS = (
@@ -68,6 +70,23 @@ _EXCLUSION_EXTRA_IDENTITY = (
 )
 
 
+def _validate_v2_target_scope(item: dict[str, Any], upper_bound: int) -> None:
+    """Reject missing, ambiguous, or beyond-selection target IDs before storage or display."""
+    targets = item.get("target_ids")
+    if not isinstance(targets, list):
+        raise ValueError("v2 exclusions require a target_ids array")
+    values = cast(list[object], targets)
+    if any(
+        not isinstance(value, str)
+        or re.fullmatch(r"[0-9]{9}", value) is None
+        or not 1 <= int(value) <= upper_bound
+        for value in values
+    ):
+        raise ValueError("v2 exclusion target_ids are invalid or outside the selection period")
+    if len(set(cast(list[str], values))) != len(values):
+        raise ValueError("v2 exclusion target_ids contain duplicates")
+
+
 def _exclusion_identity_v2(item: dict[str, Any]) -> str:
     """Use the same row dimensions as ranking aggregation, plus lottery and window."""
     fields = (
@@ -92,12 +111,13 @@ def _exclusion_identity_v2(item: dict[str, Any]) -> str:
     return json.dumps([*(item[field] for field in fields), count], ensure_ascii=False)
 
 
-def _verify_exclusion_v2(row: dict[str, Any]) -> None:
+def _verify_exclusion_v2(row: dict[str, Any], upper_bound: int) -> None:
     try:
         item: object = json.loads(row["source_record_json"])
         if not isinstance(item, dict):
             raise ValueError("source is not an object")
         source = cast(dict[str, Any], item)
+        _validate_v2_target_scope(source, upper_bound)
         if _exclusion_identity_v2(source) != row["archive_identity"]:
             raise ValueError("identity mismatch")
         if source.get("exclusion_reason") not in _EXCLUSION_REASONS:
@@ -209,6 +229,7 @@ class ExperimentResultsStore:
         if not records:
             return
         normalized: list[dict[str, Any]] = []
+        bounds: dict[str, int] = {}
         required = (
             "strategy_id",
             "strategy_version",
@@ -226,6 +247,11 @@ class ExperimentResultsStore:
                 raise ValueError("ranking exclusions require nonempty identity and reason fields")
             if item["exclusion_reason"] not in _EXCLUSION_REASONS:
                 raise ValueError("unsupported ranking exclusion reason")
+            if archive_version == 2:
+                lottery = item["lottery_type"]
+                if lottery not in bounds:
+                    bounds[lottery] = selection_upper_bound(lottery)
+                _validate_v2_target_scope(item, bounds[lottery])
             normalized.append(
                 {
                     **{field: item[field] for field in required},
@@ -261,7 +287,7 @@ class ExperimentResultsStore:
                         (item["archive_identity"],),
                     ).fetchone()
                     if existing is not None:
-                        _verify_exclusion_v2(dict(existing))
+                        _verify_exclusion_v2(dict(existing), bounds[item["lottery_type"]])
                 connection.executemany(
                     "INSERT INTO ranking_exclusions_v2 "
                     "(archive_identity,strategy_id,strategy_version,lottery_type,evaluation_window,"
@@ -391,6 +417,7 @@ class ExperimentResultsStore:
                 )
             }
             result: list[dict[str, Any]] = []
+            bounds: dict[str, int] = {}
             for table, version in (("ranking_exclusions", 1), ("ranking_exclusions_v2", 2)):
                 if table not in tables:
                     continue
@@ -407,6 +434,9 @@ class ExperimentResultsStore:
                 for row in rows:
                     item = dict(row)
                     if version == 2:
-                        _verify_exclusion_v2(item)
+                        lottery = str(item["lottery_type"])
+                        if lottery not in bounds:
+                            bounds[lottery] = selection_upper_bound(lottery)
+                        _verify_exclusion_v2(item, bounds[lottery])
                     result.append({**item, "archive_version": version})
         return result

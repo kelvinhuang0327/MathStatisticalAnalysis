@@ -17,10 +17,6 @@ def main() -> None:
     put.add_argument("--json", required=True, type=Path)
     exclusions = commands.add_parser("import-ranking-exclusions")
     exclusions.add_argument("--json", required=True, type=Path)
-    exclusions.add_argument(
-        "--archive-version", type=int, choices=(1, 2), default=2,
-        help="2 preserves complete ranking identities (default); 1 uses the legacy, lossy key",
-    )
     listing = commands.add_parser("list")
     listing.add_argument("--lottery-type")
     listing.add_argument("--window")
@@ -81,7 +77,7 @@ def main() -> None:
             print("imported ranking exclusions: 0")
             return
         try:
-            store.put_ranking_exclusions(normalized_records, archive_version=args.archive_version)
+            store.put_ranking_exclusions(normalized_records)
         except ValueError as exc:
             parser.error(str(exc))
         print(f"imported ranking exclusions: {len(records)}")

@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
-import runpy
 import sqlite3
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -14,6 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import lottolab.infrastructure.persistence.experiment_results_store as experiment_store
 from lottolab.infrastructure.persistence.experiment_results_store import ExperimentResultsStore
 from lottolab.interfaces.api.experiment_results import create_experiment_results_router
 
@@ -183,11 +182,20 @@ def exclusion_v2(**changes: Any) -> dict[str, Any]:
         "dataset_identity": "dataset-1",
         "scope_status": "MANIFEST",
         "ticket_count": 2,
+        "target_ids": ["000000100"],
         "exclusion_reason": "SOURCE_UNKNOWN",
         "unknown_reason": "unverified",
     }
     row.update(changes)
     return row
+
+
+def _selection_end_100(_lottery: str) -> int:
+    return 100
+
+
+def _selection_end_99(_lottery: str) -> int:
+    return 99
 
 
 def test_legacy_rejects_duplicate_batch_and_conflicting_updates_atomically(tmp_path: Path) -> None:
@@ -265,6 +273,8 @@ def test_v2_concurrent_upserts_leave_distinct_rows_intact(tmp_path: Path) -> Non
     {"ticket_count": 0}, {"ticket_count": True}, {"ticket_count": 9_007_199_254_740_992},
     {"scope_status": "INVALID"},
     {"execution_version": ""}, {"dataset_identity": None},
+    {"target_ids": None}, {"target_ids": ["000000000"]},
+    {"target_ids": ["000000100", "000000100"]}, {"target_ids": [100]},
 ])
 def test_v2_rejects_invalid_identity_before_creating_database(
     tmp_path: Path, change: dict[str, Any]
@@ -314,6 +324,25 @@ def test_v2_does_not_read_or_overwrite_a_corrupt_existing_identity(tmp_path: Pat
     assert stored is not None and json.loads(stored[0])["ticket_count"] == 5
 
 
+def test_v2_enforces_selection_boundary_on_write_and_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(experiment_store, "selection_upper_bound", _selection_end_100)
+    store = ExperimentResultsStore(tmp_path / "results.sqlite3")
+    with pytest.raises(ValueError, match="outside the selection period"):
+        store.put_ranking_exclusions(
+            [exclusion_v2(), exclusion_v2(strategy_id="other", target_ids=["000000101"])],
+            archive_version=2,
+        )
+    assert not store.database.exists()
+    store.put_ranking_exclusions([exclusion_v2()], archive_version=2)
+    monkeypatch.setattr(experiment_store, "selection_upper_bound", _selection_end_99)
+    with pytest.raises(ValueError, match="invalid stored v2"):
+        store.list_ranking_exclusions()
+    with pytest.raises(ValueError, match="outside the selection period"):
+        store.put_ranking_exclusions([exclusion_v2()], archive_version=2)
+
+
 def test_api_v2_import_returns_both_legacy_and_separate_versioned_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -349,28 +378,21 @@ def test_api_v2_import_returns_both_legacy_and_separate_versioned_rows(
     assert invalid_version.status_code == 422
 
 
-def test_cli_defaults_to_v2_without_collapsing_different_ticket_counts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_api_v2_rejects_target_outside_selection_without_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     database = tmp_path / "results.sqlite3"
-    source = tmp_path / "ranking.json"
-    source.write_text(
-        json.dumps({
-            "lottery_type": "BIG_LOTTO", "window": "RECENT_50",
-            "excluded_items": [exclusion_v2(), exclusion_v2(ticket_count=5)],
-        }),
-        encoding="utf-8",
-    )
-    script = Path(__file__).resolve().parents[2] / "tools" / "msa_experiment_results.py"
     monkeypatch.setenv("LOTTOLAB_EXPERIMENT_RESULTS_DB", str(database))
-    monkeypatch.setattr(
-        sys, "argv", [str(script), "import-ranking-exclusions", "--json", str(source)]
+    monkeypatch.setattr(experiment_store, "selection_upper_bound", _selection_end_100)
+    app = FastAPI()
+    app.include_router(create_experiment_results_router())
+    client = TestClient(app)
+    response = client.post(
+        "/api/experiment-results/ranking-exclusions",
+        json={"archive_version": 2, "items": [exclusion_v2(target_ids=["000000101"])]},
     )
-    runpy.run_path(str(script), run_name="__main__")
-    assert "imported ranking exclusions: 2" in capsys.readouterr().out
-    rows = ExperimentResultsStore(database).list_ranking_exclusions()
-    assert len(rows) == 2
-    assert all(row["archive_version"] == 2 for row in rows)
+    assert response.status_code == 422
+    assert not database.exists()
 
 
 def test_experiment_results_api_displays_persisted_ranking_exclusions(

@@ -80,7 +80,7 @@ it('refreshes experimental results after an explicit successful archive', async 
     if (init?.method === 'POST') return { ok: true, json: async () => ({ written: 1 }) } as Response
     return { ok: true, json: async () => ({ lottery_type: 'BIG_LOTTO', window: 'RECENT_300', excluded_items: [{
       strategy_id: 's', strategy_version: 'v1', execution_version: 'e', dataset_identity: 'd',
-      run_id: 'r', scope_status: 'MANIFEST', ticket_count: 2, ranking_exclusion_reason: 'SOURCE_UNKNOWN',
+      run_id: 'r', scope_status: 'MANIFEST', ticket_count: 2, target_ids: ['000000100'], ranking_exclusion_reason: 'SOURCE_UNKNOWN',
     }] }) } as Response
   }))
   const wrapper = mount(ExperimentResultsPanel)

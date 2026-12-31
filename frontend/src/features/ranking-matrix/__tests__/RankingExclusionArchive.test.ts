@@ -6,7 +6,7 @@ import RankingExclusionArchive from '../RankingExclusionArchive.vue'
 const row = (ticketCount: number | null = 2) => ({
   strategy_id: 'same-strategy', strategy_version: 'v1', execution_version: 'exec-1',
   dataset_identity: 'dataset-1', run_id: 'run-1', scope_status: 'MANIFEST',
-  ticket_count: ticketCount, ranking_exclusion_reason: 'SOURCE_UNKNOWN',
+  ticket_count: ticketCount, target_ids: ['000000100'], ranking_exclusion_reason: 'SOURCE_UNKNOWN',
 })
 const payload = (rows: unknown[], window = 'RECENT_300') => ({
   lottery_type: 'BIG_LOTTO', window, excluded_items: rows,
@@ -44,6 +44,8 @@ it('does not fetch or save until asked, then sends all distinct rows with v2 ide
 it.each([
   payload([row(), row()]),
   payload([{ ...row(), ticket_count: undefined }]),
+  payload([{ ...row(), target_ids: ['000000100', '000000100'] }]),
+  payload([{ ...row(), target_ids: ['000000000'] }]),
   payload([{ ...row(), dataset_identity: '' }]),
   payload([{ ...row(), scope_status: 'INVALID' }]),
   payload([{ ...row(), lottery_type: 'POWER_LOTTO' }]),

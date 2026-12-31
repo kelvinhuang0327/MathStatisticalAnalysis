@@ -1944,6 +1944,7 @@
           "draw-data"
         ],
         "summary": "Missing Draw Scan",
+        "description": "Unavailable: the legacy operation imports data and is not a read-only scan.",
         "operationId": "scanMissingDraws",
         "requestBody": {
           "content": {
@@ -1956,22 +1957,12 @@
           "required": true
         },
         "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DrawSyncResponse"
-                }
-              }
-            }
-          },
           "409": {
-            "description": "Conflict",
+            "description": "Read-only scan unavailable",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CommitConflictResponse"
+                  "$ref": "#/components/schemas/ApiErrorResponse"
                 }
               }
             }
@@ -1985,28 +1976,9 @@
                 }
               }
             }
-          },
-          "502": {
-            "description": "Bad Gateway",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Service Unavailable",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiErrorResponse"
-                }
-              }
-            }
           }
-        }
+        },
+        "deprecated": true
       }
     },
     "/api/v1/draw-sync/backfill": {

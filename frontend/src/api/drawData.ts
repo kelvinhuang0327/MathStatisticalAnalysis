@@ -25,7 +25,7 @@ export type IngestionRunDetail =
 export type DrawSyncRequest = components['schemas']['DrawSyncRequestView']
 export type DrawSyncResponse =
   paths['/api/v1/draw-sync/manual']['post']['responses'][200]['content']['application/json']
-export type DrawSyncOperation = 'manual' | 'missing-scan' | 'backfill' | 'scheduled'
+export type DrawSyncOperation = 'manual' | 'backfill' | 'scheduled'
 
 export interface PreviewOutcome {
   ok: boolean

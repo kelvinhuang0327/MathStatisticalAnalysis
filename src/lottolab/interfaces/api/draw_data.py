@@ -52,7 +52,6 @@ from lottolab.application.use_cases.batch_draw_imports import (
 from lottolab.application.use_cases.draw_automation import (
     BackfillDrawRange,
     FetchDrawData,
-    ScanMissingDraws,
     ScheduledDrawSync,
 )
 from lottolab.application.use_cases.draw_history import (
@@ -709,9 +708,6 @@ def create_draw_data_router(
     fetch_draw_data = FetchDrawData(
         resolved_provider_factory, repository_factory, parse_draw_csv
     )
-    scan_missing_draws = ScanMissingDraws(
-        resolved_provider_factory, repository_factory, parse_draw_csv
-    )
     backfill_draw_range = BackfillDrawRange(
         resolved_provider_factory, repository_factory, parse_draw_csv
     )
@@ -918,7 +914,7 @@ def create_draw_data_router(
 
     def run_sync(
         request: DrawSyncRequestView,
-        use_case: FetchDrawData | ScanMissingDraws | BackfillDrawRange | ScheduledDrawSync,
+        use_case: FetchDrawData | BackfillDrawRange | ScheduledDrawSync,
     ) -> DrawSyncResponse | JSONResponse:
         try:
             result = use_case.execute(
@@ -991,17 +987,25 @@ def create_draw_data_router(
 
     @router.post(
         "/draw-sync/missing-scan",
-        response_model=DrawSyncResponse,
+        response_model=ApiErrorResponse,
+        status_code=409,
+        response_description="Read-only scan unavailable",
+        deprecated=True,
+        description="Unavailable: the legacy operation imports data and is not a read-only scan.",
         responses={
-            409: {"model": CommitConflictResponse},
+            409: {"model": ApiErrorResponse},
             422: {"model": ApiValidationErrorResponse},
-            502: {"model": ApiErrorResponse},
-            503: {"model": ApiErrorResponse},
         },
         operation_id="scanMissingDraws",
     )
-    def missing_draw_scan(request: DrawSyncRequestView) -> DrawSyncResponse | JSONResponse:
-        return run_sync(request, scan_missing_draws)
+    def missing_draw_scan(_request: DrawSyncRequestView) -> JSONResponse:
+        return _json_response(
+            409,
+            ApiErrorResponse(
+                error_code="READ_ONLY_SCAN_UNAVAILABLE",
+                message="The legacy scan imports draws; use the official sync preview instead.",
+            ),
+        )
 
     @router.post(
         "/draw-sync/backfill",

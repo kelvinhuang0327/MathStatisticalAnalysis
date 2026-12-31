@@ -26,7 +26,49 @@ from tools import msa_delete, msa_main_freshness, msa_stale_clones
 
 GIB = 1024**3
 LOCKED_REASON_PREFIX = "git 鎖定\N{FULLWIDTH COLON}"
+UNSUPPORTED_REASON_PREFIX = "不支援的內容\N{FULLWIDTH COLON}"
+_RECENT_USE_ERROR_PREFIX = "無法完整確認 worktree 近期使用狀態\N{FULLWIDTH COLON}"
+_RECENT_USE_ERROR_SUFFIX = "\N{FULLWIDTH SEMICOLON}跳過。"
 MAX_BATCH_BYTES = GIB - 1024 * 1024
+
+
+class UnsupportedWorktreeContentError(ValueError):
+    """Raised when a single worktree contains content salvage does not support."""
+
+
+def count_unsupported(kept: dict[str, list[str]]) -> int:
+    return sum(
+        1
+        for reasons in kept.values()
+        if any(reason.startswith(UNSUPPORTED_REASON_PREFIX) for reason in reasons)
+    )
+
+
+def _nested_invalid_gitfile_reason(tree: Path, reason: str) -> str | None:
+    """Return an unsupported-content reason iff reason is solely nested invalid gitfile(s)."""
+    if not (
+        reason.startswith(_RECENT_USE_ERROR_PREFIX)
+        and reason.endswith(_RECENT_USE_ERROR_SUFFIX)
+    ):
+        return None
+    body = reason.removeprefix(_RECENT_USE_ERROR_PREFIX).removesuffix(_RECENT_USE_ERROR_SUFFIX)
+    parts = [part.strip() for part in body.split("\N{FULLWIDTH SEMICOLON}") if part.strip()]
+    if not parts:
+        return None
+    tree_abs = msa_delete._lexical_absolute(tree)  # pyright: ignore[reportPrivateUsage]
+    nested_paths: list[str] = []
+    for part in parts:
+        marker = " 的 gitdir\N{FULLWIDTH COLON}"
+        if not part.startswith("無法解析 ") or marker not in part:
+            return None
+        raw_root, detail = part.removeprefix("無法解析 ").split(marker, 1)
+        if "fatal: invalid gitfile format:" not in detail:
+            return None
+        git_root = msa_delete._lexical_absolute(Path(raw_root))  # pyright: ignore[reportPrivateUsage]
+        if git_root == tree_abs or not git_root.is_relative_to(tree_abs):
+            return None
+        nested_paths.append(git_root.relative_to(tree_abs).as_posix() + "/.git")
+    return f"nested invalid gitfile: {', '.join(nested_paths)}"
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 MAIN = msa_delete.CANONICAL_REPO
 SCRATCH = MAIN / ".task-data/_scratch"
@@ -78,12 +120,12 @@ def sha(path: Path) -> str:
 def metadata_for_file(repo: Path, name: str) -> dict[str, object]:
     relative = Path(name)
     if relative.is_absolute() or ".." in relative.parts or not relative.parts:
-        raise ValueError("unsafe Git filename")
+        raise UnsupportedWorktreeContentError("unsafe Git filename")
     current = repo
     for part in relative.parts[:-1]:
         current = current / part
         if current.is_symlink():
-            raise ValueError(f"symlink parent: {name}")
+            raise UnsupportedWorktreeContentError(f"symlink parent: {name}")
     target = repo / relative
     try:
         info = target.lstat()
@@ -95,7 +137,7 @@ def metadata_for_file(repo: Path, name: str) -> dict[str, object]:
             "sha256": hashlib.sha256(os.fsencode(os.readlink(target))).hexdigest(),
         }
     if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"non-regular file: {name}")
+        raise UnsupportedWorktreeContentError(f"non-regular file: {name}")
     return {"kind": "file", "mode": stat.S_IMODE(info.st_mode), "sha256": sha(target)}
 
 
@@ -103,13 +145,13 @@ def snapshot(repo: Path) -> dict[str, Any]:
     head = git(repo, "rev-parse", "HEAD").decode().strip()
     flags = git(repo, "ls-files", "-v", "-z").split(b"\0")
     if any(entry and not entry.startswith(b"H ") for entry in flags):
-        raise ValueError("unsupported index flags")
+        raise UnsupportedWorktreeContentError("unsupported index flags")
     stage = git(repo, "ls-files", "--stage", "-z")
     status = git(repo, "status", "--porcelain=v2", "-z", "--untracked-files=no")
     if any(record.startswith((b"1 .A ", b"2 .A ")) for record in status.split(b"\0")):
-        raise ValueError("intent-to-add index entries are unsupported")
+        raise UnsupportedWorktreeContentError("intent-to-add index entries are unsupported")
     if any(entry.startswith(b"160000 ") for entry in stage.split(b"\0")):
-        raise ValueError("submodules are not supported")
+        raise UnsupportedWorktreeContentError("submodules are not supported")
     branch = (
         git(repo, "symbolic-ref", "--quiet", "--short", "HEAD").decode().strip()
         if git_ok(repo, "symbolic-ref", "--quiet", "HEAD")
@@ -141,10 +183,10 @@ def snapshot(repo: Path) -> dict[str, Any]:
             if link.is_absolute() or not (target.parent / link).resolve().is_relative_to(
                 repo.resolve()
             ):
-                raise ValueError(f"untracked symlink leaves worktree: {name}")
+                raise UnsupportedWorktreeContentError(f"untracked symlink leaves worktree: {name}")
     changed.update(untracked)
     if git(repo, "ls-files", "--unmerged", "-z"):
-        raise ValueError("unmerged index")
+        raise UnsupportedWorktreeContentError("unmerged index")
     files = {name: metadata_for_file(repo, name) for name in sorted(changed)}
     index = hashlib.sha256(stage).hexdigest()
     return {
@@ -596,6 +638,9 @@ def assess_worktree(
         reasons.extend(ignored_reasons)
     decision = reviewer.evaluate(str(tree))
     if not decision.allowed:
+        nested_invalid = _nested_invalid_gitfile_reason(tree, decision.reason)
+        if nested_invalid is not None:
+            return None, [f"{UNSUPPORTED_REASON_PREFIX}{nested_invalid}"]
         if "無法" in decision.reason:
             raise RuntimeError(f"worktree safety scan failed for {tree}: {decision.reason}")
         reasons.append(f"msa_delete: {decision.reason}")
@@ -627,7 +672,10 @@ def assess_worktree(
     if reasons:
         return None, sorted(set(reasons))
 
-    snap = snapshot(tree)
+    try:
+        snap = snapshot(tree)
+    except UnsupportedWorktreeContentError as exc:
+        return None, [f"{UNSUPPORTED_REASON_PREFIX}{exc}"]
     size = du_size(tree)
     if size >= GIB:
         return None, ["worktree exceeds 1 GiB; not saved"]
@@ -654,6 +702,11 @@ def preview(
         None if only_paths is None else list(dict.fromkeys(Path(path) for path in only_paths))
     )
     if requested == []:
+        print(
+            "核對完成: 保留 0 個, 可保存 0 個, 不支援 0 個 (不支援已計入保留); 耗時 0 秒",
+            file=sys.stderr,
+            flush=True,
+        )
         return {
             "observed_at": dt.datetime.now(TAIPEI).isoformat(),
             "candidates": [],
@@ -714,6 +767,8 @@ def preview(
                 kept[str(tree)] = reasons
             if candidate is not None:
                 candidates.append(candidate)
+        except UnsupportedWorktreeContentError as exc:
+            kept[str(tree)] = [f"{UNSUPPORTED_REASON_PREFIX}{exc}"]
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"worktree assessment failed for {tree}: {exc}") from exc
         completed = index
@@ -738,6 +793,14 @@ def preview(
                 "kept": kept_count,
             }
         )
+    unsupported_count = count_unsupported(kept)
+    elapsed = max(0.0, time.perf_counter() - scan_started_at)
+    print(
+        f"核對完成: 保留 {len(kept)} 個, 可保存 {len(candidates)} 個, "
+        f"不支援 {unsupported_count} 個 (不支援已計入保留); 耗時 {_duration_text(elapsed)}",
+        file=sys.stderr,
+        flush=True,
+    )
     return PreviewResult(
         {
             "observed_at": dt.datetime.now(TAIPEI).isoformat(),
@@ -1168,16 +1231,17 @@ def assess_batch(
                 kept_mapping = cast(dict[str, object], kept_value)
                 kept_reasons_value = kept_mapping.get(path)
                 if isinstance(kept_reasons_value, list):
-                    lock_reason = next(
+                    special_reason = next(
                         (
                             entry
                             for entry in cast(list[object], kept_reasons_value)
-                            if isinstance(entry, str) and entry.startswith(LOCKED_REASON_PREFIX)
+                            if isinstance(entry, str)
+                            and entry.startswith((LOCKED_REASON_PREFIX, UNSUPPORTED_REASON_PREFIX))
                         ),
                         None,
                     )
-                    if lock_reason is not None:
-                        reason = lock_reason
+                    if special_reason is not None:
+                        reason = special_reason
             skip(row, reason, _recorded_size(directory))
             continue
         candidate_size = item.get("size")

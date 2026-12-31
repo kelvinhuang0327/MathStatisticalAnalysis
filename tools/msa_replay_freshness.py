@@ -580,18 +580,23 @@ def _missing_classification(
     source_seen = {record.draw_id for record in records if record.stage == "draw_source"}
     upstream_known = sorted(set(missing_ids) & source_seen, key=_draw_sort_key)
     unverified_ids = [draw_id for draw_id in missing_ids if draw_id not in source_seen]
-    not_yet_result: list[str] = []
-    if roster.latest_result_draw_id is not None:
-        not_yet_result = [
-            draw_id
-            for draw_id in unverified_ids
-            if int(draw_id) > int(roster.latest_result_draw_id)
-        ]
+    latest_result = roster.latest_result_draw_id
+    after_latest_result = (
+        sum(int(draw_id) > int(latest_result) for draw_id in unverified_ids)
+        if latest_result is not None
+        else None
+    )
     return {
         "upstream_present_downstream_missing_count": len(upstream_known),
-        "result_identity_unverified_count": len(not_yet_result)
-        if roster.latest_result_draw_id is not None
-        else len(unverified_ids),
+        # The maximum result ID does not establish the identity of an earlier
+        # draw. Missing source evidence remains unverified on either side of it.
+        "result_identity_unverified_count": len(unverified_ids),
+        "unverified_after_latest_result_count": after_latest_result,
+        "unverified_at_or_before_latest_result_count": (
+            len(unverified_ids) - after_latest_result
+            if after_latest_result is not None
+            else None
+        ),
         "potential_pipeline_delay_count": len(upstream_known),
     }
 

@@ -15,6 +15,10 @@ import type {
 import DataCenterPage from '../src/features/data-center/DataCenterPage.vue'
 import MetricCard from '../src/components/MetricCard.vue'
 
+vi.mock('../src/features/data-operations/DrawAvailability.vue', () => ({
+  default: { template: '<div />' },
+}))
+
 const csvText =
   'lottery_type,draw_number,draw_date,main_numbers,special_numbers\n' +
   'BIG_LOTTO,0001,2026-07-16,1|3|9|17|24|49,7\n'

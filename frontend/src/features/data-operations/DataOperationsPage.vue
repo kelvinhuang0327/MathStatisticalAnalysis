@@ -19,6 +19,7 @@ import { isValidIsoCalendarDate } from '../../utils/isoDate'
 import MetricCard from '../../components/MetricCard.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import SectionHeader from '../../components/SectionHeader.vue'
+import DrawAvailability from './DrawAvailability.vue'
 
 type FileStatus =
   | 'READING'
@@ -597,6 +598,8 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </SectionHeader>
+
+    <DrawAvailability />
 
     <!-- Metrics overview bar -->
     <div class="metrics-grid">

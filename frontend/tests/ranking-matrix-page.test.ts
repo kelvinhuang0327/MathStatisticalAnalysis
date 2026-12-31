@@ -617,6 +617,7 @@ describe('Structural and historical evidence separation', () => {
     await wrapper.get('[data-testid="ticket-btn-5"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="view-matrix-btn"]').trigger('click')
+    await flushPromises()
     expect(historical.get('[data-testid="k20-historical-boundary"]').text()).toContain('legacy prefix_count=20 / M3_PLUS')
     expect(historical.find('[data-testid="multi-ticket-matrix"]').exists()).toBe(true)
     wrapper.unmount()
@@ -1023,6 +1024,7 @@ describe('K5 canonical Ranking Matrix consumer', () => {
     expect(wrapper.get('[data-testid="k5-producer-ties"]').text()).toContain(JSON.stringify(k5Projection.ties_by_window.RECENT_50))
     await wrapper.get('[data-testid="clear-filters-btn"]').trigger('click')
     await wrapper.get('[data-testid="view-matrix-btn"]').trigger('click')
+    await flushPromises()
     for (const record of records) {
       const cell = wrapper.get(`[data-testid="matrix-cell-${record.strategy_id}-5"]`)
       expect(cell.text()).toContain(`${(Number(record.official_any_prize_rate) * 100).toFixed(2)}%`)

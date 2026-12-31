@@ -16,7 +16,7 @@ import shlex
 import sqlite3
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -381,6 +381,42 @@ def _build_contexts(
     return tuple(contexts)
 
 
+_RUN_CELL_SELECT = "SELECT run_id,cell_identity FROM replay_backfill_run_cells"
+_MAX_RUN_CELL_FILTER_BYTES = 16 * 1024 * 1024
+
+
+def _run_cell_rows(
+    connection: sqlite3.Connection, wanted_ids: Collection[str]
+) -> sqlite3.Cursor:
+    """Filter in SQLite when bounded, falling back to one unfiltered scan.
+
+    The conservative estimate covers JSON's worst-case Unicode escaping and
+    keeps the serialized filter bounded. Non-text values are returned too:
+    the caller retains its historical ``str(value)`` membership check, even
+    for a malformed SQLite row whose stored value is a blob.
+    """
+    if not wanted_ids:
+        return connection.execute(_RUN_CELL_SELECT + " WHERE 0")
+    budget = min(_MAX_RUN_CELL_FILTER_BYTES, connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)) - 2
+    for cell_id in wanted_ids:
+        budget -= 12 * len(cell_id) + 3
+        if budget < 1:
+            return connection.execute(_RUN_CELL_SELECT)
+    normalized = json.loads(json.dumps(list(wanted_ids), ensure_ascii=True, separators=(",", ":")))
+    encoded = json.dumps(normalized, ensure_ascii=True, separators=(",", ":"))
+    try:
+        return connection.execute(
+            _RUN_CELL_SELECT
+            + " WHERE typeof(cell_identity) <> 'text' "
+            "OR cell_identity IN (SELECT value FROM json_each(?))",
+            (encoded,),
+        )
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: json_each":
+            raise
+        return connection.execute(_RUN_CELL_SELECT)
+
+
 def _load_existing_cells(context: ResumeContext) -> dict[tuple[str, str], ExistingCell]:
     database = context.database
     if not database.exists() or database.stat().st_size == 0:
@@ -437,16 +473,12 @@ def _load_existing_cells(context: ResumeContext) -> dict[tuple[str, str], Existi
                     cells_by_identity[cell_id] = existing
 
         if cells_by_identity:
-            wanted_cell_ids = set(cells_by_identity)
             run_ids_by_cell: dict[str, list[str]] = {}
-            # The table primary key starts with run_id, so join-by-cell would
-            # scan it once per requested cell. Stream it once and retain only
-            # the run IDs for cells selected above.
-            for raw_run_id, raw_cell_id in connection.execute(
-                "SELECT run_id,cell_identity FROM replay_backfill_run_cells"
-            ):
+            # The primary key starts with run_id. Scan once, filtering in
+            # SQLite when possible, and verify membership again in Python.
+            for raw_run_id, raw_cell_id in _run_cell_rows(connection, cells_by_identity.keys()):
                 cell_id = str(raw_cell_id)
-                if cell_id in wanted_cell_ids:
+                if cell_id in cells_by_identity:
                     run_ids_by_cell.setdefault(cell_id, []).append(str(raw_run_id))
 
             manifests_by_run: dict[str, dict[str, object]] = {}
@@ -464,16 +496,22 @@ def _load_existing_cells(context: ResumeContext) -> dict[tuple[str, str], Existi
                 )
                 for raw_run_id, raw_manifest in manifest_rows:
                     decoded = json.loads(str(raw_manifest))
-                    if isinstance(decoded, dict):
-                        manifests_by_run[str(raw_run_id)] = _compact_manifest_identity(
-                            cast(dict[str, object], decoded), requested_strategy_ids
-                        )
+                    if not isinstance(decoded, dict):
+                        raise ResumeError(f"stored run manifest is malformed: {raw_run_id}")
+                    manifests_by_run[str(raw_run_id)] = _compact_manifest_identity(
+                        cast(dict[str, object], decoded), requested_strategy_ids
+                    )
+
+            missing_runs = set(run_ids) - manifests_by_run.keys()
+            if missing_runs:
+                raise ResumeError(
+                    f"stored cell references missing run manifest: {sorted(missing_runs)!r}"
+                )
 
             for key, existing in tuple(found.items()):
                 manifests = tuple(
                     manifests_by_run[run_id]
                     for run_id in run_ids_by_cell.get(existing.cell_identity, ())
-                    if run_id in manifests_by_run
                 )
                 found[key] = ExistingCell(
                     existing.cell_identity,

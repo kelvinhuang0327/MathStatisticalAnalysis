@@ -31,7 +31,7 @@ def test_missing_scan_rejects_without_accessing_provider_or_repository() -> None
     assert response.status_code == 409
     assert response.json() == {
         "error_code": "READ_ONLY_SCAN_UNAVAILABLE",
-        "message": "The legacy scan imports draws; use the official sync preview instead.",
+        "message": "The legacy scan imports draws; a holdout-safe scan is not available here.",
     }
     operation = app.openapi()["paths"]["/api/v1/draw-sync/missing-scan"]["post"]
     assert operation["deprecated"] is True

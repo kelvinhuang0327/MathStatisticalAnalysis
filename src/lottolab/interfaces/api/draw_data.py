@@ -1003,7 +1003,7 @@ def create_draw_data_router(
             409,
             ApiErrorResponse(
                 error_code="READ_ONLY_SCAN_UNAVAILABLE",
-                message="The legacy scan imports draws; use the official sync preview instead.",
+                message="The legacy scan imports draws; a holdout-safe scan is not available here.",
             ),
         )
 

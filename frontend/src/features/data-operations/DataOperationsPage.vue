@@ -918,9 +918,8 @@ onBeforeUnmount(() => {
 
       <p id="missing-scan-explanation" class="missing-scan-explanation" role="note">
         原「掃描缺期」會嘗試匯入資料，並非唯讀預覽，因此此入口暫時停用。
-        如需官方開獎資料的缺期預覽，請在主 checkout 的終端機執行
-        <code>./.venv/bin/python tools/msa_sync_draws.py --official</code>。
-        此指令預設只預覽，範圍不會沿用本頁選擇的彩種或日期；正式寫入仍需 Owner 在終端機確認。
+        目前尚無確認符合封存期限制的畫面查缺預覽；此入口不會自動抓取開獎或寫入資料。
+        正式寫入仍須由 Owner 在終端機依專案規則確認。
       </p>
 
       <p v-if="syncMessage" class="state-panel" :class="{ 'state-panel--error': !syncResult }" aria-live="polite">
@@ -1008,9 +1007,5 @@ onBeforeUnmount(() => {
 .missing-scan-explanation {
   margin-top: 12px;
   line-height: 1.6;
-}
-
-.missing-scan-explanation code {
-  overflow-wrap: anywhere;
 }
 </style>

@@ -3002,12 +3002,211 @@ def test_batch_stops_after_unexpected_error_and_lists_uncompleted_items(
     assert status == 2
     assert all(target.read_text(encoding="utf-8") == "keep" for target in targets)
     assert "已完成項目（0）" in output.getvalue()
-    assert "未完成項目（2）" in output.getvalue()
+    assert "未處理項目（1）" in output.getvalue()
     assert [record["result"] for record in _log_records(context)] == [
         "PREVIEW_ONLY",
         "PREVIEW_ONLY",
         "EXECUTION_FAILED",
     ]
+
+
+def test_preview_blocks_read_only_target_directory(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "read-only-target"
+    target.mkdir()
+    target.chmod(0o555)
+
+    decision = context.manager().evaluate(str(target))
+    target.chmod(0o755)
+
+    assert not decision.allowed
+    assert "目標資料夾不可寫" in decision.reason
+    assert str(target) in decision.reason
+
+
+def test_preview_blocks_read_only_parent_directory(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    parent = tmp_path / "read-only-parent"
+    parent.mkdir()
+    target = parent / "entry.txt"
+    target.write_text("keep", encoding="utf-8")
+    parent.chmod(0o555)
+
+    decision = context.manager().evaluate(str(target))
+    parent.chmod(0o755)
+
+    assert not decision.allowed
+    assert "父資料夾不可寫" in decision.reason
+    assert str(parent) in decision.reason
+
+
+def test_preview_blocks_uchg_target_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    context = _context(tmp_path)
+    target = tmp_path / "immutable.txt"
+    target.write_text("keep", encoding="utf-8")
+    original_flags = msa_delete._path_file_flags  # pyright: ignore[reportPrivateUsage]
+
+    def flags(path: Path, *, follow_symlinks: bool = False) -> int:
+        if path == target:
+            return 0x00000002
+        return original_flags(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(msa_delete, "_path_file_flags", flags)
+
+    decision = context.manager().evaluate(str(target))
+
+    assert not decision.allowed
+    assert "uchg" in decision.reason
+    assert str(target) in decision.reason
+
+
+def test_preview_blocks_worktree_with_read_only_child_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    worktree = _new_pushed_worktree(context, tmp_path / "read-only-worktree")
+    child = worktree / "nested-read-only"
+    child.mkdir()
+    child.chmod(0o555)
+
+    def no_recent_use(
+        _manager: msa_delete.DeleteManager, _target: str, *, cached_only: bool = False
+    ) -> None:
+        del _manager, _target, cached_only
+
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent_use)
+
+    def no_active_processes(
+        _manager: msa_delete.DeleteManager, _path: Path
+    ) -> list[msa_delete.msa_update_main.ProcessAssessment]:
+        return []
+
+    monkeypatch.setattr(
+        msa_delete.DeleteManager,
+        "_processes_using_worktree",
+        no_active_processes,
+    )
+
+    decision = context.manager().evaluate(str(worktree))
+    child.chmod(0o755)
+
+    assert not decision.allowed
+    assert "worktree 含不可寫資料夾" in decision.reason
+    assert str(child) in decision.reason
+
+
+def test_batch_continues_after_one_complete_trash_move_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    targets = [tmp_path / f"batch-{index}.txt" for index in range(1, 6)]
+    for index, target in enumerate(targets, start=1):
+        target.write_text(f"contents-{index}", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("".join(f"{target}\n" for target in targets), encoding="utf-8")
+    move_calls = 0
+    real_move = msa_delete.shutil.move
+
+    def fail_second_move(source: str, destination: str) -> str:
+        nonlocal move_calls
+        move_calls += 1
+        if move_calls == 2:
+            raise OSError("synthetic move failed before changing either path")
+        return real_move(source, destination)
+
+    monkeypatch.setattr(msa_delete.shutil, "move", fail_second_move)
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 1
+    assert move_calls == 5
+    assert not targets[0].exists()
+    assert targets[1].read_text(encoding="utf-8") == "contents-2"
+    assert all(not target.exists() for target in targets[2:])
+    assert sorted(
+        trashed_path.read_text(encoding="utf-8") for trashed_path in context.trash.iterdir()
+    ) == ["contents-1", "contents-3", "contents-4", "contents-5"]
+    assert "批次結尾摘要：成功 4，擋下 0，失敗 1，未處理 0。" in output.getvalue()
+    assert str(targets[1]) in output.getvalue()
+
+
+def test_batch_stops_when_trash_has_a_partial_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    targets = [tmp_path / f"partial-{index}.txt" for index in range(1, 4)]
+    for index, target in enumerate(targets, start=1):
+        target.write_text(f"contents-{index}", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("".join(f"{target}\n" for target in targets), encoding="utf-8")
+
+    def leave_partial_copy(source: str, destination: str) -> str:
+        del source
+        Path(destination).write_text("partial", encoding="utf-8")
+        raise OSError("synthetic partial copy")
+
+    monkeypatch.setattr(msa_delete.shutil, "move", leave_partial_copy)
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 2
+    assert targets[0].read_text(encoding="utf-8") == "contents-1"
+    assert targets[1].read_text(encoding="utf-8") == "contents-2"
+    assert targets[2].read_text(encoding="utf-8") == "contents-3"
+    assert len(list(context.trash.iterdir())) == 1
+    assert "來源完整性不符" not in output.getvalue()
+    assert "來源內容、項目與中繼資料完整" in output.getvalue()
+    assert "Trash 目的仍存在，可能留下部分複本" in output.getvalue()
+    assert f"來源路徑：{targets[0]}" in output.getvalue()
+    assert "Trash 目的路徑：" in output.getvalue()
+    assert "批次結尾摘要：成功 0，擋下 0，失敗 1，未處理 2。" in output.getvalue()
+
+
+def test_batch_stops_after_three_consecutive_safe_move_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    targets = [tmp_path / f"three-failures-{index}.txt" for index in range(1, 6)]
+    for index, target in enumerate(targets, start=1):
+        target.write_text(f"contents-{index}", encoding="utf-8")
+    target_list = tmp_path / "targets.txt"
+    target_list.write_text("".join(f"{target}\n" for target in targets), encoding="utf-8")
+    move_calls: list[str] = []
+
+    def fail_first_three(source: str, destination: str) -> str:
+        del destination
+        move_calls.append(source)
+        raise OSError("synthetic move failed before changing either path")
+
+    monkeypatch.setattr(msa_delete.shutil, "move", fail_first_three)
+    output = io.StringIO()
+
+    status = msa_delete.main(
+        ["--execute", "--from-list", str(target_list)],
+        runtime=context.runtime(),
+        stdin=FakeInput("y\n", interactive=True),
+        stdout=output,
+    )
+
+    assert status == 1
+    assert move_calls == [str(target) for target in targets[:3]]
+    assert [target.read_text(encoding="utf-8") for target in targets] == [
+        f"contents-{index}" for index in range(1, 6)
+    ]
+    assert "移到 Trash 連續 3 項失敗" in output.getvalue()
+    assert "批次結尾摘要：成功 0，擋下 0，失敗 3，未處理 2。" in output.getvalue()
 
 
 def test_batch_execute_rejects_noninteractive_stdin(tmp_path: Path) -> None:

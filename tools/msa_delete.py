@@ -329,6 +329,39 @@ class WorktreeRemovalTimedOut(Exception):
 
 
 @dataclass(frozen=True)
+class FileSystemEntrySnapshot:
+    relative_path: str
+    device: int
+    inode: int
+    mode: int
+    links: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    flags: int
+    kind: str
+    content_sha256: str | None = None
+    link_target: str | None = None
+
+
+class TrashMoveFailure(Exception):
+    """A failed Trash move with an explicit source and destination safety result."""
+
+    def __init__(
+        self,
+        source: Path,
+        destination: Path,
+        reason: str,
+        *,
+        safe_to_continue: bool,
+    ) -> None:
+        super().__init__(reason)
+        self.source = source
+        self.destination = destination
+        self.safe_to_continue = safe_to_continue
+
+
+@dataclass(frozen=True)
 class TargetListSnapshot:
     mtime_ns: int
     size: int
@@ -1646,6 +1679,9 @@ class DeleteManager:
                 recent_reason = _recent_use_block(self, str(path))
                 if recent_reason:
                     return Decision(False, target, path, "none", size_bytes, recent_reason)
+            mutation_reason = _mutation_preflight_reason(path, worktree=True)
+            if mutation_reason:
+                return Decision(False, target, path, "none", size_bytes, mutation_reason)
             size_bytes, file_count, size_error = _measure_size_and_file_count(path)
             if size_error:
                 return Decision(
@@ -1753,6 +1789,9 @@ class DeleteManager:
             )
 
         action = "trash_directory" if path.is_dir() and not path.is_symlink() else "trash_file"
+        mutation_reason = _mutation_preflight_reason(path)
+        if mutation_reason:
+            return Decision(False, target, path, "none", size_bytes, mutation_reason)
         size_bytes, size_error = _measure_size(path)
         if size_error:
             return Decision(
@@ -2353,9 +2392,54 @@ class DeleteManager:
         if not self.runtime.trash.is_dir() or self.runtime.trash.is_symlink():
             raise OSError(f"Trash 不是安全的目錄：{self.runtime.trash}")
         destination = self.runtime.trash / f"{decision.path.name}.msa-delete-{uuid.uuid4().hex}"
-        shutil.move(str(decision.path), str(destination))
-        if os.path.lexists(decision.path) or not os.path.lexists(destination):
-            raise OSError("移動結果未通過來源不存在、Trash 目的存在的讀回檢查")
+        source_snapshot: tuple[FileSystemEntrySnapshot, ...] | None = None
+        source_snapshot_error = ""
+        try:
+            try:
+                source_snapshot = _capture_move_snapshot(decision.path)
+            except OSError as exc:
+                source_snapshot = None
+                source_snapshot_error = str(exc)
+            else:
+                source_snapshot_error = ""
+            shutil.move(str(decision.path), str(destination))
+            if _path_exists_checked(decision.path) or not _path_exists_checked(destination):
+                raise OSError("移動結果未通過來源不存在、Trash 目的存在的讀回檢查")
+        except (OSError, shutil.Error) as exc:
+            try:
+                source_complete = (
+                    source_snapshot is not None
+                    and _capture_move_snapshot(decision.path) == source_snapshot
+                )
+                source_check = (
+                    "來源內容、項目與中繼資料完整" if source_complete else "來源完整性不符"
+                )
+                if source_snapshot is None:
+                    source_check = f"無法建立來源快照：{source_snapshot_error}"
+            except OSError as check_exc:
+                source_complete = False
+                source_check = f"無法確認來源完整性：{check_exc}"
+            try:
+                destination_exists = _path_exists_checked(destination)
+                destination_check = (
+                    "Trash 沒有留下部分複本"
+                    if not destination_exists
+                    else "Trash 目的仍存在，可能留下部分複本"
+                )
+            except OSError as check_exc:
+                destination_exists = True
+                destination_check = f"無法確認 Trash 是否留下部分複本：{check_exc}"
+            safe_to_continue = source_complete and not destination_exists
+            reason = (
+                f"移到 Trash 失敗：{exc}；{source_check}；{destination_check}；"
+                f"來源路徑：{decision.path}；Trash 目的路徑：{destination}"
+            )
+            raise TrashMoveFailure(
+                decision.path,
+                destination,
+                reason,
+                safe_to_continue=safe_to_continue,
+            ) from exc
         return "MOVED_TO_TRASH", f"目標已移到 Trash：{destination}"
 
     def _record(
@@ -2542,6 +2626,212 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _path_file_flags(path: Path, *, follow_symlinks: bool = False) -> int:
+    info = path.stat() if follow_symlinks else path.lstat()
+    return int(getattr(info, "st_flags", 0))
+
+
+def _immutable_flags_reason(path: Path, flags: int) -> str | None:
+    labels: list[str] = []
+    if flags & int(getattr(stat, "UF_IMMUTABLE", 0x00000002)):
+        labels.append("uchg")
+    if flags & int(getattr(stat, "SF_IMMUTABLE", 0x00020000)):
+        labels.append("schg")
+    if not labels:
+        return None
+    return f"{path} 有 {'、'.join(labels)} 旗標"
+
+
+def _entry_immutable_reason(path: Path) -> str | None:
+    try:
+        flags = _path_file_flags(path)
+    except OSError as exc:
+        return f"無法確認 {path} 的 uchg/schg 旗標：{exc}"
+    return _immutable_flags_reason(path, flags)
+
+
+def _directory_write_reason(path: Path) -> str | None:
+    try:
+        info = path.stat()
+    except OSError as exc:
+        return f"無法確認資料夾寫入權限 {path}：{exc}"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"路徑不是一般資料夾，無法確認寫入權限：{path}"
+    write_bits = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    if not info.st_mode & write_bits:
+        return f"資料夾沒有寫入權限：{path}"
+    execute_bits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+    if not info.st_mode & execute_bits:
+        return f"資料夾沒有搜尋／執行權限：{path}"
+    if not os.access(path, os.W_OK | os.X_OK):
+        return f"目前使用者對資料夾沒有寫入權限：{path}"
+    immutable = _immutable_flags_reason(
+        path,
+        int(getattr(info, "st_flags", 0)),
+    )
+    return immutable
+
+
+def _mutation_preflight_reason(path: Path, *, worktree: bool = False) -> str | None:
+    """Reject targets whose move/removal cannot safely write through directories."""
+    parent = path.parent
+    parent_immutable = _entry_immutable_reason(parent)
+    if parent_immutable:
+        return f"父資料夾有不可變旗標；拒絕執行：{parent_immutable}"
+    parent_write_error = _directory_write_reason(parent)
+    if parent_write_error:
+        return f"父資料夾不可寫；拒絕執行：{parent_write_error}"
+
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        return f"無法確認目標寫入條件：{path}：{exc}"
+    try:
+        target_flags = _path_file_flags(path)
+    except OSError as exc:
+        return f"無法確認目標 uchg/schg 旗標：{path}：{exc}"
+    target_immutable = _immutable_flags_reason(path, target_flags)
+    if target_immutable:
+        return f"目標有不可變旗標；拒絕執行：{target_immutable}"
+
+    is_directory = stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+    if not is_directory:
+        return None
+
+    root_write_error = _directory_write_reason(path)
+    if root_write_error:
+        return f"目標資料夾不可寫；拒絕執行：{root_write_error}"
+    if not worktree:
+        return None
+
+    pending = [path]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                children = sorted(entries, key=lambda entry: entry.name)
+        except OSError as exc:
+            return f"無法完整檢查 worktree 資料夾寫入權限：{directory}：{exc}"
+        for entry in children:
+            child = Path(entry.path)
+            try:
+                child_info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                return f"無法確認 worktree 項目旗標：{child}：{exc}"
+            child_immutable = _immutable_flags_reason(
+                child,
+                int(getattr(child_info, "st_flags", 0)),
+            )
+            if child_immutable:
+                return f"worktree 項目有不可變旗標；拒絕移除：{child_immutable}"
+            if stat.S_ISDIR(child_info.st_mode) and not stat.S_ISLNK(child_info.st_mode):
+                child_write_error = _directory_write_reason(child)
+                if child_write_error:
+                    return f"worktree 含不可寫資料夾；拒絕移除：{child_write_error}"
+                pending.append(child)
+    return None
+
+
+def _stat_snapshot_fields(info: os.stat_result) -> tuple[int, int, int, int, int, int, int]:
+    return (
+        int(info.st_dev),
+        int(info.st_ino),
+        int(info.st_mode),
+        int(info.st_nlink),
+        int(info.st_size),
+        int(info.st_mtime_ns),
+        int(info.st_ctime_ns),
+    )
+
+
+def _sha256_regular_file(path: Path, expected: os.stat_result) -> str:
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, os.O_RDONLY | no_follow)
+    digest = hashlib.sha256()
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or _stat_snapshot_fields(
+            before
+        ) != _stat_snapshot_fields(expected):
+            raise OSError(f"來源檔案在完整性檢查期間改變：{path}")
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        after = os.fstat(stream.fileno())
+        if _stat_snapshot_fields(after) != _stat_snapshot_fields(before):
+            raise OSError(f"來源檔案在完整性檢查期間改變：{path}")
+    return digest.hexdigest()
+
+
+def _capture_move_snapshot(path: Path) -> tuple[FileSystemEntrySnapshot, ...]:
+    entries: list[FileSystemEntrySnapshot] = []
+    pending: list[tuple[Path, str]] = [(path, ".")]
+    while pending:
+        current, relative = pending.pop()
+        info = current.lstat()
+        mode = int(info.st_mode)
+        flags = int(getattr(info, "st_flags", 0))
+        common = _stat_snapshot_fields(info)
+        if stat.S_ISDIR(mode) and not stat.S_ISLNK(mode):
+            kind = "directory"
+            entries.append(
+                FileSystemEntrySnapshot(
+                    relative,
+                    common[0],
+                    common[1],
+                    common[2],
+                    common[3],
+                    common[4],
+                    common[5],
+                    common[6],
+                    flags,
+                    kind,
+                )
+            )
+            with os.scandir(current) as scanned:
+                children = sorted(scanned, key=lambda entry: entry.name, reverse=True)
+            pending.extend(
+                (Path(child.path), f"{relative}/{child.name}") for child in children
+            )
+            continue
+        if stat.S_ISREG(mode):
+            kind = "file"
+            digest = _sha256_regular_file(current, info)
+            link_target = None
+        elif stat.S_ISLNK(mode):
+            kind = "symlink"
+            digest = None
+            link_target = os.readlink(current)
+        else:
+            kind = "special"
+            digest = None
+            link_target = None
+        entries.append(
+            FileSystemEntrySnapshot(
+                relative,
+                common[0],
+                common[1],
+                common[2],
+                common[3],
+                common[4],
+                common[5],
+                common[6],
+                flags,
+                kind,
+                content_sha256=digest,
+                link_target=link_target,
+            )
+        )
+    return tuple(sorted(entries, key=lambda entry: entry.relative_path))
+
+
+def _path_exists_checked(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _find_merge_pending_markers(
@@ -3825,13 +4115,31 @@ def _record_batch_block(
 
 
 def _batch_stop_report(
-    output: TextIO, completed: list[str], uncompleted: list[str], reason: str
+    output: TextIO, completed: list[str], unprocessed: list[str], reason: str
 ) -> None:
-    output.write(f"批次因非預期錯誤停止：{reason}\n")
+    output.write(f"批次停止：{reason}\n")
     output.write(f"已完成項目（{len(completed)}）：\n")
     output.write("\n".join(completed) if completed else "（無）")
-    output.write(f"\n未完成項目（{len(uncompleted)}）：\n")
-    output.write("\n".join(uncompleted) if uncompleted else "（無）")
+    output.write(f"\n未處理項目（{len(unprocessed)}）：\n")
+    output.write("\n".join(unprocessed) if unprocessed else "（無）")
+    output.write("\n")
+    output.flush()
+
+
+def _write_execution_summary(
+    output: TextIO,
+    *,
+    successes: int,
+    blocked: int,
+    failed_paths: list[str],
+    unprocessed: list[str],
+) -> None:
+    output.write(
+        f"批次結尾摘要：成功 {successes}，擋下 {blocked}，失敗 {len(failed_paths)}，"
+        f"未處理 {len(unprocessed)}。\n"
+    )
+    output.write("失敗路徑：\n")
+    output.write("\n".join(failed_paths) if failed_paths else "（無）")
     output.write("\n")
     output.flush()
 
@@ -3850,9 +4158,17 @@ def _execute_batch(
         for target, decision in zip(targets, decisions, strict=True)
         if decision.allowed
     ]
+    initially_blocked = len(decisions) - len(allowed_targets)
     if not allowed_targets:
         output.write("沒有允許項目可執行。\n")
         output.flush()
+        _write_execution_summary(
+            output,
+            successes=0,
+            blocked=initially_blocked,
+            failed_paths=[],
+            unprocessed=[],
+        )
         return 1 if decisions else 0
 
     if not _is_interactive(input_stream):
@@ -3868,6 +4184,13 @@ def _execute_batch(
         if log_failed:
             output.write("紀錄失敗；整批停止。\n")
         output.flush()
+        _write_execution_summary(
+            output,
+            successes=0,
+            blocked=len(targets),
+            failed_paths=[],
+            unprocessed=[],
+        )
         return 1
 
     if any(
@@ -3886,9 +4209,23 @@ def _execute_batch(
                     size_bytes=decision.size_bytes,
                 ):
                     output.write("紀錄失敗；整批停止。\n")
+                    _write_execution_summary(
+                        output,
+                        successes=0,
+                        blocked=len(targets),
+                        failed_paths=[],
+                        unprocessed=[],
+                    )
                     return 2
             output.write(trash_error + "\n")
             output.flush()
+            _write_execution_summary(
+                output,
+                successes=0,
+                blocked=len(targets),
+                failed_paths=[],
+                unprocessed=[],
+            )
             return 1
 
     _write_confirmation_summary(targets, decisions, output, manager.private_sizes)
@@ -3907,9 +4244,23 @@ def _execute_batch(
                 size_bytes=decision.size_bytes,
             ):
                 output.write("紀錄失敗；整批停止。\n")
+                _write_execution_summary(
+                    output,
+                    successes=0,
+                    blocked=len(targets),
+                    failed_paths=[],
+                    unprocessed=[],
+                )
                 return 2
         output.write("確認逾時；整批未執行。\n")
         output.flush()
+        _write_execution_summary(
+            output,
+            successes=0,
+            blocked=len(targets),
+            failed_paths=[],
+            unprocessed=[],
+        )
         return 1
     if confirmation.strip() != "y":
         for target, decision in allowed_targets:
@@ -3922,9 +4273,23 @@ def _execute_batch(
                 size_bytes=decision.size_bytes,
             ):
                 output.write("紀錄失敗；整批停止。\n")
+                _write_execution_summary(
+                    output,
+                    successes=0,
+                    blocked=len(targets),
+                    failed_paths=[],
+                    unprocessed=[],
+                )
                 return 2
         output.write("未輸入小寫 y；整批未執行。\n")
         output.flush()
+        _write_execution_summary(
+            output,
+            successes=0,
+            blocked=len(targets),
+            failed_paths=[],
+            unprocessed=[],
+        )
         return 1
 
     execution_guard = manager.execution_guard or _capture_execution_guard(manager.runtime)
@@ -3940,9 +4305,23 @@ def _execute_batch(
                 size_bytes=decision.size_bytes,
             ):
                 output.write("紀錄失敗；整批停止。\n")
+                _write_execution_summary(
+                    output,
+                    successes=0,
+                    blocked=len(targets),
+                    failed_paths=[],
+                    unprocessed=[],
+                )
                 return 2
         output.write("確認後 freshness 檢查未通過；整批未執行，請重新預覽。\n")
         output.flush()
+        _write_execution_summary(
+            output,
+            successes=0,
+            blocked=len(targets),
+            failed_paths=[],
+            unprocessed=[],
+        )
         return 1
 
     if guard_recheck.head_advanced:
@@ -3976,8 +4355,22 @@ def _execute_batch(
                 size_bytes=decision.size_bytes,
             ):
                 output.write("紀錄失敗；整批停止。\n")
+                _write_execution_summary(
+                    output,
+                    successes=0,
+                    blocked=len(targets),
+                    failed_paths=[],
+                    unprocessed=[],
+                )
                 return 2
         output.write(reason + "\n")
+        _write_execution_summary(
+            output,
+            successes=0,
+            blocked=len(targets),
+            failed_paths=[],
+            unprocessed=[],
+        )
         return 1
 
     if not guard_recheck.head_advanced:
@@ -3986,6 +4379,8 @@ def _execute_batch(
     conversations_at = time.monotonic()
     completed: list[str] = []
     skipped: list[str] = []
+    failed_paths: list[str] = []
+    consecutive_move_failures = 0
     for index, (target, original_decision) in enumerate(allowed_targets):
         action_started = False
         try:
@@ -4006,6 +4401,7 @@ def _execute_batch(
                 ):
                     raise RuntimeError("無法寫入 worktree freshness 擋下紀錄。")
                 skipped.append(target)
+                consecutive_move_failures = 0
                 continue
 
             manager._worktree_process_assessments = None  # pyright: ignore[reportPrivateUsage]
@@ -4021,17 +4417,20 @@ def _execute_batch(
                 ):
                     raise RuntimeError("無法寫入 worktree freshness 擋下紀錄。")
                 skipped.append(target)
+                consecutive_move_failures = 0
                 continue
             if not current.allowed or current.action != original_decision.action:
                 manager.print_result(current, output)
                 if manager.record(current, "BLOCKED_ON_RECHECK") == 2:
                     raise RuntimeError("無法寫入安全檢查擋下紀錄。")
                 skipped.append(target)
+                consecutive_move_failures = 0
                 continue
 
             action_started = True
             outcome, detail = manager.execute_action(current)
             completed.append(target)
+            consecutive_move_failures = 0
             result_decision = Decision(
                 True,
                 current.target,
@@ -4049,7 +4448,85 @@ def _execute_batch(
                     remaining,
                     "動作已完成，但無法寫入紀錄。",
                 )
+                _write_execution_summary(
+                    output,
+                    successes=len(completed),
+                    blocked=initially_blocked + len(skipped),
+                    failed_paths=failed_paths,
+                    unprocessed=[item[0] for item in allowed_targets[index + 1 :]],
+                )
                 return 2
+        except TrashMoveFailure as exc:
+            failure = Decision(
+                False,
+                target,
+                Path(target),
+                original_decision.action,
+                original_decision.size_bytes,
+                str(exc),
+            )
+            manager.print_result(failure, output)
+            try:
+                record_status = manager.record(
+                    failure,
+                    "EXECUTION_FAILED",
+                    extra={"detail": str(exc)},
+                )
+            except Exception as record_exc:
+                record_status = 2
+                record_detail = f"；紀錄例外：{type(record_exc).__name__}: {record_exc}"
+            else:
+                record_detail = ""
+            failed_paths.append(target)
+            consecutive_move_failures += 1
+            if record_status == 2:
+                failure_reason = "無法寫入移動失敗紀錄" + record_detail
+                _batch_stop_report(
+                    output,
+                    completed,
+                    [item[0] for item in allowed_targets[index + 1 :]],
+                    failure_reason,
+                )
+                _write_execution_summary(
+                    output,
+                    successes=len(completed),
+                    blocked=initially_blocked + len(skipped),
+                    failed_paths=failed_paths,
+                    unprocessed=[item[0] for item in allowed_targets[index + 1 :]],
+                )
+                return 2
+            if not exc.safe_to_continue:
+                _batch_stop_report(
+                    output,
+                    completed,
+                    [item[0] for item in allowed_targets[index + 1 :]],
+                    str(exc),
+                )
+                _write_execution_summary(
+                    output,
+                    successes=len(completed),
+                    blocked=initially_blocked + len(skipped),
+                    failed_paths=failed_paths,
+                    unprocessed=[item[0] for item in allowed_targets[index + 1 :]],
+                )
+                return 2
+            if consecutive_move_failures >= 3:
+                stop_reason = "移到 Trash 連續 3 項失敗；整批停止。"
+                _batch_stop_report(
+                    output,
+                    completed,
+                    [item[0] for item in allowed_targets[index + 1 :]],
+                    stop_reason,
+                )
+                _write_execution_summary(
+                    output,
+                    successes=len(completed),
+                    blocked=initially_blocked + len(skipped),
+                    failed_paths=failed_paths,
+                    unprocessed=[item[0] for item in allowed_targets[index + 1 :]],
+                )
+                return 1
+            continue
         except WorktreeRemovalTimedOut as exc:
             failure = Decision(
                 False,
@@ -4061,19 +4538,34 @@ def _execute_batch(
                 file_count=original_decision.file_count,
             )
             manager.print_result(failure, output)
+            failed_paths.append(target)
             if manager.record(failure, "WORKTREE_REMOVE_TIMED_OUT") == 2:
                 _batch_stop_report(
                     output,
                     completed,
-                    [item[0] for item in allowed_targets[index:]],
+                    [item[0] for item in allowed_targets[index + 1 :]],
                     "worktree 移除逾時，且無法寫入逾時紀錄。",
+                )
+                _write_execution_summary(
+                    output,
+                    successes=len(completed),
+                    blocked=initially_blocked + len(skipped),
+                    failed_paths=failed_paths,
+                    unprocessed=[item[0] for item in allowed_targets[index + 1 :]],
                 )
                 return 2
             _batch_stop_report(
                 output,
                 completed,
-                [item[0] for item in allowed_targets[index:]],
+                [item[0] for item in allowed_targets[index + 1 :]],
                 str(exc),
+            )
+            _write_execution_summary(
+                output,
+                successes=len(completed),
+                blocked=initially_blocked + len(skipped),
+                failed_paths=failed_paths,
+                unprocessed=[item[0] for item in allowed_targets[index + 1 :]],
             )
             return 1
         except Exception as exc:
@@ -4087,6 +4579,7 @@ def _execute_batch(
                 f"批次執行失敗：{error_detail}",
             )
             manager.print_result(failure, output)
+            failed_paths.append(target)
             try:
                 record_status = manager.record(
                     failure,
@@ -4100,14 +4593,28 @@ def _execute_batch(
             _batch_stop_report(
                 output,
                 completed,
-                [item[0] for item in allowed_targets[index:]],
+                [item[0] for item in allowed_targets[index + 1 :]],
                 error_detail,
+            )
+            _write_execution_summary(
+                output,
+                successes=len(completed),
+                blocked=initially_blocked + len(skipped),
+                failed_paths=failed_paths,
+                unprocessed=[item[0] for item in allowed_targets[index + 1 :]],
             )
             return 2
 
     output.write(f"批次執行結束：完成 {len(completed)}，安全檢查後跳過 {len(skipped)}。\n")
     output.flush()
-    return 0
+    _write_execution_summary(
+        output,
+        successes=len(completed),
+        blocked=initially_blocked + len(skipped),
+        failed_paths=failed_paths,
+        unprocessed=[],
+    )
+    return 1 if failed_paths else 0
 
 
 def _run_batch(

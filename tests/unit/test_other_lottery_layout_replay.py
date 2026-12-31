@@ -10,6 +10,7 @@ import pytest
 from lottolab.application.historical_replay_adapters import (
     Daily539ReplayAdapter,
     PowerLottoReplayAdapter,
+    binding_from_implementation,
     t539_replay_bindings,
 )
 from lottolab.application.native_replay_inventory import native_strategy_inventory
@@ -22,12 +23,17 @@ from lottolab.application.other_lottery_layout_replay import (
 from lottolab.application.other_lottery_layout_search import best_known_t539
 from lottolab.application.power_lotto_best_layout import has_known_best_layout
 from lottolab.application.power_lotto_exact import exact_power_success
+from lottolab.application.spr4_power_layout import Spr4PowerLayout
 from lottolab.application.t539_best_layout import exact_t539_success_probability
 from lottolab.application.t539_source_parity_registration import t539_source_parity_bindings
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayBehavior, ReplayDraw
+from lottolab.strategies.adapters.daily539_spr4_source_parity import (
+    Daily539MwscSourceParityAdapter,
+)
 from lottolab.strategies.adapters.powerlotto_source_fft import SOURCE_FFT_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_source_v1 import SOURCE_V1_STRATEGIES
+from lottolab.strategies.adapters.powerlotto_spr4_source_parity import SPR4_SOURCE_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave1 import WAVE1_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
@@ -73,9 +79,7 @@ def _history(lottery: LotteryType, count: int, seed: int) -> tuple[ReplayDraw, .
 
 
 def test_539_inventory_adds_one_variant_per_eligible_parent() -> None:
-    parents = {
-        binding.strategy.strategy_id: binding.strategy for binding in t539_replay_bindings()
-    }
+    parents = {binding.strategy.strategy_id: binding.strategy for binding in t539_replay_bindings()}
     expected = {
         strategy_id + "_layout"
         for strategy_id, strategy in parents.items()
@@ -84,11 +88,13 @@ def test_539_inventory_adds_one_variant_per_eligible_parent() -> None:
         and best_known_t539(strategy.native_ticket_count) is not None
     }
     repairs = {
-        binding.strategy.strategy_id: binding.strategy
-        for binding in t539_source_parity_bindings()
+        binding.strategy.strategy_id: binding.strategy for binding in t539_source_parity_bindings()
     }
     assert len(repairs) == 19
     assert not (parents.keys() & repairs.keys())
+    spr4_parent = binding_from_implementation(Daily539MwscSourceParityAdapter()).strategy
+    assert spr4_parent.strategy_id not in parents and spr4_parent.strategy_id not in repairs
+    repairs[spr4_parent.strategy_id] = spr4_parent
     parents.update(repairs)
     expected.update(strategy_id + "_layout" for strategy_id in repairs)
     bindings, accounts = native_strategy_inventory(LotteryType.DAILY_539)
@@ -111,10 +117,10 @@ def test_539_inventory_adds_one_variant_per_eligible_parent() -> None:
 
 
 def test_power_inventory_adds_one_variant_per_eligible_spec() -> None:
-    specs = {
-        spec.strategy_id: spec
-        for spec in POWER_SPECS
-    }
+    specs = {spec.strategy_id: spec for spec in POWER_SPECS}
+    spr4_specs = {spec.strategy_id: spec for spec in SPR4_SOURCE_STRATEGIES}
+    assert not (specs.keys() & spr4_specs.keys())
+    specs.update(spr4_specs)
     expected = {
         strategy_id + "_layout"
         for strategy_id, spec in specs.items()
@@ -128,7 +134,8 @@ def test_power_inventory_adds_one_variant_per_eligible_spec() -> None:
     assert len(expected) >= 15
     for strategy_id, binding in layouts.items():
         parent = specs[strategy_id.removesuffix("_layout")]
-        assert isinstance(binding.implementation, PowerLayoutSpec)
+        expected_type = Spr4PowerLayout if parent.strategy_id in spr4_specs else PowerLayoutSpec
+        assert isinstance(binding.implementation, expected_type)
         assert binding.strategy.native_ticket_count == parent.native_ticket_count
         assert binding.strategy.strategy_version == parent.strategy_version + LAYOUT_VERSION_SUFFIX
         assert accounts[strategy_id]["status"] == "EXECUTABLE"

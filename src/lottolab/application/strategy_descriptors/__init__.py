@@ -40,6 +40,7 @@ class StrategyDescriptor:
         "k5_switch_r9",
         "fixed_reference",
         "spr3_source_parity",
+        "spr4_source_parity",
     ]
     behavior: ReplayBehavior = ReplayBehavior.DETERMINISTIC
     source_file: str = ""

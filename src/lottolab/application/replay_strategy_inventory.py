@@ -31,6 +31,7 @@ from lottolab.application.selection_ledger_replay import (
     CAUSALITY_REJECTED,
     SelectionLedgerReplay,
 )
+from lottolab.application.spr4_power_layout import spr4_power_binding, spr4_power_layout_spec
 from lottolab.application.use_cases.generate_bet import (
     instantiate_adapter,
     instantiate_portfolio_adapter,
@@ -57,6 +58,7 @@ from lottolab.domain.strategies import ResponseShape, StrategyDescriptor
 from lottolab.strategies.adapters.powerlotto_source_fft import (
     POWERLOTTO_WAVE1_AND_SOURCE_FFT,
 )
+from lottolab.strategies.adapters.powerlotto_spr4_source_parity import SPR4_SOURCE_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_warmup_successors import GSV2_POWER_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave2 import WAVE2_STRATEGIES
 from lottolab.strategies.adapters.powerlotto_wave3 import WAVE3_STRATEGIES
@@ -13225,6 +13227,24 @@ def load_replay_strategy_inventory(
             )
 
     p638_source_fft_layouts = powerlotto_source_fft_layout_bindings()
+    p638_spr4_layouts = tuple(
+        spr4_power_binding(candidate)
+        for spec in SPR4_SOURCE_STRATEGIES
+        for candidate in (spec, spr4_power_layout_spec(spec))
+    )
+    for binding in p638_spr4_layouts:
+        implementation = binding.implementation
+        implementation_locator = (
+            f"{type(implementation).__module__}.{type(implementation).__qualname__}"
+        )
+        _add_replay_binding_item(
+            items,
+            lottery_type=LotteryType.POWER_LOTTO,
+            binding=binding,
+            source_kind="P638_REPLAY_ADAPTER",
+            source_locator="src/lottolab/strategies/adapters/powerlotto_spr4_source_parity.py",
+            implementation_locator=implementation_locator,
+        )
     for binding in p638_source_fft_layouts:
         implementation = binding.implementation
         implementation_locator = (
@@ -13258,6 +13278,31 @@ def load_replay_strategy_inventory(
             source_locator="src/lottolab/strategies/adapters/powerlotto_warmup_successors.py",
             implementation_locator=implementation_locator,
         )
+
+    spr4_descriptor_parents = {
+        "legacy_biglotto__optimized_ensemble__e05e0fde22d7__source_parity_v1",
+        "t539_biglotto_mwsc_3bet__source_parity_v1",
+    }
+    spr4_descriptor_ids = spr4_descriptor_parents | {
+        parent_id + "_layout" for parent_id in spr4_descriptor_parents
+    }
+    for lottery_type in (LotteryType.BIG_LOTTO, LotteryType.DAILY_539):
+        native_bindings, _accounts = native_strategy_inventory(lottery_type)
+        for binding in native_bindings:
+            if binding.strategy.strategy_id not in spr4_descriptor_ids:
+                continue
+            implementation = binding.implementation
+            implementation_locator = (
+                f"{type(implementation).__module__}.{type(implementation).__qualname__}"
+            )
+            _add_replay_binding_item(
+                items,
+                lottery_type=lottery_type,
+                binding=binding,
+                source_kind="SPR4_REPLAY_ADAPTER",
+                source_locator="src/lottolab/application/strategy_descriptors/spr4_source_parity.py",
+                implementation_locator=implementation_locator,
+            )
 
     code_identities, code_class_row_count = _scan_adapter_code()
     if not any(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -186,6 +187,125 @@ def identical_sqlite_orphan_setup(env: Env) -> tuple[Path, Path]:
     orphan = env.backups / T1
     orphan.write_bytes(data)
     return orphan, kept
+
+
+def formal_identical_orphan_setup(env: Env) -> tuple[Path, Path, Path]:
+    source = env.root / "formal-source.sqlite3"
+    connection = sqlite3.connect(source)
+    connection.execute("CREATE TABLE sample (value TEXT NOT NULL)")
+    connection.execute("INSERT INTO sample VALUES ('same formal bytes')")
+    connection.commit()
+    connection.close()
+    data = source.read_bytes()
+    formal = env.root / "data/databases/replay-backfill.sqlite3"
+    formal.parent.mkdir(parents=True, exist_ok=True)
+    formal.write_bytes(data)
+    stamp = "20261229T112304Z"
+    orphan = env.backups / f"replay-backfill.sqlite3.{stamp}.{'a' * 32}.sqlite3"
+    orphan.write_bytes(data)
+    kept = env.backups / f"replay-backfill.sqlite3.{stamp}.{'b' * 32}.sqlite3"
+    kept.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    env.add_row(kept, "apfs_clone", "2026-12-29T11:23:04+00:00")
+    with env.changelog.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"after_sha256": digest}) + "\n")
+    return orphan, kept, formal
+
+
+def test_later_interrupted_backup_identical_to_formal_is_deletable(env: Env) -> None:
+    orphan, kept, _formal = formal_identical_orphan_setup(env)
+
+    row = by_name(env.plan())[orphan.name]
+
+    assert row.action == "DELETE"
+    assert row.retained_path == kept
+    assert row.content_sha256 == hashlib.sha256(orphan.read_bytes()).hexdigest()
+
+
+def test_formal_sha256_is_computed_once_for_multiple_later_orphans(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orphan, _kept, formal = formal_identical_orphan_setup(env)
+    second = env.backups / f"replay-backfill.sqlite3.20261229T112304Z.{'c' * 32}.sqlite3"
+    second.write_bytes(orphan.read_bytes())
+    real_hash = msa_backup_retention._sha256_file  # pyright: ignore[reportPrivateUsage]
+    formal_hashes: list[Path] = []
+
+    def count_formal_hash(path: Path) -> str:
+        if path == formal:
+            formal_hashes.append(path)
+        return real_hash(path)
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", count_formal_hash)
+    rows = by_name(env.plan())
+
+    assert rows[orphan.name].action == "DELETE"
+    assert rows[second.name].action == "DELETE"
+    assert formal_hashes == [formal]
+
+
+@pytest.mark.parametrize(
+    "case", ["different", "hash", "changelog", "retained", "wal", "open", "lock", "batch"]
+)
+def test_later_interrupted_backup_is_kept_when_any_safety_proof_fails(
+    env: Env, case: str
+) -> None:
+    orphan, kept, _formal = formal_identical_orphan_setup(env)
+    expected: str
+    if case == "different":
+        orphan.write_bytes(orphan.read_bytes() + b"x")
+        expected = "大小、檔頭變更計數或頁數不同"
+    elif case == "hash":
+        changed = bytearray(orphan.read_bytes())
+        changed[-1] ^= 1
+        orphan.write_bytes(changed)
+        expected = "候選 SHA-256 不等於正式庫 SHA-256"
+    elif case == "changelog":
+        with env.changelog.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"after_sha256": "0" * 64}) + "\n")
+        expected = "不等於 MERGE_CHANGELOG 最後一筆"
+    elif case == "retained":
+        kept.unlink()
+        expected = "沒有可比較的 changelog 保留備份"
+    elif case == "wal":
+        Path(f"{orphan}-wal").write_bytes(b"wal")
+        expected = "旁檔 -wal"
+    elif case == "open":
+        env.open_paths.add(str(orphan))
+        expected = "lsof"
+    elif case == "lock":
+        env.lock_reason = "writer.lock 被持有"
+        expected = "writer.lock 被持有"
+    else:
+        marker = env.backups / ".replay-backfill.sqlite3.pending-batch-check.json"
+        marker.write_text(json.dumps({"batch_backup_path": str(kept)}), encoding="utf-8")
+        expected = "未完成的匯入批次"
+
+    row = by_name(env.plan())[orphan.name]
+    assert row.action == "SKIP"
+    assert expected in row.reason
+
+
+@pytest.mark.parametrize("changed", ["candidate", "formal"])
+def test_later_interrupted_backup_is_kept_if_identity_changes_during_hash(
+    env: Env, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    orphan, _kept, formal = formal_identical_orphan_setup(env)
+    real_hash = msa_backup_retention._sha256_file  # pyright: ignore[reportPrivateUsage]
+    changed_once = False
+
+    def mutate(path: Path) -> str:
+        nonlocal changed_once
+        digest = real_hash(path)
+        if path == (orphan if changed == "candidate" else formal) and not changed_once:
+            changed_once = True
+            path.write_bytes(path.read_bytes() + b"z")
+        return digest
+
+    monkeypatch.setattr(msa_backup_retention, "_sha256_file", mutate)
+    row = by_name(env.plan())[orphan.name]
+    assert row.action == "SKIP"
+    assert "身分已改變" in row.reason
 
 
 def test_equal_counter_and_pages_are_deletable_only_when_full_sha256_matches(

@@ -45,7 +45,7 @@ def _make_repo(tmp_path: Path) -> tuple[Path, str]:
     (repo / "space and\nnewline.txt").write_text("newline path content\n", encoding="utf-8")
     (repo / "version.txt").write_text("base version one\n", encoding="utf-8")
     (repo / "large file 中文.bin").write_bytes(
-        b"large base content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"large base content\n" + b"x" * 128
     )
     executable = repo / "script.sh"
     executable.write_text("#!/bin/sh\nprintf 'ok\\n'\n", encoding="utf-8")
@@ -114,10 +114,16 @@ def test_clones_large_path_with_spaces_and_unicode_and_checks_out_other_entries(
 
     assert result.base_commit == base
     assert result.branch == "codex/test-worktree"
-    assert result.cloned_files == 1
-    assert result.checked_out_files == 5
+    assert result.cloned_files == 4
+    assert result.checked_out_files == 2
     assert result.fallback is False
-    assert cloned == ["large file 中文.bin"]
+    assert cloned == [
+        "large file 中文.bin",
+        "script.sh",
+        "space and\nnewline.txt",
+        "stable.txt",
+        "version.txt",
+    ]
     assert _git(target, "rev-parse", "HEAD") == base
     assert _git(target, "status", "--porcelain=v1", "--untracked-files=all") == ""
     assert not any(
@@ -130,7 +136,7 @@ def test_clones_large_path_with_spaces_and_unicode_and_checks_out_other_entries(
     )
     assert (target / "version.txt").read_text(encoding="utf-8") == "base version one\n"
     assert (target / "large file 中文.bin").read_bytes() == (
-        b"large base content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"large base content\n" + b"x" * 128
     )
     assert (target / "script.sh").stat().st_mode & 0o111
     assert (target / "alias.txt").is_symlink()
@@ -196,11 +202,12 @@ def test_repairs_cloned_target_content_mismatch(tmp_path: Path) -> None:
     target = result.path
     assert target.exists()
     assert (target / "large file 中文.bin").read_bytes() == (
-        b"large base content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"large base content\n" + b"x" * 128
     )
     assert _git(target, "status", "--porcelain=v1", "--untracked-files=all") == ""
-    assert result.cloned_files == 0
-    assert result.full_file_reads == 1
+    assert result.cloned_files == 3
+    assert result.checked_out_files == 3
+    assert result.full_file_reads == 5
 
 
 def test_detached_worktree_is_supported(tmp_path: Path) -> None:
@@ -298,7 +305,7 @@ def test_rehashes_source_files_through_git_filters(tmp_path: Path) -> None:
     _git(repo, "config", "filter.upper.smudge", "cat")
     (repo / ".gitattributes").write_text("*.txt filter=upper\n", encoding="utf-8")
     (repo / "filtered.txt").write_bytes(
-        b"content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"content\n" + b"x" * 128
     )
     _git(repo, "add", "--", ".gitattributes", "filtered.txt")
     _git(repo, "commit", "-m", "filtered file")
@@ -312,10 +319,10 @@ def test_rehashes_source_files_through_git_filters(tmp_path: Path) -> None:
 
     result = _create(repo, tmp_path, name="filtered-worktree", base=base, clone_file=copy_as_clone)
 
-    assert result.cloned_files == 1
-    assert cloned == ["filtered.txt"]
+    assert result.cloned_files == 2
+    assert cloned == [".gitattributes", "filtered.txt"]
     assert (result.path / "filtered.txt").read_bytes() == (
-        b"content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"content\n" + b"x" * 128
     )
 
 
@@ -349,10 +356,12 @@ def test_repairs_source_changed_during_clone(tmp_path: Path) -> None:
     result = _create(repo, tmp_path, base=base, clone_file=mutate_during_copy)
 
     assert (result.path / "large file 中文.bin").read_bytes() == (
-        b"large base content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"large base content\n" + b"x" * 128
     )
     assert (repo / "large file 中文.bin").read_bytes() == b"faulty content\n"
-    assert result.full_file_reads == 0
+    assert result.full_file_reads == 4
+    assert result.cloned_files == 3
+    assert result.checked_out_files == 3
     assert _git(result.path, "status", "--porcelain=v1", "--untracked-files=all") == ""
 
 
@@ -369,9 +378,10 @@ def test_detects_content_change_even_when_source_mtime_is_restored(tmp_path: Pat
     result = _create(repo, tmp_path, base=base, clone_file=copy_as_clone)
 
     assert (result.path / "large file 中文.bin").read_bytes() == (
-        b"large base content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"large base content\n" + b"x" * 128
     )
-    assert result.full_file_reads == 1
+    assert result.full_file_reads == 5
+    assert result.cloned_files == 3
     assert _git(result.path, "status", "--porcelain=v1", "--untracked-files=all") == ""
 
 
@@ -413,10 +423,10 @@ def test_registers_cloned_files_once_and_first_status_reuses_it(
     info_attributes.parent.mkdir(parents=True, exist_ok=True)
     info_attributes.write_text("*.data filter=count\n", encoding="utf-8")
     (repo / "one.data").write_bytes(
-        b"first content\n" + b"x" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"first content\n" + b"x" * 128
     )
     (repo / "two.data").write_bytes(
-        b"second content\n" + b"y" * msa_worktree_new.CLONEFILE_MIN_SIZE_BYTES
+        b"second content\n" + b"y" * 128
     )
     old_mtime_ns = 1_600_000_000_000_000_000
     for source in (repo / "one.data", repo / "two.data"):
@@ -486,7 +496,7 @@ def test_reports_optional_phase_timings(tmp_path: Path) -> None:
         "verification",
         "final_status",
     ]
-    assert result.full_file_reads == 1
+    assert result.full_file_reads == 5
     assert all(seconds >= 0 for _, seconds in result.phase_timings)
 
 

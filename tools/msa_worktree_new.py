@@ -18,8 +18,6 @@ from time import perf_counter
 CANONICAL_REPO = Path("/Users/kelvin/VibeCoding-WorkSpace/MathStatisticalAnalysis")
 DELETE_TOOL = CANONICAL_REPO / "tools/msa_delete.py"
 PYTHON = CANONICAL_REPO / ".venv/bin/python"
-CLONEFILE_MIN_SIZE_BYTES = 256 * 1024
-
 GitArg = str | bytes
 CloneFile = Callable[[Path, Path], None]
 
@@ -129,10 +127,10 @@ def _git_mode_matches(path: Path, git_mode: str) -> bool:
 
 
 def _clone_candidates(main_checkout: Path, entries: Sequence[TreeEntry]) -> list[TreeEntry]:
-    """Pick large, non-executable regular files that can be verified through the index."""
+    """Pick regular files whose source mode matches the target Git mode."""
     candidates: list[TreeEntry] = []
     for entry in entries:
-        if entry.object_type != "blob" or entry.mode != "100644":
+        if entry.object_type != "blob" or entry.mode not in {"100644", "100755"}:
             continue
         source = main_checkout / os.fsdecode(entry.path)
         try:
@@ -141,8 +139,6 @@ def _clone_candidates(main_checkout: Path, entries: Sequence[TreeEntry]) -> list
             continue
         if (
             stat.S_ISREG(source_stat.st_mode)
-            and not (source_stat.st_mode & 0o111)
-            and source_stat.st_size >= CLONEFILE_MIN_SIZE_BYTES
             and _git_mode_matches(source, entry.mode)
         ):
             candidates.append(entry)
@@ -522,18 +518,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     except WorktreeCreationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    elapsed = perf_counter() - command_started
     print(
         f"CREATED={result.path} BASE={result.base_commit} "
         f"CLONED_FILES={result.cloned_files} CHECKED_OUT_FILES={result.checked_out_files} "
         f"FALLBACK={'yes' if result.fallback else 'no'}"
     )
+    try:
+        if __package__:
+            from .msa_delete import measure_private_size
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from tools.msa_delete import measure_private_size
+
+        private_bytes = measure_private_size(result.path).bytes
+    except (ImportError, OSError, RuntimeError):
+        private_bytes = None
+    private_text = "unknown" if private_bytes is None else str(private_bytes)
+    print(
+        f"WORKTREE_FILES shared={result.cloned_files} written={result.checked_out_files} "
+        f"private_bytes={private_text} seconds={elapsed:.3f}"
+    )
     if args.timings:
-        for phase, elapsed in result.phase_timings:
+        for phase, phase_seconds in result.phase_timings:
             read_count = (
                 f" FULL_FILE_READS={result.full_file_reads}" if phase == "verification" else ""
             )
-            print(f"TIMING phase={phase} seconds={elapsed:.6f}{read_count}")
-        print(f"TIMING phase=total seconds={perf_counter() - command_started:.6f}")
+            print(f"TIMING phase={phase} seconds={phase_seconds:.6f}{read_count}")
+        print(f"TIMING phase=total seconds={elapsed:.6f}")
     return 0
 
 

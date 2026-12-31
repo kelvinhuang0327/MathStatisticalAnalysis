@@ -578,7 +578,12 @@ def _merge_lock_reason(root: Path) -> str | None:
     return "msa_merge lease 存在，不處理" if os.path.lexists(lease) else None
 
 
-def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
+def _orphan_row(
+    path: Path,
+    runtime: Runtime,
+    retained: Sequence[Row],
+    formal_evidence: dict[str, tuple[_FileIdentity, str] | None],
+) -> Row:
     fallback = _classify_unlisted(path, runtime)
     info = _lstat(path)
     if _name_skip_reason(path.name) is not None or info is None or not stat.S_ISREG(info.st_mode):
@@ -607,7 +612,7 @@ def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
             kept_counter, kept_pages, _ = _sqlite_header_version(row.path)
             retained_headers.append((row, kept_stamp.replace(tzinfo=UTC), kept_counter, kept_pages))
         if stamp >= min(item[1] for item in retained_headers):
-            return skip("檔名時間不早於保留備份")
+            return _identical_formal_orphan_row(path, runtime, retained, info, formal_evidence)
         counter, pages, _ = _sqlite_header_version(path)
     except (OSError, ValueError) as exc:
         return skip(f"無法讀取有效 SQLite 檔頭或保留備份時間（{exc}）")
@@ -673,6 +678,142 @@ def _orphan_row(path: Path, runtime: Runtime, retained: Sequence[Row]) -> Row:
     )
 
 
+def _last_changelog_after_sha256(path: Path) -> str | None:
+    """Return the final non-empty changelog record's after_sha256, if valid."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            value: object = json.loads(line, object_pairs_hook=_unique_fields)
+        except (json.JSONDecodeError, _DuplicateKeyError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        digest = cast(dict[str, object], value).get("after_sha256")
+        return digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+    return None
+
+
+def _identical_formal_orphan_row(
+    path: Path,
+    runtime: Runtime,
+    retained: Sequence[Row],
+    info: os.stat_result,
+    formal_evidence: dict[str, tuple[_FileIdentity, str] | None],
+) -> Row:
+    """Apply the narrow interrupted-import exception to a recent unlisted backup."""
+    def skip(reason: str) -> Row:
+        return _row(
+            path,
+            "SKIP",
+            "檔名時間不早於保留備份；" + reason + "，不處理",
+            runtime,
+            info=info,
+        )
+
+    formal = runtime.root / "data" / "databases" / "replay-backfill.sqlite3"
+    formal_info = _lstat(formal)
+    if formal_info is None or not stat.S_ISREG(formal_info.st_mode):
+        return skip("正式庫不存在或不是一般檔案")
+    try:
+        candidate_counter, candidate_pages, candidate_size = _sqlite_header_version(path)
+        formal_counter, formal_pages, formal_size = _sqlite_header_version(formal)
+    except (OSError, ValueError) as exc:
+        return skip(f"無法讀取正式庫或候選 SQLite 檔頭（{exc}）")
+    if (candidate_size, candidate_counter, candidate_pages) != (
+        formal_size,
+        formal_counter,
+        formal_pages,
+    ):
+        return skip("候選與正式庫大小、檔頭變更計數或頁數不同")
+
+    retained_proof: Row | None = None
+    for row in retained:
+        retained_info = _lstat(row.path)
+        if retained_info is None or not stat.S_ISREG(retained_info.st_mode):
+            continue
+        try:
+            _sqlite_header_version(row.path)
+        except (OSError, ValueError):
+            continue
+        retained_proof = row
+        break
+    if retained_proof is None:
+        return skip("沒有仍存在且檔頭可讀的 changelog 保留備份")
+    for suffix in ("-wal", "-journal", "-shm"):
+        if os.path.lexists(str(path) + suffix):
+            return skip(f"存在 SQLite 旁檔 {suffix}")
+    open_reason = runtime.open_check(path)
+    if open_reason is not None:
+        return skip(open_reason)
+    lock_reason = (runtime.lock_check or _merge_lock_reason)(runtime.root)
+    if lock_reason is not None:
+        return skip(lock_reason)
+    try:
+        protected = _pending_batch_protected_backups(runtime)
+    except RetentionError as exc:
+        return skip(f"無法確認未完成批次（{exc}）")
+    if protected:
+        return skip("存在未完成的匯入批次")
+
+    last_after = _last_changelog_after_sha256(runtime.changelog_path)
+    if last_after is None:
+        return skip("MERGE_CHANGELOG 最後一筆缺少有效 after_sha256")
+    formal_identity = _FileIdentity.from_stat(formal_info)
+    candidate_identity = _FileIdentity.from_stat(info)
+    try:
+        if not _identity_is_unchanged(path, candidate_identity):
+            return skip("計算 SHA-256 前正式庫或候選檔案身分已改變")
+        formal_key = str(formal)
+        if formal_key not in formal_evidence:
+            if not _identity_is_unchanged(formal, formal_identity):
+                formal_evidence[str(formal)] = None
+                return skip("計算 SHA-256 前正式庫或候選檔案身分已改變")
+            formal_sha = _sha256_file(formal)
+            formal_evidence[formal_key] = (
+                (formal_identity, formal_sha)
+                if _identity_is_unchanged(formal, formal_identity)
+                else None
+            )
+        cached = formal_evidence[formal_key]
+        if cached is None or cached[0] != formal_identity:
+            return skip("計算正式庫 SHA-256 時檔案身分已改變")
+        formal_sha = cached[1]
+        if not _identity_is_unchanged(formal, formal_identity):
+            return skip("計算正式庫 SHA-256 後檔案身分已改變")
+        if formal_sha != last_after:
+            return skip("正式庫 SHA-256 不等於 MERGE_CHANGELOG 最後一筆 after_sha256")
+        candidate_sha = _sha256_file(path)
+        if not _identity_is_unchanged(path, candidate_identity) or not _identity_is_unchanged(
+            formal, formal_identity
+        ):
+            return skip("計算候選 SHA-256 時正式庫或候選檔案身分已改變")
+        if candidate_sha != formal_sha:
+            return skip("候選 SHA-256 不等於正式庫 SHA-256")
+    except OSError as exc:
+        return skip(f"無法計算正式庫或候選完整 SHA-256（{exc}）")
+
+    row = _row(
+        path,
+        "DELETE",
+        f"內容和正式庫完全相同；SHA-256 {formal_sha}",
+        runtime,
+        info=info,
+    )
+    return replace(
+        row,
+        change_counter=candidate_counter,
+        page_count=candidate_pages,
+        content_sha256=candidate_sha,
+        retained_path=retained_proof.path,
+        retained_sha256=formal_sha,
+    )
+
+
 def _pending_batch_protected_backups(runtime: Runtime) -> frozenset[Path]:
     """Protect the pre-batch backup while any pending-batch-check marker exists."""
     protected: set[Path] = set()
@@ -715,6 +856,7 @@ def build_plan(
     keep: int,
     *,
     protect_paths: frozenset[Path] = frozenset(),
+    formal_evidence: dict[str, tuple[_FileIdentity, str] | None] | None = None,
 ) -> Plan:
     """Classify every file in the backups folder; nothing is changed."""
     if keep < 1:
@@ -763,11 +905,12 @@ def build_plan(
         for name in listed
     }
     orphaned: list[Row] = []
+    shared_formal_evidence = formal_evidence if formal_evidence is not None else {}
     for name in sorted(os.listdir(backups_dir)):
         path = backups_dir / name
         if str(path) in listed_normalized:
             continue
-        row = _orphan_row(path, runtime, retained)
+        row = _orphan_row(path, runtime, retained, shared_formal_evidence)
         (orphaned if row.action == "DELETE" else rows).append(row)
     skipped = sorted(rows, key=lambda item: str(item.path))
     return Plan(
@@ -1267,7 +1410,8 @@ def _execute(
     if approval is None and not _is_interactive(input_stream):
         output.write("--execute 拒絕：stdin 不是互動終端，無法確認。\n")
         return 1
-    plan = build_plan(runtime, keep, protect_paths=protect_paths)
+    formal_evidence: dict[str, tuple[_FileIdentity, str] | None] = {}
+    plan = build_plan(runtime, keep, protect_paths=protect_paths, formal_evidence=formal_evidence)
     print_plan(plan, output)
     if approval is not None and not approval(plan):
         output.write("佇列核准的備份清單已改變；沒有刪除任何檔案。\n")
@@ -1299,7 +1443,9 @@ def _execute(
         output.write("重新 freshness 檢查未通過；沒有刪除任何檔案。\n")
         _log_result(runtime, "FRESHNESS_FAILED", plan, "no file deleted")
         return freshness_status
-    current = build_plan(runtime, keep, protect_paths=protect_paths)
+    current = build_plan(
+        runtime, keep, protect_paths=protect_paths, formal_evidence=formal_evidence
+    )
     if current.signature() != plan.signature():
         output.write(
             "候選清單與預覽不同（備份或 changelog 有變動）；整批取消，沒有刪除任何檔案。\n"

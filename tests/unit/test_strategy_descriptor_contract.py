@@ -8,7 +8,10 @@ from typing import cast
 
 import pytest
 
-from lottolab.application.historical_replay_adapters import BigLottoReplayAdapter
+from lottolab.application.historical_replay_adapters import (
+    BigLottoReplayAdapter,
+    Daily539ReplayAdapter,
+)
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.strategy_descriptors import strategy_descriptors
 from lottolab.application.use_cases.replay_backfill import (
@@ -24,14 +27,24 @@ from lottolab.strategies.adapters.base import PortfolioBetAdapter
 pytestmark = pytest.mark.synthetic
 
 
-def _draw(index: int) -> ReplayDraw:
-    numbers = tuple(sorted(((index * 7 + offset * 11) % 49) + 1 for offset in range(6)))
+def _draw(index: int, lottery_type: LotteryType) -> ReplayDraw:
+    if lottery_type is LotteryType.BIG_LOTTO:
+        maximum, count = 49, 6
+    elif lottery_type is LotteryType.DAILY_539:
+        maximum, count = 39, 5
+    else:
+        raise AssertionError(f"no synthetic draw fixture for {lottery_type}")
+    numbers = tuple(sorted(((index * 7 + offset * 11) % maximum) + 1 for offset in range(count)))
     return ReplayDraw(
-        lottery_type=LotteryType.BIG_LOTTO,
+        lottery_type=lottery_type,
         draw_number=str(110000000 + index),
         draw_date=date(2018, 1, 1) + timedelta(days=index),
         main_numbers=numbers,
-        special_number=next(n for n in range(1, 50) if n not in numbers),
+        special_number=(
+            next(n for n in range(1, 50) if n not in numbers)
+            if lottery_type is LotteryType.BIG_LOTTO
+            else None
+        ),
     )
 
 
@@ -61,7 +74,7 @@ def test_descriptor_backfill_excludes_target_and_future(descriptor: object) -> N
     from lottolab.application.strategy_descriptors import StrategyDescriptor
 
     assert isinstance(descriptor, StrategyDescriptor)
-    assert descriptor.lottery_type is LotteryType.BIG_LOTTO
+    assert descriptor.lottery_type in (LotteryType.BIG_LOTTO, LotteryType.DAILY_539)
     binding = next(
         item
         for item in native_strategy_inventory(
@@ -74,10 +87,14 @@ def test_descriptor_backfill_excludes_target_and_future(descriptor: object) -> N
         descriptor.ticket_count,
     )
     target_index = binding.strategy.min_history
-    draws = tuple(_draw(index) for index in range(target_index + 2))
+    draws = tuple(_draw(index, descriptor.lottery_type) for index in range(target_index + 2))
     target = draws[target_index]
+    replacement = (
+        (1, 2, 3, 4, 5, 6) if descriptor.lottery_type is LotteryType.BIG_LOTTO else (1, 2, 3, 4, 5)
+    )
+    replacement_special = 7 if descriptor.lottery_type is LotteryType.BIG_LOTTO else None
     changed = tuple(
-        replace(draw, main_numbers=(1, 2, 3, 4, 5, 6), special_number=7)
+        replace(draw, main_numbers=replacement, special_number=replacement_special)
         if index >= target_index
         else draw
         for index, draw in enumerate(draws)
@@ -85,8 +102,13 @@ def test_descriptor_backfill_excludes_target_and_future(descriptor: object) -> N
 
     def run(source: tuple[ReplayDraw, ...]) -> JsonObject:
         store = _MemoryStore()
+        adapter = (
+            BigLottoReplayAdapter((binding,))
+            if descriptor.lottery_type is LotteryType.BIG_LOTTO
+            else Daily539ReplayAdapter((binding,))
+        )
         worker = ReplayBackfill(
-            adapter=BigLottoReplayAdapter((binding,)),
+            adapter=adapter,
             strategies=(binding.strategy,),
             draws=source,
             source_identity="synthetic-descriptor-contract",

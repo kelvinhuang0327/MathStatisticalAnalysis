@@ -7,7 +7,7 @@ import math
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from lottolab.infrastructure.persistence.project_database_paths import canonical_project_root
 
@@ -47,12 +47,69 @@ _EXCLUSION_SCHEMA = """CREATE TABLE IF NOT EXISTS ranking_exclusions (
     exclusion_reason TEXT NOT NULL, source_record_json TEXT NOT NULL, recorded_at TEXT NOT NULL,
     PRIMARY KEY (strategy_id, strategy_version, lottery_type, evaluation_window, run_id)
 )"""
+_EXCLUSION_V2_SCHEMA = """CREATE TABLE IF NOT EXISTS ranking_exclusions_v2 (
+    archive_identity TEXT PRIMARY KEY,
+    strategy_id TEXT NOT NULL, strategy_version TEXT NOT NULL,
+    lottery_type TEXT NOT NULL, evaluation_window TEXT NOT NULL, run_id TEXT NOT NULL,
+    exclusion_reason TEXT NOT NULL, source_record_json TEXT NOT NULL, recorded_at TEXT NOT NULL
+)"""
 _EXCLUSION_REASONS = {
     "NO_MANIFEST",
     "CUTOFF_UNKNOWN",
     "SOURCE_UNKNOWN",
     "CONFIRMED_FUTURE_PARAMETERS",
 }
+_RANKING_SCOPES = {"MANIFEST", "OUTSIDE_MANIFEST", "UNLINKED", "WINDOW_UNDETERMINED"}
+_EXCLUSION_LEGACY_KEY = (
+    "strategy_id", "strategy_version", "lottery_type", "evaluation_window", "run_id"
+)
+_EXCLUSION_EXTRA_IDENTITY = (
+    "execution_version", "dataset_identity", "scope_status", "ticket_count"
+)
+
+
+def _exclusion_identity_v2(item: dict[str, Any]) -> str:
+    """Use the same row dimensions as ranking aggregation, plus lottery and window."""
+    fields = (
+        "lottery_type",
+        "evaluation_window",
+        "strategy_id",
+        "strategy_version",
+        "execution_version",
+        "dataset_identity",
+        "run_id",
+        "scope_status",
+    )
+    if any(not isinstance(item.get(field), str) or not item[field].strip() for field in fields):
+        raise ValueError("v2 exclusions require complete nonempty ranking identity fields")
+    if item["scope_status"] not in _RANKING_SCOPES:
+        raise ValueError("v2 exclusion scope_status is invalid")
+    if "ticket_count" not in item:
+        raise ValueError("v2 exclusions require ticket_count, including explicit null if unknown")
+    count = item["ticket_count"]
+    if count is not None and (type(count) is not int or not 1 <= count <= 9_007_199_254_740_991):
+        raise ValueError("v2 exclusion ticket_count must be a safe positive integer or null")
+    return json.dumps([*(item[field] for field in fields), count], ensure_ascii=False)
+
+
+def _verify_exclusion_v2(row: dict[str, Any]) -> None:
+    try:
+        item: object = json.loads(row["source_record_json"])
+        if not isinstance(item, dict):
+            raise ValueError("source is not an object")
+        source = cast(dict[str, Any], item)
+        if _exclusion_identity_v2(source) != row["archive_identity"]:
+            raise ValueError("identity mismatch")
+        if source.get("exclusion_reason") not in _EXCLUSION_REASONS:
+            raise ValueError("unsupported exclusion reason")
+        for field in (
+            "strategy_id", "strategy_version", "lottery_type", "evaluation_window", "run_id",
+            "exclusion_reason",
+        ):
+            if source.get(field) != row[field]:
+                raise ValueError("record metadata mismatch")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("invalid stored v2 ranking exclusion") from exc
 
 
 def resolve_database_path(database: Path | None = None) -> Path:
@@ -143,8 +200,12 @@ class ExperimentResultsStore:
                 [tuple(record[field] for field in FIELDS) for record in normalized],
             )
 
-    def put_ranking_exclusions(self, records: list[dict[str, Any]]) -> None:
+    def put_ranking_exclusions(
+        self, records: list[dict[str, Any]], *, archive_version: int = 1
+    ) -> None:
         """Persist excluded replay rows in the separate experiment store."""
+        if type(archive_version) is not int or archive_version not in (1, 2):
+            raise ValueError("unsupported ranking exclusion archive version")
         if not records:
             return
         normalized: list[dict[str, Any]] = []
@@ -168,15 +229,90 @@ class ExperimentResultsStore:
             normalized.append(
                 {
                     **{field: item[field] for field in required},
+                    **(
+                        {"archive_identity": _exclusion_identity_v2(item)}
+                        if archive_version == 2 else {}
+                    ),
                     "source_record_json": json.dumps(item, ensure_ascii=False, sort_keys=True),
                     "recorded_at": str(item.get("recorded_at") or ""),
                 }
             )
         if not normalized:
             raise ValueError("at least one ranking exclusion is required")
+        if archive_version == 2:
+            identities = [item["archive_identity"] for item in normalized]
+            if len(set(identities)) != len(identities):
+                raise ValueError("duplicate v2 ranking exclusion identities in one request")
+        else:
+            legacy_keys = [
+                tuple(item[field] for field in _EXCLUSION_LEGACY_KEY) for item in normalized
+            ]
+            if len(set(legacy_keys)) != len(legacy_keys):
+                raise ValueError("duplicate legacy ranking keys; use archive_version=2")
         self.database.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.database) as connection:
+            if archive_version == 2:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(_EXCLUSION_V2_SCHEMA)
+                connection.row_factory = sqlite3.Row
+                for item in normalized:
+                    existing = connection.execute(
+                        "SELECT * FROM ranking_exclusions_v2 WHERE archive_identity=?",
+                        (item["archive_identity"],),
+                    ).fetchone()
+                    if existing is not None:
+                        _verify_exclusion_v2(dict(existing))
+                connection.executemany(
+                    "INSERT INTO ranking_exclusions_v2 "
+                    "(archive_identity,strategy_id,strategy_version,lottery_type,evaluation_window,"
+                    "run_id,exclusion_reason,source_record_json,recorded_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT (archive_identity) DO UPDATE SET "
+                    "exclusion_reason=excluded.exclusion_reason, "
+                    "source_record_json=excluded.source_record_json,recorded_at=excluded.recorded_at",
+                    [
+                        tuple(
+                            item[field]
+                            for field in (
+                                "archive_identity", "strategy_id", "strategy_version",
+                                "lottery_type", "evaluation_window", "run_id", "exclusion_reason",
+                                "source_record_json",
+                                "recorded_at",
+                            )
+                        )
+                        for item in normalized
+                    ],
+                )
+                return
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(_EXCLUSION_SCHEMA)
+            for item in normalized:
+                existing = connection.execute(
+                    "SELECT source_record_json FROM ranking_exclusions WHERE "
+                    "strategy_id=? AND strategy_version=? AND lottery_type=? "
+                    "AND evaluation_window=? AND run_id=?",
+                    tuple(item[field] for field in _EXCLUSION_LEGACY_KEY),
+                ).fetchone()
+                if existing is None:
+                    continue
+                try:
+                    previous: object = json.loads(existing[0])
+                    incoming: object = json.loads(item["source_record_json"])
+                    if not isinstance(previous, dict) or not isinstance(incoming, dict):
+                        raise ValueError("legacy record is not an object")
+                    old_record = cast(dict[str, Any], previous)
+                    new_record = cast(dict[str, Any], incoming)
+                    if any(
+                        (field in old_record) != (field in new_record)
+                        or json.dumps(old_record.get(field), sort_keys=True, allow_nan=False)
+                        != json.dumps(new_record.get(field), sort_keys=True, allow_nan=False)
+                        for field in _EXCLUSION_EXTRA_IDENTITY
+                    ):
+                        raise ValueError("legacy key aliases distinct or incomplete identities")
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "legacy ranking identity cannot be safely overwritten"
+                    ) from exc
             connection.executemany(
                 "INSERT INTO ranking_exclusions "
                 "(strategy_id,strategy_version,lottery_type,evaluation_window,run_id,"
@@ -246,16 +382,31 @@ class ExperimentResultsStore:
         where = " WHERE " + " AND ".join(filters) if filters else ""
         with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True) as connection:
             connection.row_factory = sqlite3.Row
-            table = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ranking_exclusions'"
-            ).fetchone()
-            if table is None:
-                return []
-            rows = connection.execute(
-                "SELECT strategy_id,strategy_version,lottery_type,evaluation_window,run_id,"
-                "exclusion_reason,source_record_json,recorded_at FROM ranking_exclusions"
-                + where
-                + " ORDER BY strategy_id,strategy_version,lottery_type,evaluation_window,run_id",
-                values,
-            ).fetchall()
-        return [dict(row) for row in rows]
+            connection.execute("BEGIN")
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('ranking_exclusions', 'ranking_exclusions_v2')"
+                )
+            }
+            result: list[dict[str, Any]] = []
+            for table, version in (("ranking_exclusions", 1), ("ranking_exclusions_v2", 2)):
+                if table not in tables:
+                    continue
+                identity_column = "archive_identity" if version == 2 else "NULL AS archive_identity"
+                rows = connection.execute(
+                    f"SELECT strategy_id,strategy_version,lottery_type,evaluation_window,run_id,"
+                    f"exclusion_reason,source_record_json,recorded_at,{identity_column} "
+                    f"FROM {table}"
+                    + where
+                    + " ORDER BY strategy_id,strategy_version,lottery_type,"
+                    "evaluation_window,run_id",
+                    values,
+                ).fetchall()
+                for row in rows:
+                    item = dict(row)
+                    if version == 2:
+                        _verify_exclusion_v2(item)
+                    result.append({**item, "archive_version": version})
+        return result

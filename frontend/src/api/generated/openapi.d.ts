@@ -4979,6 +4979,7 @@ export interface components {
         }
     "RankingExclusionImportRequest": {
           "items": Array<components['schemas']["RankingExclusionImportRecord"]>
+          "archive_version"?: 1 | 2
         }
     "ReplayBackfillBindingSourceView": {
           "source_kind": string

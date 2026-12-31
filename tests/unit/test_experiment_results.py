@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import ast
 import json
+import runpy
+import sqlite3
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -166,6 +170,207 @@ def test_empty_ranking_exclusion_import_is_a_noop(tmp_path: Path) -> None:
     store = ExperimentResultsStore(tmp_path / "empty.sqlite3")
     store.put_ranking_exclusions([])
     assert not store.database.exists()
+
+
+def exclusion_v2(**changes: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "strategy_id": "strategy",
+        "strategy_version": "v1",
+        "lottery_type": "BIG_LOTTO",
+        "evaluation_window": "RECENT_50",
+        "run_id": "run-1",
+        "execution_version": "exec-1",
+        "dataset_identity": "dataset-1",
+        "scope_status": "MANIFEST",
+        "ticket_count": 2,
+        "exclusion_reason": "SOURCE_UNKNOWN",
+        "unknown_reason": "unverified",
+    }
+    row.update(changes)
+    return row
+
+
+def test_legacy_rejects_duplicate_batch_and_conflicting_updates_atomically(tmp_path: Path) -> None:
+    database = tmp_path / "results.sqlite3"
+    store = ExperimentResultsStore(database)
+    with pytest.raises(ValueError, match="duplicate legacy"):
+        store.put_ranking_exclusions([exclusion_v2(), exclusion_v2(ticket_count=5)])
+    assert not database.exists()
+    store.put_ranking_exclusions([exclusion_v2()])
+    before = store.list_ranking_exclusions()
+    with pytest.raises(ValueError, match="cannot be safely overwritten"):
+        store.put_ranking_exclusions([
+            exclusion_v2(strategy_id="new"), exclusion_v2(ticket_count=5),
+        ])
+    assert store.list_ranking_exclusions() == before
+    store.put_ranking_exclusions([exclusion_v2(unknown_reason="rechecked")])
+    assert len(store.list_ranking_exclusions()) == 1
+    updated = json.loads(store.list_ranking_exclusions()[0]["source_record_json"])
+    assert updated["unknown_reason"] == "rechecked"
+
+
+def test_legacy_does_not_overwrite_when_identity_evidence_appears_or_disappears(
+    tmp_path: Path,
+) -> None:
+    store = ExperimentResultsStore(tmp_path / "results.sqlite3")
+    legacy = exclusion_v2()
+    del legacy["dataset_identity"]
+    store.put_ranking_exclusions([legacy])
+    with pytest.raises(ValueError, match="cannot be safely overwritten"):
+        store.put_ranking_exclusions([exclusion_v2()])
+    assert len(store.list_ranking_exclusions()) == 1
+
+
+def test_v2_preserves_legacy_and_distinct_ranking_identities_and_upserts(tmp_path: Path) -> None:
+    store = ExperimentResultsStore(tmp_path / "results.sqlite3")
+    first = exclusion_v2()
+    store.put_ranking_exclusions([first])  # Existing five-field identity remains untouched.
+    store.put_ranking_exclusions(
+        [first, exclusion_v2(ticket_count=5), exclusion_v2(scope_status="UNLINKED"),
+         exclusion_v2(execution_version="exec-2"), exclusion_v2(dataset_identity="dataset-2"),
+         exclusion_v2(ticket_count=None)],
+        archive_version=2,
+    )
+    store.put_ranking_exclusions([exclusion_v2(unknown_reason="rechecked")], archive_version=2)
+    rows = store.list_ranking_exclusions("BIG_LOTTO", "RECENT_50")
+    assert len(rows) == 7
+    legacy = [row for row in rows if row["archive_version"] == 1]
+    versioned = [row for row in rows if row["archive_version"] == 2]
+    assert len(legacy) == 1 and len(versioned) == 6
+    assert json.loads(legacy[0]["source_record_json"])["unknown_reason"] == "unverified"
+    assert len({row["archive_identity"] for row in versioned}) == 6
+    assert [json.loads(row["source_record_json"])["unknown_reason"] for row in versioned].count(
+        "rechecked"
+    ) == 1
+    assert store.list_ranking_exclusions("DAILY_539", "RECENT_50") == []
+
+
+def test_v2_concurrent_upserts_leave_distinct_rows_intact(tmp_path: Path) -> None:
+    store = ExperimentResultsStore(tmp_path / "results.sqlite3")
+    store.put_ranking_exclusions([exclusion_v2()], archive_version=2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(
+                store.put_ranking_exclusions, [exclusion_v2(ticket_count=count)], archive_version=2
+            )
+            for count in (2, 5)
+        ]
+        for future in futures:
+            future.result()
+    rows = store.list_ranking_exclusions()
+    assert {json.loads(row["source_record_json"])["ticket_count"] for row in rows} == {2, 5}
+
+
+@pytest.mark.parametrize("change", [
+    {"ticket_count": 0}, {"ticket_count": True}, {"ticket_count": 9_007_199_254_740_992},
+    {"scope_status": "INVALID"},
+    {"execution_version": ""}, {"dataset_identity": None},
+])
+def test_v2_rejects_invalid_identity_before_creating_database(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    store = ExperimentResultsStore(tmp_path / "results.sqlite3")
+    with pytest.raises(ValueError):
+        store.put_ranking_exclusions([exclusion_v2(), exclusion_v2(**change)], archive_version=2)
+    assert not store.database.exists()
+
+
+def test_v2_requires_explicit_ticket_count_and_rejects_duplicate_batch_atomically(
+    tmp_path: Path,
+) -> None:
+    store = ExperimentResultsStore(tmp_path / "results.sqlite3")
+    missing = exclusion_v2()
+    del missing["ticket_count"]
+    with pytest.raises(ValueError, match="ticket_count"):
+        store.put_ranking_exclusions([missing], archive_version=2)
+    assert not store.database.exists()
+    store.put_ranking_exclusions([exclusion_v2()], archive_version=2)
+    before = store.list_ranking_exclusions()
+    with pytest.raises(ValueError, match="duplicate"):
+        store.put_ranking_exclusions(
+            [exclusion_v2(unknown_reason="changed"), exclusion_v2(unknown_reason="other")],
+            archive_version=2,
+        )
+    assert store.list_ranking_exclusions() == before
+
+
+def test_v2_does_not_read_or_overwrite_a_corrupt_existing_identity(tmp_path: Path) -> None:
+    database = tmp_path / "results.sqlite3"
+    store = ExperimentResultsStore(database)
+    store.put_ranking_exclusions([exclusion_v2()], archive_version=2)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE ranking_exclusions_v2 SET source_record_json=?",
+            (json.dumps(exclusion_v2(ticket_count=5)),),
+        )
+    with pytest.raises(ValueError, match="invalid stored v2"):
+        store.list_ranking_exclusions()
+    with pytest.raises(ValueError, match="invalid stored v2"):
+        store.put_ranking_exclusions([exclusion_v2()], archive_version=2)
+    with sqlite3.connect(database) as connection:
+        stored = connection.execute(
+            "SELECT source_record_json FROM ranking_exclusions_v2"
+        ).fetchone()
+    assert stored is not None and json.loads(stored[0])["ticket_count"] == 5
+
+
+def test_api_v2_import_returns_both_legacy_and_separate_versioned_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "results.sqlite3"
+    monkeypatch.setenv("LOTTOLAB_EXPERIMENT_RESULTS_DB", str(database))
+    store = ExperimentResultsStore(database)
+    store.put_ranking_exclusions([exclusion_v2()])
+    app = FastAPI()
+    app.include_router(create_experiment_results_router())
+    client = TestClient(app)
+    response = client.post(
+        "/api/experiment-results/ranking-exclusions",
+        json={"archive_version": 2, "items": [exclusion_v2(), exclusion_v2(ticket_count=5)]},
+    )
+    assert response.status_code == 200 and response.json() == {"written": 2}
+    items = client.get("/api/experiment-results").json()["items"]
+    assert len(items) == 3
+    assert [item["archive_version"] for item in items].count(1) == 1
+    versioned = [item for item in items if item["archive_version"] == 2]
+    assert {item["ticket_count"] for item in versioned} == {2, 5}
+    assert len({item["archive_identity"] for item in versioned}) == 2
+    assert all(item["success_rate"] is None for item in items)
+    invalid = client.post(
+        "/api/experiment-results/ranking-exclusions",
+        json={"archive_version": 2, "items": [exclusion_v2(), exclusion_v2()]},
+    )
+    assert invalid.status_code == 422
+    assert client.get("/api/experiment-results").json()["items"] == items
+    invalid_version = client.post(
+        "/api/experiment-results/ranking-exclusions",
+        json={"archive_version": True, "items": [exclusion_v2()]},
+    )
+    assert invalid_version.status_code == 422
+
+
+def test_cli_defaults_to_v2_without_collapsing_different_ticket_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = tmp_path / "results.sqlite3"
+    source = tmp_path / "ranking.json"
+    source.write_text(
+        json.dumps({
+            "lottery_type": "BIG_LOTTO", "window": "RECENT_50",
+            "excluded_items": [exclusion_v2(), exclusion_v2(ticket_count=5)],
+        }),
+        encoding="utf-8",
+    )
+    script = Path(__file__).resolve().parents[2] / "tools" / "msa_experiment_results.py"
+    monkeypatch.setenv("LOTTOLAB_EXPERIMENT_RESULTS_DB", str(database))
+    monkeypatch.setattr(
+        sys, "argv", [str(script), "import-ranking-exclusions", "--json", str(source)]
+    )
+    runpy.run_path(str(script), run_name="__main__")
+    assert "imported ranking exclusions: 2" in capsys.readouterr().out
+    rows = ExperimentResultsStore(database).list_ranking_exclusions()
+    assert len(rows) == 2
+    assert all(row["archive_version"] == 2 for row in rows)
 
 
 def test_experiment_results_api_displays_persisted_ranking_exclusions(

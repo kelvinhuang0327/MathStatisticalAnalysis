@@ -57,11 +57,11 @@ const eligibilitySummary = ref<OfficialRankingResponse['eligibility_summary'] | 
 const parameterSourceSummary = ref<OfficialRankingResponse['parameter_source_summary'] | null>(null)
 const error = ref('')
 const loading = ref(false)
-const exclusionWarning = ref('')
+const rankingSnapshot = ref<OfficialRankingResponse | null>(null)
+const exclusionItems = computed(() => rankingSnapshot.value?.excluded_items ?? [])
 const loadedAt = ref('')
 const elapsedSeconds = ref(0)
 const rankingCache = new Map<string, { result: OfficialRankingResponse; loadedAt: string }>()
-const exclusionWarnings = new Map<string, string>()
 let elapsedTimer: ReturnType<typeof setInterval> | undefined
 let selectionInitialized = false
 const layoutProbabilities = ref<Map<number, number | null>>(new Map())
@@ -88,11 +88,11 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
   const current = ++generation
   if (force) rankingCache.delete(cacheKey)
   const cached = rankingCache.get(cacheKey)
-  exclusionWarning.value = exclusionWarnings.get(cacheKey) ?? ''
   if (!force && cached) {
     if (elapsedTimer !== undefined) clearInterval(elapsedTimer)
     elapsedTimer = undefined
     rows.value = displayRowsOf(cached.result)
+    rankingSnapshot.value = cached.result
     runDiagnostics.value = cached.result.run_diagnostics ?? []
     familyVerdict.value = cached.result.family_verdict ?? null
     eligibilitySummary.value = cached.result.eligibility_summary
@@ -109,19 +109,17 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
   elapsedTimer = setInterval(() => { if (current === generation) elapsedSeconds.value += 1 }, 1000)
   error.value = ''
   rows.value = []
+  rankingSnapshot.value = null
   runDiagnostics.value = []
   familyVerdict.value = null
   eligibilitySummary.value = null
   parameterSourceSummary.value = null
   try {
-    const result = await fetchOfficialRanking(selectedLottery, selectedWindow, (reason) => {
-      const selectionChanged = `${lottery.value}/${windowSize.value}` !== cacheKey
-      if (current === generation || selectionChanged) exclusionWarnings.set(cacheKey, reason)
-      if (current === generation && !selectionChanged) exclusionWarning.value = reason
-    })
+    const result = await fetchOfficialRanking(selectedLottery, selectedWindow)
     if (current === generation) {
       const loaded = new Date().toLocaleTimeString()
       rankingCache.set(cacheKey, { result, loadedAt: loaded })
+      rankingSnapshot.value = result
       const combinedRows = displayRowsOf(result)
       if (ticketFilter.value !== 'ALL'
         && !CANONICAL_TICKET_COUNTS.includes(Number(ticketFilter.value) as (typeof CANONICAL_TICKET_COUNTS)[number])
@@ -145,8 +143,6 @@ async function loadRanking(force = false, resetTicket = false): Promise<void> {
 }
 watch([lottery, windowSize], () => { void loadRanking(false, true) }, { immediate: true })
 function refreshRanking(): void {
-  const cacheKey = `${lottery.value}/${windowSize.value}`
-  exclusionWarnings.delete(cacheKey)
   void loadRanking(true)
 }
 function updateUrl(): void {
@@ -158,7 +154,7 @@ function updateUrl(): void {
   window.history.replaceState(window.history.state, '', `${next.pathname}${next.search}${next.hash}`)
 }
 watch([lottery, windowSize, ticketFilter], updateUrl, { immediate: true })
-onBeforeUnmount(() => { if (elapsedTimer !== undefined) clearInterval(elapsedTimer); elapsedTimer = undefined })
+onBeforeUnmount(() => { ++generation; if (elapsedTimer !== undefined) clearInterval(elapsedTimer); elapsedTimer = undefined })
 watch(lottery, async (selectedLottery) => {
   const current = ++layoutGeneration
   layoutLoading.value = true
@@ -493,7 +489,11 @@ function bestText(v: OfficialRankingFamilyVerdict): string {
     <p v-if="!loading && !error" data-testid="source-parity-summary" role="status">此排行有 {{ sourceParitySummary.total }} 個策略版本：{{ sourceParitySummary.different }} 個和原始程式不同票；{{ sourceParitySummary.unchecked }} 個尚未核對。<template v-if="sourceParitySummary.noOriginal">{{ sourceParitySummary.noOriginal }} 個沒有原始程式。</template><template v-if="sourceParitySummary.unavailable">無法取得核對結果（{{ sourceParitySummary.unavailable }} 個）。</template></p>
     <label v-if="replacedOriginalCount"><input v-model="showReplacedOriginals" type="checkbox" data-testid="show-replaced-originals"> 也顯示有結構版的原版（{{ replacedOriginalCount }} 列）</label>
     <label v-if="representedRunCount"><input v-model="showRepresentedRuns" type="checkbox" data-testid="show-represented-runs"> 顯示已由較長紀錄代表的 {{ representedRunCount }} 列</label>
-    <p v-if="exclusionWarning" data-testid="ranking-exclusion-warning" role="status">排除紀錄沒有存到，排行不受影響（{{ exclusionWarning }}）</p>
+    <details v-if="!loading && !error && exclusionItems.length" data-testid="ranking-exclusions-review">
+      <summary>檢視 {{ exclusionItems.length }} 筆未納入排行的紀錄</summary>
+      <p>目前彩種與窗口的全部排除項目；不受注數與搜尋篩選影響。檢視排行不會自動保存這些紀錄至實驗區。</p>
+      <ul><li v-for="(item, index) in exclusionItems" :key="index">{{ item.strategy_id }} @ {{ item.strategy_version }}；{{ item.ticket_count == null ? '注數未知' : `${item.ticket_count} 注` }}；Run {{ item.run_id }}；{{ item.ranking_exclusion_reason ?? '原因未提供' }}</li></ul>
+    </details>
     <p v-if="predictiveGainWarning" data-testid="predictive-gain-warning" role="note">{{ predictiveGainWarning }}</p>
     <p v-if="sortBy === 'rate' && windowSize === 'RECENT_50'" data-testid="short-rate-warning" role="note">期數少，成功率受運氣影響大。</p>
     <p v-if="windowSize === 'FULL' && !loading && !error" data-testid="short-history-summary" role="note">全期中歷史較短：全部 {{ allShortHistoryCount }} 列；目前顯示 {{ shortHistoryRows.length }} 列（低於最長可評估期數的 {{ Math.round(SHORT_HISTORY_THRESHOLD * 100) }}%）。</p>

@@ -351,34 +351,3 @@ export async function fetchOfficialRankingReadOnlyPreview(
     excluded_items: payload.excluded_items?.map(normalizeOptionalCounts) ?? payload.excluded_items,
   } as RankingPreviewResponse
 }
-
-/** Testable mirror of the existing write-capable route behavior, kept separate from preview. */
-export async function fetchOfficialRankingWithExclusionRecording(
-  lottery: LotteryType,
-  window: RankingWindow,
-  request: typeof fetch,
-  onExclusionRecordError?: (message: string) => void,
-): Promise<RankingPreviewResponse> {
-  const result = await fetchOfficialRankingReadOnlyPreview(lottery, window, request)
-  const exclusions = (result.excluded_items ?? []).flatMap((row) => {
-    const reason = row.ranking_exclusion_reason
-    return reason === null || reason === undefined
-      ? []
-      : [{ ...row, lottery_type: lottery, evaluation_window: window, exclusion_reason: reason }]
-  })
-  if (exclusions.length > 0) {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10_000)
-    void request('/api/experiment-results/ranking-exclusions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: exclusions }),
-      signal: controller.signal,
-    }).then((saved) => {
-      if (!saved.ok) onExclusionRecordError?.(`HTTP ${saved.status}`)
-    }).catch((cause: unknown) => {
-      onExclusionRecordError?.(cause instanceof Error ? cause.message : String(cause))
-    }).finally(() => clearTimeout(timeout))
-  }
-  return result
-}

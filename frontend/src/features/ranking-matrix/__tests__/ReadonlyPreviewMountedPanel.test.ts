@@ -35,6 +35,7 @@ it('mounted panel reuses one GET per cached window and preserves excluded rows w
   expect(calls[0].url).toContain('/official-ranking/readonly-preview?')
   expect(calls[0].url).toContain('include_excluded=true')
   expect(calls[0].method).toBe('GET')
+  expect(wrapper.find('[data-testid="save-ranking-exclusions"]').exists()).toBe(false)
   expect(calls[0].url).toContain('lottery_type=BIG_LOTTO')
   expect(calls[0].url).toContain('window=RECENT_300')
   expect(wrapper.get('[data-testid="ranking-eligibility-summary"]').text()).toContain('納入 1 個策略版本；排除 1 個')
@@ -92,7 +93,7 @@ it('preview errors do not fall back to the ordinary or POST route', async () => 
   expect(calls[0].method).toBe('GET')
 })
 
-it('ordinary default mode preserves the existing endpoint and POST behavior', async () => {
+it('ordinary default mode reads the existing endpoint without automatically saving exclusions', async () => {
   vi.stubEnv('VITE_RANKING_READONLY_PREVIEW', '')
   const calls: Array<{ url: string; method: string }> = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -101,9 +102,8 @@ it('ordinary default mode preserves the existing endpoint and POST behavior', as
   }))
   mount(OfficialRankingPanel)
   await flushPromises()
-  expect(calls.map(call => call.method)).toEqual(['GET', 'POST'])
+  expect(calls.map(call => call.method)).toEqual(['GET'])
   expect(calls[0].url).toContain('/official-ranking?')
-  expect(calls[1].url).toContain('/ranking-exclusions')
 })
 
 it('rejects mismatched or malformed preview data without fallback', async () => {

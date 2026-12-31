@@ -33,11 +33,17 @@ from lottolab.application.use_cases.replay_backfill import (
 )
 from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
-from lottolab.infrastructure.persistence import replay_backfill_store as replay_store
 from lottolab.infrastructure.persistence.project_database_paths import project_database_directory
 from lottolab.infrastructure.persistence.replay_backfill_store import (
+    BASE_TABLES,
+    LEGACY_V1_SCHEMA_CHECKSUM,
+    SCHEMA_CHECKSUM,
+    SCHEMA_VERSION,
+    TABLES_WITH_EXECUTION_LINEAGE,
+    TABLES_WITH_LINEAGE,
     SQLiteBackfillStore,
     load_draw_snapshot,
+    validate_database_path,
 )
 from lottolab.interfaces.cli import replay_backfill as replay_backfill_cli
 
@@ -159,7 +165,7 @@ def lookup_complete_for_resume(
         return {}
     if len(set(keys)) != len(keys):
         return store.lookup_complete_by_logical_keys(keys)
-    database = replay_store.validate_database_path(store.database)
+    database = validate_database_path(store.database)
     if not database.exists() or database.stat().st_size == 0:
         return {}
 
@@ -179,22 +185,22 @@ def lookup_complete_for_resume(
             "replay_backfill_cells", "replay_backfill_run_cells",
         })
         if tables not in (
-            replay_store.BASE_TABLES,
-            replay_store.TABLES_WITH_LINEAGE,
-            replay_store.TABLES_WITH_EXECUTION_LINEAGE,
+            BASE_TABLES,
+            TABLES_WITH_LINEAGE,
+            TABLES_WITH_EXECUTION_LINEAGE,
             legacy_tables,
         ):
             raise ValueError("output must be a standalone replay backfill database")
         if tables in (
-            replay_store.TABLES_WITH_LINEAGE,
-            replay_store.TABLES_WITH_EXECUTION_LINEAGE,
+            TABLES_WITH_LINEAGE,
+            TABLES_WITH_EXECUTION_LINEAGE,
         ):
             from lottolab.infrastructure.persistence.replay_backfill_lineage import (
                 verify_cell_lineage_schema,
             )
 
             verify_cell_lineage_schema(connection)
-        if tables == replay_store.TABLES_WITH_EXECUTION_LINEAGE:
+        if tables == TABLES_WITH_EXECUTION_LINEAGE:
             from lottolab.infrastructure.persistence.replay_backfill_lineage import (
                 verify_execution_lineage_schema,
             )
@@ -204,8 +210,8 @@ def lookup_complete_for_resume(
             "SELECT version,checksum FROM replay_backfill_schema"
         ).fetchall()
         if schema_rows not in (
-            [(replay_store.SCHEMA_VERSION, replay_store.SCHEMA_CHECKSUM)],
-            [(1, replay_store.LEGACY_V1_SCHEMA_CHECKSUM)],
+            [(SCHEMA_VERSION, SCHEMA_CHECKSUM)],
+            [(1, LEGACY_V1_SCHEMA_CHECKSUM)],
         ):
             raise ValueError("unsupported replay backfill schema")
 

@@ -1785,6 +1785,12 @@ class SQLiteBackfillStore:
         target_by_id = {draw_id: draw_date for draw_id, draw_date in targets}
         if len(target_by_id) != len(targets):
             raise ValueError("source target identities must be unique")
+        if any(not draw_id.isascii() or not draw_id.isdigit() for draw_id in target_by_id):
+            raise ValueError("source target identities must contain ASCII digits only")
+        upper_bound = draw_upper_bound(lottery_type, DrawReadMode.EXPERIMENT)
+        if upper_bound is None or any(int(draw_id) > upper_bound for draw_id in target_by_id):
+            raise ValueError("source target identities must be within the selection period")
+        visible_history(lottery_type, list(target_by_id), DrawReadMode.EXPERIMENT)
 
         strategy_filter = ",".join("?" for _ in strategies)
         earliest = min(draw_date for _, draw_date in targets)
@@ -1809,10 +1815,18 @@ class SQLiteBackfillStore:
                 "SELECT strategy_id,strategy_version,target_draw_id,target_draw_date,"
                 "execution_status,execution_version,dataset_identity,payload_json,cell_identity "
                 "FROM replay_backfill_cells WHERE lottery_type=? AND target_draw_date>=? "
-                f"AND target_draw_date<=? AND strategy_id IN ({strategy_filter}) "
+                "AND target_draw_date<=? AND target_draw_id <> '' "
+                "AND target_draw_id NOT GLOB '*[^0-9]*' "
+                f"AND CAST(target_draw_id AS INTEGER)<=? AND strategy_id IN ({strategy_filter}) "
                 "ORDER BY target_draw_date,CAST(target_draw_id AS INTEGER),strategy_id,"
                 "strategy_version,execution_version,dataset_identity",
-                (lottery_type, earliest, latest, *(strategy_id for strategy_id, _ in strategies)),
+                (
+                    lottery_type,
+                    earliest,
+                    latest,
+                    upper_bound,
+                    *(strategy_id for strategy_id, _ in strategies),
+                ),
             ).fetchall()
             cell_ids = [str(row[8]) for row in rows]
             saved_ticket_rows: dict[str, list[tuple[object, ...]]] = {}

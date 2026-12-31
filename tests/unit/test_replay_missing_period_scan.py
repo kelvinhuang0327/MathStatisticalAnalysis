@@ -20,7 +20,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from lottolab.application.holdout.promotion import DrawReadMode
 from lottolab.domain.draws import LotteryType
+from lottolab.infrastructure.persistence import replay_backfill_store
 from lottolab.infrastructure.persistence.replay_backfill_store import (
     SCHEMA_CHECKSUM,
     SCHEMA_SQL,
@@ -47,6 +49,61 @@ class _Harness:
     replay_database: Path
     draw_database: Path
     work_directory: Path
+
+
+def _synthetic_upper_bound(_lottery: str, _mode: DrawReadMode) -> int:
+    return 1001
+
+
+def test_coverage_scan_excludes_outside_and_invalid_ids_before_reading_rows(
+    scan_harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(replay_backfill_store, "draw_upper_bound", _synthetic_upper_bound)
+    with sqlite3.connect(scan_harness.replay_database) as connection:
+        for draw_id in ("999", "1002", "bad", "\uff11\uff12\uff13"):
+            connection.execute(
+                "INSERT INTO replay_backfill_cells VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
+                (
+                    f"synthetic-{draw_id}",
+                    LotteryType.BIG_LOTTO.value,
+                    _STRATEGIES[0][0],
+                    _STRATEGIES[0][1],
+                    "execution",
+                    "dataset",
+                    draw_id,
+                    "2020-01-01",
+                    "FAILED",
+                    "result",
+                    "{}",
+                ),
+            )
+    store = SQLiteBackfillStore(scan_harness.replay_database, read_only=True)
+    result = store.scan_window_coverage(
+        lottery_type=LotteryType.BIG_LOTTO.value,
+        strategies=_STRATEGIES,
+        targets=(("1000", "2020-01-01"),),
+    )
+    # The in-bound orphan remains visible; the other rows never enter the result.
+    assert result["orphan_replay_row_count"] == 1
+
+
+@pytest.mark.parametrize("draw_id", ["1002", "bad", "\uff11\uff12\uff13", ""])
+def test_coverage_scan_rejects_invalid_target_before_connecting(
+    scan_harness: _Harness, monkeypatch: pytest.MonkeyPatch, draw_id: str
+) -> None:
+    monkeypatch.setattr(replay_backfill_store, "draw_upper_bound", _synthetic_upper_bound)
+    store = SQLiteBackfillStore(scan_harness.replay_database, read_only=True)
+
+    def unexpected_connection() -> None:
+        raise AssertionError("invalid targets must be rejected before opening the replay database")
+
+    monkeypatch.setattr(store, "_connect", unexpected_connection)
+    with pytest.raises(ValueError):
+        store.scan_window_coverage(
+            lottery_type=LotteryType.BIG_LOTTO.value,
+            strategies=_STRATEGIES,
+            targets=((draw_id, "2020-01-01"),),
+        )
 
 
 @pytest.fixture

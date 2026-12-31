@@ -134,3 +134,16 @@ it('clears selected identities and invalidates a pending scan when the lottery c
   await flushPromises()
   expect(w.text()).not.toContain('來源期數 5')
 })
+
+it('keeps a selected or manually entered identity visible if the catalog no longer contains it', async () => {
+  const w = mount(ReplayCoverageScan, { props: { lotteryType: 'BIG_LOTTO', availableStrategies: catalog } })
+  await w.get('[aria-label="從清冊選擇策略 1"]').setValue(JSON.stringify(['s0', 'v2']))
+  expect(w.find('.manual-identity').exists()).toBe(false)
+  await w.setProps({ availableStrategies: [] })
+  expect(w.get('.manual-identity').text()).toBe('目前輸入：s0 · v2')
+  expect((w.get<HTMLSelectElement>('[aria-label="從清冊選擇策略 1"]').element).value).toBe('')
+  await w.get('[aria-label="策略 1 ID"]').setValue('custom-id')
+  await w.get('[aria-label="策略 1 版本"]').setValue('')
+  expect(w.get('.manual-identity').text()).toBe('目前輸入：custom-id · 未填版本')
+  expect(scan).not.toHaveBeenCalled()
+})

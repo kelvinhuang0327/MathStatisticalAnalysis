@@ -106,6 +106,9 @@ async function load(offset = 0) {
               {{ item.display_name }} · {{ item.strategy_version }} · {{ item.strategy_id }}
             </option>
           </select>
+          <small v-if="!selectedStrategyKey(strategy) && (strategy.id.trim() || strategy.version.trim())" class="manual-identity">
+            目前輸入：{{ strategy.id.trim() || '未填 ID' }} · {{ strategy.version.trim() || '未填版本' }}
+          </small>
         </label>
         <details>
           <summary>手動輸入策略 {{ index + 1 }} ID 和版本</summary>
@@ -135,6 +138,7 @@ details label { display: block; margin-top: 0.35rem; }
 input, select { color: #172033; background: #fff; border: 1px solid #aab4c4; border-radius: 4px; padding: 0.35rem; max-width: 100%; }
 form div > label { display: grid; gap: 0.3rem; min-width: 0; }
 select { width: 100%; text-overflow: ellipsis; }
+.manual-identity { overflow-wrap: anywhere; }
 button { color: #172033; background: #fff; border: 1px solid #aab4c4; border-radius: 4px; padding: 0.4rem 0.8rem; }
 button:disabled { color: #616a78; background: #d5dbe3; }
 @media (max-width: 640px) {

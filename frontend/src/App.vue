@@ -84,7 +84,6 @@ const navGroups: NavGroup[] = [
     label: '開獎資料',
     links: [
       { label: '資料作業', href: '#/data-operations', routes: ['data-operations', 'data-center'] },
-      { label: '開獎歷史', href: '#/history', routes: ['history', 'draw-history'] },
       { label: '歷史開獎資料', href: '#/historical-base-data', routes: ['historical-base-data'] },
       { label: '區域拆分投注', href: '#/live-zone-split-bets', routes: ['live-zone-split-bets'] },
     ],
@@ -110,8 +109,6 @@ const navGroups: NavGroup[] = [
     id: 'forecast',
     label: '目前預測',
     links: [
-      { label: 'B649 目前預測', href: '#/b649-current-forecast', routes: ['b649-current-forecast'] },
-      { label: '前瞻成績', href: '#/forward-results', routes: ['forward-results'] },
       { label: '預測研究', href: '#/strategy-forecast-research', routes: ['strategy-forecast-research'] },
     ],
   },
@@ -166,8 +163,12 @@ const pageNavGroup: Record<Page, NavGroupId | 'ranking'> = {
 
 const currentPage = ref<Page>(pageFromHash())
 const pageLoadRetry = ref(0)
-const initialNavGroup = pageNavGroup[currentPage.value]
-const openNavGroup = ref<NavGroupId | null>(initialNavGroup === 'ranking' ? null : initialNavGroup)
+const openNavGroup = ref<NavGroupId | null>(null)
+const moreMenuOpen = ref(false)
+const moreMenuSummary = ref<HTMLElement | null>(null)
+const isMorePage = computed(() => ![
+  'ranking-matrix', 'history', 'draw-history', 'b649-current-forecast', 'forward-results',
+].includes(currentPage.value))
 
 const PageLoadMessage = defineComponent({
   name: 'PageLoadMessage',
@@ -259,14 +260,26 @@ function handleNavGroupToggle(groupId: NavGroupId, event: Event): void {
   }
 }
 
+function handleMoreToggle(event: Event): void {
+  const details = event.currentTarget as HTMLDetailsElement
+  moreMenuOpen.value = details.open
+  if (!details.open) openNavGroup.value = null
+}
+
+function closeNavigation(): void {
+  const activeElement = document.activeElement
+  if (activeElement instanceof HTMLElement && activeElement.closest('.primary-nav__more-panel')) {
+    moreMenuSummary.value?.focus()
+  }
+  moreMenuOpen.value = false
+  openNavGroup.value = null
+}
+
 function synchronizePage(): void {
   currentPage.value = pageFromHash()
 }
 
-watch(currentPage, (page) => {
-  const group = pageNavGroup[page]
-  openNavGroup.value = group === 'ranking' ? null : group
-})
+watch(currentPage, closeNavigation)
 
 onMounted(() => window.addEventListener('hashchange', synchronizePage))
 onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
@@ -294,26 +307,62 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
           class="primary-nav__ranking"
           href="#/ranking-matrix"
           :aria-current="pageNavGroup[currentPage] === 'ranking' ? 'page' : undefined"
+          @click="closeNavigation"
         >
           排行
         </a>
-        <details
-          v-for="group in navGroups"
-          :key="group.id"
-          class="primary-nav__group"
-          :open="openNavGroup === group.id"
-          @toggle="handleNavGroupToggle(group.id, $event)"
+        <a
+          class="primary-nav__ranking"
+          href="#/history"
+          :aria-current="currentPage === 'history' || currentPage === 'draw-history' ? 'page' : undefined"
+          @click="closeNavigation"
         >
-          <summary>{{ group.label }}</summary>
-          <div class="primary-nav__links">
-            <a
-              v-for="link in group.links"
-              :key="link.href"
-              :href="link.href"
-              :aria-current="link.routes.includes(currentPage) ? 'page' : undefined"
+          開獎歷史
+        </a>
+        <a
+          class="primary-nav__ranking"
+          href="#/b649-current-forecast"
+          :aria-current="currentPage === 'b649-current-forecast' ? 'page' : undefined"
+          @click="closeNavigation"
+        >
+          目前預測
+        </a>
+        <a
+          class="primary-nav__ranking"
+          href="#/forward-results"
+          :aria-current="currentPage === 'forward-results' ? 'page' : undefined"
+          @click="closeNavigation"
+        >
+          前瞻成績
+        </a>
+        <details
+          class="primary-nav__more"
+          :class="{ 'primary-nav__more--current': isMorePage }"
+          :open="moreMenuOpen"
+          @toggle="handleMoreToggle"
+        >
+          <summary ref="moreMenuSummary">更多功能</summary>
+          <div class="primary-nav__more-panel">
+            <details
+              v-for="group in navGroups"
+              :key="group.id"
+              class="primary-nav__group"
+              :open="openNavGroup === group.id"
+              @toggle="handleNavGroupToggle(group.id, $event)"
             >
-              {{ link.label }}
-            </a>
+              <summary>{{ group.label }}</summary>
+              <div class="primary-nav__links">
+                <a
+                  v-for="link in group.links"
+                  :key="link.href"
+                  :href="link.href"
+                  :aria-current="link.routes.includes(currentPage) ? 'page' : undefined"
+                  @click="closeNavigation"
+                >
+                  {{ link.label }}
+                </a>
+              </div>
+            </details>
           </div>
         </details>
       </nav>
@@ -381,7 +430,8 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
 }
 
 .primary-nav__ranking,
-.primary-nav__group > summary {
+.primary-nav__group > summary,
+.primary-nav__more > summary {
   display: inline-flex;
   align-items: center;
   min-height: 36px;
@@ -396,22 +446,26 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
   list-style: none;
 }
 
-.primary-nav__group > summary::-webkit-details-marker {
+.primary-nav__group > summary::-webkit-details-marker,
+.primary-nav__more > summary::-webkit-details-marker {
   display: none;
 }
 
-.primary-nav__group > summary::after {
+.primary-nav__group > summary::after,
+.primary-nav__more > summary::after {
   content: '⌄';
   margin-left: 6px;
   color: var(--text-tertiary);
 }
 
-.primary-nav__group[open] > summary::after {
+.primary-nav__group[open] > summary::after,
+.primary-nav__more[open] > summary::after {
   content: '⌃';
 }
 
 .primary-nav__ranking:hover,
-.primary-nav__group > summary:hover {
+.primary-nav__group > summary:hover,
+.primary-nav__more > summary:hover {
   color: var(--text-primary);
   background: rgba(255, 255, 255, 0.06);
 }
@@ -422,6 +476,11 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
   box-shadow: 0 2px 10px rgba(124, 58, 237, 0.35);
 }
 
+.primary-nav__more--current > summary {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
 .primary-nav__links {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -430,6 +489,21 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
   background: rgba(14, 19, 32, 0.96);
+}
+
+.primary-nav__more {
+  position: relative;
+}
+
+.primary-nav__more-panel {
+  position: absolute;
+  z-index: 20;
+  right: 0;
+  width: min(420px, calc(100vw - 48px));
+  padding: 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
 }
 
 .primary-nav__links a {
@@ -475,7 +549,8 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
 
   .primary-nav.primary-nav--grouped {
     align-items: stretch;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 2px;
     box-sizing: border-box;
     width: 100%;
@@ -483,8 +558,19 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', synchronizePage))
   }
 
   .primary-nav__ranking,
-  .primary-nav__group > summary {
+  .primary-nav__group > summary,
+  .primary-nav__more > summary {
     justify-content: space-between;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .primary-nav__more {
+    grid-column: 1 / -1;
+  }
+
+  .primary-nav__more-panel {
+    position: static;
     width: 100%;
     box-sizing: border-box;
   }

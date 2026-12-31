@@ -50,9 +50,14 @@ function tabbableElements(): HTMLElement[] {
       'a[href], summary, button:not(:disabled), input:not(:disabled), select:not(:disabled)',
     ),
   ).filter((element) => {
-    const parentDetails = element.closest('details')
-    const visibleInDetails = !parentDetails || parentDetails.open || element.tagName === 'SUMMARY'
-    return element.tabIndex >= 0 && !element.hidden && visibleInDetails
+    let parentDetails = element.parentElement?.closest('details') ?? null
+    while (parentDetails) {
+      if (!parentDetails.open && parentDetails.querySelector(':scope > summary') !== element) {
+        return false
+      }
+      parentDetails = parentDetails.parentElement?.closest('details') ?? null
+    }
+    return element.tabIndex >= 0 && !element.hidden
   })
 }
 
@@ -334,8 +339,10 @@ describe('App navigation', () => {
     const navigation = wrapper.get('nav[aria-label="主要導覽"]')
     expect(navigation.findAll('a').map((link) => link.text())).toEqual([
       '排行',
-      '資料作業',
       '開獎歷史',
+      '目前預測',
+      '前瞻成績',
+      '資料作業',
       '歷史開獎資料',
       '區域拆分投注',
       '最佳回放',
@@ -349,8 +356,6 @@ describe('App navigation', () => {
       'P638 策略分析',
       'T539 歷史回放',
       'T539 策略分析',
-      'B649 目前預測',
-      '前瞻成績',
       '預測研究',
       '策略智庫',
       '策略型錄',
@@ -579,13 +584,19 @@ describe('App navigation', () => {
     expect(document.activeElement).toBe(document.body)
     expect(keyboardTab().getAttribute('aria-label')).toBe('LottoLab home')
     expect(keyboardTab().textContent?.trim()).toBe('排行')
+    expect(keyboardTab().textContent?.trim()).toBe('開獎歷史')
+    expect(keyboardTab().textContent?.trim()).toBe('目前預測')
+    expect(keyboardTab().textContent?.trim()).toBe('前瞻成績')
+    expect(keyboardTab().textContent?.trim()).toBe('更多功能')
+    await activateFocused('Enter')
     expect(keyboardTab().textContent?.trim()).toBe('開獎資料')
+    await activateFocused('Enter')
     expect(keyboardTab().textContent?.trim()).toBe('資料作業')
     await activateFocused('Enter')
 
     expect(window.location.hash).toBe('#/data-operations')
-    expect(document.activeElement?.textContent?.trim()).toBe('資料作業')
-    expect((document.activeElement as HTMLElement).getAttribute('aria-current')).toBe('page')
+    expect(document.activeElement?.textContent?.trim()).toBe('更多功能')
+    expect(wrapper.get('nav[aria-label="主要導覽"] a[href="#/data-operations"]').attributes('aria-current')).toBe('page')
     expect(tabUntil((element) => element.matches('input[type="file"]'))).toBe(
       wrapper.get('input[type="file"]').element,
     )
@@ -627,6 +638,13 @@ describe('App navigation', () => {
     tabUntil(
       (element) =>
         element.matches('nav[aria-label="主要導覽"] summary') &&
+        element.textContent?.trim() === '更多功能',
+      true,
+    )
+    await activateFocused('Enter')
+    tabUntil(
+      (element) =>
+        element.matches('nav[aria-label="主要導覽"] summary') &&
         element.textContent?.trim() === '策略研究',
       true,
     )
@@ -639,8 +657,8 @@ describe('App navigation', () => {
     await activateFocused('Enter')
 
     expect(window.location.hash).toBe('#/strategy-intelligence')
-    expect(document.activeElement?.textContent?.trim()).toBe('策略智庫')
-    expect((document.activeElement as HTMLElement).getAttribute('aria-current')).toBe('page')
+    expect(document.activeElement?.textContent?.trim()).toBe('更多功能')
+    expect(wrapper.get('a[href="#/strategy-intelligence"]').attributes('aria-current')).toBe('page')
 
     window.location.hash = '#/strategy-evidence'
     window.dispatchEvent(new HashChangeEvent('hashchange'))
@@ -766,11 +784,14 @@ describe('App navigation', () => {
     expect(wrapper.find('#t539-analysis-title').exists()).toBe(true)
     expect(document.activeElement).toBe(document.body)
 
+    tabUntil((element) => element.textContent?.trim() === '更多功能')
+    await activateFocused('Enter')
     tabUntil(
       (element) =>
         element.matches('nav[aria-label="主要導覽"] summary') &&
         element.textContent?.trim() === '歷史回放',
     )
+    await activateFocused('Enter')
     tabUntil(
       (element) =>
         element.matches('nav[aria-label="主要導覽"] a') &&

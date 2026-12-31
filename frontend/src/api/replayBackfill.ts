@@ -1034,6 +1034,8 @@ export interface CoverageScan {
   lottery_type: ReplayBackfillLotteryType
   window_start_date: string
   window_end_date: string
+  selection_end_draw_id: number
+  hidden_after_selection_count: number
   source_target_count: number
   expected_cell_count: number
   complete_cell_count: number
@@ -1054,6 +1056,7 @@ export async function scanReplayCoverage(query: CoverageScanQuery, signal?: Abor
       !isValidReplayDateRange(query.startDate, query.endDate) || identities.length !== 5 ||
       identities.some(({ id, version }) => !id || !version || id.length > 200 || version.length > 200) ||
       new Set(identities.map(({ id }) => id)).size !== 5 ||
+      new Set(identities.map(({ id, version }) => `${id}@${version}`)).size !== 5 ||
       !Number.isSafeInteger(query.limit) || query.limit < 1 || query.limit > 250 || !isNonNegativeSafeInteger(query.offset)) {
     throw new RangeError('請輸入有效日期及五組不同策略 ID／版本。')
   }
@@ -1062,7 +1065,10 @@ export async function scanReplayCoverage(query: CoverageScanQuery, signal?: Abor
   identities.forEach(({ version }) => params.append('strategy_version', version))
   return getJson(`/api/v1/replay-backfill/coverage/scan?${params}`, signal, (v): v is CoverageScan => {
     if (!isRecord(v) || v.lottery_type !== query.lotteryType || !isString(v.window_start_date) || !isString(v.window_end_date) ||
-        !isNonNegativeSafeInteger(v.source_target_count) || !isNonNegativeSafeInteger(v.expected_cell_count) ||
+        !isValidReplayDate(v.window_start_date) || !isValidReplayDate(v.window_end_date) ||
+        v.window_start_date < query.startDate || v.window_end_date > query.endDate || v.window_start_date > v.window_end_date ||
+        !isNonNegativeSafeInteger(v.selection_end_draw_id) || !isNonNegativeSafeInteger(v.hidden_after_selection_count) ||
+        !isNonNegativeSafeInteger(v.source_target_count) || v.source_target_count > 2500 || !isNonNegativeSafeInteger(v.expected_cell_count) ||
         !isNonNegativeSafeInteger(v.complete_cell_count) || !isNonNegativeSafeInteger(v.incomplete_cell_count) ||
         v.expected_cell_count !== v.source_target_count * 5 || v.complete_cell_count + v.incomplete_cell_count !== v.expected_cell_count ||
         typeof v.complete_coverage_percent !== 'number' || !Number.isFinite(v.complete_coverage_percent) ||
@@ -1070,15 +1076,54 @@ export async function scanReplayCoverage(query: CoverageScanQuery, signal?: Abor
         !Object.values(v.status_counts).every(isNonNegativeSafeInteger) || !isRecord(v.strategy_counts) ||
         !isNonNegativeSafeInteger(v.orphan_replay_row_count) || !isNonNegativeSafeInteger(v.total_count) ||
         v.total_count !== v.incomplete_cell_count || v.limit !== query.limit || v.offset !== query.offset ||
-        !(v.next_offset === null || (isNonNegativeSafeInteger(v.next_offset) && v.next_offset === query.offset + query.limit && v.next_offset < v.total_count)) ||
+        v.next_offset !== (v.total_count - query.offset > query.limit ? query.offset + query.limit : null) ||
         !Array.isArray(v.items) || v.items.length !== Math.min(query.limit, Math.max(0, v.total_count - query.offset))) return false
-    return identities.every(({ id, version }) => {
+    const expectedPercent = v.expected_cell_count ? 100 * v.complete_cell_count / v.expected_cell_count : 0
+    if (Math.abs(v.complete_coverage_percent - expectedPercent) > 1e-9 ||
+        Object.values(v.status_counts).reduce<number>((sum, count) => sum + Number(count), 0) !== v.expected_cell_count ||
+        (v.status_counts.COMPLETE ?? 0) !== v.complete_cell_count ||
+        Object.keys(v.strategy_counts).length !== identities.length) return false
+    let complete = 0
+    let incomplete = 0
+    const validStrategies = identities.every(({ id, version }) => {
       const s = (v.strategy_counts as Record<string, unknown>)[`${id}@${version}`]
-      return isRecord(s) && isNonNegativeSafeInteger(s.complete) && isNonNegativeSafeInteger(s.incomplete) &&
-        s.complete + s.incomplete === v.source_target_count && Array.isArray(s.execution_versions) && s.execution_versions.every(isString) &&
-        Array.isArray(s.dataset_identities) && s.dataset_identities.every(isString)
-    }) && v.items.every((item: unknown) => isRecord(item) && isString(item.target_draw_id) && isString(item.target_draw_date) &&
-      isString(item.strategy_id) && isString(item.strategy_version) && isString(item.status) && isNullableString(item.reason) && Array.isArray(item.existing_records) &&
-      identities.some(({ id, version }) => id === item.strategy_id && version === item.strategy_version))
+      if (!isRecord(s) || !isNonNegativeSafeInteger(s.complete) || !isNonNegativeSafeInteger(s.incomplete) ||
+          s.complete + s.incomplete !== v.source_target_count || !Array.isArray(s.execution_versions) || !s.execution_versions.every(isString) ||
+          !Array.isArray(s.dataset_identities) || !s.dataset_identities.every(isString)) return false
+      complete += s.complete
+      incomplete += s.incomplete
+      return true
+    })
+    if (!validStrategies || complete !== v.complete_cell_count || incomplete !== v.incomplete_cell_count) return false
+    const selectionEnd = v.selection_end_draw_id
+    const windowStart = v.window_start_date
+    const windowEnd = v.window_end_date
+    const statusCounts = v.status_counts
+    const strategyCounts = v.strategy_counts
+    const seen = new Set<string>()
+    const pageStatusCounts = new Map<string, number>()
+    const pageStrategyCounts = new Map<string, number>()
+    return v.items.every((item: unknown) => {
+      if (!isRecord(item) || !isString(item.target_draw_id) || !/^\d+$/.test(item.target_draw_id) ||
+          !Number.isSafeInteger(Number(item.target_draw_id)) || Number(item.target_draw_id) > selectionEnd ||
+          !isString(item.target_draw_date) || !isValidReplayDate(item.target_draw_date) ||
+          item.target_draw_date < windowStart || item.target_draw_date > windowEnd ||
+          !isString(item.strategy_id) || !isString(item.strategy_version) || !isString(item.status) || !item.status || item.status === 'COMPLETE' ||
+          !Object.hasOwn(statusCounts, item.status) || !isNullableString(item.reason) || !Array.isArray(item.existing_records) ||
+          !identities.some(({ id, version }) => id === item.strategy_id && version === item.strategy_version)) return false
+      const key = JSON.stringify([item.target_draw_id, item.strategy_id, item.strategy_version])
+      if (seen.has(key)) return false
+      seen.add(key)
+      const statusTotal = statusCounts[item.status]
+      const strategyKey = `${item.strategy_id}@${item.strategy_version}`
+      const strategyTotal = strategyCounts[strategyKey]
+      const statusPage = (pageStatusCounts.get(item.status) ?? 0) + 1
+      const strategyPage = (pageStrategyCounts.get(strategyKey) ?? 0) + 1
+      if (!isNonNegativeSafeInteger(statusTotal) || statusPage > statusTotal || !isRecord(strategyTotal) ||
+          !isNonNegativeSafeInteger(strategyTotal.incomplete) || strategyPage > strategyTotal.incomplete) return false
+      pageStatusCounts.set(item.status, statusPage)
+      pageStrategyCounts.set(strategyKey, strategyPage)
+      return true
+    })
   })
 }

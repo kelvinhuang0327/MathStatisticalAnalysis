@@ -626,6 +626,77 @@ def _size_rollup(items: Sequence[dict[str, object]]) -> dict[str, object]:
     }
 
 
+def _small_files_snapshot(value: object) -> dict[str, object] | None:
+    """Validate informational completion-time totals, never a deletion candidate."""
+    if not isinstance(value, dict):
+        return None
+    data = cast(dict[str, object], value)
+    count, size = data.get("file_count"), data.get("logical_bytes")
+    limit, remaining = data.get("file_limit_bytes"), data.get("remaining_groups")
+    groups = data.get("groups")
+    if (
+        type(count) is not int
+        or count < 0
+        or type(size) is not int
+        or size < 0
+        or type(limit) is not int
+        or limit <= 0
+        or type(remaining) is not int
+        or remaining < 0
+        or not isinstance(groups, list)
+        or len(cast(list[object], groups)) > 20
+        or (remaining > 0 and len(cast(list[object], groups)) != 20)
+        or size > count * (limit - 1)
+    ):
+        return None
+    cleaned: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in cast(list[object], groups):
+        if not isinstance(entry, dict):
+            return None
+        group = cast(dict[str, object], entry)
+        directory, classification = group.get("directory"), group.get("classification")
+        files, logical = group.get("files"), group.get("logical_bytes")
+        if (
+            not isinstance(directory, str)
+            or not directory
+            or _contains_control_chars(directory)
+            or (directory != "." and (
+                _validate_relative_path(directory)[0] is None or "/" in directory
+            ))
+            or classification not in ("UNREVIEWED", "RETAINED", "WAITING_MERGE")
+            or type(files) is not int
+            or files <= 0
+            or type(logical) is not int
+            or logical < 0
+            or logical > files * (limit - 1)
+            or (directory, cast(str, classification)) in seen
+        ):
+            return None
+        seen.add((directory, cast(str, classification)))
+        cleaned.append(
+            {
+                "directory": directory,
+                "classification": classification,
+                "files": files,
+                "logical_bytes": logical,
+            }
+        )
+    represented_count = sum(cast(int, entry["files"]) for entry in cleaned)
+    represented_size = sum(cast(int, entry["logical_bytes"]) for entry in cleaned)
+    if represented_count > count or represented_size > size:
+        return None
+    if remaining == 0 and (represented_count != count or represented_size != size):
+        return None
+    return {
+        "file_count": count,
+        "logical_bytes": size,
+        "file_limit_bytes": limit,
+        "groups": cleaned,
+        "remaining_groups": remaining,
+    }
+
+
 def build_plan(
     *,
     repo_root: Path,
@@ -667,6 +738,9 @@ def build_plan(
     done_invalid = 0
     seen_paths: set[str] = set()
     preview_candidates: list[dict[str, object]] = []
+    small_snapshots: list[dict[str, object]] = []
+    small_missing = 0
+    small_invalid = 0
 
     for run_guard_dir, done_path in done_entries:
         task_code = done_path.parent.name
@@ -728,6 +802,22 @@ def build_plan(
             continue
 
         done_in_window += 1
+        raw_small_files = done_data.get("small_files")
+        if raw_small_files is None:
+            small_missing += 1
+        else:
+            small_snapshot = _small_files_snapshot(raw_small_files)
+            if small_snapshot is None:
+                small_invalid += 1
+            else:
+                small_snapshots.append(
+                    {
+                        "task_code": task_code,
+                        "done_record": _display_relative(done_path, norm_scratch),
+                        "recorded_at": record_time.isoformat(),
+                        **small_snapshot,
+                    }
+                )
         if raw_large_files is None:
             continue
         if not isinstance(raw_large_files, list):
@@ -1089,6 +1179,15 @@ def build_plan(
         "owner_command": owner_command,
         "items": items,
         "invalid_done_records": invalid_done_records,
+        "small_file_snapshots": {
+            "records": small_snapshots,
+            "missing_count": small_missing,
+            "invalid_count": small_invalid,
+            "disclaimer": (
+                "Historic logical sizes can be stale, overlap, or share blocks; "
+                "they are not current or reclaimable space."
+            ),
+        },
     }
     canonical_plan = cast(dict[str, object], json.loads(json.dumps(plan, ensure_ascii=False)))
 
@@ -1142,6 +1241,27 @@ def _format_text_report(plan: dict[str, object]) -> str:
         lines.append(f"Owner 指令：{owner_command}")
     else:
         lines.append("Owner 指令：（0 筆可刪，未產生執行指令）")
+    snapshots = cast(dict[str, object], plan["small_file_snapshots"])
+    records = cast(list[dict[str, object]], snapshots["records"])
+    visible = sorted(records, key=lambda item: -cast(int, item["logical_bytes"]))[:20]
+    lines.append(
+        f"小檔結案紀錄：{len(records)} 筆，未提供 {snapshots['missing_count']} 筆，"
+        f"格式無效 {snapshots['invalid_count']} 筆；最多顯示 20 筆。"
+    )
+    lines.append("下列為結案時邏輯大小，可能過期、重疊或共用區塊，不代表可回收空間。")
+    for record in visible:
+        lines.append(
+            f"- 任務 {json.dumps(record['task_code'], ensure_ascii=False)} "
+            f"時間 {record['recorded_at']}：{record['file_count']} 檔，"
+            f"邏輯 {_format_bytes(cast(int, record['logical_bytes']))}"
+        )
+        groups = cast(list[dict[str, object]], record["groups"])
+        for group in groups[:3]:
+            lines.append(
+                f"  {json.dumps(group['directory'], ensure_ascii=False)} "
+                f"{group['classification']}：{group['files']} 檔，"
+                f"邏輯 {_format_bytes(cast(int, group['logical_bytes']))}"
+            )
     return "\n".join(lines) + "\n"
 
 

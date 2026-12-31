@@ -29,6 +29,7 @@ def _make_task(
     run_guard_dir: str = "run-guard-20261226",
     finished_at: datetime | None = None,
     large_files: object = None,
+    small_files: object = None,
     output_root: Path | str | None = None,
     write_owner: bool = True,
 ) -> tuple[Path, Path]:
@@ -51,8 +52,117 @@ def _make_task(
         "outcome": "COMPLETED",
         "large_files": [] if large_files is None else large_files,
     }
+    if small_files is not None:
+        done_payload["small_files"] = small_files
     _write_json(task_dir / "DONE", done_payload)
     return task_dir, out_dir
+
+
+def test_small_snapshots_are_reported_as_historical_and_never_create_delete_candidates(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    scratch = repo / ".task-data" / "_scratch"
+    output = tmp_path / "out"
+    _make_task(
+        scratch,
+        "small-task",
+        small_files={
+            "file_limit_bytes": 100 * 1024**2,
+            "file_count": 4,
+            "logical_bytes": 120 * 1024**2,
+            "remaining_groups": 0,
+            "groups": [
+                {
+                    "directory": "parts",
+                    "classification": "UNREVIEWED",
+                    "files": 3,
+                    "logical_bytes": 90 * 1024**2,
+                },
+                {
+                    "directory": "pending",
+                    "classification": "WAITING_MERGE",
+                    "files": 1,
+                    "logical_bytes": 30 * 1024**2,
+                },
+            ],
+        },
+    )
+    _make_task(scratch, "old-format")
+    calls: list[list[str]] = []
+
+    plan = mod.build_plan(
+        repo_root=repo,
+        scratch_root=scratch,
+        output_dir=output,
+        preview_runner=_make_fake_preview({}, calls),
+        now=NOW,
+    )
+
+    snapshots = cast(dict[str, object], plan["small_file_snapshots"])
+    records = cast(list[dict[str, object]], snapshots["records"])
+    assert len(records) == 1
+    assert records[0]["task_code"] == "small-task"
+    assert records[0]["logical_bytes"] == 120 * 1024**2
+    assert snapshots["missing_count"] == 1
+    assert snapshots["invalid_count"] == 0
+    assert plan["items"] == []
+    assert calls == []
+    assert (output / "owner-delete.txt").read_text(encoding="utf-8") == ""
+    rendered = mod._format_text_report(plan)  # pyright: ignore[reportPrivateUsage]
+    assert "small-task" in rendered
+    assert "WAITING_MERGE" in rendered
+    assert "可能過期、重疊或共用區塊" in rendered
+    assert "不代表可回收空間" in rendered
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"file_count": True},
+        {
+            "file_limit_bytes": 100,
+            "file_count": 1,
+            "logical_bytes": 1,
+            "remaining_groups": 0,
+            "groups": [
+                {"directory": "../bad", "classification": "UNREVIEWED",
+                 "files": 1, "logical_bytes": 1}
+            ],
+        },
+        {
+            "file_limit_bytes": 100,
+            "file_count": 2,
+            "logical_bytes": 1,
+            "remaining_groups": 0,
+            "groups": [
+                {"directory": "parts", "classification": "UNREVIEWED",
+                 "files": 1, "logical_bytes": 1}
+            ],
+        },
+        {
+            "file_limit_bytes": 100,
+            "file_count": 0,
+            "logical_bytes": 1,
+            "remaining_groups": 1,
+            "groups": [],
+        },
+    ],
+)
+def test_invalid_small_snapshots_are_not_treated_as_evidence(
+    tmp_path: Path, invalid: object
+) -> None:
+    repo = tmp_path / "repo"
+    scratch = repo / ".task-data" / "_scratch"
+    output = tmp_path / "out"
+    _make_task(scratch, "bad-small", small_files=invalid)
+
+    plan = mod.build_plan(repo_root=repo, scratch_root=scratch, output_dir=output, now=NOW)
+
+    snapshots = cast(dict[str, object], plan["small_file_snapshots"])
+    assert snapshots["invalid_count"] == 1
+    assert snapshots["records"] == []
+    assert (output / "owner-delete.txt").read_text(encoding="utf-8") == ""
 
 
 def _preview_stdout_for(decisions: dict[str, tuple[bool, str]]) -> str:

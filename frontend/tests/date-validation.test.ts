@@ -3,6 +3,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+vi.mock('../src/features/data-operations/DrawAvailability.vue', () => ({
+  default: { template: '<div />' },
+}))
+
 import type {
   DrawHistoryResponse,
   DrawSyncResponse,

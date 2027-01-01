@@ -447,6 +447,8 @@ def test_identity_or_lock_mismatch_refuses_without_changing_database(
         ("fingerprint", "strategy version/fingerprint mismatch"),
         ("missing_strategy", "strategy version/fingerprint mismatch in stored run manifest"),
         ("missing_manifest", "stored cell has no run manifest"),
+        ("missing_linked_run", "stored cell references missing run manifest"),
+        ("non_object_linked_run", "stored run manifest is malformed"),
         ("duplicate_cell", "multiple stored cells share a requested strategy and target"),
         ("malformed_payload", "Expecting value"),
         ("non_object_payload", "stored cell payload is malformed"),
@@ -493,6 +495,20 @@ def test_existing_cell_rejections_remain_fail_closed(
         connection.execute(
             "DELETE FROM replay_backfill_run_cells WHERE cell_identity=?", (cell_id,)
         )
+    elif mutation == "missing_linked_run":
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+            ("missing-run", cell_id),
+        )
+    elif mutation == "non_object_linked_run":
+        connection.execute(
+            "INSERT INTO replay_backfill_runs(run_id,manifest_json,expected_cells) VALUES(?,?,?)",
+            ("non-object-run", "[]", 1),
+        )
+        connection.execute(
+            "INSERT INTO replay_backfill_run_cells(run_id,cell_identity) VALUES(?,?)",
+            ("non-object-run", cell_id),
+        )
     elif mutation == "duplicate_cell":
         duplicate = list(row)
         duplicate[0] = "duplicate-cell-identity"
@@ -512,8 +528,10 @@ def test_existing_cell_rejections_remain_fail_closed(
     connection.commit()
     connection.close()
 
+    before = _database_digest(database)
     assert resume.main(_resume_args(source, database, SOCIAL_STRATEGY)) == 1
     assert message in capsys.readouterr().err
+    assert _database_digest(database) == before
 
 
 def test_existing_manifest_is_decoded_once_for_many_cells_and_run_cells_is_scanned_once(
@@ -571,8 +589,9 @@ def test_existing_manifest_is_decoded_once_for_many_cells_and_run_cells_is_scann
     assert manifest_decodes == 2
     assert loader_manifest_decodes == 1
     assert sum(
-        statement.strip().casefold()
-        == "select run_id,cell_identity from replay_backfill_run_cells"
+        statement.strip().casefold().startswith(
+            "select run_id,cell_identity from replay_backfill_run_cells"
+        )
         for statement in run_cell_queries
     ) == 1
 

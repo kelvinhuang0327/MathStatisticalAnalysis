@@ -2377,6 +2377,7 @@ def _scan_large_files(
     *,
     scratch_root: Path,
     keep_reasons: dict[str, str],
+    small_file_summary: dict[str, object] | None = None,
 ) -> list[dict[str, object]]:
     """List large regular files without following links or escaping scratch."""
     root = Path(os.path.abspath(os.fspath(output_root)))
@@ -2399,6 +2400,7 @@ def _scan_large_files(
     started = time.monotonic()
     visited = 0
     found: list[dict[str, object]] = []
+    small_groups: dict[tuple[str, str], list[int]] = {}
     pending_directories: list[tuple[Path, bool]] = [(root, False)]
 
     def check_limits() -> None:
@@ -2422,7 +2424,7 @@ def _scan_large_files(
                     if stat.S_ISDIR(metadata.st_mode):
                         child_directories.append(entry_path)
                         continue
-                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size < LARGE_FILE_BYTES:
+                    if not stat.S_ISREG(metadata.st_mode):
                         continue
                     relative = entry_path.relative_to(root).as_posix()
                     if "\n" in relative or "\r" in relative:
@@ -2435,6 +2437,19 @@ def _scan_large_files(
                         if keep_reason is not None
                         else "CLEAR_CANDIDATE"
                     )
+                    if metadata.st_size < LARGE_FILE_BYTES:
+                        if small_file_summary is not None:
+                            parts = entry_path.relative_to(root).parts
+                            group = parts[0] if len(parts) > 1 else "."
+                            small_class = (
+                                "UNREVIEWED"
+                                if classification == "CLEAR_CANDIDATE"
+                                else classification
+                            )
+                            totals = small_groups.setdefault((group, small_class), [0, 0])
+                            totals[0] += 1
+                            totals[1] += metadata.st_size
+                        continue
                     found.append(
                         {
                             "relative_path": relative,
@@ -2449,6 +2464,32 @@ def _scan_large_files(
             (child, pending) for child in reversed(child_directories)
         )
     found.sort(key=lambda item: str(item["relative_path"]))
+    if small_file_summary is not None:
+        groups = [
+            {
+                "directory": directory,
+                "classification": classification,
+                "files": values[0],
+                "logical_bytes": values[1],
+            }
+            for (directory, classification), values in small_groups.items()
+        ]
+        groups.sort(
+            key=lambda item: (
+                -int(item["logical_bytes"]),
+                str(item["directory"]),
+                str(item["classification"]),
+            )
+        )
+        small_file_summary.update(
+            {
+                "file_limit_bytes": LARGE_FILE_BYTES,
+                "file_count": sum(values[0] for values in small_groups.values()),
+                "logical_bytes": sum(values[1] for values in small_groups.values()),
+                "groups": groups[:20],
+                "remaining_groups": max(0, len(groups) - 20),
+            }
+        )
     return found
 
 
@@ -2816,17 +2857,20 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
     output_root = _output_path_for_owner(owner, scratch_root) or path
     _release_finished_task_clones(scratch_root, identifier)
     scan_warning: str | None = None
+    small_file_summary: dict[str, object] = {}
     try:
         large_files = _scan_large_files(
             output_root,
             scratch_root=scratch_root,
             keep_reasons=_keep_reasons(args.keep),
+            small_file_summary=small_file_summary,
         )
     except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
         detail = " ".join(str(exc).split()) or type(exc).__name__
         scan_warning = f"large-file scan failed: {detail}"
     else:
         record["large_files"] = large_files
+        record["small_files"] = small_file_summary
         try:
             updated_record = json.loads(json.dumps(record, ensure_ascii=False))
             _write_large_file_metadata(marker, initial_text, updated_record)
@@ -2834,6 +2878,17 @@ def _finish_locked(args: _GuardArguments, roots: list[Path], now: datetime) -> i
             detail = " ".join(str(exc).split()) or type(exc).__name__
             scan_warning = f"large-file metadata update failed: {detail}"
         else:
+            print(
+                f"SMALL_FILES count={small_file_summary['file_count']} "
+                f"logical_bytes={small_file_summary['logical_bytes']} "
+                "logical sizes may include shared blocks; not a deletion list"
+            )
+            for group in cast(list[dict[str, object]], small_file_summary["groups"]):
+                print(
+                    f"SMALL_FILES_GROUP directory={group['directory']!r} "
+                    f"classification={group['classification']} files={group['files']} "
+                    f"logical_bytes={group['logical_bytes']}"
+                )
             candidates = [
                 item for item in large_files if item.get("classification") == "CLEAR_CANDIDATE"
             ]

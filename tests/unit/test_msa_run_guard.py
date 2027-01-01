@@ -3976,6 +3976,82 @@ def test_large_file_scan_classifies_boundary_merge_symlink_and_keep(
     ]
 
 
+def test_small_file_summary_groups_by_top_directory_and_preserves_protection(
+    tmp_path: Path,
+) -> None:
+    module = _load_guard_module()
+    output_root = tmp_path / "scratch" / "task"
+    output_root.mkdir(parents=True)
+    for name in ("parts/a", "parts/nested/b", "parts/nested/kept"):
+        _create_sparse_file(output_root / name, 40 * 1024**2)
+    _create_sparse_file(output_root / "pending" / "piece", 50 * 1024**2)
+    (output_root / "pending" / "MERGE_PENDING.json").write_bytes(b"{}")
+    _create_sparse_file(output_root / "large", 100 * 1024**2)
+    (output_root / "outside-link").symlink_to(tmp_path)
+    summary: dict[str, object] = {}
+
+    found = module._scan_large_files(
+        output_root,
+        scratch_root=output_root.parent,
+        keep_reasons={"parts/nested/kept": "keep"},
+        small_file_summary=summary,
+    )
+
+    assert [item["relative_path"] for item in found] == ["large"]
+    assert summary["file_count"] == 5
+    assert summary["logical_bytes"] == 170 * 1024**2 + 2
+    groups = {
+        (g["directory"], g["classification"]): g
+        for g in cast(list[dict[str, object]], summary["groups"])
+    }
+    assert groups[("parts", "UNREVIEWED")]["logical_bytes"] == 80 * 1024**2
+    assert groups[("parts", "RETAINED")]["files"] == 1
+    assert groups[("pending", "WAITING_MERGE")]["logical_bytes"] == 50 * 1024**2 + 2
+    assert summary["remaining_groups"] == 0
+
+
+def test_small_file_summary_bounds_groups_without_losing_totals(tmp_path: Path) -> None:
+    module = _load_guard_module()
+    root = tmp_path / "scratch" / "task"
+    root.mkdir(parents=True)
+    for index in range(25):
+        _create_sparse_file(root / f"group-{index:02}" / "piece", index + 1)
+    summary: dict[str, object] = {}
+
+    module._scan_large_files(
+        root, scratch_root=root.parent, keep_reasons={}, small_file_summary=summary
+    )
+
+    groups = cast(list[dict[str, object]], summary["groups"])
+    assert len(groups) == 20
+    assert summary["remaining_groups"] == 5
+    assert summary["file_count"] == 25
+    assert summary["logical_bytes"] == sum(range(1, 26))
+    assert groups[0]["directory"] == "group-24"
+
+
+def test_finish_reports_small_files_without_adding_them_to_delete_list(
+    isolate_guard_root: Path,
+) -> None:
+    output_root = isolate_guard_root.parent / "small-output"
+    claimed = _run_guard(
+        "finish-small-output", "--goal", "small files summary", "--output-root", str(output_root)
+    )
+    output_root.mkdir()
+    for index in range(4):
+        _create_sparse_file(output_root / "pieces" / f"piece-{index}", 30 * 1024**2)
+    finished = _run_guard("--finish", "finish-small-output", "--result", "987")
+    done = json.loads((isolate_guard_root / "finish-small-output" / "DONE").read_text())
+
+    assert claimed.returncode == finished.returncode == 0
+    assert done["large_files"] == []
+    assert done["small_files"]["file_count"] == 4
+    assert done["small_files"]["logical_bytes"] == 120 * 1024**2
+    assert done["small_files"]["groups"][0]["classification"] == "UNREVIEWED"
+    assert "SMALL_FILES count=4" in finished.stdout
+    assert not (output_root / "owner-delete-list.txt").exists()
+
+
 @pytest.mark.parametrize("failure", ["timeout", "missing", "permission"])
 def test_finish_scan_failures_keep_done_readable_and_exit_zero(
     monkeypatch: pytest.MonkeyPatch,
@@ -4032,6 +4108,7 @@ def test_finish_scan_failures_keep_done_readable_and_exit_zero(
     assert done["code"] == f"finish-{failure}"
     assert done["outcome"] == "COMPLETED"
     assert done["large_files"] == []
+    assert "small_files" not in done
     assert sum(line.startswith("WARN=large-file scan failed:") for line in output.splitlines()) == 1
 
 

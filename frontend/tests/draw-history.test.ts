@@ -83,14 +83,14 @@ describe('DrawHistoryPage', () => {
   it('renders loading then the explicit empty state', async () => {
     fetchMock.mockReturnValue(new Promise<Response>(() => undefined))
     const wrapper = mount(DrawHistoryPage)
-    expect(wrapper.text()).toContain('Loading draw history…')
+    expect(wrapper.text()).toContain('正在載入開獎紀錄…')
     wrapper.unmount()
 
     fetchMock.mockResolvedValue(apiResponse(emptyPage))
     const empty = mount(DrawHistoryPage)
     await flushPromises()
-    expect(empty.text()).toContain('No draws match this query')
-    expect(empty.text()).toContain('Matching draws0')
+    expect(empty.text()).toContain('沒有符合條件的開獎紀錄')
+    expect(empty.text()).toContain('符合條件的期數0')
     empty.unmount()
   })
 
@@ -105,12 +105,12 @@ describe('DrawHistoryPage', () => {
     expect(wrapper.text()).toContain('draws.csv')
     expect(wrapper.text()).toContain('synthetic-reference')
     expect(wrapper.text()).toContain(draw.ingestion_run_id)
-    expect(wrapper.text()).toContain('draw_date:desc · draw_number:string_desc · id:desc')
+    expect(wrapper.text()).toContain('開獎日期由新到舊 · 期號字串遞減 · 紀錄編號遞減')
     expect(wrapper.text()).toContain('B649')
     expect(wrapper.text()).not.toContain('BIG_LOTTO')
     const buttonLabels = wrapper.findAll('button').map((button) => button.text())
-    expect(buttonLabels).not.toContain('Edit')
-    expect(buttonLabels).not.toContain('Delete')
+    expect(buttonLabels).not.toContain('編輯')
+    expect(buttonLabels).not.toContain('刪除')
     wrapper.unmount()
   })
 
@@ -135,7 +135,7 @@ describe('DrawHistoryPage', () => {
     expect(filterUrl).toContain('date_to=2026-07-16')
     expect(filterUrl).toContain('page=1')
 
-    const next = wrapper.findAll('button').find((button) => button.text() === 'Next')
+    const next = wrapper.findAll('button').find((button) => button.text() === '下一頁')
     expect(next).toBeDefined()
     await next?.trigger('click')
     await flushPromises()
@@ -149,7 +149,7 @@ describe('DrawHistoryPage', () => {
       expect(sizeUrl).toContain('page=1')
     }
 
-    const reset = wrapper.findAll('button').find((button) => button.text() === 'Reset query')
+    const reset = wrapper.findAll('button').find((button) => button.text() === '清除條件')
     await reset?.trigger('click')
     await flushPromises()
     const resetUrl = String(fetchMock.mock.calls[7]?.[0])
@@ -170,7 +170,7 @@ describe('DrawHistoryPage', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('Local draw data is unavailable.')
-    const retry = wrapper.findAll('button').find((button) => button.text() === 'Retry')
+    const retry = wrapper.findAll('button').find((button) => button.text() === '重試')
     expect(retry).toBeDefined()
     await retry?.trigger('click')
     await flushPromises()
@@ -196,14 +196,14 @@ describe('DrawHistoryPage', () => {
     await flushPromises()
     expect(wrapper.get('.scope-card strong').text()).toBe('3')
     expect(wrapper.get('code.draw-identity').text()).toBe('0003')
-    expect(wrapper.get('.pagination').text()).toContain('Page 1 of 4')
+    expect(wrapper.get('.pagination').text()).toContain('第 1 頁，共 4 頁')
     expect(wrapper.find('.state-panel').exists()).toBe(false)
 
     earlier.resolve(apiResponse(pageFor('0001', 99, 8, 9)))
     await flushPromises()
     expect(wrapper.get('.scope-card strong').text()).toBe('3')
     expect(wrapper.get('code.draw-identity').text()).toBe('0003')
-    expect(wrapper.get('.pagination').text()).toContain('Page 1 of 4')
+    expect(wrapper.get('.pagination').text()).toContain('第 1 頁，共 4 頁')
     expect(wrapper.find('.state-panel').exists()).toBe(false)
     wrapper.unmount()
   })
@@ -223,7 +223,7 @@ describe('DrawHistoryPage', () => {
 
     expect(wrapper.get('.scope-card strong').text()).toBe('3')
     expect(wrapper.get('code.draw-identity').text()).toBe('0003')
-    expect(wrapper.get('.pagination').text()).toContain('Page 1 of 4')
+    expect(wrapper.get('.pagination').text()).toContain('第 1 頁，共 4 頁')
     expect(wrapper.text()).not.toContain('stale A failure')
     expect(wrapper.find('.state-panel--error').exists()).toBe(false)
     wrapper.unmount()
@@ -240,7 +240,7 @@ describe('DrawHistoryPage', () => {
     latest.reject(new Error('latest query failed'))
     await flushPromises()
     expect(wrapper.find('.state-panel--error').text()).toContain('latest query failed')
-    expect(wrapper.findAll('button').some((button) => button.text() === 'Retry')).toBe(true)
+    expect(wrapper.findAll('button').some((button) => button.text() === '重試')).toBe(true)
 
     earlier.resolve(apiResponse(pageFor('0001', 99, 8, 9)))
     await flushPromises()

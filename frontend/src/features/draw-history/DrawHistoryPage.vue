@@ -30,12 +30,12 @@ const dateFiltersValid = computed(
 )
 const dateFromError = computed(() =>
   query.dateFrom && !isOptionalIsoCalendarDate(query.dateFrom)
-    ? 'Enter a valid Gregorian date in YYYY-MM-DD format.'
+    ? '請輸入有效的西元日期，格式為 YYYY-MM-DD。'
     : '',
 )
 const dateToError = computed(() =>
   query.dateTo && !isOptionalIsoCalendarDate(query.dateTo)
-    ? 'Enter a valid Gregorian date in YYYY-MM-DD format.'
+    ? '請輸入有效的西元日期，格式為 YYYY-MM-DD。'
     : '',
 )
 let requestController: AbortController | undefined
@@ -58,7 +58,7 @@ async function loadHistory(): Promise<void> {
     if (requestId !== activeRequestId || isAbort(error)) return
     result.value = null
     loadState.value = 'error'
-    errorMessage.value = error instanceof Error ? error.message : 'Draw History could not load.'
+    errorMessage.value = error instanceof Error ? error.message : '無法載入開獎紀錄。'
   }
 }
 
@@ -94,6 +94,15 @@ function displayText(value: unknown): string {
   return typeof value === 'string' && value ? value : '—'
 }
 
+function sortLabel(value: string): string {
+  const labels: Record<string, string> = {
+    'draw_date:desc': '開獎日期由新到舊',
+    'draw_number:string_desc': '期號字串遞減',
+    'id:desc': '紀錄編號遞減',
+  }
+  return labels[value] ?? value
+}
+
 function formatTimestamp(value: string): string {
   const parsed = new Date(value)
   return Number.isNaN(parsed.valueOf()) ? value : parsed.toLocaleString('en-US')
@@ -114,52 +123,52 @@ onBeforeUnmount(() => {
   <section class="workspace-page" aria-labelledby="draw-history-title">
     <header class="page-heading">
       <div>
-        <p class="eyebrow">P600D · immutable records</p>
-        <h1 id="draw-history-title">Draw History</h1>
+        <p class="eyebrow">本機開獎資料 · 唯讀</p>
+        <h1 id="draw-history-title">開獎紀錄</h1>
         <p class="page-intro">
-          Search locally imported {{ lotteryTypeDisplayLabel('BIG_LOTTO') }} draws. Results use deterministic date and string-identity ordering.
+          查詢本機已匯入的大樂透（B649）開獎紀錄。僅顯示服務允許讀取的範圍，不能據此判定資料已更新或沒有缺期。
         </p>
       </div>
-      <div class="scope-card" aria-label="History result count">
-        <span>Matching draws</span>
+      <div class="scope-card" aria-label="符合條件的期數">
+        <span>符合條件的期數</span>
         <strong>{{ loadState === 'loading' || loadState === 'error' ? '—' : (result?.total_count ?? 0) }}</strong>
-        <small>read-only</small>
+        <small>唯讀</small>
       </div>
     </header>
 
     <form class="panel filter-panel" @submit.prevent="applyFilters">
       <div class="filter-grid">
         <label>
-          <span>Lottery type</span>
+          <span>彩種</span>
           <select :value="query.lotteryType" disabled>
-            <option value="BIG_LOTTO">{{ lotteryTypeDisplayLabel('BIG_LOTTO') }}</option>
+            <option value="BIG_LOTTO">大樂透（B649）</option>
           </select>
         </label>
         <label>
-          <span>Draw number contains</span>
-          <input v-model.trim="query.drawNumber" name="draw-number" inputmode="numeric" pattern="[0-9]*" placeholder="e.g. 0001" />
+          <span>期號包含</span>
+          <input v-model.trim="query.drawNumber" name="draw-number" inputmode="numeric" pattern="[0-9]*" placeholder="例如 0001" />
         </label>
         <label>
-          <span>Date from</span>
+          <span>起始日期</span>
           <input v-model="query.dateFrom" name="date-from" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="dateFromError ? 'true' : undefined" :aria-describedby="dateFromError ? 'draw-date-from-error' : undefined" />
           <small v-if="dateFromError" id="draw-date-from-error" class="date-validation-error" role="alert">{{ dateFromError }}</small>
         </label>
         <label>
-          <span>Date to</span>
+          <span>結束日期</span>
           <input v-model="query.dateTo" name="date-to" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="dateToError ? 'true' : undefined" :aria-describedby="dateToError ? 'draw-date-to-error' : undefined" />
           <small v-if="dateToError" id="draw-date-to-error" class="date-validation-error" role="alert">{{ dateToError }}</small>
         </label>
       </div>
       <div class="filter-actions">
-        <button class="button button--primary" type="submit" :disabled="!dateFiltersValid">Apply filters</button>
-        <button class="button button--quiet" type="button" @click="resetQuery">Reset query</button>
+        <button class="button button--primary" type="submit" :disabled="!dateFiltersValid">查詢</button>
+        <button class="button button--quiet" type="button" @click="resetQuery">清除條件</button>
       </div>
     </form>
 
     <div class="history-toolbar">
-      <p v-if="result" class="sort-copy">Sort: {{ result.sort.join(' · ') }}</p>
+      <p v-if="result" class="sort-copy">排序：{{ result.sort.map(sortLabel).join(' · ') }}</p>
       <label class="page-size-control">
-        <span>Rows per page</span>
+        <span>每頁筆數</span>
         <select v-model.number="query.pageSize" name="page-size" @change="changePageSize">
           <option :value="10">10</option>
           <option :value="25">25</option>
@@ -170,22 +179,22 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="history-state" aria-live="polite">
-      <p v-if="loadState === 'loading'" class="state-panel">Loading draw history…</p>
+      <p v-if="loadState === 'loading'" class="state-panel">正在載入開獎紀錄…</p>
       <div v-else-if="loadState === 'error'" class="state-panel state-panel--error">
         <p>{{ errorMessage }}</p>
-        <button class="button button--quiet" type="button" @click="loadHistory">Retry</button>
+        <button class="button button--quiet" type="button" @click="loadHistory">重試</button>
       </div>
       <p v-else-if="loadState === 'empty'" class="state-panel">
-        No draws match this query. Import a canonical CSV in Data Center or reset the filters.
+        沒有符合條件的開獎紀錄。請檢查篩選條件或清除條件後再試。
       </p>
     </div>
 
     <div v-if="loadState === 'ready' && result" class="table-wrap history-table">
       <table>
-        <caption>Draw history — no edit or delete operations</caption>
+        <caption>開獎紀錄（唯讀，不提供編輯或刪除）</caption>
         <thead>
           <tr>
-            <th>Draw</th><th>Date</th><th>Main numbers</th><th>Special</th><th>Source</th><th>Ingestion</th><th>Timestamps</th>
+            <th>期號</th><th>日期</th><th>主號</th><th>特別號</th><th>來源</th><th>匯入紀錄</th><th>時間</th>
           </tr>
         </thead>
         <tbody>
@@ -223,26 +232,26 @@ onBeforeUnmount(() => {
             </td>
             <td><code>{{ record.ingestion_run_id }}</code></td>
             <td>
-              <small>Created {{ formatTimestamp(record.created_at) }}</small>
-              <small>Updated {{ formatTimestamp(record.updated_at) }}</small>
+              <small>建立：{{ formatTimestamp(record.created_at) }}</small>
+              <small>更新：{{ formatTimestamp(record.updated_at) }}</small>
             </td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <nav v-if="result" class="pagination" aria-label="Draw history pages">
+    <nav v-if="result" class="pagination" aria-label="開獎紀錄分頁">
       <button class="button button--quiet" type="button" :disabled="query.page <= 1 || loadState === 'loading'" @click="changePage(-1)">
-        Previous
+        上一頁
       </button>
-      <span>Page {{ result.page }} of {{ result.total_pages || 1 }}</span>
+      <span>第 {{ result.page }} 頁，共 {{ result.total_pages || 1 }} 頁</span>
       <button
         class="button button--quiet"
         type="button"
         :disabled="result.total_pages === 0 || query.page >= result.total_pages || loadState === 'loading'"
         @click="changePage(1)"
       >
-        Next
+        下一頁
       </button>
     </nav>
   </section>

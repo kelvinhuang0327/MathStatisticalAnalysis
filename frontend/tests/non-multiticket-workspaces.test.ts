@@ -183,7 +183,7 @@ describe('History workspace', () => {
         apiResponse(
           {
             error_code: 'HISTORICAL_RESULTS_NOT_CONFIGURED',
-            message: 'Historical Results storage is not configured.',
+            message: '尚未設定歷史結果儲存位置.',
           },
           503,
         ),
@@ -192,39 +192,40 @@ describe('History workspace', () => {
     const wrapper = mount(HistoryPage)
     await flushPromises()
 
-    expect(wrapper.get('#history-title').text()).toBe('History')
-    expect(wrapper.text()).toContain('no edit, delete, replay, prediction, ranking')
+    expect(wrapper.get('#history-title').text()).toBe('歷史紀錄')
+    expect(wrapper.text()).toContain('不提供編輯、刪除、回測、預測、排行或策略執行')
     const tabs = wrapper
-      .get('nav[aria-label="History sections"]')
+      .get('nav[aria-label="歷史紀錄分類"]')
       .findAll('button')
       .map((button) => button.text())
-    expect(tabs).toEqual(['Draw History', 'Ingestion History', 'Historical Import Runs'])
+    expect(tabs).toEqual(['開獎紀錄', '開獎匯入紀錄', '歷史資料匯入作業'])
 
     await wrapper
-      .get('nav[aria-label="History sections"]')
+      .get('nav[aria-label="歷史紀錄分類"]')
       .findAll('button')[1]
       ?.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('fixture-provider')
-    expect(wrapper.text()).toContain('1 fetched · 0 inserted')
-    await wrapper.findAll('button').find((button) => button.text() === 'Open')?.trigger('click')
+    expect(wrapper.text()).toContain('取得 1 · 新增 0')
+    await wrapper.findAll('button').find((button) => button.text() === '查看')?.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('Partial result')
+    expect(wrapper.text()).toContain('部分結果')
     expect(wrapper.get('[data-testid="run-error-summary"]').text()).toContain(
       'PROVIDER_CONTRACT_INVALID',
     )
     expect(wrapper.text()).toContain('Sanitized provider validation failure')
 
     await wrapper
-      .get('nav[aria-label="History sections"]')
+      .get('nav[aria-label="歷史紀錄分類"]')
       .findAll('button')[2]
       ?.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('Historical Results storage is not configured')
+    expect(wrapper.text()).toContain('尚未設定歷史結果儲存位置')
     expect(wrapper.find('.state-panel--warning').exists()).toBe(true)
     expect(wrapper.find('.state-panel--error').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('Run replay')
-    expect(wrapper.text()).not.toContain('Delete')
+    const buttonLabels = wrapper.findAll('button').map((button) => button.text())
+    expect(buttonLabels).not.toContain('執行回測')
+    expect(buttonLabels).not.toContain('刪除')
     wrapper.unmount()
   })
 
@@ -271,14 +272,14 @@ describe('History workspace', () => {
     await flushPromises()
 
     await wrapper
-      .get('nav[aria-label="History sections"]')
+      .get('nav[aria-label="歷史紀錄分類"]')
       .findAll('button')[1]
       ?.trigger('click')
-    await wrapper.findAll('button').find((button) => button.text() === 'Open')?.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text() === '查看')?.trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-testid="run-error-summary"]').text()).toContain(
-      'No error summary provided.',
+      '未提供錯誤摘要。',
     )
     expect(wrapper.text()).not.toContain('/Users/')
     expect(wrapper.text()).not.toContain('SELECT ')
@@ -330,10 +331,10 @@ describe('History workspace', () => {
     await flushPromises()
 
     await wrapper
-      .get('nav[aria-label="History sections"]')
+      .get('nav[aria-label="歷史紀錄分類"]')
       .findAll('button')[1]
       ?.trigger('click')
-    const openButtons = wrapper.findAll('button').filter((button) => button.text() === 'Open')
+    const openButtons = wrapper.findAll('button').filter((button) => button.text() === '查看')
     await openButtons[0]?.trigger('click')
     await flushPromises()
     const failedSignal = (fetchMock.mock.calls.find((call) =>
@@ -345,7 +346,7 @@ describe('History workspace', () => {
     expect(failedSignal?.aborted).toBe(true)
     expect(wrapper.get('#run-detail-title').text()).toContain('run-success')
     expect(wrapper.get('[data-testid="run-error-summary"]').text()).toContain(
-      'No error summary provided.',
+      '未提供錯誤摘要。',
     )
     expect(wrapper.text()).not.toContain('PROVIDER_CONTRACT_INVALID')
 
@@ -412,10 +413,10 @@ describe('History workspace', () => {
     const wrapper = mount(HistoryPage)
     await flushPromises()
     await wrapper
-      .get('nav[aria-label="History sections"]')
+      .get('nav[aria-label="歷史紀錄分類"]')
       .findAll('button')[1]
       ?.trigger('click')
-    await wrapper.findAll('button').find((button) => button.text() === 'Open')?.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text() === '查看')?.trigger('click')
     await flushPromises()
     const detailSignal = (fetchMock.mock.calls.find((call) =>
       String(call[0]).endsWith('/api/v1/ingestion-runs/run-1'),
@@ -434,8 +435,8 @@ describe('History workspace', () => {
     await flushPromises()
 
     expect(detailSignal?.aborted).toBe(true)
-    expect(wrapper.text()).toContain('No ingestion runs match this query')
-    expect(wrapper.text()).not.toContain('Run Detail')
+    expect(wrapper.text()).toContain('沒有符合條件的匯入紀錄')
+    expect(wrapper.text()).not.toContain('匯入明細')
     wrapper.unmount()
   })
 })

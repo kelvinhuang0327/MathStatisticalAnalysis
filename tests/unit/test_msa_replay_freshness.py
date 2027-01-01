@@ -441,6 +441,51 @@ def test_new_available_period_without_result_is_unverified(tmp_path: Path) -> No
     )
 
 
+def test_missing_source_identity_before_latest_result_is_not_dropped(tmp_path: Path) -> None:
+    source = {
+        "stage": "draw_source",
+        "lottery_type": LOTTERY,
+        "records": [
+            {"lottery_type": LOTTERY, "data_identity": DATA, "draw_id": "102"},
+            {"lottery_type": LOTTERY, "data_identity": DATA, "draw_id": "104"},
+            {"lottery_type": LOTTERY, "data_identity": "different-dataset", "draw_id": "103"},
+        ],
+    }
+    report = report_for(
+        tmp_path,
+        roster=make_roster(["101", "102", "103", "104", "105"], latest_result="103"),
+        evidence={"draw_source": source, "stage": stage_doc("stage", ["101"])},
+    )
+    layer = by_window(report)["layers"]["stage"]
+    classified = layer["missing_classification"]
+
+    assert layer["missing_draw_count"] == 4
+    assert classified["upstream_present_downstream_missing_count"] == 2
+    assert classified["result_identity_unverified_count"] == 2
+    assert classified["unverified_at_or_before_latest_result_count"] == 1
+    assert classified["unverified_after_latest_result_count"] == 1
+    assert (
+        classified["upstream_present_downstream_missing_count"]
+        + classified["result_identity_unverified_count"]
+        == layer["missing_draw_count"]
+    )
+
+
+def test_unknown_latest_result_does_not_imply_missing_periods_are_new(tmp_path: Path) -> None:
+    roster = make_roster(["101", "102", "103"])
+    roster["scope"]["latest_result_draw_id"] = None
+    report = report_for(
+        tmp_path,
+        roster=roster,
+        evidence={"stage": stage_doc("stage", ["101"])},
+    )
+    classification = by_window(report)["layers"]["stage"]["missing_classification"]
+
+    assert classification["result_identity_unverified_count"] == 2
+    assert classification["unverified_at_or_before_latest_result_count"] is None
+    assert classification["unverified_after_latest_result_count"] is None
+
+
 def test_without_roster_latest_seen_does_not_imply_complete_coverage(tmp_path: Path) -> None:
     report = report_for(
         tmp_path,

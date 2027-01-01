@@ -48,21 +48,67 @@ afterEach(() => {
 })
 
 describe('NAV1 ranking entry and lazy page routes', () => {
+  it('shows four direct links and returns focus after using the additional menu', async () => {
+    const { default: App } = await import('../src/App.vue')
+    const wrapper = mount(App, { attachTo: document.body })
+    await settleRoute('#data-center-title')
+
+    const nav = wrapper.get('nav[aria-label="主要導覽"]')
+    const more = nav.get('details.primary-nav__more')
+    expect(more.element.open).toBe(false)
+    expect(more.classes()).toContain('primary-nav__more--current')
+    for (const href of [
+      '#/ranking-matrix',
+      '#/history',
+      '#/b649-current-forecast',
+      '#/forward-results',
+    ]) {
+      expect(nav.get(`a[href="${href}"]`).element.closest('details')).toBeNull()
+    }
+
+    more.element.open = true
+    more.element.dispatchEvent(new Event('toggle'))
+    await flushPromises()
+    const history = nav.findAll('details.primary-nav__group')
+      .find((group) => group.get('summary').text() === '歷史回放')
+    expect(history).toBeDefined()
+    history!.element.open = true
+    history!.element.dispatchEvent(new Event('toggle'))
+    await flushPromises()
+    const link = history!.get('a[href="#/best-replay"]')
+    link.element.focus()
+    await link.trigger('click')
+    await settleRoute()
+    expect(window.location.hash).toBe('#/best-replay')
+    expect(more.element.open).toBe(false)
+    expect(more.classes()).toContain('primary-nav__more--current')
+    expect(document.activeElement).toBe(more.get('summary').element)
+    wrapper.unmount()
+  }, 30_000)
+
   it('keeps a newly opened nav group open when the previous group closes late', async () => {
     const { default: App } = await import('../src/App.vue')
     const wrapper = mount(App, { attachTo: document.body })
     await settleRoute('#data-center-title')
 
-    const groups = wrapper.findAll('nav[aria-label="主要導覽"] details')
+    const more = wrapper.get('nav[aria-label="主要導覽"] details.primary-nav__more')
+    expect(more.element.open).toBe(false)
+    more.element.open = true
+    more.element.dispatchEvent(new Event('toggle'))
+    await flushPromises()
+    const groups = wrapper.findAll('nav[aria-label="主要導覽"] details.primary-nav__group')
     const drawDataGroup = groups[0]
     const historyGroup = groups[1]
-    expect(drawDataGroup?.element.open).toBe(true)
+    expect(drawDataGroup?.element.open).toBe(false)
     expect(historyGroup).toBeDefined()
     const unconnectedGroup = groups.at(-1)
     expect(unconnectedGroup?.find('summary').text()).toBe('資料未接上')
     expect(unconnectedGroup?.element.open).toBe(false)
     expect(unconnectedGroup?.find('a[href="#/historical-success-windows"]').exists()).toBe(true)
 
+    drawDataGroup!.element.open = true
+    drawDataGroup!.element.dispatchEvent(new Event('toggle'))
+    await flushPromises()
     historyGroup!.element.open = true
     historyGroup!.element.dispatchEvent(new Event('toggle'))
     await flushPromises()
@@ -182,6 +228,12 @@ describe('NAV1 ranking entry and lazy page routes', () => {
       const link = wrapper.get(`nav[aria-label="主要導覽"] a[href="${href}"]`)
       expect(link.attributes('href')).toBe(href)
       const group = link.element.closest('details')
+      const more = wrapper.get('nav[aria-label="主要導覽"] details.primary-nav__more')
+      if (group && !more.element.open) {
+        more.element.open = true
+        more.element.dispatchEvent(new Event('toggle'))
+        await flushPromises()
+      }
       if (group && !group.open) {
         const summary = group.querySelector('summary')
         expect(summary).not.toBeNull()

@@ -18,6 +18,7 @@ from tools import msa_delete, msa_stale_clones
 from tools import msa_worktree_salvage as salvage
 
 LOCKED_REASON_PREFIX = "git 鎖定\N{FULLWIDTH COLON}"
+UNSUPPORTED_REASON_PREFIX = "不支援的內容\N{FULLWIDTH COLON}"
 OLD_SYNTHETIC_MTIME = 1_000_000_000.0
 
 
@@ -1966,6 +1967,441 @@ def test_intent_to_add_is_not_silently_lost(repos: tuple[Path, Path]) -> None:
     with pytest.raises(ValueError, match="intent-to-add index entries are unsupported"):
         salvage.snapshot(tree)
     assert tree.is_dir()
+
+
+def _make_runtime(repo: Path, tmp_path: Path) -> msa_delete.Runtime:
+    return msa_delete.Runtime(
+        repo=repo,
+        protected_file=repo / "protected",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+
+def _stub_clean_preview_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_protections(
+        _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def allowed_review(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    def no_busy_branches(_root: Path) -> set[str]:
+        return set()
+
+    def no_recent_file(_target: Path) -> bool:
+        return False
+
+    def no_open_file(_target: Path) -> bool:
+        return False
+
+    def fixed_size(_target: Path) -> int:
+        return 123
+
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", allowed_review)
+    monkeypatch.setattr(salvage, "busy_branches", no_busy_branches)
+    monkeypatch.setattr(salvage, "recent_file", no_recent_file)
+    monkeypatch.setattr(salvage, "is_open", no_open_file)
+    monkeypatch.setattr(salvage, "du_size", fixed_size)
+
+
+def test_preview_keeps_intent_to_add_worktree_and_continues_batch(
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, first = repos
+    middle = tmp_path / ".codex" / "worktrees" / "middle"
+    last = tmp_path / ".codex" / "worktrees" / "last"
+    git(repo, "worktree", "add", "-b", "task-middle", str(middle), "main")
+    git(repo, "worktree", "add", "-b", "task-last", str(last), "main")
+    for tree in (first, middle, last):
+        (tree / "tracked.txt").write_text(f"changed in {tree.name}\n", encoding="utf-8")
+    (middle / "intent.txt").write_text("intent content\n", encoding="utf-8")
+    git(middle, "add", "-N", "intent.txt")
+
+    _stub_clean_preview_env(monkeypatch)
+    runtime = _make_runtime(repo, tmp_path)
+
+    result = salvage.preview(runtime)
+    stderr = capsys.readouterr().err
+
+    candidate_paths = {item["path"] for item in result["candidates"]}
+    assert candidate_paths == {str(first), str(last)}
+    assert result["kept"] == {
+        str(middle): [f"{UNSUPPORTED_REASON_PREFIX}intent-to-add index entries are unsupported"]
+    }
+    assert "保留 1 個, 可保存 2 個, 不支援 1 個" in stderr
+    assert middle.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_reason"),
+    [
+        ("assume_unchanged", "unsupported index flags"),
+        ("submodule", "submodules are not supported"),
+        ("symlink_outside", "untracked symlink leaves worktree"),
+    ],
+)
+def test_preview_keeps_other_unsupported_content_types(
+    kind: str,
+    expected_reason: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, bad_tree = repos
+    good_tree = tmp_path / ".codex" / "worktrees" / "good"
+    git(repo, "worktree", "add", "-b", "task-good", str(good_tree), "main")
+    (bad_tree / "tracked.txt").write_text("changed bad\n", encoding="utf-8")
+    (good_tree / "tracked.txt").write_text("changed good\n", encoding="utf-8")
+    if kind == "assume_unchanged":
+        git(bad_tree, "update-index", "--assume-unchanged", "tracked.txt")
+        (bad_tree / "other.txt").write_text("dirty\n", encoding="utf-8")
+    elif kind == "submodule":
+        head_sha = git(bad_tree, "rev-parse", "HEAD")
+        git(bad_tree, "update-index", "--add", "--cacheinfo", f"160000,{head_sha},submod")
+    else:
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside\n", encoding="utf-8")
+        (bad_tree / "escape-link").symlink_to(outside)
+
+    _stub_clean_preview_env(monkeypatch)
+    runtime = _make_runtime(repo, tmp_path)
+
+    result = salvage.preview(runtime)
+    stderr = capsys.readouterr().err
+
+    assert [item["path"] for item in result["candidates"]] == [str(good_tree)]
+    reasons = result["kept"][str(bad_tree)]
+    assert len(reasons) == 1
+    assert reasons[0].startswith(UNSUPPORTED_REASON_PREFIX)
+    assert expected_reason in reasons[0]
+    assert "保留 1 個, 可保存 1 個, 不支援 1 個" in stderr
+
+
+@pytest.mark.parametrize(
+    "failure_kind",
+    [
+        "main_repo_unreadable",
+        "protection_error",
+        "lsof_error",
+        "state_error",
+        "snapshot_git_error",
+        "snapshot_os_error",
+    ],
+)
+def test_preview_aborts_on_system_errors(
+    failure_kind: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, first = repos
+    second = tmp_path / ".codex" / "worktrees" / "second"
+    git(repo, "worktree", "add", "-b", "task-second", str(second), "main")
+    for tree in (first, second):
+        (tree / "tracked.txt").write_text(f"changed in {tree.name}\n", encoding="utf-8")
+
+    _stub_clean_preview_env(monkeypatch)
+    original_git = salvage.git
+
+    if failure_kind == "main_repo_unreadable":
+
+        def fail_worktree_list(
+            git_repo: Path, *args: str, env: dict[str, str] | None = None
+        ) -> bytes:
+            if args == ("worktree", "list", "--porcelain", "-z"):
+                raise RuntimeError("cannot read main repository")
+            return original_git(git_repo, *args, env=env)
+
+        monkeypatch.setattr(salvage, "git", fail_worktree_list)
+    elif failure_kind == "protection_error":
+
+        def failed_protections(
+            _manager: salvage.ProtectionDiscovery, _target: Path | None = None
+        ) -> msa_delete.ProtectionSnapshot:
+            return msa_delete.ProtectionSnapshot(errors=["protected list unreadable"])
+
+        monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", failed_protections)
+    elif failure_kind == "lsof_error":
+
+        def fail_lsof(target: Path) -> bool:
+            if target == first:
+                raise RuntimeError("cannot verify open files: lsof failed")
+            return False
+
+        monkeypatch.setattr(salvage, "is_open", fail_lsof)
+    elif failure_kind == "state_error":
+
+        def failed_state(
+            _manager: msa_delete.DeleteManager, target: Path
+        ) -> list[msa_delete.Worktree]:
+            return [
+                msa_delete.Worktree(
+                    target,
+                    "deadbeef",
+                    "task",
+                    dirty=True,
+                    unpushed=False,
+                    state_error="git status failed",
+                )
+            ]
+
+        monkeypatch.setattr(msa_delete.DeleteManager, "_worktree_states", failed_state)
+    elif failure_kind == "snapshot_git_error":
+
+        def fail_status_v2(
+            git_repo: Path, *args: str, env: dict[str, str] | None = None
+        ) -> bytes:
+            if git_repo == first and args[:2] == ("status", "--porcelain=v2"):
+                raise RuntimeError("git status failed")
+            return original_git(git_repo, *args, env=env)
+
+        monkeypatch.setattr(salvage, "git", fail_status_v2)
+    else:
+
+        def fail_sha(_path: Path) -> str:
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(salvage, "sha", fail_sha)
+
+    runtime = _make_runtime(repo, tmp_path)
+    with pytest.raises(RuntimeError):
+        salvage.preview(runtime)
+
+
+def test_execute_skips_unsupported_worktree_without_deleting(
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, unsupported_tree = repos
+    valid_tree = tmp_path / ".codex" / "worktrees" / "valid"
+    git(repo, "worktree", "add", "-b", "task-valid", str(valid_tree), "main")
+    (unsupported_tree / "tracked.txt").write_bytes(b"unsupported saved change")
+    (valid_tree / "tracked.txt").write_bytes(b"valid saved change")
+    _, unsupported_record = save_candidate(unsupported_tree, tmp_path / "batch")
+    _, valid_record = save_candidate(valid_tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [unsupported_record, valid_record])
+
+    (unsupported_tree / "intent.txt").write_text("intent after prepare\n", encoding="utf-8")
+    git(unsupported_tree, "add", "-N", "intent.txt")
+
+    _stub_clean_preview_env(monkeypatch)
+    def no_recent_use(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent_use)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = _make_runtime(repo, tmp_path)
+
+    assert salvage.execute(runtime, manifest) == 0
+    assert unsupported_tree.is_dir()
+    assert not valid_tree.exists()
+    output = capsys.readouterr().out
+    assert UNSUPPORTED_REASON_PREFIX in output
+    assert "intent-to-add index entries are unsupported" in output
+
+
+def test_execute_single_unsupported_manifest_returns_nonzero_without_deleting(
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, unsupported_tree = repos
+    (unsupported_tree / "tracked.txt").write_bytes(b"unsupported saved change")
+    _, record = save_candidate(unsupported_tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+
+    (unsupported_tree / "intent.txt").write_text("intent after prepare\n", encoding="utf-8")
+    git(unsupported_tree, "add", "-N", "intent.txt")
+
+    _stub_clean_preview_env(monkeypatch)
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = _make_runtime(repo, tmp_path)
+
+    assert salvage.execute(runtime, manifest) == 1
+    assert unsupported_tree.is_dir()
+
+
+@pytest.mark.parametrize("stage", ["snapshot_raises", "assess_returns_unsupported"])
+def test_execute_blocks_when_worktree_becomes_unsupported_before_removal(
+    stage: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, tree = repos
+    (tree / "tracked.txt").write_text("synthetic dirty worktree\n", encoding="utf-8")
+    _, record = save_candidate(tree, tmp_path / "batch")
+    manifest = write_manifest(tmp_path / "batch", [record])
+    directory = Path(cast(str, record["directory"]))
+    saved_snapshot = salvage.read_meta(directory)["snapshot"]
+    row: dict[str, Any] = {
+        "path": str(tree),
+        "directory": str(directory),
+        "meta_sha256": salvage.sha(directory / "meta.json"),
+    }
+    assessment = salvage.BatchAssessment(
+        executable=[row],
+        skipped=[],
+        new_candidates=[],
+        executable_bytes=1,
+        skipped_bytes=0,
+        skipped_unknown_sizes=0,
+        new_candidate_bytes=0,
+    )
+    removals: list[list[str]] = []
+    original_git = salvage.git
+
+    def record_git(source: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
+        if args[:2] == ("worktree", "remove"):
+            removals.append(list(args))
+            return b""
+        return original_git(source, *args, env=env)
+
+    (tree / "intent.txt").write_text("intent before final recheck\n", encoding="utf-8")
+    git(tree, "add", "-N", "intent.txt")
+
+    _stub_clean_preview_env(monkeypatch)
+    def confirmed_batch(*_args: object, **_kwargs: object) -> salvage.BatchAssessment:
+        return assessment
+
+    def no_main_check(_source: Path) -> None:
+        return None
+
+    def return_saved_snapshot(_target: Path) -> Any:
+        return saved_snapshot
+
+    def return_unsupported(
+        *_args: object, **_kwargs: object
+    ) -> tuple[dict[str, Any] | None, list[str] | None]:
+        return None, [f"{UNSUPPORTED_REASON_PREFIX}intent-to-add index entries are unsupported"]
+
+    monkeypatch.setattr(salvage, "assess_batch", confirmed_batch)
+    monkeypatch.setattr(salvage, "main_is_current", no_main_check)
+    monkeypatch.setattr(salvage, "git", record_git)
+    monkeypatch.setattr(salvage, "LOG_ROOT", tmp_path / "logs")
+    if stage == "assess_returns_unsupported":
+        monkeypatch.setattr(salvage, "snapshot", return_saved_snapshot)
+        monkeypatch.setattr(salvage, "assess_worktree", return_unsupported)
+
+    class Terminal(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(salvage.sys, "stdin", Terminal("y\n"))
+    runtime = _make_runtime(repo, tmp_path)
+
+    if stage == "snapshot_raises":
+        with pytest.raises(
+            salvage.UnsupportedWorktreeContentError,
+            match="intent-to-add index entries are unsupported",
+        ):
+            salvage.execute(runtime, manifest)
+    else:
+        with pytest.raises(RuntimeError, match="worktree protection changed before removal"):
+            salvage.execute(runtime, manifest)
+    assert removals == []
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize("case", ["nested_only", "root_gitdir", "mixed_error"])
+def test_preview_keeps_nested_invalid_gitfile_and_aborts_on_root_or_mixed_scan_error(
+    case: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, bad_tree = repos
+    good_tree = tmp_path / ".codex" / "worktrees" / "good"
+    git(repo, "worktree", "add", "-b", "task-good", str(good_tree), "main")
+    (bad_tree / "tracked.txt").write_text("changed bad\n", encoding="utf-8")
+    (good_tree / "tracked.txt").write_text("changed good\n", encoding="utf-8")
+    nested_dir = bad_tree / ".uv-cache" / "sdists-v9"
+    nested_dir.mkdir(parents=True)
+    (nested_dir / ".git").write_bytes(b"")
+
+    _stub_clean_preview_env(monkeypatch)
+    fw_colon = "\N{FULLWIDTH COLON}"
+    fw_semi = "\N{FULLWIDTH SEMICOLON}"
+    if case == "nested_only":
+        bad_reason = (
+            f"無法完整確認 worktree 近期使用狀態{fw_colon}無法解析 {nested_dir} 的 gitdir{fw_colon}"
+            f"fatal: invalid gitfile format: {nested_dir / '.git'}{fw_semi}跳過。"
+        )
+    elif case == "root_gitdir":
+        bad_reason = (
+            f"無法完整確認 worktree 近期使用狀態{fw_colon}無法解析 {bad_tree} 的 gitdir{fw_colon}"
+            f"fatal: invalid gitfile format: {bad_tree / '.git'}{fw_semi}跳過。"
+        )
+    else:
+        bad_reason = (
+            f"無法完整確認 worktree 近期使用狀態{fw_colon}無法解析 {nested_dir} 的 gitdir{fw_colon}"
+            f"fatal: invalid gitfile format: {nested_dir / '.git'}"
+            f"{fw_semi}無法完整檢查工作目錄檔案時間{fw_colon}EACCES{fw_semi}跳過。"
+        )
+
+    def evaluate_with_nested_error(
+        _manager: salvage.ReviewManager,
+        target: str,
+        *,
+        files_only_preview: bool = False,
+    ) -> msa_delete.Decision:
+        if Path(target) == bad_tree:
+            return msa_delete.Decision(False, target, Path(target), "recent_use", None, bad_reason)
+        return msa_delete.Decision(True, target, Path(target), "none", None, "synthetic")
+
+    monkeypatch.setattr(salvage.ReviewManager, "evaluate", evaluate_with_nested_error)
+    runtime = _make_runtime(repo, tmp_path)
+
+    if case == "nested_only":
+        result = salvage.preview(runtime)
+        stderr = capsys.readouterr().err
+        assert [item["path"] for item in result["candidates"]] == [str(good_tree)]
+        assert result["kept"] == {
+            str(bad_tree): [
+                f"{UNSUPPORTED_REASON_PREFIX}nested invalid gitfile: .uv-cache/sdists-v9/.git"
+            ]
+        }
+        assert "保留 1 個, 可保存 1 個, 不支援 1 個" in stderr
+    else:
+        with pytest.raises(RuntimeError, match="worktree safety scan failed"):
+            salvage.preview(runtime)
 
 
 def test_preview_does_not_inspect_protected_worktree(

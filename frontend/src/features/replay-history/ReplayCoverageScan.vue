@@ -121,13 +121,18 @@ async function load(offset = 0) {
     <p v-if="state === 'loading'" role="status">正在掃描…</p>
     <p v-if="state === 'error'" role="alert">{{ error }}</p>
     <template v-if="result && state === 'ready'">
-      <p>來源期數 {{ result.source_target_count }}；預期 cell {{ result.expected_cell_count }}；完成 {{ result.complete_cell_count }}／{{ result.expected_cell_count }}；未完成 {{ result.incomplete_cell_count }}／{{ result.expected_cell_count }}；覆蓋 {{ result.complete_coverage_percent.toFixed(1) }}%；orphan {{ result.orphan_replay_row_count }}。</p>
-      <ul><li v-for="(counts, key) in result.strategy_counts" :key="key">{{ key }}：完成 {{ counts.complete }}／{{ result.source_target_count }}，缺口 {{ counts.incomplete }}／{{ result.source_target_count }}</li></ul>
-      <p v-if="!result.items.length">此頁沒有缺口。</p>
-      <table v-else><thead><tr><th>期號</th><th>日期</th><th>策略</th><th>版本</th><th>狀態</th><th>原因</th></tr></thead><tbody><tr v-for="item in result.items" :key="`${item.target_draw_id}-${item.strategy_id}`"><td>{{ item.target_draw_id }}</td><td>{{ item.target_draw_date }}</td><td>{{ item.strategy_id }}</td><td>{{ item.strategy_version }}</td><td>{{ item.status }}</td><td>{{ item.reason }}</td></tr></tbody></table>
-      <p>缺口 {{ result.total_count }} 筆；位移 {{ result.offset }}；本頁 {{ result.items.length }} 筆。</p>
-      <button type="button" :disabled="result.offset === 0" @click="load(Math.max(0, result.offset - limit))">上一頁</button>
-      <button type="button" :disabled="result.next_offset === null" @click="load(result.next_offset ?? 0)">下一頁</button>
+      <p>掃描只涵蓋挑選期內可見的來源期別，期別上限 {{ result.selection_end_draw_id }}；不能據此判斷是否同步到最新開獎。</p>
+      <p v-if="result.source_target_count === 0">此範圍沒有可見來源期別，無法計算覆蓋率或判斷是否缺期。</p>
+      <template v-else>
+        <p>可見來源期別日期：{{ result.window_start_date }} ～ {{ result.window_end_date }}。</p>
+        <p>來源期數 {{ result.source_target_count }}；預期 cell {{ result.expected_cell_count }}；完成 {{ result.complete_cell_count }}／{{ result.expected_cell_count }}；未完成 {{ result.incomplete_cell_count }}／{{ result.expected_cell_count }}；覆蓋 {{ result.complete_coverage_percent.toFixed(1) }}%；orphan {{ result.orphan_replay_row_count }}。</p>
+        <ul><li v-for="(counts, key) in result.strategy_counts" :key="key">{{ key }}：完成 {{ counts.complete }}／{{ result.source_target_count }}，缺口 {{ counts.incomplete }}／{{ result.source_target_count }}</li></ul>
+        <p v-if="!result.items.length">此頁沒有缺口。</p>
+        <table v-else><thead><tr><th>期號</th><th>日期</th><th>策略</th><th>版本</th><th>狀態</th><th>原因</th></tr></thead><tbody><tr v-for="item in result.items" :key="`${item.target_draw_id}-${item.strategy_id}`"><td>{{ item.target_draw_id }}</td><td>{{ item.target_draw_date }}</td><td>{{ item.strategy_id }}</td><td>{{ item.strategy_version }}</td><td>{{ item.status }}</td><td>{{ item.reason }}</td></tr></tbody></table>
+        <p>缺口 {{ result.total_count }} 筆；位移 {{ result.offset }}；本頁 {{ result.items.length }} 筆。</p>
+        <button type="button" :disabled="result.offset === 0" @click="load(Math.max(0, result.offset - limit))">上一頁</button>
+        <button type="button" :disabled="result.next_offset === null" @click="load(result.next_offset ?? 0)">下一頁</button>
+      </template>
     </template>
   </section>
 </template>

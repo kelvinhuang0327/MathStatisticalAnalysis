@@ -85,6 +85,17 @@ def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def no_processes(
+        paths: Collection[Path],
+    ) -> dict[Path, list[msa_delete.msa_update_main.ProcessAssessment]]:
+        return {path.resolve(): [] for path in paths}
+
+    monkeypatch.setattr(
+        msa_delete.msa_update_main,
+        "inspect_processes_by_checkout",
+        no_processes,
+    )
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")
@@ -745,7 +756,9 @@ def test_preview_accepts_workspace_sibling_worktrees_and_rejects_root_and_outsid
     assert [row["path"] for row in accepted["candidates"]] == [str(target)]
     assert root_result["kept"][str(root)] == ["worktree unavailable"]
     assert outside_result["kept"][str(outside)] == ["worktree unavailable"]
-    assert accepted["root_summary"][-1] == {
+    assert next(
+        row for row in accepted["root_summary"] if Path(row["root"]) == root
+    ) == {
         "root": str(root),
         "registered": 1,
         "candidates": 1,
@@ -2435,7 +2448,7 @@ def test_preview_does_not_inspect_protected_worktree(
     assert scoped["candidates"] == []
 
 
-def test_preview_ignores_worktrees_outside_four_candidate_roots(
+def test_preview_ignores_worktrees_outside_candidate_roots(
     repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, tree = repos
@@ -2476,6 +2489,219 @@ def test_preview_ignores_worktrees_outside_four_candidate_roots(
     assert scoped["candidates"] == []
     assert scoped["kept"][str(outside)] == ["worktree unavailable"]
     assert tree.is_dir()
+
+
+ADDITIONAL_ROOTS = (
+    ".claude/worktrees",
+    ".fable/worktrees",
+    "build",
+    ".task-data",
+    "workspace-task-data",
+)
+
+
+def _additional_root(repo: Path, root_name: str) -> Path:
+    if root_name == "workspace-task-data":
+        return repo.parent / ".task-data"
+    return repo / root_name
+
+
+def _allow_synthetic_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_protections(
+        _manager: msa_delete.DeleteManager, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot()
+
+    def no_recent(
+        _manager: msa_delete.DeleteManager, _target: str, **_kwargs: object
+    ) -> None:
+        return None
+
+    def not_recent(_target: Path) -> bool:
+        return False
+
+    def not_open(_target: Path) -> bool:
+        return False
+
+    monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", no_protections)
+    monkeypatch.setattr(msa_delete, "_recent_use_block", no_recent)
+    monkeypatch.setattr(salvage, "recent_file", not_recent)
+    monkeypatch.setattr(salvage, "is_open", not_open)
+
+
+def _synthetic_runtime(repo: Path, tmp_path: Path) -> msa_delete.Runtime:
+    return msa_delete.Runtime(
+        repo=repo,
+        protected_file=tmp_path / "protected-paths.txt",
+        home=tmp_path,
+        trash=tmp_path / "trash",
+        log_root=tmp_path / "logs",
+        main_checkout=repo,
+    )
+
+
+@pytest.mark.parametrize("root_name", ADDITIONAL_ROOTS)
+def test_additional_registered_root_preview_prepare_restore_is_scoped_to_worktree(
+    root_name: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _existing_tree = repos
+    root = _additional_root(repo, root_name)
+    root.mkdir(parents=True, exist_ok=True)
+    sibling = root / "keep-parent-file.txt"
+    sibling.write_bytes(b"parent data must stay in place\n")
+    tree = root / "registered-tree"
+    git(repo, "worktree", "add", "-b", f"root-{root_name.replace('/', '-')}", str(tree), "main")
+    (tree / "tracked.txt").write_bytes(f"dirty in {root_name}\n".encode())
+    (tree / "new.txt").write_bytes(f"untracked in {root_name}\n".encode())
+    original = salvage.snapshot(tree)
+    _allow_synthetic_review(monkeypatch)
+    runtime = _synthetic_runtime(repo, tmp_path)
+
+    preview = salvage.preview(runtime)
+    assert [Path(row["path"]) for row in preview["candidates"]] == [tree]
+    matching_summary = next(
+        row for row in preview["root_summary"] if Path(row["root"]) == root
+    )
+    assert matching_summary["registered"] == 1
+    assert matching_summary["candidates"] == 1
+
+    prepared = salvage.prepare(runtime, tmp_path / f"saved-{root_name.replace('/', '-')}")
+    assert [row["path"] for row in prepared["candidates"]] == [str(tree)]
+    saved = Path(prepared["candidates"][0]["directory"])
+    restored = tmp_path / f"restored-{root_name.replace('/', '-')}"
+    salvage.restore(repo, saved, restored)
+    restored_snapshot = salvage.snapshot(restored)
+    assert restored_snapshot["files"] == original["files"]
+    assert restored_snapshot["index_sha256"] == original["index_sha256"]
+    assert restored_snapshot["head"] == original["head"]
+    assert root.is_dir()
+    assert sibling.read_bytes() == b"parent data must stay in place\n"
+
+
+def test_candidate_roots_keep_the_original_five_and_add_only_requested_locations(
+    repos: tuple[Path, Path], tmp_path: Path
+) -> None:
+    repo, _existing_tree = repos
+    runtime = _synthetic_runtime(repo, tmp_path)
+    assert salvage.candidate_roots(runtime) == (
+        tmp_path / ".codex/worktrees",
+        repo.parent / ".task-worktrees",
+        repo / ".task-worktrees",
+        repo / ".worktrees",
+        repo.parent / ".worktrees",
+        repo / ".claude/worktrees",
+        repo / ".fable/worktrees",
+        repo / "build",
+        repo / ".task-data",
+        repo.parent / ".task-data",
+    )
+
+
+def test_new_roots_do_not_authorize_unregistered_or_arbitrary_paths(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _existing_tree = repos
+    root = repo / "build"
+    root.mkdir()
+    unregistered = root / "unregistered"
+    unregistered.mkdir()
+    (unregistered / "tracked.txt").write_text("not a worktree\n", encoding="utf-8")
+    arbitrary = tmp_path / "arbitrary-path"
+    arbitrary.mkdir()
+    _allow_synthetic_review(monkeypatch)
+    runtime = _synthetic_runtime(repo, tmp_path)
+
+    result = salvage.preview(runtime)
+    assert str(unregistered) not in result["kept"]
+    assert str(arbitrary) not in result["kept"]
+    scoped = salvage.preview(runtime, only_paths=[unregistered, arbitrary])
+    assert scoped["candidates"] == []
+    assert scoped["kept"] == {
+        str(unregistered): ["worktree unavailable"],
+        str(arbitrary): ["worktree unavailable"],
+    }
+
+
+@pytest.mark.parametrize("protection_kind", ["protected path", "MERGE_PENDING marker"])
+def test_worktree_under_protected_path_or_marker_is_kept(
+    protection_kind: str,
+    repos: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _existing_tree = repos
+    if protection_kind == "MERGE_PENDING marker":
+        root = repo / ".task-data" / "_scratch" / "holding"
+    else:
+        root = repo / ".task-data"
+    root.mkdir(parents=True)
+    tree = root / "registered-tree"
+    git(
+        repo,
+        "worktree",
+        "add",
+        "-b",
+        f"protected-{protection_kind.replace(' ', '-')}",
+        str(tree),
+        "main",
+    )
+    (tree / "tracked.txt").write_text("dirty but protected\n", encoding="utf-8")
+    marker = root / "MERGE_PENDING.json"
+    if protection_kind == "MERGE_PENDING marker":
+        marker.write_text("invalid synthetic marker\n", encoding="utf-8")
+
+    def protections(
+        _manager: msa_delete.DeleteManager, _target: Path | None = None
+    ) -> msa_delete.ProtectionSnapshot:
+        return msa_delete.ProtectionSnapshot(
+            paths=[
+                msa_delete.ProtectedPath(
+                    root,
+                    protection_kind,
+                )
+            ]
+        )
+
+    _allow_synthetic_review(monkeypatch)
+    if protection_kind != "MERGE_PENDING marker":
+        monkeypatch.setattr(salvage.ProtectionDiscovery, "_collect_protections", protections)
+    runtime = _synthetic_runtime(repo, tmp_path)
+
+    result = salvage.preview(runtime)
+    assert result["candidates"] == []
+    reason = result["kept"][str(tree)][0]
+    assert "msa_delete:" in reason
+    if protection_kind == "MERGE_PENDING marker":
+        assert "含待合併暫存庫" in reason
+    else:
+        assert reason == f"msa_delete: protected: {protection_kind}"
+
+
+def test_nested_registered_worktrees_are_kept_without_touching_parent_data(
+    repos: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _existing_tree = repos
+    root = repo / "build"
+    parent_data = root / "parent-data.txt"
+    root.mkdir()
+    parent_data.write_bytes(b"data outside either worktree\n")
+    outer = root / "outer"
+    inner = outer / "inner"
+    git(repo, "worktree", "add", "-b", "nested-outer", str(outer), "main")
+    git(repo, "worktree", "add", "-b", "nested-inner", str(inner), "main")
+    (outer / "tracked.txt").write_text("outer change\n", encoding="utf-8")
+    (inner / "tracked.txt").write_text("inner change\n", encoding="utf-8")
+    _allow_synthetic_review(monkeypatch)
+    runtime = _synthetic_runtime(repo, tmp_path)
+
+    result = salvage.preview(runtime)
+    assert result["candidates"] == []
+    assert result["kept"][str(outer)] == ["overlaps another registered worktree"]
+    assert result["kept"][str(inner)] == ["overlaps another registered worktree"]
+    assert parent_data.read_bytes() == b"data outside either worktree\n"
 
 
 def test_round_trip_crlf_file_and_permissions(repos: tuple[Path, Path], tmp_path: Path) -> None:

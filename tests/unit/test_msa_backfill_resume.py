@@ -21,6 +21,7 @@ from tools import msa_backfill_resume as resume
 
 import lottolab.infrastructure.persistence.project_database_paths as project_database_paths
 from lottolab.application.historical_replay_adapters import ReplayStrategyBinding
+from lottolab.application.holdout.promotion import load_selection_ends
 from lottolab.application.native_replay_inventory import native_strategy_inventory
 from lottolab.application.use_cases.replay_backfill import JsonObject
 from lottolab.domain.draws import LotteryType
@@ -50,13 +51,15 @@ def project_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return root
 
 
-def _source_database(tmp_path: Path, *, draw_count: int = 12) -> Path:
+def _source_database(
+    tmp_path: Path, *, draw_count: int = 12, first_draw_id: int = 100000001
+) -> Path:
     paths = resolve_local_data_paths(environ={"LOTTOLAB_DATA_DIR": str(tmp_path / "draw-source")})
     records = ["lottery_type,draw_number,draw_date,main_numbers,special_numbers,source"]
     for offset in range(draw_count):
         draw_date = date(2020, 1, 1) + timedelta(days=offset)
         records.append(
-            f"BIG_LOTTO,{100000001 + offset},{draw_date.isoformat()},"
+            f"BIG_LOTTO,{first_draw_id + offset},{draw_date.isoformat()},"
             "1|2|3|4|5|6,7,synthetic"
         )
     document = parse_draw_csv("\n".join(records) + "\n", filename="synthetic.csv")
@@ -269,6 +272,98 @@ def test_resume_fills_only_missing_cells_and_complete_run_is_a_noop(
     monkeypatch.setattr(replay_backfill_cli, "main", fail_if_called)
     assert resume.main(args) == 0
     assert json.loads(capsys.readouterr().out)["mode"] == "COMPLETED"
+
+
+def test_latest_plan_and_resume_match_bounded_direct_replay(
+    project_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = _source_database(tmp_path, draw_count=12)
+    database = _output_database(project_root, "latest-resume")
+    baseline = _output_database(project_root, "latest-baseline")
+    args = [
+        item for item in _resume_args(source, database, SOCIAL_STRATEGY) if item != "--all-draws"
+    ]
+    args.extend(("--latest", "4"))
+
+    assert resume.main(args) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["expected_cells"] == plan["missing_cells"] == 4
+    assert plan["evaluation_scopes"] == [{
+        "strategy_ids": [SOCIAL_STRATEGY],
+        "read_mode": "experiment",
+        "latest": 4,
+        "period_count": 4,
+        "first_draw_id": "100000009",
+        "first_draw_date": "2020-01-09",
+        "last_draw_id": "100000012",
+        "last_draw_date": "2020-01-12",
+    }]
+    assert plan["segments"][0]["target_draw_ids"] == [
+        "100000009", "100000010", "100000011", "100000012"
+    ]
+    assert not database.exists()
+
+    partial_args = [item for item in _cli_args(source, database) if item != "--all-draws"]
+    assert replay_backfill_cli.main([*partial_args, "--latest", "4", "--max-cells", "2"]) == 2
+    capsys.readouterr()
+    assert resume.main(args) == 0
+    partial = json.loads(capsys.readouterr().out)
+    assert partial["actual_cells"] == partial["missing_cells"] == 2
+    assert partial["segments"][0]["target_draw_ids"] == ["100000011", "100000012"]
+
+    assert resume.main([*args, "--run"]) == 0
+    completed = json.loads(capsys.readouterr().out)
+    assert completed["mode"] == "COMPLETED"
+    baseline_args = [item for item in _cli_args(source, baseline) if item != "--all-draws"]
+    assert replay_backfill_cli.main([*baseline_args, "--latest", "4"]) == 0
+    capsys.readouterr()
+    assert _table_rows_without_time_columns(database) == _table_rows_without_time_columns(baseline)
+    before = _database_digest(database)
+    assert resume.main([*args, "--run"]) == 0
+    assert json.loads(capsys.readouterr().out)["missing_cells"] == 0
+    assert _database_digest(database) == before
+
+
+def test_latest_selection_never_includes_draws_after_selection_end(
+    project_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    selection_end = int(load_selection_ends()["BIG_LOTTO"])
+    source = _source_database(tmp_path, draw_count=6, first_draw_id=selection_end - 2)
+    database = _output_database(project_root, "latest-boundary")
+    args = [
+        item for item in _resume_args(source, database, SOCIAL_STRATEGY) if item != "--all-draws"
+    ]
+
+    assert resume.main([*args, "--latest", "2"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["segments"][0]["target_draw_ids"] == [
+        str(selection_end - 1), str(selection_end)
+    ]
+    assert plan["evaluation_scopes"][0]["last_draw_id"] == str(selection_end)
+    assert resume.main([*args, "--latest", "4"]) == 1
+    assert "only 3 available" in capsys.readouterr().err
+    assert not database.exists()
+
+
+@pytest.mark.parametrize(
+    "selection_args",
+    [
+        ["--latest", "0"],
+        ["--latest", "-1"],
+        ["--latest", "2", "--end-date", "2020-01-10"],
+        ["--all-draws", "--end-date", "2020-01-10"],
+    ],
+)
+def test_latest_rejects_invalid_or_mixed_selection_without_writes(
+    selection_args: list[str], project_root: Path, tmp_path: Path
+) -> None:
+    source = _source_database(tmp_path)
+    database = _output_database(project_root, "latest-invalid")
+    args = [
+        item for item in _resume_args(source, database, SOCIAL_STRATEGY) if item != "--all-draws"
+    ]
+    assert resume.main([*args, *selection_args]) == 1
+    assert not database.exists()
 
 
 @pytest.mark.parametrize(

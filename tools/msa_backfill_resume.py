@@ -222,12 +222,14 @@ def build_resume_segments(
 
 def _selection_from_args(args: argparse.Namespace) -> BackfillSelection:
     has_dates = args.start_date is not None or args.end_date is not None
-    if args.all_draws == has_dates:
-        raise ResumeError("choose exactly one of --all-draws or both date bounds")
+    if sum((bool(args.all_draws), args.latest is not None, has_dates)) != 1:
+        raise ResumeError("choose exactly one of --all-draws, --latest, or both date bounds")
     if has_dates and (args.start_date is None or args.end_date is None):
         raise ResumeError("date selection requires both --start-date and --end-date")
     if args.all_draws:
         return BackfillSelection(all_draws=True)
+    if args.latest is not None:
+        return BackfillSelection(latest=args.latest)
     return BackfillSelection(start_date=args.start_date, end_date=args.end_date)
 
 
@@ -799,6 +801,19 @@ def _print_report(
     output = {
         "mode": mode,
         "lottery_type": contexts[0].lottery_type.value if contexts else None,
+        "evaluation_scopes": [
+            {
+                "strategy_ids": [binding.strategy.strategy_id for binding in context.bindings],
+                "read_mode": DrawReadMode.EXPERIMENT.value,
+                "latest": context.selection.latest,
+                "period_count": len(context.targets),
+                "first_draw_id": context.targets[0].draw_number,
+                "first_draw_date": context.targets[0].draw_date.isoformat(),
+                "last_draw_id": context.targets[-1].draw_number,
+                "last_draw_date": context.targets[-1].draw_date.isoformat(),
+            }
+            for context in contexts
+        ],
         **summary,
         "segments": list(segments),
     }
@@ -815,6 +830,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--strategy-id", action="append", required=True)
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--all-draws", action="store_true")
+    selection.add_argument(
+        "--latest",
+        type=int,
+        help="most recent N draws within the permitted experiment selection period",
+    )
     selection.add_argument("--start-date", type=date.fromisoformat)
     parser.add_argument("--end-date", type=date.fromisoformat)
     parser.add_argument("--weighted-subset-cohort-csv", type=Path)

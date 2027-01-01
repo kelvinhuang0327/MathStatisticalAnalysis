@@ -180,6 +180,7 @@ onBeforeUnmount(() => {
       </p>
     </div>
 
+    <p v-if="loadState === 'ready' && result" class="history-scroll-hint">表格可左右捲動查看其他欄位。</p>
     <div v-if="loadState === 'ready' && result" class="table-wrap history-table">
       <table>
         <caption>Draw history — no edit or delete operations</caption>
@@ -247,3 +248,26 @@ onBeforeUnmount(() => {
     </nav>
   </section>
 </template>
+
+<style scoped>
+.history-scroll-hint {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  .history-scroll-hint {
+    display: block;
+  }
+
+  .history-table th,
+  .history-table td {
+    padding-inline: 10px;
+  }
+
+  .history-table td:nth-child(3) .number-chips {
+    display: inline-grid;
+    grid-template-columns: repeat(3, 30px);
+    gap: 3px;
+  }
+}
+</style>

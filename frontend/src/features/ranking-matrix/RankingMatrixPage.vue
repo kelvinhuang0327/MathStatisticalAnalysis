@@ -901,6 +901,15 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
+@media (max-width: 600px) {
+  .view-mode-toggle {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
+
 .toggle-btn {
   background: transparent;
   border: none;

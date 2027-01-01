@@ -2535,6 +2535,9 @@ def create_replay_backfill_router(
             or any(not value.strip() or len(value) > _MAX_ID_LENGTH for value in strategy_version)
         ):
             return _error(422, "EXACTLY_FIVE_DISTINCT_STRATEGY_IDENTITIES_REQUIRED")
+        strategies = tuple(zip(strategy_id, strategy_version, strict=True))
+        if len({f"{strategy}@{version}" for strategy, version in strategies}) != len(strategies):
+            return _error(422, "AMBIGUOUS_STRATEGY_COUNT_KEYS")
         try:
             targets = window_draw_reader(lottery_type, start_date, end_date)
             selection_end = selection_upper_bound(lottery_type.value)
@@ -2564,7 +2567,7 @@ def create_replay_backfill_router(
                             "execution_versions": [],
                             "dataset_identities": [],
                         }
-                        for strategy, version in zip(strategy_id, strategy_version, strict=True)
+                        for strategy, version in strategies
                     },
                     "orphan_replay_row_count": 0,
                     "items": [],
@@ -2577,7 +2580,7 @@ def create_replay_backfill_router(
                 }
             result = store.scan_window_coverage(
                 lottery_type=lottery_type.value,
-                strategies=tuple(zip(strategy_id, strategy_version, strict=True)),
+                strategies=strategies,
                 targets=targets,
                 limit=limit,
                 offset=offset,

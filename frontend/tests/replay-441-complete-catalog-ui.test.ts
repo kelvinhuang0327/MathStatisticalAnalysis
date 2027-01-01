@@ -269,6 +269,15 @@ describe('complete 441-strategy Replay History catalog', () => {
       expect(actual).toEqual(expected)
       expect(new Set(actual).size).toBe(expectedRows.length)
 
+      const selectable = expectedRows.find((row) => row.strategy_version?.trim())!
+      const scan = wrapper.get('[data-testid="coverage-scan"]')
+      const picker = scan.get<HTMLSelectElement>('[aria-label="從清冊選擇策略 1"]')
+      const identity = JSON.stringify([selectable.strategy_id, selectable.strategy_version])
+      expect(picker.findAll('option').some((option) => (option.element as HTMLOptionElement).value === identity)).toBe(true)
+      await picker.setValue(identity)
+      expect(scan.get<HTMLInputElement>('[aria-label="策略 1 ID"]').element.value).toBe(selectable.strategy_id)
+      expect(scan.get<HTMLInputElement>('[aria-label="策略 1 版本"]').element.value).toBe(selectable.strategy_version)
+
       const strategyRequests = fetchMock.mock.calls
         .map(([input]) => new URL(String(input), 'http://testserver'))
         .filter((url) => url.pathname === '/api/v1/replay-backfill/strategies')

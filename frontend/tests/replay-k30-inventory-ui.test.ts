@@ -221,8 +221,11 @@ describe('K30 Geometry and Matched Random Inventory UI Display', () => {
     await searchInput.setValue('matched_random')
     await flushPromises()
 
-    const text = wrapper.text()
-    expect(text).toContain('K30 Matched Random (隨機補票對照組)')
-    expect(text).not.toContain('K30 Geometry (歷史研究策略)')
+    const strategyTable = wrapper.findAll('table').find((table) =>
+      table.find('caption').exists() && table.find('caption').text().startsWith('Strategy identities'),
+    )
+    expect(strategyTable).toBeDefined()
+    expect(strategyTable!.text()).toContain('K30 Matched Random (隨機補票對照組)')
+    expect(strategyTable!.text()).not.toContain('K30 Geometry (歷史研究策略)')
   })
 })

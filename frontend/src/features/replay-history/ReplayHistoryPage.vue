@@ -3379,7 +3379,7 @@ function predictedNumbers(value: number[] | null | undefined): string {
         </div>
       </section>
       <ReplayPairComparison v-if="backfillLotteryType === 'BIG_LOTTO'" />
-      <ReplayCoverageScan :lottery-type="backfillLotteryType" />
+      <ReplayCoverageScan :lottery-type="backfillLotteryType" :available-strategies="strategyRows" />
     </section>
   </section>
 </template>

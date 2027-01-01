@@ -22,8 +22,12 @@ async function loadCurrentForecast(): Promise<void> {
   loading.value = true
 
   try {
-    forecast.value = await fetchB649CanonicalForecast(controller.signal)
+    const result = await fetchB649CanonicalForecast(controller.signal)
+    if (requestController === controller && !controller.signal.aborted) {
+      forecast.value = result
+    }
   } catch (error) {
+    if (requestController !== controller || controller.signal.aborted) return
     if (error instanceof Error && error.name === 'AbortError') return
     forecast.value = null
   } finally {
@@ -40,6 +44,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   requestController?.abort()
+  requestController = null
 })
 </script>
 
@@ -56,10 +61,9 @@ onBeforeUnmount(() => {
       <button
         class="b649-current-forecast__refresh"
         type="button"
-        :disabled="loading"
         @click="loadCurrentForecast"
       >
-        {{ loading ? '讀取中…' : '重新載入' }}
+        {{ loading ? '重新載入（取消目前讀取）' : '重新載入' }}
       </button>
     </header>
 

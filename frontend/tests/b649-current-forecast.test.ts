@@ -378,6 +378,96 @@ describe('B649 current forecast', () => {
     expect(wrapper.find('[data-testid="b649-ticket-k20"]').exists()).toBe(false)
   })
 
+  it.each(['success', 'failure'] as const)(
+    'keeps the newer forecast when a cancelled request later reports %s',
+    async (oldOutcome) => {
+      let resolveOld!: (response: Response) => void
+      let rejectOld!: (reason: Error) => void
+      const oldRequest = new Promise<Response>((resolve, reject) => {
+        resolveOld = resolve
+        rejectOld = reject
+      })
+      const newest = currentForecast()
+      newest.current_target.draw_number = '115000100'
+      let canonicalCalls = 0
+      let oldSignal: AbortSignal | undefined
+      fetchMock.mockImplementation(async (input, init) => {
+        if (input !== '/api/b649/canonical-forecast/current') return apiResponse({}, 503)
+        canonicalCalls += 1
+        if (canonicalCalls === 1) {
+          oldSignal = init?.signal as AbortSignal
+          return oldRequest
+        }
+        return apiResponse(newest)
+      })
+
+      const wrapper = mount(B649CurrentForecastPage)
+      const refresh = wrapper.get('.b649-current-forecast__refresh')
+      expect(refresh.attributes('disabled')).toBeUndefined()
+      await refresh.trigger('click')
+      await flushPromises()
+      expect(oldSignal?.aborted).toBe(true)
+      expect(wrapper.text()).toContain('115000100')
+
+      if (oldOutcome === 'success') resolveOld(apiResponse(currentForecast()))
+      else rejectOld(new Error('late failure'))
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('115000100')
+      expect(wrapper.text()).not.toContain('115000099')
+      expect(wrapper.find('.b649-current-forecast__unavailable').exists()).toBe(false)
+      wrapper.unmount()
+    },
+  )
+
+  it('continues to show loading when a cancelled request completes before its retry', async () => {
+    let resolveOld!: (response: Response) => void
+    let resolveNew!: (response: Response) => void
+    const oldRequest = new Promise<Response>((resolve) => { resolveOld = resolve })
+    const newRequest = new Promise<Response>((resolve) => { resolveNew = resolve })
+    let canonicalCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      if (input !== '/api/b649/canonical-forecast/current') return apiResponse({}, 503)
+      canonicalCalls += 1
+      return canonicalCalls === 1 ? oldRequest : newRequest
+    })
+
+    const wrapper = mount(B649CurrentForecastPage)
+    await wrapper.get('.b649-current-forecast__refresh').trigger('click')
+    resolveOld(apiResponse(currentForecast()))
+    await flushPromises()
+    expect(wrapper.find('.b649-current-forecast__loading').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="b649-ticket-k5"]').exists()).toBe(false)
+
+    resolveNew(apiResponse(currentForecast()))
+    await flushPromises()
+    expect(wrapper.find('.b649-current-forecast__loading').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="b649-ticket-k5"]')).toHaveLength(5)
+    wrapper.unmount()
+  })
+
+  it('does not restore cancelled tickets when the retry fails', async () => {
+    let resolveOld!: (response: Response) => void
+    const oldRequest = new Promise<Response>((resolve) => { resolveOld = resolve })
+    let canonicalCalls = 0
+    fetchMock.mockImplementation(async (input) => {
+      if (input !== '/api/b649/canonical-forecast/current') return apiResponse({}, 503)
+      canonicalCalls += 1
+      return canonicalCalls === 1 ? oldRequest : apiResponse({}, 503)
+    })
+
+    const wrapper = mount(B649CurrentForecastPage)
+    await wrapper.get('.b649-current-forecast__refresh').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.b649-current-forecast__unavailable').text()).toContain('目前預測暫不可用')
+
+    resolveOld(apiResponse(currentForecast()))
+    await flushPromises()
+    expect(wrapper.get('.b649-current-forecast__unavailable').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="b649-ticket-k5"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('treats ticket arrays with the wrong K counts as unavailable', async () => {
     const invalidForecast = currentForecast()
     invalidForecast.k10_tickets.pop()

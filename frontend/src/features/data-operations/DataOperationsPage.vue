@@ -893,11 +893,12 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="button button--quiet"
+          data-testid="missing-scan-disabled"
           type="button"
-          :disabled="!!syncPending || !syncDatesValid"
-          @click="runSync('missing-scan')"
+          disabled
+          aria-describedby="missing-scan-explanation"
         >
-          Scan missing draws
+          缺期預覽暫不可用
         </button>
         <button
           class="button button--quiet"
@@ -917,6 +918,12 @@ onBeforeUnmount(() => {
           Run scheduled trigger
         </button>
       </div>
+
+      <p id="missing-scan-explanation" class="missing-scan-explanation" role="note">
+        原「掃描缺期」會嘗試匯入資料，並非唯讀預覽，因此此入口暫時停用。
+        目前尚無確認符合封存期限制的畫面查缺預覽；此入口不會自動抓取開獎或寫入資料。
+        正式寫入仍須由 Owner 在終端機依專案規則確認。
+      </p>
 
       <p v-if="syncMessage" class="state-panel" :class="{ 'state-panel--error': !syncResult }" aria-live="polite">
         {{ syncMessage }}
@@ -998,3 +1005,10 @@ onBeforeUnmount(() => {
     </section>
   </section>
 </template>
+
+<style scoped>
+.missing-scan-explanation {
+  margin-top: 12px;
+  line-height: 1.6;
+}
+</style>

@@ -665,29 +665,14 @@ export interface paths {
       post: {
           parameters: Record<string, never>
           responses: {
-                  200: {
-                          content: {
-                                    "application/json": components['schemas']["DrawSyncResponse"]
-                                  }
-                        }
                   409: {
                           content: {
-                                    "application/json": components['schemas']["CommitConflictResponse"]
+                                    "application/json": components['schemas']["ApiErrorResponse"]
                                   }
                         }
                   422: {
                           content: {
                                     "application/json": components['schemas']["ApiValidationErrorResponse"]
-                                  }
-                        }
-                  502: {
-                          content: {
-                                    "application/json": components['schemas']["ApiErrorResponse"]
-                                  }
-                        }
-                  503: {
-                          content: {
-                                    "application/json": components['schemas']["ApiErrorResponse"]
                                   }
                         }
                 }

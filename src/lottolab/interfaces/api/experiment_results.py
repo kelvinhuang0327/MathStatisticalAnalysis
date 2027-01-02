@@ -7,7 +7,7 @@ import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from lottolab.infrastructure.persistence.experiment_results_store import ExperimentResultsStore
 from lottolab.interfaces.api.draw_data import ApiValidationErrorResponse
@@ -33,6 +33,14 @@ class RankingExclusionImportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     items: list[RankingExclusionImportRecord]
+    archive_version: Literal[1, 2] = 1
+
+    @field_validator("archive_version", mode="before")
+    @classmethod
+    def validate_archive_version_type(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("archive_version must be an integer")
+        return value
 
 
 def create_experiment_results_router() -> APIRouter:
@@ -48,7 +56,7 @@ def create_experiment_results_router() -> APIRouter:
         store = ExperimentResultsStore()
         records = [item.model_dump(mode="json") for item in request.items]
         try:
-            store.put_ranking_exclusions(records)
+            store.put_ranking_exclusions(records, archive_version=request.archive_version)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"written": len(records)}
@@ -79,6 +87,8 @@ def create_experiment_results_router() -> APIRouter:
                     "evaluation_window": exclusion["evaluation_window"],
                     "run_id": exclusion["run_id"],
                     "exclusion_reason": exclusion["exclusion_reason"],
+                    "archive_version": exclusion["archive_version"],
+                    "archive_identity": exclusion["archive_identity"],
                     "result_kind": "RANKING_EXCLUDED",
                     "success_rate": None,
                     "delta": None,

@@ -7,6 +7,7 @@
 | 主題 | 位置 | 狀態 |
 |---|---|---|
 | 系統架構與依賴規則 | [architecture/system.md](architecture/system.md) | CURRENT |
+| 排行排除紀錄保存與識別 | [architecture/ranking-exclusion-archives.md](architecture/ranking-exclusion-archives.md) | CURRENT |
 | 架構決策紀錄（ADR） | [decisions/](decisions/) | CURRENT |
 | 功能盤點（capability catalog） | [capabilities/catalog.yaml](capabilities/catalog.yaml) | P600A VERIFIED |
 | 舊系統入口機器清單 | [capabilities/legacy-entrypoints.yaml](capabilities/legacy-entrypoints.yaml) | P600A PINNED |

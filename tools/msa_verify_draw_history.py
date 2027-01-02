@@ -1,22 +1,10 @@
 #!/usr/bin/env python3
-"""Check a draw database's full history against the official Taiwan Lottery API (N4).
+"""Historical draw verification CLI is unavailable pending holdout-safe reads.
 
-Fetches every official draw month by month (one request per second), compares
-it with the draws in a read-only copy of the project database and writes a
-report: official count, database count, draws only the official API has (the
-gaps to fill), draws only the database has, draws whose date or numbers differ,
-a per-year table, and one SHA-256 over each side's canonical rows. The two
-hashes are equal exactly when the histories agree. The official rows are saved
-as JSON so a rerun can pass ``--official-cache`` instead of fetching again.
-
-Nothing is written to any database. To fill gaps, stage the missing draws and
-append them with ``tools/msa_sync_draws.py`` (its ``--execute`` asks the Owner).
-
-Usage:
-    msa_verify_draw_history.py --db COPY.db --out-dir DIR
-        [--lottery DAILY_539] [--start-month 2007-01] [--end-month YYYY-MM]
-        [--official-cache DIR/official.json]
-Exit code: 0 histories agree, 1 they differ, 2 error.
+The legacy comparison helpers remain for isolated synthetic tests. They can
+read entire local databases or caches and fetch complete official months, so
+they must not be used with protected history. The CLI deliberately refuses to
+run until every input can be bounded before protected outcomes are read.
 """
 
 from __future__ import annotations
@@ -338,24 +326,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start-month")
     parser.add_argument("--end-month", default=date.today().strftime("%Y-%m"))
     parser.add_argument("--official-cache", type=Path)
-    args = parser.parse_args(argv)
-    lottery = LotteryType(args.lottery)
-    try:
-        return run(
-            database=args.db,
-            out_dir=args.out_dir,
-            lottery=lottery,
-            start=args.start_month or DEFAULT_START[lottery],
-            end=args.end_month,
-            official_cache=args.official_cache,
-            fetch=official_month,
-        )
-    except (InputError, ValueError, OSError, sqlite3.Error) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
-    except Exception as error:  # provider errors carry their own type
-        print(f"error: {type(error).__name__}: {error}", file=sys.stderr)
-        return 2
+    parser.parse_args(argv)
+    print(
+        "error: history verification is unavailable until database, cache, "
+        "and official-source reads are holdout-safe",
+        file=sys.stderr,
+    )
+    return 2
 
 
 if __name__ == "__main__":

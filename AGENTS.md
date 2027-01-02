@@ -1,5 +1,7 @@
 # MathStatisticalAnalysis 專案規則（v2，2026-12-09 起）
 
+**先看你的任務改的是哪個專案。** 任務改的是 v3（`MathStatisticalAnalysis-v3`，或 `.task-worktrees/` 裡屬於它的工作樹）時，只照 v3 自己的 `AGENTS.md`：本檔的工作方式不適用，也不要執行這裡的 `msa_start`、`msa_planner_snapshot`、`msa_worktree_new`、`msa_heavy_submit`，它們會寫進即將封存的舊專案。碰到舊專案的檔案時，下面的護欄仍然有效。
+
 這個檔每次都整份載入，只寫「不知道就會做錯、程式又擋不住」的規則。工具用法寫在該工具的 `--help` 和錯誤訊息裡；用工具前先看 `--help`。
 
 ## 唯一目標

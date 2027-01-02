@@ -198,85 +198,70 @@ it('shows excluded warmup periods beside the displayed date range only when pres
   expect(wrapper.findAll('[data-testid="warmup-excluded-count"]')).toHaveLength(1)
 })
 
-it('imports excluded ranking records into the separate experiment results store', async () => {
+it('shows each excluded row without writing, including rows with the same storage key', async () => {
   const requests: Array<[string, RequestInit | undefined]> = []
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     requests.push([url, init])
-    if (url === '/api/experiment-results/ranking-exclusions') {
-      return { ok: true, json: async () => ({ written: 1 }) } as Response
-    }
     return {
       ok: true,
       json: async () => ({
-        eligibility_summary: {
-          strategy_versions: 1,
-          included: 0,
-          excluded: 1,
-          excluded_by_reason: { NO_MANIFEST: 0, CUTOFF_UNKNOWN: 0, SOURCE_UNKNOWN: 1 },
-        },
-        items: [],
-        excluded_items: [{
-          strategy_id: 'unknown-source',
-          strategy_version: 'v0.5',
-          run_id: 'replay-run',
-          ranking_exclusion_reason: 'SOURCE_UNKNOWN',
-        }],
+        lottery_type: 'BIG_LOTTO', window: 'RECENT_300', items: [],
+        excluded_items: [
+          { strategy_id: 'unknown-source', strategy_version: 'v0.5', run_id: 'replay-run', ticket_count: 2, ranking_exclusion_reason: 'SOURCE_UNKNOWN' },
+          { strategy_id: 'unknown-source', strategy_version: 'v0.5', run_id: 'replay-run', ticket_count: 5, ranking_exclusion_reason: 'SOURCE_UNKNOWN' },
+          { strategy_id: 'another', strategy_version: 'v1', run_id: 'other-run', ticket_count: null, ranking_exclusion_reason: null },
+        ],
       }),
     } as Response
   })
   vi.stubGlobal('fetch', fetchMock)
-  mount(OfficialRankingPanel)
+  const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
-
   expect(requests[0]?.[0]).toContain('include_excluded=true')
-  const persistCall = requests.find(([url]) => url === '/api/experiment-results/ranking-exclusions')
-  expect(persistCall?.[1]?.method).toBe('POST')
-  const body = JSON.parse(String(persistCall?.[1]?.body)) as { items: Array<Record<string, unknown>> }
-  expect(body.items[0]).toMatchObject({
-    strategy_id: 'unknown-source',
-    strategy_version: 'v0.5',
-    lottery_type: 'BIG_LOTTO',
-    evaluation_window: 'RECENT_300',
-    exclusion_reason: 'SOURCE_UNKNOWN',
-  })
+  expect(requests.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true)
+  const review = wrapper.get('[data-testid="ranking-exclusions-review"]')
+  expect(review.text()).toContain('檢視 3 筆')
+  expect(review.text()).toContain('不會自動保存')
+  expect(review.findAll('li')).toHaveLength(3)
+  expect(review.findAll('li')[0]!.text()).toContain('2 注')
+  expect(review.findAll('li')[1]!.text()).toContain('5 注')
+  expect(review.findAll('li')[2]!.text()).toContain('注數未知')
+  expect(review.findAll('li')[2]!.text()).toContain('原因未提供')
 })
 
-it('keeps the ranking visible and reports an exclusion POST failure', async () => {
-  const fetchMock = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response)
-    .mockResolvedValueOnce({ ok: false, status: 500 } as Response)
-  vi.stubGlobal('fetch', fetchMock)
+it('does not write when switching or refreshing the ranking', async () => {
+  const methods: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    methods.push(init?.method ?? 'GET')
+    const params = new URL(String(input), 'http://localhost').searchParams
+    const fixture = (rankingFixtures as Record<string, unknown>)[`${params.get('lottery_type')}|${params.get('window')}`]
+    return { ok: true, json: async () => fixture } as Response
+  }))
   const wrapper = mount(OfficialRankingPanel)
   await flushPromises()
-  expect(wrapper.find('[role="alert"]').exists()).toBe(false)
-  expect(wrapper.find('[data-testid="ranking-exclusion-warning"]').text()).toContain('HTTP 500')
-  expect(wrapper.find('table').exists()).toBe(true)
-})
-
-it('does not wait for exclusion POST and keeps its warning with the selection', async () => {
-  let rejectPost: ((cause: Error) => void) | undefined
-  const fetchMock = vi.fn<typeof fetch>((input: RequestInfo | URL) => {
-    const url = String(input)
-    if (url === '/api/experiment-results/ranking-exclusions') {
-      return new Promise<Response>((_resolve, reject) => { rejectPost = reject })
-    }
-    const params = new URL(url, 'http://localhost').searchParams
-    const result = rankingFixtures as Record<string, Record<string, unknown>>
-    return Promise.resolve({ ok: true, json: async () => result[`${params.get('lottery_type')}|${params.get('window')}`] } as Response)
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  const wrapper = mount(OfficialRankingPanel)
-  await flushPromises()
-  expect(wrapper.find('table').exists()).toBe(true)
-  expect(wrapper.find('[data-testid="ranking-exclusion-warning"]').exists()).toBe(false)
-  rejectPost?.(new Error('network down'))
-  await flushPromises()
-  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('network down')
   await wrapper.get('[data-testid="official-window"]').setValue('FULL')
   await flushPromises()
-  await wrapper.get('[data-testid="official-window"]').setValue('RECENT_300')
+  await wrapper.get('[data-testid="ranking-refresh"]').trigger('click')
   await flushPromises()
-  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('network down')
+  expect(methods).toEqual(['GET', 'GET', 'GET'])
+})
+
+it('does not replace the current exclusion list with a late response from another window', async () => {
+  let resolveOld!: (response: Response) => void
+  const oldResponse = new Promise<Response>((resolve) => { resolveOld = resolve })
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const query = new URL(String(input), 'http://localhost').searchParams
+    if (query.get('window') === 'RECENT_300') return oldResponse
+    return Promise.resolve({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|FULL'] } as Response)
+  }))
+  const wrapper = mount(OfficialRankingPanel)
+  await wrapper.get('[data-testid="official-window"]').setValue('FULL')
+  await flushPromises()
+  const before = wrapper.get('[data-testid="ranking-exclusions-review"]').text()
+  resolveOld({ ok: true, json: async () => ({ items: [], excluded_items: [{ strategy_id: 'late-old-result', ranking_exclusion_reason: 'SOURCE_UNKNOWN' }] }) } as Response)
+  await flushPromises()
+  expect(wrapper.get('[data-testid="ranking-exclusions-review"]').text()).toBe(before)
+  expect(wrapper.text()).not.toContain('late-old-result')
 })
 
 it.each([1, 4, 25])('preserves URL ticket filter %i when that count is in the loaded ranking', async (ticketCount) => {
@@ -302,25 +287,6 @@ it('falls back to ALL for a numeric URL ticket filter missing from canonical and
   await flushPromises()
   expect((wrapper.get('select:not([data-testid])').element as HTMLSelectElement).value).toBe('ALL')
   expect(new URL(window.location.href).searchParams.has('tickets')).toBe(false)
-})
-
-it('reports the exclusion timeout while keeping the GET result visible', async () => {
-  vi.useFakeTimers()
-  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input) === '/api/experiment-results/ranking-exclusions') {
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(new DOMException('Request timed out', 'AbortError')), { once: true })
-      })
-    }
-    return Promise.resolve({ ok: true, json: async () => (rankingFixtures as Record<string, unknown>)['BIG_LOTTO|RECENT_300'] } as Response)
-  }))
-  const wrapper = mount(OfficialRankingPanel)
-  await flushPromises()
-  expect(wrapper.find('table').exists()).toBe(true)
-  await vi.advanceTimersByTimeAsync(10_000)
-  await flushPromises()
-  expect(wrapper.get('[data-testid="ranking-exclusion-warning"]').text()).toContain('Request timed out')
-  expect(wrapper.find('table').exists()).toBe(true)
 })
 
 it('switches lottery and window and displays Power Lotto success-rate results', async () => {

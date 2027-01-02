@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   fetchOfficialRankingReadOnlyPreview,
-  fetchOfficialRankingWithExclusionRecording,
   type LotteryType,
   type RankingWindow,
 } from './rankingPreview'
@@ -406,40 +405,6 @@ describe('explicit read-only ranking preview', () => {
     await expect(fetchOfficialRankingReadOnlyPreview(lottery, window, network))
       .rejects.toMatchObject({ kind: 'NETWORK' })
     expect(network).toHaveBeenCalledTimes(1)
-  })
-
-  it('returns the ranking without waiting for a failed exclusion POST and reports the failure', async () => {
-    const request = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(response(payload({
-        excluded_items: [excludedRow('CUTOFF_UNKNOWN')],
-      })))
-      .mockResolvedValueOnce(response({}, 503))
-    const report = vi.fn<(message: string) => void>()
-    const result = await fetchOfficialRankingWithExclusionRecording(lottery, window, request, report)
-    expect(result.excluded_items).toHaveLength(1)
-    await Promise.resolve()
-    expect(report).toHaveBeenCalledWith('HTTP 503')
-    expect(request.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'POST'])
-    expect(request.mock.calls[1]?.[0]).toBe('/api/experiment-results/ranking-exclusions')
-    expect(request).toHaveBeenCalledTimes(2)
-  })
-
-  it('reports a network failure from the exclusion POST without rejecting the ranking', async () => {
-    const request = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(response(payload({ excluded_items: [excludedRow('NO_MANIFEST')] })))
-      .mockRejectedValueOnce(new TypeError('network down'))
-    const report = vi.fn<(message: string) => void>()
-    await expect(fetchOfficialRankingWithExclusionRecording(lottery, window, request, report)).resolves.toBeDefined()
-    await Promise.resolve()
-    expect(report).toHaveBeenCalledWith('network down')
-  })
-
-  it('keeps excluded rows visible when the legacy route records them', async () => {
-    const body = payload({ excluded_items: [excludedRow('NO_MANIFEST')] })
-    const request = vi.fn<typeof fetch>().mockResolvedValue(response(body))
-    const result = await fetchOfficialRankingWithExclusionRecording(lottery, window, request)
-    expect(result.excluded_items).toMatchObject(body.excluded_items)
-    expect(request.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual(['GET', 'POST'])
   })
 
   it('accepts CONFIRMED_FUTURE_PARAMETERS exclusion reason and count', async () => {

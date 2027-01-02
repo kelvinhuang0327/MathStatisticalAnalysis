@@ -66,7 +66,6 @@ function nonNegativeCount(value: unknown): number {
 export async function fetchOfficialRanking(
   lottery: LotteryType,
   window: RankingWindow,
-  onExclusionRecordError?: (message: string) => void,
 ): Promise<OfficialRankingResponse> {
   if (import.meta.env.VITE_RANKING_READONLY_PREVIEW === 'true') {
     const preview = await fetchOfficialRankingReadOnlyPreview(lottery, window)
@@ -79,26 +78,6 @@ export async function fetchOfficialRanking(
   // Preserve the established write-capable route contract. The stricter runtime
   // shape check belongs to the separate read-only preview route above.
   const payload = await response.json() as OfficialRankingResponse
-  const exclusions = (payload.excluded_items ?? []).flatMap((row) => {
-    const reason = row.ranking_exclusion_reason
-    return reason === null || reason === undefined
-      ? []
-      : [{ ...row, lottery_type: lottery, evaluation_window: window, exclusion_reason: reason }]
-  })
-  if (exclusions.length > 0) {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 10_000)
-    void fetch('/api/experiment-results/ranking-exclusions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: exclusions }),
-      signal: controller.signal,
-    }).then((saved) => {
-      if (!saved.ok) onExclusionRecordError?.(`HTTP ${saved.status}`)
-    }).catch((cause: unknown) => {
-      onExclusionRecordError?.(cause instanceof Error ? cause.message : String(cause))
-    }).finally(() => clearTimeout(timeout))
-  }
   return {
     ...payload,
     run_diagnostics: payload.run_diagnostics ?? [],
@@ -116,6 +95,7 @@ export async function fetchOfficialRanking(
     })) ?? payload.excluded_items,
   }
 }
+
 export type B649Sealed084Window = 'FULL' | 'RECENT_750' | 'RECENT_300' | 'RECENT_50'
 
 export interface B649Sealed084Source {

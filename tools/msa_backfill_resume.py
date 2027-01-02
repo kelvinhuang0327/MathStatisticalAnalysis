@@ -35,8 +35,15 @@ from lottolab.domain.draws import LotteryType
 from lottolab.domain.historical_replay import ReplayDraw
 from lottolab.infrastructure.persistence.project_database_paths import project_database_directory
 from lottolab.infrastructure.persistence.replay_backfill_store import (
+    BASE_TABLES,
+    LEGACY_V1_SCHEMA_CHECKSUM,
+    SCHEMA_CHECKSUM,
+    SCHEMA_VERSION,
+    TABLES_WITH_EXECUTION_LINEAGE,
+    TABLES_WITH_LINEAGE,
     SQLiteBackfillStore,
     load_draw_snapshot,
+    validate_database_path,
 )
 from lottolab.interfaces.cli import replay_backfill as replay_backfill_cli
 
@@ -125,7 +132,7 @@ class _FixedRunStore:
         self,
         keys: tuple[tuple[str, str, str, str], ...],
     ) -> dict[tuple[str, str, str, str], tuple[JsonObject, ...]]:
-        return self._store.lookup_complete_by_logical_keys(keys)
+        return lookup_complete_for_resume(self._store, keys)
 
     def save_many(self, run_id: str, results: tuple[JsonObject, ...]) -> None:
         del run_id
@@ -142,6 +149,106 @@ class _FixedRunStore:
         if self._run_id is None:
             raise ResumeError("full run manifest was not prepared before summary")
         return self._store.summary(self._run_id)
+
+
+def lookup_complete_for_resume(
+    store: SQLiteBackfillStore,
+    keys: tuple[tuple[str, str, str, str], ...],
+) -> dict[tuple[str, str, str, str], tuple[JsonObject, ...]]:
+    """Use indexed strategy prefixes without changing replay execution identity.
+
+    Keep the original path for repeated keys, whose batch multiplicity is part
+    of the legacy method's observable behavior. Schema and payload validation
+    here match that method, including optional lineage and legacy databases.
+    """
+    if not keys:
+        return {}
+    if len(set(keys)) != len(keys):
+        return store.lookup_complete_by_logical_keys(keys)
+    database = validate_database_path(store.database)
+    if not database.exists() or database.stat().st_size == 0:
+        return {}
+
+    found: dict[tuple[str, str, str, str], list[JsonObject]] = {}
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        tables = frozenset(
+            cast(str, row[0])
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        )
+        if not tables:
+            return {}
+        legacy_tables = frozenset({
+            "replay_backfill_schema", "replay_backfill_runs",
+            "replay_backfill_cells", "replay_backfill_run_cells",
+        })
+        if tables not in (
+            BASE_TABLES,
+            TABLES_WITH_LINEAGE,
+            TABLES_WITH_EXECUTION_LINEAGE,
+            legacy_tables,
+        ):
+            raise ValueError("output must be a standalone replay backfill database")
+        if tables in (
+            TABLES_WITH_LINEAGE,
+            TABLES_WITH_EXECUTION_LINEAGE,
+        ):
+            from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                verify_cell_lineage_schema,
+            )
+
+            verify_cell_lineage_schema(connection)
+        if tables == TABLES_WITH_EXECUTION_LINEAGE:
+            from lottolab.infrastructure.persistence.replay_backfill_lineage import (
+                verify_execution_lineage_schema,
+            )
+
+            verify_execution_lineage_schema(connection)
+        schema_rows = connection.execute(
+            "SELECT version,checksum FROM replay_backfill_schema"
+        ).fetchall()
+        if schema_rows not in (
+            [(SCHEMA_VERSION, SCHEMA_CHECKSUM)],
+            [(1, LEGACY_V1_SCHEMA_CHECKSUM)],
+        ):
+            raise ValueError("unsupported replay backfill schema")
+
+        groups: dict[tuple[str, str, str], list[str]] = {}
+        for lottery, strategy, version, target in keys:
+            groups.setdefault((lottery, strategy, version), []).append(target)
+        for (lottery, strategy, version), targets in groups.items():
+            for offset in range(0, len(targets), 500):
+                batch = targets[offset : offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = connection.execute(
+                    "SELECT lottery_type,strategy_id,strategy_version,target_draw_id,"
+                    "execution_version,dataset_identity,payload_json FROM replay_backfill_cells "
+                    "WHERE execution_status='COMPLETE' AND lottery_type=? AND strategy_id=? "
+                    f"AND strategy_version=? AND target_draw_id IN ({placeholders})",
+                    (lottery, strategy, version, *batch),
+                )
+                for row in rows:
+                    key = cast(tuple[str, str, str, str], tuple(row[:4]))
+                    decoded: object = json.loads(row[6])
+                    payload = cast(JsonObject, decoded) if type(decoded) is dict else None
+                    if payload is None or tuple(
+                        payload.get(column)
+                        for column in (
+                            "lottery_type",
+                            "strategy_id",
+                            "strategy_version",
+                            "target_draw_id",
+                            "execution_version",
+                            "dataset_identity",
+                        )
+                    ) != tuple(row[:6]):
+                        raise ValueError("COMPLETE replay identity conflicts with stored payload")
+                    found.setdefault(key, []).append(payload)
+    finally:
+        connection.close()
+    return {key: tuple(results) for key, results in found.items()}
 
 
 @dataclass(frozen=True)

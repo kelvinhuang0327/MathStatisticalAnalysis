@@ -47,7 +47,12 @@ from pathlib import Path
 from typing import TextIO, TypeGuard, cast
 
 if __package__:
-    from . import msa_scratch_clone_guard, msa_stage_superseded, msa_update_main
+    from . import (
+        msa_archive_proof,
+        msa_scratch_clone_guard,
+        msa_stage_superseded,
+        msa_update_main,
+    )
     from .msa_main_freshness import (
         check_main_freshness,
         check_official_tool_version,
@@ -56,7 +61,12 @@ if __package__:
     from .msa_space_snapshot import private_size_for_path
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools import msa_scratch_clone_guard, msa_stage_superseded, msa_update_main
+    from tools import (
+        msa_archive_proof,
+        msa_scratch_clone_guard,
+        msa_stage_superseded,
+        msa_update_main,
+    )
     from tools.msa_main_freshness import (
         check_main_freshness,
         check_official_tool_version,
@@ -118,6 +128,7 @@ class ExecutionGuardSnapshot:
     protected_paths_sha256: str | None
     main_head: str | None
     scratch_clone_guard_sha256: str | None = None
+    archive_proof_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -389,6 +400,9 @@ class RecentUseAssessment:
     applicable: bool
     signals: tuple[str, ...] = ()
     error: str | None = None
+    unborn_commit_errors: tuple[str, ...] = ()
+    recent_48h_signal: str | None = None
+    recent_48h_error: str | None = None
 
     @property
     def recent(self) -> bool:
@@ -495,6 +509,7 @@ def _capture_execution_guard(runtime: Runtime) -> ExecutionGuardSnapshot:
         ),
         protected_paths_sha256=_capture_file_sha256(runtime.protected_file),
         main_head=_runtime_git_revision(runtime, "HEAD"),
+        archive_proof_sha256=_capture_file_sha256(runtime.repo / "tools/msa_archive_proof.py"),
     )
 
 
@@ -549,6 +564,12 @@ def _recheck_execution_guard(
         reasons.append("無法讀取 tools/msa_scratch_clone_guard.py 的 SHA-256")
     elif not clone_guard_hashes_match:
         reasons.append("tools/msa_scratch_clone_guard.py 的 SHA-256 在確認期間改變")
+
+    archive_proof_hashes_match = (
+        current.archive_proof_sha256 == initial.archive_proof_sha256
+    )
+    if not archive_proof_hashes_match:
+        reasons.append("tools/msa_archive_proof.py 的 SHA-256 在確認期間改變")
 
     delete_script_hashes_match = (
         initial.delete_script_sha256 is not None
@@ -617,6 +638,7 @@ def _recheck_execution_guard(
             and freshness_status == 0
             and delete_script_hashes_match
             and clone_guard_hashes_match
+            and archive_proof_hashes_match
             and protected_paths_hashes_match
         ):
             reasons.append("主 checkout HEAD 前進未符合逐項重查條件")
@@ -676,10 +698,16 @@ def _holder_sidecars_for_target(
     return existing, errors
 
 
-def _holder_liveness_block(manager: DeleteManager, path: Path) -> str | None:
+def _holder_liveness_status(
+    manager: DeleteManager, path: Path
+) -> tuple[str | None, bool]:
+    """Return (blocking_reason, is_active). Only non-active blocks may use archive proof."""
     sidecars, scan_errors = _holder_sidecars_for_target(path)
     if scan_errors:
-        return "無法完整掃描目標目錄內的 APFS 複本 holder；fail closed：" + "；".join(scan_errors)
+        return (
+            "無法完整掃描目標目錄內的 APFS 複本 holder；fail closed：" + "；".join(scan_errors),
+            False,
+        )
 
     scratch_root = (manager.runtime.main_checkout or CANONICAL_REPO) / ".task-data" / "_scratch"
     lease_root = scratch_root / "space-leases"
@@ -691,7 +719,10 @@ def _holder_liveness_block(manager: DeleteManager, path: Path) -> str | None:
                 space_lease_root=lease_root,
             )
         except Exception as exc:
-            return f"無法判斷 holder {sidecar} 的存活狀態；fail closed：{type(exc).__name__}: {exc}"
+            return (
+                f"無法判斷 holder {sidecar} 的存活狀態；fail closed：{type(exc).__name__}: {exc}",
+                False,
+            )
         if liveness.status == "RELEASED":
             continue
         if liveness.status == "ORPHAN" and not liveness.errors:
@@ -713,15 +744,17 @@ def _holder_liveness_block(manager: DeleteManager, path: Path) -> str | None:
             evidence_text = "、".join(evidence_parts) or "存活證據格式缺漏"
             return (
                 f"使用中的 APFS 複本受保護：holder={holder}；"
-                f"證據：{evidence_text}；sidecar={sidecar}。"
+                f"證據：{evidence_text}；sidecar={sidecar}。",
+                True,
             )
 
         detail = "；".join(liveness.errors) or "沒有可用的存活證據"
         return (
             f"無法安全判斷 APFS 複本 holder={holder}（{liveness.status}）；"
-            f"fail closed：{detail}；sidecar={sidecar}。"
+            f"fail closed：{detail}；sidecar={sidecar}。",
+            False,
         )
-    return None
+    return None, False
 
 
 def _read_confirmation(input_stream: TextIO) -> str | None:
@@ -754,10 +787,19 @@ class DeleteManager:
         self,
         runtime: Runtime,
         execution_guard: ExecutionGuardSnapshot | None = None,
+        archive_proof_dirs: Iterable[Path] = (),
     ):
         self.runtime = runtime
         self.execution_guard = execution_guard
         self.command_runner = runtime.command_runner or _default_command_runner
+        proof_dirs = tuple(archive_proof_dirs)
+        self._archive_proof_index: msa_archive_proof.ArchiveProofIndex | None = (
+            msa_archive_proof.ArchiveProofIndex(proof_dirs) if proof_dirs else None
+        )
+        self._archive_proofs: dict[Path, msa_archive_proof.ArchiveProofResult] = {}
+        self._archive_proof_cache: dict[Path, msa_archive_proof.ArchiveProofResult] = {}
+        self._archive_lsof_paths: set[str] | None = None
+        self._archive_lsof_error: str | None = None
         self.recent_conversation_paths: set[str] = set()
         self._recent_conversation_targets: set[str] = set()
         self.recent_conversation_error: str | None = None
@@ -907,8 +949,58 @@ class DeleteManager:
         self._files_only_scan_aliases = None
         self._files_only_scan_aliases_error = None
 
+    def _clear_archive_proof_caches(self) -> None:
+        if self._archive_proof_index is not None:
+            self._archive_proof_index.clear_caches()
+        self._archive_proof_cache.clear()
+        self._archive_lsof_paths = None
+        self._archive_lsof_error = None
+
+    def _verify_archive_proof(self, path: Path) -> msa_archive_proof.ArchiveProofResult:
+        if self._archive_proof_index is None:
+            return msa_archive_proof.ArchiveProofResult(
+                verified=False, error="未提供 --archive-proof。"
+            )
+        key = _lexical_absolute(path)
+        cached = self._archive_proof_cache.get(key)
+        if cached is not None:
+            return cached
+        scratch_root = (self.runtime.main_checkout or CANONICAL_REPO) / ".task-data" / "_scratch"
+        result = self._archive_proof_index.verify_target(key, scratch_root=scratch_root)
+        self._archive_proof_cache[key] = result
+        return result
+
+    def _archive_proof_open_process_reason(self, path: Path) -> str | None:
+        if self._archive_lsof_paths is None and self._archive_lsof_error is None:
+            lsof_bin = shutil.which("lsof")
+            if lsof_bin is None:
+                self._archive_lsof_error = "找不到 lsof，無法確認目標是否正被程式使用"
+            else:
+                result = self._run([lsof_bin, "-Fn"], cwd=self.runtime.repo, timeout=60)
+                if result.returncode not in {0, 1}:
+                    self._archive_lsof_error = (
+                        f"lsof 執行失敗（{_command_error(result)}），無法確認目標是否使用中"
+                    )
+                else:
+                    opened: set[str] = set()
+                    for line in result.stdout.splitlines():
+                        if line.startswith("n/") and len(line) > 1:
+                            opened.add(line[1:])
+                    self._archive_lsof_paths = opened
+        if self._archive_lsof_error:
+            return f"無法安全確認使用中的程式（lsof）；fail closed：{self._archive_lsof_error}。"
+        opened_paths = self._archive_lsof_paths or set()
+        target_aliases = _path_aliases(path)
+        prefixes = tuple(str(alias).rstrip("/") + "/" for alias in target_aliases)
+        exact = {str(alias) for alias in target_aliases}
+        for opened_path in opened_paths:
+            if opened_path in exact or opened_path.startswith(prefixes):
+                return f"目標有使用中的程式開啟檔案（lsof）：{opened_path}。"
+        return None
+
     def _invalidate_head_dependent_caches(self) -> list[str]:
         self._reset_batch_snapshot()
+        self._clear_archive_proof_caches()
         self.recent_use_assessments.clear()
         self.recent_conversation_paths.clear()
         self._recent_conversation_targets.clear()
@@ -1363,12 +1455,36 @@ class DeleteManager:
             self.prepare_recent_conversation_paths({target}, refresh=True)
 
         # Rebuild every protection source after confirmation, immediately before action.
+        preview_proofs = dict(self._archive_proofs)
         self._superseded_hashes.clear()
+        self._clear_archive_proof_caches()
+        self._archive_proofs.clear()
         self._worktree_process_assessments = None
         current = self.evaluate(target)
         if not current.allowed or current.action != decision.action:
             self._print_result(current, output_stream)
             return self._record(current, "BLOCKED_ON_RECHECK")
+        if current.path is not None and current.path in preview_proofs:
+            prev_proof = preview_proofs[current.path]
+            curr_proof = self._archive_proofs.get(current.path)
+            if (
+                curr_proof is None
+                or not curr_proof.verified
+                or curr_proof.marker_snapshot != prev_proof.marker_snapshot
+                or curr_proof.file_count != prev_proof.file_count
+                or curr_proof.total_size_bytes != prev_proof.total_size_bytes
+                or current.size_bytes != decision.size_bytes
+            ):
+                changed = Decision(
+                    allowed=False,
+                    target=current.target,
+                    path=current.path,
+                    action="none",
+                    size_bytes=current.size_bytes,
+                    reason="確認後封存證明、標記或檔案大小已改變；拒絕執行。",
+                )
+                self._print_result(changed, output_stream)
+                return self._record(changed, "BLOCKED_ON_RECHECK")
 
         try:
             outcome, detail = self._execute(current)
@@ -1478,9 +1594,26 @@ class DeleteManager:
                 "主 checkout 本身或包含主 checkout 的上層目錄受保護。",
             )
 
-        holder_reason = _holder_liveness_block(self, path)
+        self._archive_proofs.pop(path, None)
+        used_archive_proof: msa_archive_proof.ArchiveProofResult | None = None
+        archive_relaxed: list[str] = []
+
+        holder_reason, holder_is_active = _holder_liveness_status(self, path)
         if holder_reason:
-            return Decision(False, target, path, "none", size_bytes, holder_reason)
+            if holder_is_active or files_only_preview or self._archive_proof_index is None:
+                return Decision(False, target, path, "none", size_bytes, holder_reason)
+            proof = self._verify_archive_proof(path)
+            if not proof.verified:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"{holder_reason}；封存證明未通過：{proof.error}",
+                )
+            used_archive_proof = proof
+            archive_relaxed.append("含 .holder.json")
 
         scratch_root = (self.runtime.main_checkout or CANONICAL_REPO) / ".task-data" / "_scratch"
         changed_reason = files_only_changed()
@@ -1509,7 +1642,16 @@ class DeleteManager:
                 elif released_proof:
                     self._released_clone_proofs[path] = tuple(released_proof)
         if merge_pending_reason:
-            return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
+            if not files_only_preview and self._archive_proof_index is not None:
+                proof = used_archive_proof or self._verify_archive_proof(path)
+                if proof.verified:
+                    used_archive_proof = proof
+                    archive_relaxed.append("含 MERGE_PENDING.json")
+                    merge_pending_reason = None
+                else:
+                    merge_pending_reason = f"{merge_pending_reason}；封存證明未通過：{proof.error}"
+            if merge_pending_reason:
+                return Decision(False, target, path, "none", size_bytes, merge_pending_reason)
         if merge_pending_error:
             return Decision(
                 False,
@@ -1749,9 +1891,64 @@ class DeleteManager:
                 )
 
         if not files_only_preview:
-            recent_reason = _recent_use_block(self, str(path))
+            recent_reason, unborn_errors = _recent_use_status(self, str(path))
             if recent_reason:
                 return Decision(False, target, path, "none", size_bytes, recent_reason)
+            if unborn_errors:
+                if self._archive_proof_index is None:
+                    return Decision(
+                        False,
+                        target,
+                        path,
+                        "none",
+                        size_bytes,
+                        "無法完整確認 worktree 近期使用狀態："
+                        + "；".join(unborn_errors)
+                        + "；跳過。",
+                    )
+                proof = used_archive_proof or self._verify_archive_proof(path)
+                if not proof.verified:
+                    return Decision(
+                        False,
+                        target,
+                        path,
+                        "none",
+                        size_bytes,
+                        "無法完整確認 worktree 近期使用狀態："
+                        + "；".join(unborn_errors)
+                        + f"；封存證明未通過：{proof.error}；跳過。",
+                    )
+                used_archive_proof = proof
+                archive_relaxed.append("內含無提交 Git 程式庫（改核對 48 小時檔案修改時間）")
+
+        if used_archive_proof is not None and not files_only_preview:
+            assessment_key = str(_lexical_absolute(path))
+            assessment = self.recent_use_assessments.get(assessment_key)
+            if assessment is None:
+                assessment = assess_recent_use(self, str(path))
+                self.recent_use_assessments[assessment_key] = assessment
+            if assessment.recent_48h_signal:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"48 小時內有檔案修改（{assessment.recent_48h_signal}）；封存證明不放寬。",
+                )
+            if assessment.recent_48h_error:
+                return Decision(
+                    False,
+                    target,
+                    path,
+                    "none",
+                    size_bytes,
+                    f"無法完整確認 48 小時內檔案修改時間：{assessment.recent_48h_error}；跳過。",
+                )
+            open_reason = self._archive_proof_open_process_reason(path)
+            if open_reason:
+                return Decision(False, target, path, "none", size_bytes, open_reason)
+            self._archive_proofs[path] = used_archive_proof
 
         changed_reason = files_only_changed()
         if changed_reason:
@@ -1802,13 +1999,19 @@ class DeleteManager:
             if path in self._released_clone_proofs
             else ""
         )
+        proof_note = (
+            f"封存證明：{used_archive_proof.proof_label}（放寬：{'、'.join(archive_relaxed)}）；"
+            if used_archive_proof is not None
+            else ""
+        )
         return Decision(
             True,
             target,
             path,
             action,
             size_bytes,
-            released_note
+            proof_note
+            + released_note
             + (
                 "保護清單、產品程式路徑、LaunchAgents、crontab 與 worktree 狀態"
                 "均已檢查，沒有重疊；將移到 Trash。"
@@ -2332,6 +2535,12 @@ class DeleteManager:
             ):
                 subject = "接替證明" if original_markers else "複本例外"
                 raise OSError(f"{subject}在執行前失效；已拒絕移動目標。")
+        if decision.path in self._archive_proofs:
+            proof_change = msa_archive_proof.verify_markers_and_size_unchanged(
+                decision.path, self._archive_proofs[decision.path]
+            )
+            if proof_change:
+                raise OSError(f"封存證明在執行前失效：{proof_change}；已拒絕移動目標。")
         if decision.action == "worktree_remove":
             timeout = _worktree_remove_timeout_seconds(decision.file_count)
             result = self._run(
@@ -3890,6 +4099,14 @@ def _recent_conversation_path_matches(
     return matches, None
 
 
+def _is_unborn_empty_repo(manager: DeleteManager, git_root: Path) -> bool:
+    result = manager.run_command(
+        ["git", "-C", str(git_root), "rev-list", "--all", "--count"],
+        cwd=git_root,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "0"
+
+
 def assess_recent_use(
     manager: DeleteManager,
     target: str,
@@ -3903,11 +4120,16 @@ def assess_recent_use(
 
     observed_ns = now_ns or time.time_ns()
     cutoff_ns = observed_ns - _RECENT_USE_WINDOW_NS
+    cutoff_48h_ns = observed_ns - _RECENT_CONVERSATION_WINDOW_NS
+    check_48h = manager._archive_proof_index is not None  # pyright: ignore[reportPrivateUsage]
     errors: list[str] = []
+    unborn_commit_errors: list[str] = []
     signals: list[str] = []
     git_roots: list[Path] = []
     recent_file: Path | None = None
+    recent_48h_file: Path | None = None
     walk_errors: list[str] = []
+    walk_48h_errors: list[str] = []
 
     def on_file_walk_error(exc: OSError) -> None:
         walk_errors.append(str(exc))
@@ -3916,7 +4138,7 @@ def assess_recent_use(
         if ".git" in directories or ".git" in filenames:
             git_roots.append(Path(current))
         directories[:] = sorted(name for name in directories if name != ".git")
-        if recent_file is None:
+        if recent_file is None or (check_48h and recent_48h_file is None):
             for filename in sorted(filenames):
                 if filename == ".git":
                     continue
@@ -3926,9 +4148,13 @@ def assess_recent_use(
                 except OSError as exc:
                     walk_errors.append(f"{file_path}: {exc}")
                     continue
-                if stat.S_ISREG(info.st_mode) and info.st_mtime_ns >= cutoff_ns:
-                    recent_file = file_path
-                    break
+                if stat.S_ISREG(info.st_mode):
+                    if recent_file is None and info.st_mtime_ns >= cutoff_ns:
+                        recent_file = file_path
+                    if check_48h and recent_48h_file is None and info.st_mtime_ns >= cutoff_48h_ns:
+                        recent_48h_file = file_path
+                    if recent_file is not None and (not check_48h or recent_48h_file is not None):
+                        break
 
     for git_root in git_roots:
         gitdir_result = manager.run_command(
@@ -3968,6 +4194,8 @@ def assess_recent_use(
                     timespec="seconds"
                 )
                 recent_head_paths.append(f"{relative} ({modified_at})")
+            if check_48h and recent_48h_file is None and modified_ns >= cutoff_48h_ns:
+                recent_48h_file = metadata_path
         if recent_head_paths:
             signals.append(f"(a) {root_label} gitdir " + ", ".join(recent_head_paths))
 
@@ -3976,9 +4204,13 @@ def assess_recent_use(
             cwd=git_root,
         )
         if commit_result.returncode != 0:
-            errors.append(
+            commit_error = (
                 f"無法讀取 {git_root} 最後一次 commit 時間：" + _command_error(commit_result)
             )
+            if check_48h and _is_unborn_empty_repo(manager, git_root):
+                unborn_commit_errors.append(commit_error)
+            else:
+                errors.append(commit_error)
         else:
             try:
                 commit_ns = int(commit_result.stdout.strip()) * 1_000_000_000
@@ -4000,6 +4232,17 @@ def assess_recent_use(
     elif walk_errors:
         errors.append("無法完整檢查工作目錄檔案時間：" + "；".join(walk_errors))
 
+    recent_48h_signal: str | None = None
+    if check_48h:
+        if recent_48h_file is not None:
+            try:
+                rel_48h = recent_48h_file.relative_to(path)
+            except ValueError:
+                rel_48h = recent_48h_file
+            recent_48h_signal = str(rel_48h)
+        elif walk_errors:
+            walk_48h_errors.extend(walk_errors)
+
     manager.prepare_recent_conversation_paths(
         {str(path)},
         now_ns=observed_ns,
@@ -4014,7 +4257,35 @@ def assess_recent_use(
         applicable=True,
         signals=tuple(signals),
         error="；".join(errors) if errors else None,
+        unborn_commit_errors=tuple(unborn_commit_errors),
+        recent_48h_signal=recent_48h_signal,
+        recent_48h_error="；".join(walk_48h_errors) if walk_48h_errors else None,
     )
+
+
+def _recent_use_status(
+    manager: DeleteManager,
+    target: str,
+    *,
+    refresh_conversations: bool = False,
+    cached_only: bool = False,
+) -> tuple[str | None, tuple[str, ...]]:
+    key = str(_lexical_absolute(Path(target).expanduser()))
+    assessment = manager.recent_use_assessments.get(key)
+    if refresh_conversations:
+        assessment = None
+    if assessment is None:
+        if cached_only:
+            return None, ()
+        assessment = assess_recent_use(manager, target, refresh_conversations=refresh_conversations)
+        manager.recent_use_assessments[key] = assessment
+    if not assessment.applicable:
+        return None, ()
+    if assessment.recent:
+        return "worktree 近期使用，保留：" + assessment.reason + "。", ()
+    if assessment.error:
+        return "無法完整確認 worktree 近期使用狀態：" + assessment.error + "；跳過。", ()
+    return None, assessment.unborn_commit_errors
 
 
 def _recent_use_block(
@@ -4024,20 +4295,20 @@ def _recent_use_block(
     refresh_conversations: bool = False,
     cached_only: bool = False,
 ) -> str | None:
-    key = str(_lexical_absolute(Path(target).expanduser()))
-    assessment = manager.recent_use_assessments.get(key)
-    if refresh_conversations:
-        assessment = None
-    if assessment is None:
-        if cached_only:
-            return None
-        assessment = assess_recent_use(manager, target, refresh_conversations=refresh_conversations)
-    if not assessment.applicable:
-        return None
-    if assessment.recent:
-        return "worktree 近期使用，保留：" + assessment.reason + "。"
-    if assessment.error:
-        return "無法完整確認 worktree 近期使用狀態：" + assessment.error + "；跳過。"
+    reason, unborn_errors = _recent_use_status(
+        manager,
+        target,
+        refresh_conversations=refresh_conversations,
+        cached_only=cached_only,
+    )
+    if reason:
+        return reason
+    if unborn_errors and manager._archive_proof_index is None:  # pyright: ignore[reportPrivateUsage]
+        return (
+            "無法完整確認 worktree 近期使用狀態："
+            + "；".join(unborn_errors)
+            + "；跳過。"
+        )
     return None
 
 
@@ -4375,6 +4646,9 @@ def _execute_batch(
 
     if not guard_recheck.head_advanced:
         manager._reset_batch_snapshot()  # pyright: ignore[reportPrivateUsage]
+    preview_proofs = dict(manager._archive_proofs)  # pyright: ignore[reportPrivateUsage]
+    manager._clear_archive_proof_caches()  # pyright: ignore[reportPrivateUsage]
+    manager._archive_proofs.clear()  # pyright: ignore[reportPrivateUsage]
     manager.prepare_recent_conversation_paths(targets, refresh=True)
     conversations_at = time.monotonic()
     completed: list[str] = []
@@ -4426,6 +4700,28 @@ def _execute_batch(
                 skipped.append(target)
                 consecutive_move_failures = 0
                 continue
+            if current.path is not None and current.path in preview_proofs:
+                prev_proof = preview_proofs[current.path]
+                curr_proof = manager._archive_proofs.get(current.path)  # pyright: ignore[reportPrivateUsage]
+                if (
+                    curr_proof is None
+                    or not curr_proof.verified
+                    or curr_proof.marker_snapshot != prev_proof.marker_snapshot
+                    or curr_proof.file_count != prev_proof.file_count
+                    or curr_proof.total_size_bytes != prev_proof.total_size_bytes
+                    or current.size_bytes != original_decision.size_bytes
+                ):
+                    if not _record_batch_block(
+                        manager,
+                        target,
+                        "確認後封存證明、標記或檔案大小已改變；拒絕執行。",
+                        output,
+                        size_bytes=current.size_bytes,
+                    ):
+                        raise RuntimeError("無法寫入封存證明擋下紀錄。")
+                    skipped.append(target)
+                    consecutive_move_failures = 0
+                    continue
 
             action_started = True
             outcome, detail = manager.execute_action(current)
@@ -4622,6 +4918,7 @@ def _run_batch(
     *,
     execute: bool,
     files_only_preview: bool = False,
+    archive_proof_dirs: Iterable[Path] = (),
     runtime: Runtime,
     execution_guard: ExecutionGuardSnapshot,
     stdin: TextIO,
@@ -4629,7 +4926,11 @@ def _run_batch(
 ) -> int:
     if files_only_preview and execute:
         raise ValueError("--files-only-preview 僅支援預覽，不能搭配 --execute。")
-    manager = DeleteManager(runtime, execution_guard)
+    manager = DeleteManager(
+        runtime,
+        execution_guard,
+        archive_proof_dirs=archive_proof_dirs,
+    )
     # Shared protection data may be reused during preview only. Execute batches
     # must collect fresh protections for every post-confirmation recheck.
     manager._batch_cache_enabled = not execute  # pyright: ignore[reportPrivateUsage]
@@ -4754,11 +5055,20 @@ def _main(
         action="store_true",
         help="僅預覽清單中的一般檔案，不掃描近期對話工作目錄",
     )
+    parser.add_argument(
+        "--archive-proof",
+        type=Path,
+        action="append",
+        default=[],
+        help="pack.py 封存證明資料夾（含 done.jsonl 與 *.hashes.jsonl），可重複指定",
+    )
     parser.add_argument("target", nargs="?", help="一個絕對路徑或 launchd label")
     args = parser.parse_args(action_args)
     if args.files_only_preview:
         if args.execute:
             parser.error("--files-only-preview 不能搭配 --execute。")
+        if args.archive_proof:
+            parser.error("--files-only-preview 不能搭配 --archive-proof。")
         if args.from_list is None:
             parser.error("--files-only-preview 必須搭配 --from-list。")
         if args.target is not None:
@@ -4785,6 +5095,7 @@ def _main(
                 args.from_list,
                 execute=args.execute,
                 files_only_preview=args.files_only_preview,
+                archive_proof_dirs=tuple(args.archive_proof),
                 runtime=active_runtime,
                 execution_guard=execution_guard,
                 stdin=input_stream,
@@ -4795,7 +5106,11 @@ def _main(
             return 2
     if args.target is None:
         parser.error("必須指定一個目標或 --from-list。")
-    return DeleteManager(active_runtime, execution_guard).run(
+    return DeleteManager(
+        active_runtime,
+        execution_guard,
+        archive_proof_dirs=tuple(args.archive_proof),
+    ).run(
         args.target,
         execute=args.execute,
         stdin=input_stream,

@@ -577,6 +577,11 @@ def candidate_roots(runtime: msa_delete.Runtime) -> tuple[Path, ...]:
         source / ".task-worktrees",
         source / ".worktrees",
         source.parent / ".worktrees",
+        source / ".claude/worktrees",
+        source / ".fable/worktrees",
+        source / "build",
+        source / ".task-data",
+        source.parent / ".task-data",
     )
 
 
@@ -690,6 +695,11 @@ def assess_worktree(
     return candidate, None
 
 
+def _most_specific_root(path: Path, roots: tuple[Path, ...]) -> Path | None:
+    matches = [root for root in roots if path.is_relative_to(root)]
+    return max(matches, key=lambda root: (len(root.parts), len(str(root))), default=None)
+
+
 def preview(
     runtime: msa_delete.Runtime,
     only_paths: Collection[str | Path] | None = None,
@@ -779,20 +789,24 @@ def preview(
             file=sys.stderr,
             flush=True,
         )
-    root_summary: list[dict[str, Any]] = []
-    for root in roots:
-        candidate_count = sum(
-            Path(item["path"]).is_relative_to(root) for item in candidates
-        )
-        kept_count = sum(Path(path).is_relative_to(root) for path in kept)
-        root_summary.append(
-            {
-                "root": str(root),
-                "registered": candidate_count + kept_count,
-                "candidates": candidate_count,
-                "kept": kept_count,
-            }
-        )
+    counts = {root: {"candidates": 0, "kept": 0} for root in roots}
+    for item in candidates:
+        root = _most_specific_root(Path(item["path"]), roots)
+        if root is not None:
+            counts[root]["candidates"] += 1
+    for path in kept:
+        root = _most_specific_root(Path(path), roots)
+        if root is not None:
+            counts[root]["kept"] += 1
+    root_summary = [
+        {
+            "root": str(root),
+            "registered": values["candidates"] + values["kept"],
+            "candidates": values["candidates"],
+            "kept": values["kept"],
+        }
+        for root, values in counts.items()
+    ]
     unsupported_count = count_unsupported(kept)
     elapsed = max(0.0, time.perf_counter() - scan_started_at)
     print(

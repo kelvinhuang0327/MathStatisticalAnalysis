@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # Rules that protect data, honest results, or the Owner's say. Removing
 # or rewording one needs the Owner's explicit approval, not just a shorter file.
 SAFETY_RULES = (
+    "只照 v3 自己的 `AGENTS.md`",
+    "碰到舊專案的檔案時，下面的護欄仍然有效",
     # data honesty
     "每一期都不能用到未來資料",
     "只跑短期或中期時要標明範圍，不能宣稱全期都有優勢。沒有增益也要寫回正式回測庫。",

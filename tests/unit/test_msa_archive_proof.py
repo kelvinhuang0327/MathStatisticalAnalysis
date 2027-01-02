@@ -8,7 +8,6 @@ import json
 import os
 import stat
 import subprocess
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +29,9 @@ _SKIPPED_CACHE_DIRS = frozenset(
 )
 
 
+_FIXED_NOW_NS = 1_800_000_000_000_000_000
+
+
 def _new_calls() -> list[list[str]]:
     return []
 
@@ -38,6 +40,7 @@ def _new_calls() -> list[list[str]]:
 def isolate_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(msa_delete.time, "time_ns", lambda: _FIXED_NOW_NS)
     stub_official_tool_version(monkeypatch, msa_delete)
 
 
@@ -180,7 +183,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _age_tree(root: Path, *, hours_ago: int = 72) -> None:
-    target_ns = time.time_ns() - hours_ago * 60 * 60 * 1_000_000_000
+    target_ns = _FIXED_NOW_NS - hours_ago * 60 * 60 * 1_000_000_000
     for current, directories, filenames in os.walk(root, topdown=False, followlinks=False):
         current_path = Path(current)
         for name in filenames:
@@ -605,10 +608,13 @@ def test_recent_48h_file_mtime_and_conversation_cwd_still_blocked(tmp_path: Path
     conv_target = _make_pending_folder(context, "conv_recent", hours_ago=72)
     sessions = context.home / ".codex/sessions"
     sessions.mkdir(parents=True)
-    (sessions / "rollout-recent.jsonl").write_text(
+    rollout_file = sessions / "rollout-recent.jsonl"
+    rollout_file.write_text(
         json.dumps({"payload": {"cwd": str(conv_target)}}) + "\n",
         encoding="utf-8",
     )
+    recent_ns = _FIXED_NOW_NS - 3600 * 1_000_000_000
+    os.utime(rollout_file, ns=(recent_ns, recent_ns))
     proof_dir2 = tmp_path / "proof2"
     _make_pack_proof(proof_dir2, context.workspace, [conv_target])
 

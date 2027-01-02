@@ -41,12 +41,12 @@ const runDateFiltersValid = computed(
 )
 const runDateFromError = computed(() =>
   runFilters.dateFrom && !isOptionalIsoCalendarDate(runFilters.dateFrom)
-    ? 'Enter a valid Gregorian date in YYYY-MM-DD format.'
+    ? '請輸入有效的西元日期，格式為 YYYY-MM-DD。'
     : '',
 )
 const runDateToError = computed(() =>
   runFilters.dateTo && !isOptionalIsoCalendarDate(runFilters.dateTo)
-    ? 'Enter a valid Gregorian date in YYYY-MM-DD format.'
+    ? '請輸入有效的西元日期，格式為 YYYY-MM-DD。'
     : '',
 )
 let ingestionController: AbortController | undefined
@@ -97,7 +97,7 @@ async function loadIngestionRuns(): Promise<void> {
     if (unmounted || generation !== ingestionGeneration || isAbort(error)) return
     ingestionState.value = 'error'
     ingestionMessage.value =
-      error instanceof Error ? error.message : 'Ingestion history could not load.'
+      error instanceof Error ? error.message : '無法載入匯入紀錄。'
   }
 }
 
@@ -121,7 +121,7 @@ async function showRunDetail(runId: string): Promise<void> {
   } catch (error: unknown) {
     if (unmounted || generation !== detailGeneration || isAbort(error)) return
     ingestionMessage.value =
-      error instanceof Error ? error.message : 'Ingestion run detail could not load.'
+      error instanceof Error ? error.message : '無法載入匯入紀錄明細。'
   }
 }
 
@@ -146,7 +146,7 @@ async function loadHistoricalImports(): Promise<void> {
         ? 'not-configured'
         : 'error'
     importsMessage.value =
-      error instanceof Error ? error.message : 'Historical imports could not load.'
+      error instanceof Error ? error.message : '無法載入歷史匯入作業。'
   }
 }
 
@@ -185,71 +185,70 @@ onBeforeUnmount(() => {
   <section class="workspace-page history-workspace" aria-labelledby="history-title">
     <header class="page-heading">
       <div>
-        <p class="eyebrow">Unified immutable records</p>
-        <h1 id="history-title">History</h1>
+        <p class="eyebrow">歷史資料 · 唯讀</p>
+        <h1 id="history-title">歷史紀錄</h1>
         <p class="page-intro">
-          Query draw records, ingestion audits, and historical-import metadata. This workspace
-          provides no edit, delete, replay, prediction, ranking, or strategy execution action.
+          查詢開獎紀錄、匯入紀錄與歷史匯入作業。此頁僅供查詢，不提供編輯、刪除、回測、預測、排行或策略執行。
         </p>
       </div>
-      <div class="scope-card"><span>Access</span><strong>READ ONLY</strong><small>deterministic queries</small></div>
+      <div class="scope-card"><span>存取方式</span><strong>唯讀</strong><small>查詢不會變更資料</small></div>
     </header>
 
-    <nav class="tab-list" aria-label="History sections">
-      <button class="button" type="button" :aria-pressed="activeTab === 'draws'" @click="activeTab = 'draws'">Draw History</button>
-      <button class="button" type="button" :aria-pressed="activeTab === 'ingestion'" @click="activeTab = 'ingestion'">Ingestion History</button>
-      <button class="button" type="button" :aria-pressed="activeTab === 'imports'" @click="activeTab = 'imports'">Historical Import Runs</button>
+    <nav class="tab-list" aria-label="歷史紀錄分類">
+      <button class="button" type="button" :aria-pressed="activeTab === 'draws'" @click="activeTab = 'draws'">開獎紀錄</button>
+      <button class="button" type="button" :aria-pressed="activeTab === 'ingestion'" @click="activeTab = 'ingestion'">開獎匯入紀錄</button>
+      <button class="button" type="button" :aria-pressed="activeTab === 'imports'" @click="activeTab = 'imports'">歷史資料匯入作業</button>
     </nav>
 
     <DrawHistoryPage v-if="activeTab === 'draws'" />
 
     <section v-else-if="activeTab === 'ingestion'" aria-labelledby="ingestion-history-title">
-      <h2 id="ingestion-history-title">Ingestion History</h2>
+      <h2 id="ingestion-history-title">開獎匯入紀錄</h2>
       <form class="panel filter-panel" @submit.prevent="loadIngestionRuns">
         <div class="filter-grid">
-          <label><span>Status</span><select v-model="runFilters.status"><option value="">All</option><option>RUNNING</option><option>SUCCESS</option><option>FAILED</option></select></label>
-          <label><span>Trigger</span><select v-model="runFilters.operationType"><option value="">All</option><option>DRAW_CSV_IMPORT</option><option>MANUAL_SYNC</option><option>MISSING_DRAW_SCAN</option><option>BOUNDED_BACKFILL</option><option>SCHEDULED_SYNC</option><option>OFFICIAL_SCHEDULE_SYNC</option><option>MANUAL_FUTURE_IDENTITY_SUPPLEMENT</option><option>MANUAL_SCHEDULE_CERTIFICATE</option></select></label>
-          <label><span>Provider or filename</span><input v-model="runFilters.source" maxlength="255" /></label>
-          <label><span>Date from</span><input v-model="runFilters.dateFrom" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="runDateFromError ? 'true' : undefined" :aria-describedby="runDateFromError ? 'run-date-from-error' : undefined" /><small v-if="runDateFromError" id="run-date-from-error" class="date-validation-error" role="alert">{{ runDateFromError }}</small></label>
-          <label><span>Date to</span><input v-model="runFilters.dateTo" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="runDateToError ? 'true' : undefined" :aria-describedby="runDateToError ? 'run-date-to-error' : undefined" /><small v-if="runDateToError" id="run-date-to-error" class="date-validation-error" role="alert">{{ runDateToError }}</small></label>
+          <label><span>狀態</span><select v-model="runFilters.status"><option value="">全部</option><option>RUNNING</option><option>SUCCESS</option><option>FAILED</option></select></label>
+          <label><span>作業類型</span><select v-model="runFilters.operationType"><option value="">全部</option><option>DRAW_CSV_IMPORT</option><option>MANUAL_SYNC</option><option>MISSING_DRAW_SCAN</option><option>BOUNDED_BACKFILL</option><option>SCHEDULED_SYNC</option><option>OFFICIAL_SCHEDULE_SYNC</option><option>MANUAL_FUTURE_IDENTITY_SUPPLEMENT</option><option>MANUAL_SCHEDULE_CERTIFICATE</option></select></label>
+          <label><span>來源或檔名</span><input v-model="runFilters.source" maxlength="255" /></label>
+          <label><span>起始日期</span><input v-model="runFilters.dateFrom" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="runDateFromError ? 'true' : undefined" :aria-describedby="runDateFromError ? 'run-date-from-error' : undefined" /><small v-if="runDateFromError" id="run-date-from-error" class="date-validation-error" role="alert">{{ runDateFromError }}</small></label>
+          <label><span>結束日期</span><input v-model="runFilters.dateTo" type="text" inputmode="numeric" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" :aria-invalid="runDateToError ? 'true' : undefined" :aria-describedby="runDateToError ? 'run-date-to-error' : undefined" /><small v-if="runDateToError" id="run-date-to-error" class="date-validation-error" role="alert">{{ runDateToError }}</small></label>
         </div>
         <div class="filter-actions">
-          <button class="button button--primary" type="submit" :disabled="!runDateFiltersValid">Apply filters</button>
-          <button class="button button--quiet" type="button" @click="resetRunFilters">Reset</button>
+          <button class="button button--primary" type="submit" :disabled="!runDateFiltersValid">查詢</button>
+          <button class="button button--quiet" type="button" @click="resetRunFilters">清除條件</button>
         </div>
       </form>
 
-      <p v-if="ingestionState === 'loading'" class="state-panel">Loading ingestion history…</p>
-      <div v-else-if="ingestionState === 'error'" class="state-panel state-panel--error"><p>{{ ingestionMessage }}</p><button class="button button--quiet" type="button" @click="loadIngestionRuns">Retry</button></div>
-      <p v-else-if="ingestionState === 'empty'" class="state-panel">No ingestion runs match this query.</p>
+      <p v-if="ingestionState === 'loading'" class="state-panel">正在載入匯入紀錄…</p>
+      <div v-else-if="ingestionState === 'error'" class="state-panel state-panel--error"><p>{{ ingestionMessage }}</p><button class="button button--quiet" type="button" @click="loadIngestionRuns">重試</button></div>
+      <p v-else-if="ingestionState === 'empty'" class="state-panel">沒有符合條件的匯入紀錄。</p>
       <div v-else class="table-wrap">
         <table>
-          <caption>Ingestion runs — newest first</caption>
-          <thead><tr><th>Status</th><th>Trigger</th><th>Provider / file</th><th>Requested / resolved</th><th>Counts</th><th>Time</th><th>Detail</th></tr></thead>
+          <caption>開獎匯入紀錄（最新在前）</caption>
+          <thead><tr><th>狀態</th><th>作業類型</th><th>來源／檔案</th><th>請求／實際範圍</th><th>筆數</th><th>時間</th><th>明細</th></tr></thead>
           <tbody>
             <tr v-for="run in runs" :key="run.run_id">
               <td>{{ run.status }}</td><td>{{ run.trigger }}</td>
               <td>{{ run.provider ?? run.source_filename }}</td>
               <td>{{ run.requested_start ?? '—' }} → {{ run.requested_end ?? '—' }}<small>{{ run.resolved_start ?? '—' }} → {{ run.resolved_end ?? '—' }}</small></td>
-              <td>{{ run.fetched_count }} fetched · {{ run.inserted_count }} inserted · {{ run.skipped_count }} duplicate · {{ run.conflict_count }} conflict · {{ run.failed_count }} failed</td>
+              <td>取得 {{ run.fetched_count }} · 新增 {{ run.inserted_count }} · 重複 {{ run.skipped_count }} · 衝突 {{ run.conflict_count }} · 失敗 {{ run.failed_count }}</td>
               <td>{{ formatTimestamp(run.started_at) }}<small>{{ formatTimestamp(run.completed_at) }}</small></td>
-              <td><button class="button button--quiet" type="button" @click="showRunDetail(run.run_id)">Open</button></td>
+              <td><button class="button button--quiet" type="button" @click="showRunDetail(run.run_id)">查看</button></td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <article v-if="runDetail" class="panel" aria-labelledby="run-detail-title">
-        <h3 id="run-detail-title">Run Detail <code>{{ runDetail.run.run_id }}</code></h3>
+        <h3 id="run-detail-title">匯入明細 <code>{{ runDetail.run.run_id }}</code></h3>
         <p class="run-error-summary" data-testid="run-error-summary">
-          <strong>Error summary:</strong>
-          {{ runDetail.run.error_summary?.trim() || 'No error summary provided.' }}
+          <strong>錯誤摘要：</strong>
+          {{ runDetail.run.error_summary?.trim() || '未提供錯誤摘要。' }}
         </p>
-        <p v-if="runDetail.items_truncated" class="state-panel state-panel--warning">Partial result: showing a bounded item set of {{ runDetail.item_count }} total items.</p>
+        <p v-if="runDetail.items_truncated" class="state-panel state-panel--warning">部分結果：總計 {{ runDetail.item_count }} 筆，僅顯示有限筆數。</p>
         <div class="table-wrap">
           <table>
-            <caption>Items, conflicts, and failures</caption>
-            <thead><tr><th>Draw identity</th><th>Source</th><th>Result</th><th>Duplicate / conflict identity</th><th>Sanitized message</th></tr></thead>
+            <caption>明細、衝突與失敗</caption>
+            <thead><tr><th>彩種／期號</th><th>來源</th><th>結果</th><th>重複／衝突識別</th><th>處理訊息</th></tr></thead>
             <tbody>
               <tr v-for="item in runDetail.items" :key="`${item.source_row_number}-${item.draw_number}`">
                 <td>{{ item.lottery_type ? lotteryTypeDisplayLabel(item.lottery_type) : '—' }} / {{ item.draw_number ?? '—' }}</td>
@@ -263,23 +262,23 @@ onBeforeUnmount(() => {
     </section>
 
     <section v-else aria-labelledby="historical-imports-title">
-      <h2 id="historical-imports-title">Historical Import Runs</h2>
-      <p class="page-intro">Metadata only. “Idempotent replay” means repeated import identity handling—not lottery replay.</p>
-      <p v-if="importsState === 'loading'" class="state-panel">Loading historical imports…</p>
-      <div v-else-if="importsState === 'not-configured'" class="state-panel state-panel--warning"><p>Historical Results storage is not configured.</p><button class="button button--quiet" type="button" @click="loadHistoricalImports">Retry</button></div>
-      <div v-else-if="importsState === 'error'" class="state-panel state-panel--error"><p>{{ importsMessage }}</p><button class="button button--quiet" type="button" @click="loadHistoricalImports">Retry</button></div>
-      <p v-else-if="importsState === 'empty'" class="state-panel">No completed historical import runs are available.</p>
+      <h2 id="historical-imports-title">歷史資料匯入作業</h2>
+      <p class="page-intro">此處僅列匯入資訊。「重複匯入」指相同匯入識別的處理，並非策略回測。</p>
+      <p v-if="importsState === 'loading'" class="state-panel">正在載入歷史匯入作業…</p>
+      <div v-else-if="importsState === 'not-configured'" class="state-panel state-panel--warning"><p>尚未設定歷史結果儲存位置。</p><button class="button button--quiet" type="button" @click="loadHistoricalImports">重試</button></div>
+      <div v-else-if="importsState === 'error'" class="state-panel state-panel--error"><p>{{ importsMessage }}</p><button class="button button--quiet" type="button" @click="loadHistoricalImports">重試</button></div>
+      <p v-else-if="importsState === 'empty'" class="state-panel">沒有已完成的歷史匯入作業。</p>
       <div v-else-if="imports" class="table-wrap">
         <table>
-          <caption>Completed historical-import metadata</caption>
-          <thead><tr><th>Run</th><th>Import identity</th><th>Source</th><th>Status</th><th>Counts</th><th>Time</th><th>Idempotent replay</th></tr></thead>
+          <caption>已完成的歷史匯入作業</caption>
+          <thead><tr><th>作業</th><th>匯入識別</th><th>來源</th><th>狀態</th><th>筆數</th><th>時間</th><th>重複匯入</th></tr></thead>
           <tbody>
             <tr v-for="run in imports.items" :key="run.run_id">
               <td><code>{{ run.run_id }}</code></td><td><code>{{ run.import_identity_sha256 }}</code></td>
               <td>{{ run.source_kind }}</td><td>{{ run.status }}</td>
-              <td>{{ run.strategy_count }} strategies · {{ run.draw_count }} draws · {{ run.portfolio_count }} portfolios</td>
+              <td>策略 {{ run.strategy_count }} · 期數 {{ run.draw_count }} · 票組 {{ run.portfolio_count }}</td>
               <td>{{ formatTimestamp(run.started_at) }}<small>{{ formatTimestamp(run.completed_at) }}</small></td>
-              <td>{{ run.is_idempotent_replay ? 'YES' : 'NO' }}</td>
+              <td>{{ run.is_idempotent_replay ? '是' : '否' }}</td>
             </tr>
           </tbody>
         </table>

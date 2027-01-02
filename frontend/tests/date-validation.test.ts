@@ -369,12 +369,12 @@ describe('History date-gated ingestion query', () => {
     await flushPromises()
 
     await wrapper
-      .get('nav[aria-label="History sections"]')
+      .get('nav[aria-label="歷史紀錄分類"]')
       .findAll('button')[1]
       ?.trigger('click')
     const section = wrapper.get('section[aria-labelledby="ingestion-history-title"]')
     const dateInputs = dateFilterInputs(section)
-    const apply = buttonWithText(section, 'Apply filters')
+    const apply = buttonWithText(section, '查詢')
     const initialIngestionUrl = String(
       fetchMock.mock.calls.find((call) => String(call[0]).includes('/api/v1/ingestion-runs?'))?.[0],
     )
@@ -394,7 +394,7 @@ describe('History date-gated ingestion query', () => {
         index === 0 ? 'run-date-from-error' : 'run-date-to-error',
       )
       expect(section.find('.date-validation-error').text()).toBe(
-        'Enter a valid Gregorian date in YYYY-MM-DD format.',
+        '請輸入有效的西元日期，格式為 YYYY-MM-DD。',
       )
       const requestCount = fetchMock.mock.calls.length
       await section.get('form').trigger('submit')
@@ -425,7 +425,7 @@ describe('Draw History date-gated query', () => {
 
     const dateFrom = wrapper.get('input[name="date-from"]')
     const dateTo = wrapper.get('input[name="date-to"]')
-    const apply = buttonWithText(wrapper, 'Apply filters')
+    const apply = buttonWithText(wrapper, '查詢')
     const initialUrl = String(fetchMock.mock.calls[0]?.[0])
     expect(new URL(initialUrl, 'http://localhost').searchParams.has('date_from')).toBe(false)
     expect(apply?.attributes('disabled')).toBeUndefined()
@@ -437,7 +437,7 @@ describe('Draw History date-gated query', () => {
       expect(dateFrom.attributes('aria-invalid')).toBe('true')
       expect(dateFrom.attributes('aria-describedby')).toBe('draw-date-from-error')
       expect(wrapper.get('#draw-date-from-error').text()).toBe(
-        'Enter a valid Gregorian date in YYYY-MM-DD format.',
+        '請輸入有效的西元日期，格式為 YYYY-MM-DD。',
       )
       const requestCount = fetchMock.mock.calls.length
       await wrapper.get('form').trigger('submit')

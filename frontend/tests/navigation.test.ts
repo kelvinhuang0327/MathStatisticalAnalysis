@@ -623,18 +623,18 @@ describe('App navigation', () => {
     expect(window.location.hash).toBe('#/history')
     expect(document.activeElement?.textContent?.trim()).toBe('開獎歷史')
     expect((document.activeElement as HTMLElement).getAttribute('aria-current')).toBe('page')
-    expect(tabUntil((element) => element.textContent?.trim() === 'Draw History')).toBe(
-      wrapper.get('nav[aria-label="History sections"]').findAll('button')[0]?.element,
+    expect(tabUntil((element) => element.textContent?.trim() === '開獎紀錄')).toBe(
+      wrapper.get('nav[aria-label="歷史紀錄分類"]').findAll('button')[0]?.element,
     )
-    expect(keyboardTab().textContent?.trim()).toBe('Ingestion History')
+    expect(keyboardTab().textContent?.trim()).toBe('開獎匯入紀錄')
     await activateFocused(' ')
-    const openDetail = tabUntil((element) => element.textContent?.trim() === 'Open')
+    const openDetail = tabUntil((element) => element.textContent?.trim() === '查看')
     expect(openDetail.tagName).toBe('BUTTON')
     await activateFocused('Enter')
-    expect(wrapper.text()).toContain('Run Detail')
+    expect(wrapper.text()).toContain('匯入明細')
     expect(wrapper.text()).toContain('Sanitized keyboard fixture failure.')
 
-    tabUntil((element) => element.textContent?.trim() === 'Ingestion History', true)
+    tabUntil((element) => element.textContent?.trim() === '開獎匯入紀錄', true)
     tabUntil(
       (element) =>
         element.matches('nav[aria-label="主要導覽"] summary') &&

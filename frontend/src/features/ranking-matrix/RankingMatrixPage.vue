@@ -75,12 +75,23 @@ const crossWindowData = ref<CrossWindowData | null>(null)
 
 const pageState = ref<PageLoadState>('loading')
 const errorMessage = ref('')
+const matrixState = ref<PageLoadState | 'idle'>('idle')
+const matrixError = ref('')
 const chartLoading = ref(false)
 
 let fetchController: AbortController | undefined
+let matrixController: AbortController | undefined
 let chartController: AbortController | undefined
 let fetchGeneration = 0
+let matrixGeneration = 0
 let chartGeneration = 0
+
+const currentResultState = computed(() =>
+  activeViewMode.value === 'table' ? pageState.value : matrixState.value,
+)
+const currentResultError = computed(() =>
+  activeViewMode.value === 'table' ? errorMessage.value : matrixError.value,
+)
 
 const structuralCells = ref<StructuralMatrixCell[]>([])
 const structuralState = ref<PageLoadState>('loading')
@@ -277,13 +288,16 @@ function formatRankingLoadError(error: unknown): string {
 
 async function loadData(): Promise<void> {
   fetchController?.abort()
-  fetchController = new AbortController()
+  const controller = new AbortController()
+  fetchController = controller
   const gen = ++fetchGeneration
+  const lottery = selectedLottery.value
+  const ticketCount = selectedTicketCount.value
+  const window = selectedWindow.value
 
   pageState.value = 'loading'
   errorMessage.value = ''
   rawRows.value = []
-  matrixRows.value = []
   crossWindowData.value = null
   ++chartGeneration
   chartController?.abort()
@@ -291,22 +305,14 @@ async function loadData(): Promise<void> {
   chartLoading.value = false
 
   try {
-    const independentProducer = selectedLottery.value === 'BIG_LOTTO' && (selectedTicketCount.value === 5 || selectedTicketCount.value === 10)
-    const rankingRequest = fetchRankingData(selectedLottery.value, selectedTicketCount.value, selectedWindow.value, fetchController.signal)
-    const matrixRequest = fetchMultiTicketMatrix(selectedLottery.value, selectedWindow.value, fetchController.signal)
-    if (independentProducer) {
-      matrixRows.value = []
-      void matrixRequest.then((rows) => { if (gen === fetchGeneration) matrixRows.value = rows }).catch(() => {})
-    }
-    const [rankingResult, matrixResult] = await Promise.all([
-      rankingRequest,
-      independentProducer ? Promise.resolve([]) : matrixRequest,
-    ])
+    const rankingResult = await fetchRankingData(
+      lottery, ticketCount, window, controller.signal,
+    )
 
-    if (gen !== fetchGeneration) return
+    if (gen !== fetchGeneration || controller.signal.aborted || lottery !== selectedLottery.value ||
+        ticketCount !== selectedTicketCount.value || window !== selectedWindow.value) return
 
     rawRows.value = rankingResult
-    if (!independentProducer) matrixRows.value = matrixResult
 
     // If a strategy was selected previously, update cross-window chart; otherwise select top ranked
     const topRow = rankingResult.find((r) => r.isAvailable && r.officialRank !== null) || rankingResult[0]
@@ -323,10 +329,49 @@ async function loadData(): Promise<void> {
 
     pageState.value = 'ready'
   } catch (err: unknown) {
-    if (gen !== fetchGeneration) return
+    if (gen !== fetchGeneration || controller.signal.aborted || lottery !== selectedLottery.value ||
+        ticketCount !== selectedTicketCount.value || window !== selectedWindow.value) return
     pageState.value = isB649RecordsWithheld(err) ? 'withheld' : 'error'
     errorMessage.value = formatRankingLoadError(err)
   }
+}
+
+function cancelPendingMatrix(): void {
+  if (matrixState.value !== 'loading') return
+  ++matrixGeneration
+  matrixController?.abort()
+  matrixController = undefined
+  matrixRows.value = []
+  matrixState.value = 'idle'
+}
+
+async function loadMatrix(): Promise<void> {
+  matrixController?.abort()
+  const controller = new AbortController()
+  matrixController = controller
+  const gen = ++matrixGeneration
+  const lottery = selectedLottery.value
+  const window = selectedWindow.value
+  matrixRows.value = []
+  matrixState.value = 'loading'
+  matrixError.value = ''
+  try {
+    const rows = await fetchMultiTicketMatrix(lottery, window, controller.signal)
+    if (gen !== matrixGeneration || controller.signal.aborted ||
+        lottery !== selectedLottery.value || window !== selectedWindow.value) return
+    matrixRows.value = rows
+    matrixState.value = 'ready'
+  } catch (err: unknown) {
+    if (gen !== matrixGeneration || controller.signal.aborted ||
+        lottery !== selectedLottery.value || window !== selectedWindow.value) return
+    matrixState.value = isB649RecordsWithheld(err) ? 'withheld' : 'error'
+    matrixError.value = formatRankingLoadError(err)
+  }
+}
+
+function retryCurrentResult(): void {
+  if (activeViewMode.value === 'table') void loadData()
+  else void loadMatrix()
 }
 
 async function selectStrategy(strategyId: string, displayName: string): Promise<void> {
@@ -398,6 +443,18 @@ watch([selectedLottery, selectedTicketCount, selectedWindow], () => {
   if (!officialView.value && !experimentView.value) void loadData()
 })
 
+watch([selectedLottery, selectedWindow], () => {
+  ++matrixGeneration
+  matrixController?.abort()
+  matrixController = undefined
+  matrixRows.value = []
+  matrixState.value = 'idle'
+  matrixError.value = ''
+  if (!officialView.value && !experimentView.value && activeViewMode.value === 'matrix') {
+    void loadMatrix()
+  }
+})
+
 watch([selectedLottery, selectedTicketCount], () => {
   if (!officialView.value && !experimentView.value) void loadStructuralData()
 })
@@ -406,17 +463,34 @@ function showLegacyView(mode: 'table' | 'matrix'): void {
   officialView.value = false
   experimentView.value = false
   activeViewMode.value = mode
+  if (mode === 'table') cancelPendingMatrix()
   if (!legacyDataRequested) {
     legacyDataRequested = true
     void loadData()
     void loadStructuralData()
   }
+  if (mode === 'matrix' && matrixState.value === 'idle') void loadMatrix()
+}
+
+function showOfficialView(): void {
+  cancelPendingMatrix()
+  officialView.value = true
+  experimentView.value = false
+}
+
+function showExperimentView(): void {
+  cancelPendingMatrix()
+  experimentView.value = true
+  officialView.value = false
 }
 
 onBeforeUnmount(() => {
   ++structuralGeneration
   structuralController?.abort()
   fetchController?.abort()
+  ++fetchGeneration
+  ++matrixGeneration
+  matrixController?.abort()
   ++chartGeneration
   chartController?.abort()
 })
@@ -449,8 +523,8 @@ onBeforeUnmount(() => {
           >
             ⊞ 多注數矩陣 (Multi-Ticket Matrix)
           </button>
-          <button type="button" class="toggle-btn" :class="{ 'toggle-btn--active': officialView }" data-testid="view-official-btn" @click="officialView = true; experimentView = false">正式庫排行</button>
-          <button type="button" class="toggle-btn" :class="{ 'toggle-btn--active': experimentView }" data-testid="view-experiment-btn" @click="experimentView = true; officialView = false">實驗結果</button>
+          <button type="button" class="toggle-btn" :class="{ 'toggle-btn--active': officialView }" data-testid="view-official-btn" @click="showOfficialView">正式庫排行</button>
+          <button type="button" class="toggle-btn" :class="{ 'toggle-btn--active': experimentView }" data-testid="view-experiment-btn" @click="showExperimentView">實驗結果</button>
         </div>
       </template>
     </SectionHeader>
@@ -686,12 +760,13 @@ onBeforeUnmount(() => {
     </section>
 
     <!-- Main Results View -->
-    <div v-if="pageState === 'loading'" class="loading-state-wrap">
+    <div v-if="currentResultState === 'loading' || currentResultState === 'idle'" class="loading-state-wrap" role="status">
+      <p>{{ activeViewMode === 'table' ? '正在載入排名表…' : '正在載入多注數矩陣…' }}</p>
       <SkeletonLoader :lines="6" data-testid="page-loading-skeleton" />
     </div>
 
     <div
-      v-else-if="pageState === 'withheld'"
+      v-else-if="currentResultState === 'withheld'"
       class="unavailable-notice-card"
       role="status"
       data-testid="b649-withheld-notice"
@@ -699,22 +774,22 @@ onBeforeUnmount(() => {
       <div class="notice-icon">ℹ</div>
       <div class="notice-body">
         <h4>挑選期終點之後的成績不顯示</h4>
-        <p>{{ errorMessage }}</p>
+        <p>{{ currentResultError }}</p>
       </div>
     </div>
 
-    <div v-else-if="pageState === 'error'" class="error-state-wrap">
+    <div v-else-if="currentResultState === 'error'" class="error-state-wrap">
       <ErrorState
-        title="無法載入排名資料"
-        :message="errorMessage"
+        :title="activeViewMode === 'table' ? '無法載入排名資料' : '無法載入多注數矩陣'"
+        :message="currentResultError"
         data-testid="page-error-state"
-        @retry="loadData"
+        @retry="retryCurrentResult"
       />
     </div>
 
     <!-- Unavailable Ticket Count Alert (e.g. 2 or 3 tickets in B649) -->
     <div
-      v-else-if="rawRows.length === 0 && (selectedTicketCount === 2 || selectedTicketCount === 3)"
+      v-else-if="activeViewMode === 'table' && rawRows.length === 0 && (selectedTicketCount === 2 || selectedTicketCount === 3)"
       class="unavailable-notice-card"
       data-testid="unavailable-ticket-notice"
     >
